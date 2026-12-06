@@ -87,11 +87,13 @@ pub mod prelude {
         advance_porous_flow_quasi_steady, advance_subapp_quasi_steady,
         apply_weiss_smith_precond_fwd, apply_weiss_smith_precond_inv,
         couple_peri_cfd_momentum_quasi_steady, couple_peri_cfd_thermal_quasi_steady,
-        dual_time_pre_update_system, precond_cfl_system, tick_cfd_quasi_steady_system,
+        dual_time_pre_update_system, measure_app_open_channel_cv_fluxes,
+        measure_open_channel_cv_fluxes, measure_open_channel_cv_fluxes_local,
+        measure_subapp_open_channel_cv_fluxes, precond_cfl_system, tick_cfd_quasi_steady_system,
         weiss_smith_beta_sq, weiss_smith_max_wave_speed, weiss_smith_preconditioned_flux_normal,
-        DualTimeOrder, LowMachPrecond, PorousFlowAdvanceMode, QuasiSteadyAdvancePlugin,
-        QuasiSteadyConfig, QuasiSteadyDriverState, QuasiSteadyReport, QuasiSteadySoaBuffers,
-        WeissSmithPrecondConfig,
+        DualTimeOrder, LowMachPrecond, OpenChannelCvBalanceTracker, OpenChannelCvFluxes,
+        OpenChannelCvSpec, PorousFlowAdvanceMode, QuasiSteadyAdvancePlugin, QuasiSteadyConfig,
+        QuasiSteadyDriverState, QuasiSteadyReport, QuasiSteadySoaBuffers, WeissSmithPrecondConfig,
     };
     #[cfg(feature = "mpi-routing")]
     pub use crate::seam::{
