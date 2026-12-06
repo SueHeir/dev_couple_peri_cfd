@@ -206,7 +206,7 @@ pub fn deposit_points_system(
     mut stats: ResMut<DepositionStats>,
 ) {
     let mut por = reg.expect_mut::<PorosityField>("PorosityField not registered");
-    *stats = deposit_solid_fraction(&*mesh, &points.points, &mut por, *cfg);
+    *stats = deposit_solid_fraction(&mesh, &points.points, &mut por, *cfg);
 }
 
 /// CFD sub-App system (`Output`): interpolate intrinsic gas state back to each
@@ -221,7 +221,7 @@ pub fn interpolate_gas_system(
 ) {
     let state = reg.expect::<CfdState>("CfdState not registered");
     let por = reg.expect::<PorosityField>("PorosityField not registered");
-    gas.states = interpolate_gas_to_points(&*mesh, &state, &por, &*eos.0, &points.points, *cfg);
+    gas.states = interpolate_gas_to_points(&mesh, &state, &por, &*eos.0, &points.points, *cfg);
 }
 
 /// Populate a SOIL `Atom` + `PeriAtom` store with the given [`PeriPoint`]s via

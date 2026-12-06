@@ -285,10 +285,9 @@ fn run_interpolation_convergence() {
                 deposit_solid_fraction(&mesh, &pts, &mut por_dep, pcfg);
                 let lhs: f64 = pts.iter().zip(gas.iter()).map(|(p, g)| p.volume * g.p).sum();
                 let mut rhs = 0.0;
-                for c in 0..mesh.n_cells_total() {
+                for (c, &sv) in por_dep.solid_vol.iter().enumerate().take(mesh.n_cells_total()) {
                     if mesh.is_local_cell(c) {
-                        rhs += por_dep.solid_vol[c]
-                            * cell_intrinsic_pressure(&state, &por, &eos, c);
+                        rhs += sv * cell_intrinsic_pressure(&state, &por, &eos, c);
                     }
                 }
                 let adj_err = (lhs - rhs).abs() / rhs.abs().max(1e-30);

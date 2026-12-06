@@ -438,9 +438,9 @@ pub fn deposit_solid_fraction_global(
 /// Total solid volume stored on owned cells of `mesh`: `Σ_{c local} φ_c V_c`.
 pub fn total_solid_volume<M: FvMesh>(mesh: &M, porosity: &PorosityField) -> f64 {
     let mut sum = 0.0;
-    for c in 0..mesh.n_cells_total() {
+    for (c, &phi) in porosity.phi.iter().enumerate().take(mesh.n_cells_total()) {
         if mesh.is_local_cell(c) {
-            sum += porosity.phi[c] * mesh.cell_volume(c);
+            sum += phi * mesh.cell_volume(c);
         }
     }
     sum

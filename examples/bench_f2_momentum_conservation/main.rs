@@ -37,12 +37,12 @@ fn total_gas_momentum(parent: &App) -> Vec3 {
         inspect_subapp_resource::<FieldRegistry, Vec3>(parent, "cfd", |reg| {
             let state = reg.expect::<CfdState>("CfdState");
             let mut p = [0.0; 3];
-            for c in 0..mesh.n_cells_total() {
+            for (c, u_c) in state.u.iter().enumerate().take(mesh.n_cells_total()) {
                 if mesh.is_local_cell(c) {
                     let v = mesh.cell_volume(c);
-                    p[0] += state.u[c].rho_u * v;
-                    p[1] += state.u[c].rho_v * v;
-                    p[2] += state.u[c].rho_w * v;
+                    p[0] += u_c.rho_u * v;
+                    p[1] += u_c.rho_v * v;
+                    p[2] += u_c.rho_w * v;
                 }
             }
             p
@@ -50,6 +50,7 @@ fn total_gas_momentum(parent: &App) -> Vec3 {
     })
 }
 
+#[allow(clippy::unnecessary_cast)]
 fn total_solid_momentum(parent: &App) -> Vec3 {
     inspect_subapp_resource::<Atom, Vec3>(parent, "peri", |atoms| {
         let mut p = [0.0; 3];

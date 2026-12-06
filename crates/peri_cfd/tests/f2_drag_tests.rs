@@ -88,12 +88,12 @@ fn total_gas_momentum(parent: &App) -> Vec3 {
         inspect_subapp_resource::<FieldRegistry, Vec3>(parent, "cfd", |reg| {
             let state = reg.expect::<CfdState>("CfdState");
             let mut p = [0.0; 3];
-            for c in 0..mesh.n_cells_total() {
+            for (c, u_c) in state.u.iter().enumerate().take(mesh.n_cells_total()) {
                 if mesh.is_local_cell(c) {
                     let v = mesh.cell_volume(c);
-                    p[0] += state.u[c].rho_u * v;
-                    p[1] += state.u[c].rho_v * v;
-                    p[2] += state.u[c].rho_w * v;
+                    p[0] += u_c.rho_u * v;
+                    p[1] += u_c.rho_v * v;
+                    p[2] += u_c.rho_w * v;
                 }
             }
             p
@@ -101,6 +101,7 @@ fn total_gas_momentum(parent: &App) -> Vec3 {
     })
 }
 
+#[allow(clippy::unnecessary_cast)]
 fn total_solid_momentum(parent: &App) -> Vec3 {
     inspect_subapp_resource::<Atom, Vec3>(parent, "peri", |atoms| {
         let mut p = [0.0; 3];
@@ -426,6 +427,7 @@ fn steady_slab_pressure_drop_and_static_load_with_negative_control() {
             "steady slab dp mismatch: sim={dp_sim:.4}, analytic={dp_analytic:.4}, rel_err={dp_rel_err:.4}"
         );
 
+        #[allow(clippy::unnecessary_cast)]
         let f_atoms_x: f64 = inspect_subapp_resource::<Atom, f64>(&parent, "peri", |atoms| {
             (0..(atoms.nlocal() as usize))
                 .map(|i| atoms.force[i][0] as f64)
@@ -527,6 +529,7 @@ fn point_implicit_quadratic_algebra_limits_and_steady_state() {
 }
 
 /// Helper for 0-D periodic uniform porous relaxation test.
+#[allow(clippy::too_many_arguments)]
 fn run_uniform_relaxation(
     phi: f64,
     law: PermeabilityLaw,
