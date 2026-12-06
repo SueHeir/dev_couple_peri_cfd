@@ -69,6 +69,18 @@ path = "examples/bench_f1_freestream_preservation/main.rs"
 name = "bench_f1_porous_euler_mms"
 path = "examples/bench_f1_porous_euler_mms/main.rs"
 
+[[example]]
+name = "bench_f2_darcy_forchheimer_sweep"
+path = "examples/bench_f2_darcy_forchheimer_sweep/main.rs"
+
+[[example]]
+name = "bench_f2_momentum_conservation"
+path = "examples/bench_f2_momentum_conservation/main.rs"
+
+[[example]]
+name = "bench_f2_static_pressure_load"
+path = "examples/bench_f2_static_pressure_load/main.rs"
+
 [dependencies]
 peri_cfd.workspace = true
 dem_cfd = { workspace = true, optional = true }
