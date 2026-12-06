@@ -868,8 +868,10 @@ pub fn record_back_plane_flux(
 /// Wires the standard SOIL plugin stack (`CommunicationPlugin`, `DomainPlugin`,
 /// `NeighborPlugin`, `GroupPlugin`, `RunPlugin`, `PeriAtomPlugin`,
 /// `PeriLatticePlugin`, `PeriThermalPlugin`), schedules
-/// [`apply_interphase_heat_source_system`] before `"peri_thermal_ghost_sync"`
-/// in `ParticleSimScheduleSet::PreForce`, and optionally registers
+/// [`apply_interphase_heat_source_system`] in
+/// `ParticleSimScheduleSet::PreInitialIntegration` (so exported
+/// `point_indices` are applied before `NeighborPlugin::sort_atoms_by_bin` and
+/// `comm_exchange` permute or migrate rows), and optionally registers
 /// [`BackPlaneFlux`] + [`record_back_plane_flux`] in
 /// `ParticleSimScheduleSet::PostForce` when `back_flux_cut_x` is `Some(cut_x)`.
 ///
@@ -914,11 +916,13 @@ pub fn build_peri_thermal_plugin_subapp(
         ScheduleSetupSet::PostSetup,
     );
 
-    // Inject imported interphase heat source before `PeriThermalPlugin`'s
-    // ghost sync and heat-rate evaluation.
+    // Inject imported interphase heat source in `PreInitialIntegration` so
+    // `heat.point_indices` (captured by `export_peri_points_thermal` before
+    // `TickPeri`) are applied BEFORE `NeighborPlugin`'s `sort_atoms_by_bin`
+    // and `comm_exchange` permute or migrate `Atom` + `PeriThermalAtom` rows.
     app.add_update_system(
-        apply_interphase_heat_source_system.before("peri_thermal_ghost_sync"),
-        ParticleSimScheduleSet::PreForce,
+        apply_interphase_heat_source_system,
+        ParticleSimScheduleSet::PreInitialIntegration,
     );
 
     if let Some(cut_x) = back_flux_cut_x {

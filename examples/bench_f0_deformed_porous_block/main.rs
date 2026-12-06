@@ -81,6 +81,7 @@ fn default_state_cfg() -> StateConfig {
         partial_volume: PartialVolumeScheme::Linear,
         weighted_volume: WeightedVolumeMode::Discrete,
         surface_correction: SurfaceCorrection::Directional,
+        ..Default::default()
     }
 }
 
