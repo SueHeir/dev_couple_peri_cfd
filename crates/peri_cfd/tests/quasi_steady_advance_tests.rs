@@ -1,0 +1,682 @@
+//! Integration tests for the quasi-steady and dual-time sub-cycled
+//! porous-flow advance driver (`crates/peri_cfd/src/quasi_steady.rs`).
+
+use cfd_boundary::{
+    BoundaryRegistry, Periodic, PressureOutlet, SlipWall, StructuredBoundaryPlugin, SubsonicInflow,
+};
+use cfd_eos::{Eos, IdealGas};
+use cfd_riemann::Hllc;
+use cfd_solver::{
+    CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin, SolverState,
+};
+use cfd_state::{CfdState, PrimVar};
+use field_core::{
+    BoundarySide, FieldDefaultPlugins, FieldRegistry, StructuredMesh, UniformMesh,
+    UniformMeshConfig, Vec3,
+};
+use grass_app::prelude::*;
+use peri_cfd::prelude::*;
+use soil_core::ParticleSimScheduleSet;
+
+#[allow(clippy::too_many_arguments)]
+fn build_df_slab_parent(
+    nx: usize,
+    phi: f64,
+    law: PermeabilityLaw,
+    u_in: f64,
+    p_out: f64,
+    t0: f64,
+    dt_solid: f64,
+    qs_cfg: QuasiSteadyConfig,
+) -> (App, usize, usize, f64, f64) {
+    let lx = 1.0;
+    let ly = 0.1;
+    let lz = 0.1;
+    let area = ly * lz;
+    let dx = lx / nx as f64;
+    let slab_i0 = nx / 4;
+    let slab_i1 = (3 * nx) / 4;
+    let slab_len = (slab_i1 - slab_i0) as f64 * dx;
+    let eps = 1.0 - phi;
+    let rho_in = p_out / (R_GAS * t0);
+
+    let mut pts = Vec::with_capacity(slab_i1 - slab_i0);
+    for i in slab_i0..slab_i1 {
+        pts.push(PeriPoint {
+            id: (i - slab_i0 + 1) as u64,
+            pos: [(i as f64 + 0.5) * dx, 0.5 * ly, 0.5 * lz],
+            vel: [0.0; 3],
+            volume: phi * dx * area,
+        });
+    }
+
+    let mut peri = build_peri_subapp(&pts, 1500.0, dt_solid);
+    peri.add_update_system(
+        apply_interphase_forces_system,
+        ParticleSimScheduleSet::Force,
+    );
+
+    let cfg_mesh = UniformMeshConfig {
+        nx,
+        ny: 1,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [lx, ly, lz],
+        ..Default::default()
+    };
+    let mut bcs = BoundaryRegistry::default();
+    bcs.set(
+        BoundarySide::XLo,
+        SubsonicInflow {
+            rho: rho_in,
+            u: u_in,
+            v: 0.0,
+            w: 0.0,
+            t: t0,
+        },
+    );
+    bcs.set(BoundarySide::XHi, PressureOutlet { p: p_out });
+    bcs.set(BoundarySide::YLo, SlipWall);
+    bcs.set(BoundarySide::YHi, SlipWall);
+    bcs.set(BoundarySide::ZLo, SlipWall);
+    bcs.set(BoundarySide::ZHi, SlipWall);
+
+    let init_gas = move |x: Vec3| {
+        let eos = IdealGas::air();
+        let x0 = slab_i0 as f64 * dx;
+        let x1 = slab_i1 as f64 * dx;
+        let e = if x[0] >= x0 && x[0] <= x1 { eps } else { 1.0 };
+        eos.prim_to_cons(&PrimVar::new(rho_in, u_in / e, 0.0, 0.0, p_out, t0)) * e
+    };
+
+    let mut cfd = App::new();
+    cfd.add_plugins(FieldDefaultPlugins { mesh: cfg_mesh })
+        .add_plugins(CfdStatePlugin::new(init_gas))
+        .add_plugins(IdealGasPlugin)
+        .add_plugins(PorosityPlugin::pure_gas())
+        .add_plugins(StructuredBoundaryPlugin::<UniformMesh>::new(bcs))
+        .add_plugins(IntegratorPlugin::rk3())
+        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+            cfl: 0.4,
+            fixed_dt: None,
+            viscous: false,
+        }))
+        .add_plugins(VolumeAveragedMusclPlugin::<UniformMesh>::new(
+            Hllc,
+            IntrinsicLimiter::VanAlbada,
+        ));
+
+    let porosity_cfg = PorosityConfig {
+        kernel: DepositionKernel::Trilinear,
+        wrap: BoundaryWrap::NONE,
+        eps_min: 1e-6,
+    };
+    let drag_cfg = DragConfig {
+        viscosity: 1.85e-5,
+        include_pressure_grad: true,
+        include_drag_work: true,
+        stage_weights: StageWeightScheme::TvdRk3,
+        phi_min: 1e-12,
+        integration: DragIntegration::PointImplicit,
+    };
+
+    let parent = couple_peri_cfd_momentum_quasi_steady(
+        peri,
+        cfd,
+        porosity_cfg,
+        drag_cfg,
+        PointPermeability::uniform(law),
+        dt_solid,
+        qs_cfg,
+    );
+
+    (parent, slab_i0, slab_i1, slab_len, area)
+}
+
+#[test]
+fn soa_buffers_zero_allocation_and_clock_sync() {
+    let law = PermeabilityLaw::Constant {
+        permeability: 1e-7,
+        forchheimer: 150.0,
+    };
+    let dt_solid = 0.25;
+    let qs_cfg = QuasiSteadyConfig {
+        mode: PorousFlowAdvanceMode::DualTime {
+            order: DualTimeOrder::Bdf2,
+            point_implicit_scale: true,
+        },
+        max_substeps: 50,
+        min_substeps: 4,
+        check_interval: 5,
+        consecutive_checks: 2,
+        rel_residual_tol: 1e-6,
+        abs_residual_tol: 1e-8,
+        state_change_tol: 1e-6,
+        sync_physical_clock: true,
+        zero_porosity_rate: true,
+    };
+
+    let (mut parent, _, _, _, _) =
+        build_df_slab_parent(24, 0.14, law, 5.0, 101_325.0, 300.0, dt_solid, qs_cfg);
+
+    // First macroscopic step sizes SoA columns once.
+    parent.run();
+    let (caps_1, ptrs_1, time_1) = inspect_subapp_resource::<QuasiSteadySoaBuffers, _>(
+        &parent,
+        "cfd",
+        |b| {
+            let caps = [
+                b.prev_rho.capacity(),
+                b.u_n_rho.capacity(),
+                b.u_nm1_rho.capacity(),
+            ];
+            let ptrs = [
+                b.prev_rho.as_ptr() as usize,
+                b.u_n_rho.as_ptr() as usize,
+                b.u_nm1_rho.as_ptr() as usize,
+            ];
+            let t = inspect_subapp_resource::<SolverState, f64>(&parent, "cfd", |s| s.time);
+            (caps, ptrs, t)
+        },
+    );
+    assert!((time_1 - dt_solid).abs() < 1e-12, "time_1={time_1}");
+    assert!(caps_1[0] > 0 && caps_1[1] > 0 && caps_1[2] > 0);
+
+    // Subsequent 4 macroscopic steps must not reallocate any SoA buffer and must
+    // advance the physical clock by exact dt_solid each time while keeping deps_dt == 0.
+    for step in 2..=5 {
+        parent.run();
+        let (caps_k, ptrs_k, time_k, max_deps_dt) =
+            inspect_subapp_resource::<QuasiSteadySoaBuffers, _>(&parent, "cfd", |b| {
+                let caps = [
+                    b.prev_rho.capacity(),
+                    b.u_n_rho.capacity(),
+                    b.u_nm1_rho.capacity(),
+                ];
+                let ptrs = [
+                    b.prev_rho.as_ptr() as usize,
+                    b.u_n_rho.as_ptr() as usize,
+                    b.u_nm1_rho.as_ptr() as usize,
+                ];
+                let t = inspect_subapp_resource::<SolverState, f64>(&parent, "cfd", |s| s.time);
+                let max_d = inspect_subapp_resource::<FieldRegistry, f64>(&parent, "cfd", |reg| {
+                    let por = reg.expect::<PorosityField>("PorosityField");
+                    por.deps_dt
+                        .iter()
+                        .copied()
+                        .fold(0.0f64, |acc, v| acc.max(v.abs()))
+                });
+                (caps, ptrs, t, max_d)
+            });
+
+        assert_eq!(caps_k, caps_1, "SoA buffer capacity changed on step {step}");
+        assert_eq!(ptrs_k, ptrs_1, "SoA buffer reallocated on step {step}");
+        assert!(
+            (time_k - step as f64 * dt_solid).abs() < 1e-11,
+            "step {step}: time_k={time_k}, expected {}",
+            step as f64 * dt_solid
+        );
+        assert_eq!(max_deps_dt, 0.0, "deps_dt must stay 0.0 during fixed-solid advance");
+    }
+}
+
+#[test]
+fn quasi_steady_df_slab_accuracy_and_warm_start() {
+    let phi = 0.14;
+    let eps = 1.0 - phi;
+    let u_in = 5.0;
+    let p_out = 101_325.0;
+    let t0 = 300.0;
+    let mu = 1.85e-5;
+    let law = PermeabilityLaw::Constant {
+        permeability: 1e-7,
+        forchheimer: 150.0,
+    };
+    let dt_solid = 0.5; // >> dt_acoustic (~2.8e-5 s)
+
+    let qs_cfg = QuasiSteadyConfig {
+        mode: PorousFlowAdvanceMode::QuasiSteady,
+        max_substeps: 12_000,
+        min_substeps: 20,
+        check_interval: 25,
+        consecutive_checks: 2,
+        rel_residual_tol: 1e-5,
+        abs_residual_tol: 1e-7,
+        state_change_tol: 1e-6,
+        sync_physical_clock: true,
+        zero_porosity_rate: true,
+    };
+
+    let (mut parent, slab_i0, slab_i1, slab_len, _area) =
+        build_df_slab_parent(40, phi, law, u_in, p_out, t0, dt_solid, qs_cfg);
+
+    // Cold-start macroscopic advance.
+    parent.run();
+    let rep1 = parent
+        .get_resource_ref::<QuasiSteadyDriverState>()
+        .unwrap()
+        .last_report
+        .unwrap();
+    assert!(rep1.converged, "cold-start did not converge: {rep1:?}");
+    assert!(!rep1.diverged);
+    assert!(
+        rep1.timestep_ratio > 1e4,
+        "expected dt_solid/dt_acoustic > 1e4, got {}",
+        rep1.timestep_ratio
+    );
+
+    let (dp_sim, p_dn, mdot_mid) =
+        inspect_subapp_resource::<UniformMesh, (f64, f64, f64)>(&parent, "cfd", |mesh| {
+            inspect_subapp_resource::<FieldRegistry, (f64, f64, f64)>(&parent, "cfd", |reg| {
+                let state = reg.expect::<CfdState>("CfdState");
+                let por = reg.expect::<PorosityField>("PorosityField");
+                let eos = IdealGas::air();
+                let ng = mesh.n_ghost();
+                let c_up = mesh.idx_raw(slab_i0 - 3 + ng, ng, ng);
+                let c_dn = mesh.idx_raw(slab_i1 + 3 + ng, ng, ng);
+                let c_mid = mesh.idx_raw((slab_i0 + slab_i1) / 2 + ng, ng, ng);
+                let p_u = cell_intrinsic_pressure(&state, &por, &eos, c_up);
+                let p_d = cell_intrinsic_pressure(&state, &por, &eos, c_dn);
+                (p_u - p_d, p_d, state.u[c_mid].rho_u)
+            })
+        });
+
+    let dp_analytic = compressible_darcy_forchheimer_dp(law, eps, slab_len, mdot_mid, mu, t0, p_dn);
+    let rel_err = (dp_sim - dp_analytic).abs() / dp_analytic.abs().max(1e-12);
+    assert!(
+        rel_err < 0.02,
+        "DF slab dp_sim={dp_sim:.3} vs dp_analytic={dp_analytic:.3} (rel_err={rel_err:.4})"
+    );
+
+    // Warm-started second macroscopic advance at unchanged solid state must converge much faster.
+    parent.run();
+    let rep2 = parent
+        .get_resource_ref::<QuasiSteadyDriverState>()
+        .unwrap()
+        .last_report
+        .unwrap();
+    assert!(rep2.converged, "warm-start did not converge: {rep2:?}");
+    assert!(
+        rep2.substeps * 5 < rep1.substeps,
+        "expected warm-start substeps ({}) << cold-start substeps ({})",
+        rep2.substeps,
+        rep1.substeps
+    );
+}
+
+#[test]
+fn dual_time_bdf1_and_bdf2_temporal_convergence_and_stiff_stability() {
+    // Spatially uniform periodic porous channel with Darcy-Forchheimer drag:
+    // gas velocity relaxes analytically via `darcy_forchheimer_relaxation_analytic`.
+    let phi = 0.25;
+    let eps = 1.0 - phi;
+    let u0 = 8.0;
+    let rho0 = 1.2;
+    let p0 = 101_325.0;
+    let t0 = p0 / (rho0 * R_GAS);
+    let mu = 1.85e-5;
+    let law = PermeabilityLaw::Constant {
+        permeability: 1e-6,
+        forchheimer: 10.0,
+    };
+    let tau = law.relaxation_timescale(eps, rho0, mu, u0);
+    let t_end = 1.0 * tau;
+    let u_exact = darcy_forchheimer_relaxation_analytic(law, eps, rho0, mu, u0, t_end);
+
+    let run_dual_time = |order: DualTimeOrder, n_macro: usize, dt_override: Option<f64>| -> (bool, f64) {
+        let nx = 4;
+        let lx = 0.4;
+        let dx = lx / nx as f64;
+        let dt_solid = dt_override.unwrap_or(t_end / n_macro as f64);
+
+        let mut pts = Vec::with_capacity(nx);
+        for i in 0..nx {
+            pts.push(PeriPoint {
+                id: (i + 1) as u64,
+                pos: [(i as f64 + 0.5) * dx, 0.5, 0.5],
+                vel: [0.0; 3],
+                volume: phi * dx,
+            });
+        }
+        let mut peri = build_peri_subapp(&pts, 1500.0, dt_solid);
+        peri.add_update_system(apply_interphase_forces_system, ParticleSimScheduleSet::Force);
+
+        let cfg_mesh = UniformMeshConfig {
+            nx,
+            ny: 1,
+            nz: 1,
+            ng: 2,
+            bounds_lo: [0.0, 0.0, 0.0],
+            bounds_hi: [lx, 1.0, 1.0],
+            ..Default::default()
+        };
+        let mut bcs = BoundaryRegistry::default();
+        bcs.set(BoundarySide::XLo, Periodic);
+        bcs.set(BoundarySide::XHi, Periodic);
+        bcs.set(BoundarySide::YLo, SlipWall);
+        bcs.set(BoundarySide::YHi, SlipWall);
+        bcs.set(BoundarySide::ZLo, SlipWall);
+        bcs.set(BoundarySide::ZHi, SlipWall);
+
+        let mut cfd = App::new();
+        cfd.add_plugins(FieldDefaultPlugins { mesh: cfg_mesh })
+            .add_plugins(CfdStatePlugin::new(move |_x: Vec3| {
+                let eos = IdealGas::air();
+                eos.prim_to_cons(&PrimVar::new(rho0, u0, 0.0, 0.0, p0, t0)) * eps
+            }))
+            .add_plugins(IdealGasPlugin)
+            .add_plugins(PorosityPlugin::pure_gas())
+            .add_plugins(StructuredBoundaryPlugin::<UniformMesh>::new(bcs))
+            .add_plugins(IntegratorPlugin::rk3())
+            .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+                cfl: 0.4,
+                fixed_dt: Some(1.0e-4),
+                viscous: false,
+            }))
+            .add_plugins(VolumeAveragedMusclPlugin::<UniformMesh>::new(
+                Hllc,
+                IntrinsicLimiter::MonotonizedCentral,
+            ));
+
+        let porosity_cfg = PorosityConfig {
+            kernel: DepositionKernel::Trilinear,
+            wrap: BoundaryWrap {
+                periodic: [true, false, false],
+            },
+            eps_min: 1e-6,
+        };
+        let drag_cfg = DragConfig {
+            viscosity: mu,
+            include_pressure_grad: true,
+            include_drag_work: false,
+            stage_weights: StageWeightScheme::TvdRk3,
+            phi_min: 1e-12,
+            integration: DragIntegration::Explicit,
+        };
+        let qs_cfg = QuasiSteadyConfig {
+            mode: PorousFlowAdvanceMode::DualTime {
+                order,
+                point_implicit_scale: true,
+            },
+            max_substeps: 2_000,
+            min_substeps: 4,
+            check_interval: 5,
+            consecutive_checks: 2,
+            rel_residual_tol: 1e-10,
+            abs_residual_tol: 1e-12,
+            state_change_tol: 1e-11,
+            sync_physical_clock: true,
+            zero_porosity_rate: true,
+        };
+
+        let mut parent = couple_peri_cfd_momentum_quasi_steady(
+            peri,
+            cfd,
+            porosity_cfg,
+            drag_cfg,
+            PointPermeability::uniform(law),
+            dt_solid,
+            qs_cfg,
+        );
+
+        let mut all_ok = true;
+        for _ in 0..n_macro {
+            parent.run();
+            let rep = parent
+                .get_resource_ref::<QuasiSteadyDriverState>()
+                .unwrap()
+                .last_report
+                .unwrap();
+            if rep.diverged || !rep.converged {
+                all_ok = false;
+            }
+        }
+
+        let u_end = inspect_subapp_resource::<UniformMesh, f64>(&parent, "cfd", |mesh| {
+            inspect_subapp_resource::<FieldRegistry, f64>(&parent, "cfd", |reg| {
+                let state = reg.expect::<CfdState>("CfdState");
+                let por = reg.expect::<PorosityField>("PorosityField");
+                let eos = IdealGas::air();
+                let ng = mesh.n_ghost();
+                let c = mesh.idx_raw(ng, ng, ng);
+                eos.cons_to_prim(&(state.u[c] * (1.0 / por.eps[c]))).u
+            })
+        });
+        (all_ok, u_end)
+    };
+
+    // 1. BDF1 first-order convergence.
+    let (ok1_a, u1_a) = run_dual_time(DualTimeOrder::Bdf1, 8, None);
+    let (ok1_b, u1_b) = run_dual_time(DualTimeOrder::Bdf1, 16, None);
+    assert!(ok1_a && ok1_b);
+    let e1_a = (u1_a - u_exact).abs() / u_exact;
+    let e1_b = (u1_b - u_exact).abs() / u_exact;
+    let order_bdf1 = (e1_a / e1_b).log2();
+    assert!(
+        order_bdf1 > 0.90,
+        "BDF1 temporal order={order_bdf1:.3} (e1_a={e1_a:.3e}, e1_b={e1_b:.3e})"
+    );
+
+    // 2. BDF2 second-order convergence.
+    let (ok2_a, u2_a) = run_dual_time(DualTimeOrder::Bdf2, 8, None);
+    let (ok2_b, u2_b) = run_dual_time(DualTimeOrder::Bdf2, 16, None);
+    assert!(ok2_a && ok2_b);
+    let e2_a = (u2_a - u_exact).abs() / u_exact;
+    let e2_b = (u2_b - u_exact).abs() / u_exact;
+    let order_bdf2 = (e2_a / e2_b).log2();
+    assert!(
+        order_bdf2 > 1.75,
+        "BDF2 temporal order={order_bdf2:.3} (e2_a={e2_a:.3e}, e2_b={e2_b:.3e})"
+    );
+    assert!(e2_b < 5e-3, "BDF2 finest error too large: {e2_b:.3e}");
+
+    // 3. Stiff dual-time stability when dt_solid < dt_pseudo (0.25 * dt_pseudo).
+    let (ok_stiff, u_stiff) = run_dual_time(DualTimeOrder::Bdf2, 4, Some(2.5e-5));
+    assert!(ok_stiff && u_stiff.is_finite() && u_stiff > 0.0);
+}
+
+#[test]
+fn quasi_steady_fixed_point_mass_source_conservation() {
+    // 1-D porous slab with fixed PointMassEnergySourceField injecting mass mdot_src.
+    // At quasi-steady equilibrium, mdot_out - mdot_in == mdot_src.
+    let nx = 32;
+    let lx = 0.5;
+    let ly = 0.1;
+    let lz = 0.1;
+    let area = ly * lz;
+    let dx = lx / nx as f64;
+    let phi = 0.15;
+    let eps = 1.0 - phi;
+    let p_out = 101_325.0;
+    let t0 = 300.0;
+    let u_in = 4.0;
+    let rho_in = p_out / (R_GAS * t0);
+    let eos = IdealGas::air();
+    let e_inj = eos.prim_to_cons(&PrimVar::new(rho_in, 0.0, 0.0, 0.0, p_out, t0)).rho_e / rho_in;
+
+    let mut pts = Vec::with_capacity(nx / 2);
+    let i0 = nx / 4;
+    let i1 = (3 * nx) / 4;
+    for i in i0..i1 {
+        pts.push(PeriPoint {
+            id: (i - i0 + 1) as u64,
+            pos: [(i as f64 + 0.5) * dx, 0.5 * ly, 0.5 * lz],
+            vel: [0.0; 3],
+            volume: phi * dx * area,
+        });
+    }
+    let mdot_total = 0.15 * rho_in * u_in * area;
+    let mdot_per_pt = vec![mdot_total / pts.len() as f64; pts.len()];
+    let e_inj_pts = vec![e_inj; pts.len()];
+
+    let cfg_mesh = UniformMeshConfig {
+        nx,
+        ny: 1,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [lx, ly, lz],
+        ..Default::default()
+    };
+    let mut bcs = BoundaryRegistry::default();
+    bcs.set(
+        BoundarySide::XLo,
+        PorousSubsonicInflow {
+            eps,
+            vel: [u_in, 0.0, 0.0],
+            temp: t0,
+            r_gas: R_GAS,
+        },
+    );
+    bcs.set(
+        BoundarySide::XHi,
+        PorousPressureOutlet {
+            eps,
+            p_out,
+            r_gas: R_GAS,
+        },
+    );
+    bcs.set(BoundarySide::YLo, SlipWall);
+    bcs.set(BoundarySide::YHi, SlipWall);
+    bcs.set(BoundarySide::ZLo, SlipWall);
+    bcs.set(BoundarySide::ZHi, SlipWall);
+
+    let mut cfd = App::new();
+    cfd.add_plugins(FieldDefaultPlugins { mesh: cfg_mesh })
+        .add_plugins(CfdStatePlugin::new(move |_x: Vec3| {
+            let eos = IdealGas::air();
+            eos.prim_to_cons(&PrimVar::new(rho_in, u_in, 0.0, 0.0, p_out, t0)) * eps
+        }))
+        .add_plugins(IdealGasPlugin)
+        .add_plugins(PorosityPlugin::prescribed(move |_| eps))
+        .add_plugins(StructuredBoundaryPlugin::<UniformMesh>::new(bcs))
+        .add_plugins(IntegratorPlugin::rk3())
+        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+            cfl: 0.4,
+            fixed_dt: None,
+            viscous: false,
+        }))
+        .add_plugins(VolumeAveragedMusclPlugin::<UniformMesh>::new(
+            Hllc,
+            IntrinsicLimiter::VanAlbada,
+        ))
+        .add_plugins(DarcyForchheimerPlugin::uniform(
+            DragConfig {
+                viscosity: 1.85e-5,
+                include_pressure_grad: false,
+                include_drag_work: false,
+                stage_weights: StageWeightScheme::TvdRk3,
+                phi_min: 1e-12,
+                integration: DragIntegration::PointImplicit,
+            },
+            PermeabilityLaw::Constant {
+                permeability: 2e-7,
+                forchheimer: 100.0,
+            },
+        ))
+        .add_plugins(PointMassEnergySourcePlugin::<UniformMesh>::new())
+        .add_plugins(QuasiSteadyAdvancePlugin::<UniformMesh>::new());
+    cfd.add_resource(PorosityConfig::default());
+    cfd.add_resource(PeriPointSet { points: pts.clone() });
+    cfd.prepare();
+
+    // Deposit fixed point mass/energy source once before quasi-steady advance.
+    {
+        let mesh_c = cfd.resource_cell(std::any::TypeId::of::<UniformMesh>()).unwrap();
+        let src_c = cfd
+            .resource_cell(std::any::TypeId::of::<PointMassEnergySourceField>())
+            .unwrap();
+        let mesh_r = mesh_c.borrow();
+        let mut src_r = src_c.borrow_mut();
+        deposit_point_mass_energy_sources(
+            mesh_r.downcast_ref::<UniformMesh>().unwrap(),
+            &pts,
+            &mdot_per_pt,
+            &e_inj_pts,
+            PorosityConfig::default(),
+            src_r.downcast_mut::<PointMassEnergySourceField>().unwrap(),
+        );
+    }
+
+    let qs_cfg = QuasiSteadyConfig {
+        mode: PorousFlowAdvanceMode::QuasiSteady,
+        max_substeps: 30_000,
+        min_substeps: 20,
+        check_interval: 25,
+        consecutive_checks: 2,
+        rel_residual_tol: 1e-7,
+        abs_residual_tol: 1e-10,
+        state_change_tol: 1e-9,
+        sync_physical_clock: true,
+        zero_porosity_rate: true,
+    };
+
+    let rep = advance_porous_flow_quasi_steady(&mut cfd, 0.1, &qs_cfg);
+    assert!(rep.converged, "mass-source quasi-steady did not converge: {rep:?}");
+
+    let (mdot_in, mdot_out, sum_v_rhs_rho) = {
+        let mesh_c = cfd.resource_cell(std::any::TypeId::of::<UniformMesh>()).unwrap();
+        let reg_c = cfd.resource_cell(std::any::TypeId::of::<FieldRegistry>()).unwrap();
+        let mesh_r = mesh_c.borrow();
+        let reg_r = reg_c.borrow();
+        let mesh = mesh_r.downcast_ref::<UniformMesh>().unwrap();
+        let reg = reg_r.downcast_ref::<FieldRegistry>().unwrap();
+        let state = reg.expect::<CfdState>("CfdState");
+        let ng = mesh.n_ghost();
+        let c_in = mesh.idx_raw(2 + ng, ng, ng);
+        let c_out = mesh.idx_raw(nx - 3 + ng, ng, ng);
+        let mut sum_r = 0.0f64;
+        for i in 0..nx {
+            let c = mesh.idx_raw(i + ng, ng, ng);
+            sum_r += state.rhs[c].rho * (dx * area);
+        }
+        (state.u[c_in].rho_u * area, state.u[c_out].rho_u * area, sum_r)
+    };
+
+    // Discrete finite-volume mass-flux balance: |F_out - F_in - mdot_src| == |sum_c V_c rhs_c.rho|.
+    let rel_discrete = sum_v_rhs_rho.abs() / mdot_total;
+    assert!(
+        rel_discrete < 1e-4,
+        "discrete steady mass residual too large: |sum V rhs_rho|={:.3e}, mdot_src={mdot_total:.6e}, rel={rel_discrete:.3e}",
+        sum_v_rhs_rho.abs()
+    );
+    // Cell-center bulk mass-flux jump across the source region.
+    let net_flux = mdot_out - mdot_in;
+    let rel_bal = (net_flux - mdot_total).abs() / mdot_total;
+    assert!(
+        rel_bal < 2e-2,
+        "steady cell-center mass balance mismatch: net_flux={net_flux:.6e}, mdot_src={mdot_total:.6e}, rel={rel_bal:.3e}"
+    );
+}
+
+#[test]
+fn negative_control_truncated_substeps_reports_unconverged() {
+    let law = PermeabilityLaw::Constant {
+        permeability: 1e-7,
+        forchheimer: 150.0,
+    };
+    let qs_cfg = QuasiSteadyConfig {
+        mode: PorousFlowAdvanceMode::QuasiSteady,
+        max_substeps: 5,
+        min_substeps: 4,
+        check_interval: 5,
+        consecutive_checks: 1,
+        rel_residual_tol: 1e-6,
+        abs_residual_tol: 1e-8,
+        state_change_tol: 1e-7,
+        sync_physical_clock: true,
+        zero_porosity_rate: true,
+    };
+    let (mut parent, _, _, _, _) =
+        build_df_slab_parent(40, 0.14, law, 5.0, 101_325.0, 300.0, 0.5, qs_cfg);
+
+    parent.run();
+    let rep = parent
+        .get_resource_ref::<QuasiSteadyDriverState>()
+        .unwrap()
+        .last_report
+        .unwrap();
+    assert!(!rep.converged, "truncated 5-step run must not falsely report convergence");
+    assert_eq!(rep.substeps, 5);
+}

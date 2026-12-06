@@ -28,6 +28,7 @@ pub mod euler_porous;
 pub mod heat;
 pub mod interp;
 pub mod point_source;
+pub mod quasi_steady;
 pub mod seam;
 pub mod snapshot;
 pub mod solid;
@@ -78,6 +79,13 @@ pub mod prelude {
         deposit_point_mass_energy_sources, deposit_point_mass_energy_sources_global,
         point_mass_energy_source_system, total_gas_mass, PointMassEnergySourceField,
         PointMassEnergySourcePlugin,
+    };
+    pub use crate::quasi_steady::{
+        advance_porous_flow_quasi_steady, advance_subapp_quasi_steady,
+        couple_peri_cfd_momentum_quasi_steady, couple_peri_cfd_thermal_quasi_steady,
+        dual_time_pre_update_system, tick_cfd_quasi_steady_system, DualTimeOrder,
+        PorousFlowAdvanceMode, QuasiSteadyAdvancePlugin, QuasiSteadyConfig,
+        QuasiSteadyDriverState, QuasiSteadyReport, QuasiSteadySoaBuffers,
     };
     #[cfg(feature = "mpi-routing")]
     pub use crate::seam::{

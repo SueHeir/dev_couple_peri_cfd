@@ -280,3 +280,34 @@ drops `6.87×` and remote halo traffic is only `2.05%` of `N_global`. Metadata
 count exchange remains `O(P)` scalar pairs per sync (negligible up to
 `P ~ 10³`), and periodic CFD boundary wrapping across MPI ranks remains
 deferred in `cfd_boundary`.
+
+---
+
+## Rung F2 Addendum — Quasi-Steady & Dual-Time Sub-Cycled Porous-Flow Advance (`10^4×` Timestep-Ratio Sweep)
+
+[`bench_f2_quasi_steady_advance`](bench_f2_quasi_steady_advance/README.md) (run
+in `--release` mode on **`Elizabeths-Mac-Mini-2`**, `arm64-apple-darwin`)
+verifies and validates the allocation-free SoA quasi-steady and Jameson (1991)
+dual-time porous-flow advance driver (`crates/peri_cfd/src/quasi_steady.rs`,
+with Melson–Sanetrik–Atkins point-implicit diagonal scaling) across a `10^4×`
+macroscopic-to-acoustic timestep-ratio sweep (`Δt_solid / Δt_acoustic ∈ [1, 10^4]`):
+
+| Benchmark | Evidence tier | Measured result | Pass band | Status |
+|---|---|---|---|---|
+| [`bench_f2_quasi_steady_advance`](bench_f2_quasi_steady_advance/README.md) | Analytical (1-D compressible DF + steady LTNE BVP + DF relaxation ODE) + explicit RK3 reference + neg. control | DF `QuasiSteady` (`1× – 9,993×`): `Δp` err `0.551%`, vs RK3 `4.191e-6`, prof L2 `8.842e-8`, load `0.99986`, warm `25` vs cold `23,225` substeps (`929×`); DF `DualTime BDF2` (`100× – 10,009×`): `Δp` err `0.554% – 0.561%`, vs RK3 `8.857e-6 – 2.341e-4`; DF grid conv `@10^4×`: `1.276% → 0.551% → 0.248%`; neg. ctrl (`max = 5`): `converged = false`, err `99.98%`; LTNE (`100× – 10^4×`, `N_x = 64`): `L2(T_g, T_s) = (1.023e-3, 3.756e-4)`, vs RK3 `(2.286e-4, 2.715e-4)`, flux `1.133e-3`, `15.0` substeps/macro step; Dual-time transient: BDF1 order `0.978`, BDF2 order `2.016`, finest err vs RK3 `9.538e-4` | DF analytic `≤ 2.0%`, vs RK3 `≤ 1e-3`, load `1 ± 0.02`, monotonic grid conv (`≤ 1%` finest); neg. ctrl unconverged (`≥ 10%`); LTNE analytic `≤ 1.5e-2`, vs RK3 `≤ 2e-3`, flux `≤ 2e-2`; BDF1 `≥ 0.90`, BDF2 `≥ 1.80`, finest `≤ 2e-3` | **PASS** |
+
+- **Companion integration suite** (`crates/peri_cfd/tests/quasi_steady_advance_tests.rs`, 5 tests passing): verifies zero-allocation SoA buffer reuse (`prev_*`, `u_n_*`, `u_nm1_*` capacities and pointer stability across repeated macroscopic steps), exact physical clock synchronization (`SolverState.time += dt_solid`), zero spurious `deps_dt`, warm-start acceleration, stiff dual-time stability at `Δt_solid < Δt_acoustic`, steady fixed-point mass-source conservation (`|Σ V rhs_ρ| / ṁ_src < 1e-4`), and truncated-substep negative control.
+
+![Darcy-Forchheimer 10^4x timestep-ratio sweep](bench_f2_quasi_steady_advance/plots/df_ratio_sweep.png)
+
+![Steady LTNE throughflow slab at 10^4x](bench_f2_quasi_steady_advance/plots/ltne_quasi_steady.png)
+
+![Dual-time BDF1 and BDF2 transient convergence](bench_f2_quasi_steady_advance/plots/dual_time_convergence.png)
+
+**Honest read:** Closes the acoustic-vs-solid timescale gap for coupled porous
+flows over fixed-solid macroscopic timesteps (`Δt_solid ≫ Δt_acoustic`),
+cutting warm-started CFD work from `O(10⁴)` explicit acoustic steps to `15–25`
+pseudo-steps per macroscopic step with `O(10⁻⁶–10⁻⁴)` fidelity against explicit
+RK3. Limitations: quantitative gates are 1-D stationary-solid or uniform
+transient; cold-start low-Mach relaxation still uses explicit RK3 pseudo-time
+marching (without low-Mach preconditioning or multigrid acceleration).
