@@ -135,11 +135,16 @@ fn build_porous_slab_subapps(
     cfd.add_update_system(deposit_points_system, MeshScheduleSet::PreHalo);
     cfd.add_update_system(darcy_forchheimer_source_mpi_system, MeshScheduleSet::PostFlux);
     cfd.add_update_system(interpolate_gas_system, MeshScheduleSet::Output);
-    cfd.prepare();
 
     let mut parent = App::new();
     parent.add_subapp_typed::<CfdNs>(cfd);
     parent.prepare();
+    if let Some(cell) = parent.resource_cell(TypeId::of::<SubApps>()) {
+        let mut br = cell.borrow_mut();
+        if let Some(subs) = br.downcast_mut::<SubApps>() {
+            subs.prepare("cfd");
+        }
+    }
     parent
 }
 
@@ -470,5 +475,134 @@ fn mpi_advance_subapp_quasi_steady_identical_exit_and_state() {
         "dual_time_bdf2_ws",
     );
 
+    // Case 4: Direct verification of `QuasiSteadySoaBuffers::update_ref_scales`
+    // MPI reduction across a non-uniform spatial state gradient.
+    verify_update_ref_scales_mpi(&comm, &cfg_mesh);
+
     grass_mpi::finalize_mpi();
+}
+
+/// Directly verifies that `QuasiSteadySoaBuffers::update_ref_scales` produces
+/// globally identical `ref_scales` and `ref_timescale` across all MPI ranks
+/// and matches the 1-rank serial oracle to machine precision even when density,
+/// temperature, and porosity vary strongly across rank boundaries.
+fn verify_update_ref_scales_mpi(comm: &MpiCommBackend, cfg_mesh: &UniformMeshConfig) {
+    let rank = comm.rank();
+    let size = comm.size();
+    let lx = cfg_mesh.bounds_hi[0] - cfg_mesh.bounds_lo[0];
+    let ly = cfg_mesh.bounds_hi[1] - cfg_mesh.bounds_lo[1];
+
+    let make_app = |use_mpi: bool| {
+        let mut app = App::new();
+        if use_mpi {
+            app.add_plugins(FieldDefaultPlugins {
+                mesh: cfg_mesh.clone(),
+            });
+        } else {
+            app.add_plugins(SerialCommPlugin)
+                .add_plugins(FieldRegistryPlugin)
+                .add_plugins(UniformMeshPlugin::new(cfg_mesh.clone()));
+        }
+        app.add_plugins(CfdStatePlugin::new(move |x: Vec3| {
+            let eos = IdealGas::air();
+            let fx = (x[0] / lx).clamp(0.0, 1.0);
+            let fy = (x[1] / ly).clamp(0.0, 1.0);
+            let eps = 0.65 + 0.30 * fx;
+            let rho = 0.8 + 0.8 * fx + 0.2 * fy;
+            let temp = 280.0 + 320.0 * fx + 40.0 * fy;
+            let p = rho * R_GAS * temp;
+            eos.prim_to_cons(&PrimVar::new(rho, 4.0 * fx, 1.0 * fy, 0.0, p, temp)) * eps
+        }))
+        .add_plugins(IdealGasPlugin)
+        .add_plugins(PorosityPlugin::prescribed(move |x: Vec3| {
+            let fx = (x[0] / lx).clamp(0.0, 1.0);
+            0.65 + 0.30 * fx
+        }));
+        app.prepare();
+        app
+    };
+
+    let mpi_app = make_app(true);
+    let ser_app = make_app(false);
+    let eos = IdealGas::air();
+
+    let (mpi_scales, mpi_tau, local_only_scales) = {
+        let mesh_c = mpi_app.resource_cell(TypeId::of::<UniformMesh>()).unwrap();
+        let reg_c = mpi_app
+            .resource_cell(TypeId::of::<FieldRegistry>())
+            .unwrap();
+        let mesh_r = mesh_c.borrow();
+        let reg_r = reg_c.borrow();
+        let mesh = mesh_r.downcast_ref::<UniformMesh>().unwrap();
+        let reg = reg_r.downcast_ref::<FieldRegistry>().unwrap();
+        let state = reg.expect::<CfdState>("CfdState");
+        let por = reg.expect::<PorosityField>("PorosityField");
+
+        let mut bufs_global = QuasiSteadySoaBuffers::default();
+        bufs_global.update_ref_scales(mesh, &state, &por, &eos, Some(comm));
+
+        let mut bufs_local = QuasiSteadySoaBuffers::default();
+        bufs_local.update_ref_scales(mesh, &state, &por, &eos, None);
+
+        (
+            bufs_global.ref_scales,
+            bufs_global.ref_timescale,
+            bufs_local.ref_scales,
+        )
+    };
+
+    let (ser_scales, ser_tau) = {
+        let mesh_c = ser_app.resource_cell(TypeId::of::<UniformMesh>()).unwrap();
+        let reg_c = ser_app
+            .resource_cell(TypeId::of::<FieldRegistry>())
+            .unwrap();
+        let mesh_r = mesh_c.borrow();
+        let reg_r = reg_c.borrow();
+        let mesh = mesh_r.downcast_ref::<UniformMesh>().unwrap();
+        let reg = reg_r.downcast_ref::<FieldRegistry>().unwrap();
+        let state = reg.expect::<CfdState>("CfdState");
+        let por = reg.expect::<PorosityField>("PorosityField");
+
+        let mut bufs_ser = QuasiSteadySoaBuffers::default();
+        bufs_ser.update_ref_scales(mesh, &state, &por, &eos, None);
+        (bufs_ser.ref_scales, bufs_ser.ref_timescale)
+    };
+
+    // 1. Cross-rank invariance of `ref_scales` and `ref_timescale`.
+    for (k, &val) in mpi_scales.iter().enumerate() {
+        let lo = comm.all_reduce_min_f64(val);
+        let hi = -comm.all_reduce_min_f64(-val);
+        assert!(
+            (hi - lo).abs() <= 1e-13 * hi.abs().max(1.0),
+            "rank={rank}/{size}: ref_scales[{k}] mismatch across ranks: lo={lo:.16e}, hi={hi:.16e}"
+        );
+        let rel_ser = (val - ser_scales[k]).abs() / ser_scales[k].abs().max(1.0);
+        assert!(
+            rel_ser <= 1e-13,
+            "rank={rank}/{size}: ref_scales[{k}]={val:.16e} != serial {:.16e} (rel={rel_ser:.3e})",
+            ser_scales[k]
+        );
+    }
+    let tau_lo = comm.all_reduce_min_f64(mpi_tau);
+    let tau_hi = -comm.all_reduce_min_f64(-mpi_tau);
+    assert!(
+        (tau_hi - tau_lo).abs() <= 1e-13 * tau_hi.abs().max(1.0),
+        "rank={rank}/{size}: ref_timescale mismatch across ranks: lo={tau_lo:.16e}, hi={tau_hi:.16e}"
+    );
+    let rel_tau = (mpi_tau - ser_tau).abs() / ser_tau.abs().max(1.0);
+    assert!(
+        rel_tau <= 1e-13,
+        "rank={rank}/{size}: ref_timescale={mpi_tau:.16e} != serial {ser_tau:.16e} (rel={rel_tau:.3e})"
+    );
+
+    // 2. Negative control: when size > 1, omitting the communicator must
+    // yield distinct rank-local ref_scales across the spatial gradient.
+    if size > 1 {
+        let loc_lo = comm.all_reduce_min_f64(local_only_scales[0]);
+        let loc_hi = -comm.all_reduce_min_f64(-local_only_scales[0]);
+        assert!(
+            (loc_hi - loc_lo) / loc_hi.max(1e-12) > 1e-2,
+            "negative control failed: expected distinct local rho_ref across ranks, got lo={loc_lo:.6e}, hi={loc_hi:.6e}"
+        );
+    }
 }
