@@ -1,0 +1,276 @@
+//! `grass_multi` coupling seam joining a peridynamic (`dev_soil_peri` / SOIL)
+//! sub-App and a compressible CFD (`dev_field_efvm` / FIELD) sub-App.
+//!
+//! Follows the exact namespace and four-phase schedule convention of
+//! `dev_couple_dem_cfd::seam`:
+//!
+//! ```text
+//!   Export   : PeriNs (Atom + PeriAtom.volume) ──▶ CfdNs (PeriPointSet)
+//!   TickCfd  : CfdNs deposits solid fraction, advances gas, interpolates state
+//!   Import   : CfdNs (InterpolatedGasField)    ──▶ PeriNs (InterpolatedGasField)
+//!   TickPeri : PeriNs advances solid mechanics
+//! ```
+
+use std::any::TypeId;
+
+use cfd_eos::EosResource;
+use cfd_state::CfdState;
+use field_core::{FieldRegistry, MeshScheduleSet, UniformMesh, Vec3};
+use grass_app::prelude::*;
+use grass_multi::{
+    namespace, tick_n_times, MultiAppExt, MultiRes, MultiResMut, SubApps,
+};
+use grass_scheduler::prelude::*;
+use grass_scheduler::{Res, ResMut};
+use peri_atom::PeriAtom;
+use soil_core::{Atom, AtomDataRegistry, ParticleStore, Real};
+
+/// Resource holding an initial PD point cloud to be inserted into `Atom` and
+/// `PeriAtom` during `ScheduleSetupSet::Setup` by [`init_peri_points_system`].
+#[derive(Clone, Debug)]
+pub struct InitialPeriPoints {
+    /// Initial PD points (positions, velocities, volumes).
+    pub points: Vec<PeriPoint>,
+    /// Solid mass density [kg/m³] used to set `mass = density * volume`.
+    pub density: f64,
+    /// PD integration timestep `dt` [s].
+    pub dt: f64,
+}
+
+/// Setup system that inserts [`InitialPeriPoints`] into `Atom` + `PeriAtom`
+/// via [`push_peri_points`].
+pub fn init_peri_points_system(
+    mut atoms: ResMut<Atom>,
+    reg: Res<AtomDataRegistry>,
+    init: Res<InitialPeriPoints>,
+) {
+    atoms.dt = init.dt as Real;
+    push_peri_points(&mut atoms, &reg, &init.points, init.density);
+}
+
+/// Build a minimal in-process PD sub-App carrying `Atom` and `AtomDataRegistry`
+/// (with [`PeriAtom`] registered and populated synchronously), mirroring
+/// `dem_cfd::seam::build_soil_bed`. Callers add their own force systems and
+/// integrator plugin (e.g. `VelocityVerletPlugin::new()`).
+pub fn build_peri_subapp(points: &[PeriPoint], density: f64, dt: f64) -> App {
+    let mut app = App::new();
+    let mut atoms = Atom::new();
+    atoms.dt = dt as Real;
+    let registry = AtomDataRegistry::default();
+    app.add_resource(atoms);
+    app.add_resource(registry);
+    soil_core::register_atom_data!(&mut app, PeriAtom::new());
+    // Populate synchronously so points exist before the first parent Export tick.
+    let atoms_ptr = app.resource_cell(TypeId::of::<Atom>()).unwrap();
+    let reg_ptr = app
+        .resource_cell(TypeId::of::<AtomDataRegistry>())
+        .unwrap();
+    let mut atoms_ref = atoms_ptr.borrow_mut();
+    let reg_ref = reg_ptr.borrow();
+    push_peri_points(
+        atoms_ref.downcast_mut::<Atom>().unwrap(),
+        reg_ref.downcast_ref::<AtomDataRegistry>().unwrap(),
+        points,
+        density,
+    );
+    drop(atoms_ref);
+    drop(reg_ref);
+    app
+}
+
+use crate::deposit::{
+    deposit_solid_fraction, DepositionStats, PeriPoint, PeriPointSet, PorosityConfig, PorosityField,
+};
+use crate::interp::{interpolate_gas_to_points, InterpolatedGasField};
+
+/// Specific gas constant of air [J/(kg·K)], matching `IdealGas::air()`.
+pub const R_GAS: f64 = 287.058;
+
+namespace!(pub PeriNs = "peri");
+namespace!(pub CfdNs = "cfd");
+
+/// Four-phase parent schedule for PD ↔ CFD coupling, matching
+/// `dem_cfd::seam::CouplePhase`.
+#[derive(ScheduleSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CouplePhase {
+    /// Export PD point positions, velocities, and volumes from `PeriNs` to `CfdNs`.
+    Export,
+    /// Advance the CFD sub-App (deposit volume fraction, evolve gas, interpolate).
+    TickCfd,
+    /// Import interpolated gas state from `CfdNs` to `PeriNs`.
+    Import,
+    /// Advance the PD sub-App.
+    TickPeri,
+}
+
+/// Parent system: read PD points (`Atom` + `PeriAtom.volume`) from `PeriNs` and
+/// write [`PeriPointSet`] into `CfdNs`.
+#[allow(clippy::unnecessary_cast)]
+pub fn export_peri_points(
+    atoms: MultiRes<Atom, PeriNs>,
+    reg: MultiRes<AtomDataRegistry, PeriNs>,
+    mut out: MultiResMut<PeriPointSet, CfdNs>,
+) {
+    let n = atoms.nlocal() as usize;
+    let peri = reg
+        .get::<PeriAtom>()
+        .expect("PeriAtom not registered on peri sub-App");
+    out.points.clear();
+    out.points.reserve(n);
+    for i in 0..n {
+        out.points.push(PeriPoint {
+            id: atoms.tag[i] as u64,
+            pos: [
+                atoms.pos[i][0] as f64,
+                atoms.pos[i][1] as f64,
+                atoms.pos[i][2] as f64,
+            ],
+            vel: [
+                atoms.vel[i][0] as f64,
+                atoms.vel[i][1] as f64,
+                atoms.vel[i][2] as f64,
+            ],
+            volume: peri.volume[i],
+        });
+    }
+}
+
+/// Parent system: copy [`InterpolatedGasField`] from `CfdNs` into `PeriNs`.
+pub fn import_gas_state(
+    src: MultiRes<InterpolatedGasField, CfdNs>,
+    mut dst: MultiResMut<InterpolatedGasField, PeriNs>,
+) {
+    dst.states.clear();
+    dst.states.extend_from_slice(&src.states);
+}
+
+/// CFD sub-App system (`PreFlux`): conservatively deposit [`PeriPointSet`] into
+/// [`PorosityField`] and record [`DepositionStats`].
+pub fn deposit_points_system(
+    mesh: Res<UniformMesh>,
+    reg: Res<FieldRegistry>,
+    points: Res<PeriPointSet>,
+    cfg: Res<PorosityConfig>,
+    mut stats: ResMut<DepositionStats>,
+) {
+    let mut por = reg.expect_mut::<PorosityField>("PorosityField not registered");
+    *stats = deposit_solid_fraction(&*mesh, &points.points, &mut por, *cfg);
+}
+
+/// CFD sub-App system (`Output`): interpolate intrinsic gas state back to each
+/// point in [`PeriPointSet`] and publish [`InterpolatedGasField`].
+pub fn interpolate_gas_system(
+    mesh: Res<UniformMesh>,
+    reg: Res<FieldRegistry>,
+    eos: Res<EosResource>,
+    points: Res<PeriPointSet>,
+    cfg: Res<PorosityConfig>,
+    mut gas: ResMut<InterpolatedGasField>,
+) {
+    let state = reg.expect::<CfdState>("CfdState not registered");
+    let por = reg.expect::<PorosityField>("PorosityField not registered");
+    gas.states = interpolate_gas_to_points(&*mesh, &state, &por, &*eos.0, &points.points, *cfg);
+}
+
+/// Populate a SOIL `Atom` + `PeriAtom` store with the given [`PeriPoint`]s via
+/// [`ParticleStore`] (respecting SOIL's store-controlled layout).
+#[allow(clippy::unnecessary_cast)]
+pub fn push_peri_points(
+    atoms: &mut Atom,
+    reg: &AtomDataRegistry,
+    points: &[PeriPoint],
+    density: f64,
+) {
+    let n = points.len();
+    let base = atoms.nlocal() as usize;
+    let global = (base + n) as u64;
+    {
+        let mut store = ParticleStore::new(atoms, reg);
+        store.reserve(n);
+        for _ in 0..n {
+            store
+                .push_default_local(global)
+                .expect("ParticleStore rejected a PD point row");
+        }
+    }
+    let mut peri = reg.get_mut::<PeriAtom>().expect("PeriAtom not registered");
+    for (i, p) in points.iter().enumerate() {
+        let idx = base + i;
+        atoms.tag[idx] = p.id as u32;
+        atoms.pos[idx] = [p.pos[0] as Real, p.pos[1] as Real, p.pos[2] as Real];
+        atoms.vel[idx] = [p.vel[0] as Real, p.vel[1] as Real, p.vel[2] as Real];
+        let mass = (density * p.volume).max(1e-30);
+        atoms.mass[idx] = mass as Real;
+        atoms.inv_mass[idx] = (1.0 / mass) as Real;
+        peri.ref_pos[idx] = p.pos;
+        peri.volume[idx] = p.volume;
+    }
+}
+
+/// Assemble a `grass_multi` parent [`App`] joining a PD (`peri`) sub-App and a
+/// CFD (`cfd`) sub-App with the four-phase [`CouplePhase`] schedule:
+/// `Export -> TickCfd -> Import -> TickPeri`.
+///
+/// Both sub-Apps are configured with the seam resources (`PeriPointSet`,
+/// `InterpolatedGasField`, `DepositionStats`, `PorosityConfig`) and the CFD
+/// deposition + interpolation systems before `parent.prepare()`.
+pub fn couple_peri_cfd(mut peri: App, mut cfd: App, cfg: PorosityConfig) -> App {
+    peri.add_resource(InterpolatedGasField::default());
+
+    cfd.add_resource(cfg);
+    cfd.add_resource(PeriPointSet::default());
+    cfd.add_resource(InterpolatedGasField::default());
+    cfd.add_resource(DepositionStats::default());
+    cfd.add_update_system(deposit_points_system, MeshScheduleSet::PreFlux);
+    cfd.add_update_system(interpolate_gas_system, MeshScheduleSet::Output);
+
+    peri.prepare();
+    cfd.prepare();
+
+    let mut parent = App::new();
+    parent.add_subapp_typed::<PeriNs>(peri);
+    parent.add_subapp_typed::<CfdNs>(cfd);
+    parent.add_update_system(export_peri_points, CouplePhase::Export);
+    parent.add_update_system(tick_n_times::<CfdNs>(1), CouplePhase::TickCfd);
+    parent.add_update_system(import_gas_state, CouplePhase::Import);
+    parent.add_update_system(tick_n_times::<PeriNs>(1), CouplePhase::TickPeri);
+    parent.prepare();
+    parent
+}
+
+/// Mutate a resource of type `T` on a named sub-App from the driver.
+pub fn with_subapp_resource<T: 'static>(parent: &App, sub: &str, f: impl FnOnce(&mut T)) {
+    let subs = parent.get_resource_ref::<SubApps>().unwrap();
+    let participant = subs.find(sub).unwrap();
+    let cell = participant.resource_cell(TypeId::of::<T>()).unwrap();
+    f(cell.borrow_mut().downcast_mut::<T>().unwrap());
+}
+
+/// Read a `Copy` resource of type `T` from a named sub-App.
+pub fn read_subapp_resource<T: Copy + 'static>(parent: &App, sub: &str) -> T {
+    let subs = parent.get_resource_ref::<SubApps>().unwrap();
+    let participant = subs.find(sub).unwrap();
+    let cell = participant
+        .resource_cell(TypeId::of::<T>())
+        .unwrap()
+        .borrow();
+    *cell.downcast_ref::<T>().unwrap()
+}
+
+/// Read a resource of type `T` by reference from a named sub-App.
+pub fn inspect_subapp_resource<T: 'static, R>(
+    parent: &App,
+    sub: &str,
+    f: impl FnOnce(&T) -> R,
+) -> R {
+    let subs = parent.get_resource_ref::<SubApps>().unwrap();
+    let participant = subs.find(sub).unwrap();
+    let cell = participant
+        .resource_cell(TypeId::of::<T>())
+        .unwrap()
+        .borrow();
+    f(cell.downcast_ref::<T>().unwrap())
+}
+
+#[allow(dead_code)]
+fn _vec3_shared(_: Vec3) {}

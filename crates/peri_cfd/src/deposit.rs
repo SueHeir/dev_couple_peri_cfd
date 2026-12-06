@@ -1,0 +1,440 @@
+//! Conservative solid volume-fraction deposition from peridynamic (PD) material
+//! points onto a finite-volume CFD mesh.
+//!
+//! Each PD point carries a physical solid volume `V_p` [m³] (from `PeriAtom.volume`).
+//! The deposition operator assigns weights `w_{p,c} >= 0` to a local cell stencil
+//! such that `Σ_c w_{p,c} = 1` identically — including at periodic and
+//! non-periodic domain boundaries and across MPI rank decompositions — so that
+//!
+//! ```text
+//!   Σ_c (φ_c V_c) = Σ_c (Σ_p w_{p,c} V_p) = Σ_p V_p (Σ_c w_{p,c}) = Σ_p V_p
+//! ```
+//!
+//! holds to floating-point round-off, even as the solid deforms and points cross
+//! cell or rank boundaries.
+//!
+//! The exact same stencil weights are reused by [`crate::interp`] to interpolate
+//! gas state back to points, making the deposition and interpolation operators
+//! discrete adjoints.
+
+use field_core::{extent_offset, FvMesh, StructuredMesh, UniformMesh, Vec3};
+
+/// Kinematics and solid volume of one PD material point crossing the
+/// PD → CFD seam.
+///
+/// Deliberately POD and independent of SOIL's internal storage so the CFD tier
+/// never depends on particle-store layout.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PeriPoint {
+    /// Stable point identifier across migration and repartitioning.
+    pub id: u64,
+    /// Current world-space position [m].
+    pub pos: Vec3,
+    /// Current world-space velocity [m/s].
+    pub vel: Vec3,
+    /// Solid material volume represented by this PD point [m³].
+    pub volume: f64,
+}
+
+/// Set of PD points exported across the PD → CFD seam each coupling step.
+#[derive(Clone, Debug, Default)]
+pub struct PeriPointSet {
+    /// Exported peridynamic points.
+    pub points: Vec<PeriPoint>,
+}
+
+/// Spatial kernel for depositing solid volume onto cells and interpolating gas
+/// state back to PD points.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DepositionKernel {
+    /// Nearest-grid-point (cell containment): 1-cell stencil with unit weight.
+    NearestCell,
+    /// Conservative trilinear (Cloud-In-Cell / B1 B-spline) stencil: up to 8
+    /// cells with weights summing identically to `1.0`, including at periodic
+    /// and non-periodic boundaries.
+    #[default]
+    Trilinear,
+}
+
+/// Per-axis periodicity flags for deposition and interpolation stencils.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BoundaryWrap {
+    /// Whether axis `[x, y, z]` wraps periodically.
+    pub periodic: [bool; 3],
+}
+
+impl BoundaryWrap {
+    /// Non-periodic on all three axes.
+    pub const NONE: Self = Self {
+        periodic: [false, false, false],
+    };
+
+    /// Periodic on all three axes.
+    pub const ALL: Self = Self {
+        periodic: [true, true, true],
+    };
+
+    /// Periodic on x only (useful for 1-D periodic sweeps).
+    pub const PERIODIC_X: Self = Self {
+        periodic: [true, false, false],
+    };
+}
+
+/// Configuration for volume-fraction deposition and adjoint gas interpolation.
+#[derive(Clone, Copy, Debug)]
+pub struct PorosityConfig {
+    /// Deposition / interpolation kernel.
+    pub kernel: DepositionKernel,
+    /// Per-axis periodicity for stencils.
+    pub wrap: BoundaryWrap,
+    /// Lower floor on gas void fraction `ε = 1 - φ` for numerical safety.
+    pub eps_min: f64,
+}
+
+impl Default for PorosityConfig {
+    fn default() -> Self {
+        Self {
+            kernel: DepositionKernel::Trilinear,
+            wrap: BoundaryWrap::NONE,
+            eps_min: 1e-6,
+        }
+    }
+}
+
+/// Per-cell porosity and solid volume-fraction field registered on
+/// [`field_core::FieldRegistry`].
+///
+/// Both `eps` (gas void fraction) and `phi` (solid volume fraction) are marked
+/// `#[forward]` so `field_core` halo exchanges and periodic wraps populate ghost
+/// cells automatically.
+#[derive(field_core::FieldData, Default)]
+pub struct PorosityField {
+    /// Gas void fraction `ε = 1 - φ`, clamped to `[eps_min, 1.0]`.
+    #[forward]
+    pub eps: Vec<f64>,
+    /// Solid volume fraction `φ = V_solid / V_cell` (unclamped physical ratio
+    /// before applying the `eps_min` floor to `eps`).
+    #[forward]
+    pub phi: Vec<f64>,
+    /// Deposited solid volume `Σ_p w_{p,c} V_p` in each cell [m³].
+    pub solid_vol: Vec<f64>,
+}
+
+impl PorosityField {
+    /// Initialize every cell to pure gas (`ε = 1`, `φ = 0`, `solid_vol = 0`).
+    pub fn reset_pure_gas(&mut self, n_cells: usize) {
+        self.eps.resize(n_cells, 1.0);
+        self.phi.resize(n_cells, 0.0);
+        self.solid_vol.resize(n_cells, 0.0);
+        self.eps.fill(1.0);
+        self.phi.fill(0.0);
+        self.solid_vol.fill(0.0);
+    }
+
+    /// Set a prescribed analytic void fraction `ε(x)` on all cells (including
+    /// ghosts, evaluated at each cell centroid). Useful for free-stream and MMS
+    /// verification gates.
+    pub fn set_prescribed<M: FvMesh>(&mut self, mesh: &M, eps_fn: impl Fn(Vec3) -> f64) {
+        let n = mesh.n_cells_total();
+        self.reset_pure_gas(n);
+        for c in 0..n {
+            let e = eps_fn(mesh.cell_centroid(c));
+            self.eps[c] = e;
+            self.phi[c] = 1.0 - e;
+            self.solid_vol[c] = (1.0 - e) * mesh.cell_volume(c);
+        }
+    }
+}
+
+/// Global uniform-grid metadata used for MPI-consistent stencil indexing.
+#[derive(Clone, Copy, Debug)]
+pub struct GlobalUniformGrid {
+    /// Global interior cell counts `[nx, ny, nz]`.
+    pub dims: [usize; 3],
+    /// Global domain lower corner [m].
+    pub bounds_lo: Vec3,
+    /// Global domain upper corner [m].
+    pub bounds_hi: Vec3,
+}
+
+impl GlobalUniformGrid {
+    /// Construct from a serial (undecomposed) [`UniformMesh`].
+    pub fn from_serial_mesh(mesh: &UniformMesh) -> Self {
+        let dims = mesh.dims();
+        let ng = mesh.n_ghost();
+        let mut lo = [0.0; 3];
+        let mut hi = [0.0; 3];
+        let c_first = mesh.cell_centroid(mesh.idx_raw(ng, ng, ng));
+        let c_last = mesh.cell_centroid(mesh.idx_raw(
+            dims[0] - 1 + ng,
+            dims[1] - 1 + ng,
+            dims[2] - 1 + ng,
+        ));
+        for d in 0..3 {
+            let h0 = mesh.spacing(d, 0);
+            let h1 = mesh.spacing(d, dims[d] - 1);
+            lo[d] = c_first[d] - 0.5 * h0;
+            hi[d] = c_last[d] + 0.5 * h1;
+        }
+        Self {
+            dims,
+            bounds_lo: lo,
+            bounds_hi: hi,
+        }
+    }
+
+    /// Uniform cell spacing along axis `d`.
+    #[inline]
+    pub fn spacing(&self, d: usize) -> f64 {
+        (self.bounds_hi[d] - self.bounds_lo[d]) / self.dims[d] as f64
+    }
+
+    /// This rank's global index offset `[i0, j0, k0]` from the mesh's process grid.
+    pub fn local_offset(&self, mesh: &UniformMesh) -> [usize; 3] {
+        let (dims_p, coords) = mesh.process_grid();
+        let (_local_dims, offset) = extent_offset(self.dims, dims_p, coords);
+        offset
+    }
+}
+
+/// 1-D conservative stencil along one uniform axis: 1 or 2 `(index, weight)`
+/// pairs whose weights sum identically to `1.0`.
+#[derive(Clone, Copy, Debug)]
+pub struct AxisStencil {
+    /// Active entries (`len` is 1 or 2).
+    pub entries: [(usize, f64); 2],
+    /// Number of valid entries (1 or 2).
+    pub len: usize,
+}
+
+impl AxisStencil {
+    /// Slice of valid `(cell_index, weight)` entries.
+    #[inline]
+    pub fn as_slice(&self) -> &[(usize, f64)] {
+        &self.entries[..self.len]
+    }
+}
+
+/// Compute the conservative 1-D stencil for coordinate `x` on `[lo, hi]` with `n`
+/// uniform cells.
+///
+/// Guarantees:
+/// - Every returned index lies in `0..n`.
+/// - Every weight lies in `[0.0, 1.0]`.
+/// - The weights sum identically to `1.0` for all finite `x`, whether `periodic`
+///   is true or false.
+#[inline]
+pub fn axis_stencil(
+    x: f64,
+    lo: f64,
+    hi: f64,
+    n: usize,
+    periodic: bool,
+    kernel: DepositionKernel,
+) -> AxisStencil {
+    debug_assert!(n >= 1, "axis must have at least one cell");
+    if n == 1 {
+        return AxisStencil {
+            entries: [(0, 1.0), (0, 0.0)],
+            len: 1,
+        };
+    }
+    let length = hi - lo;
+    let dx = length / n as f64;
+    match kernel {
+        DepositionKernel::NearestCell => {
+            let idx = if periodic {
+                let wrapped = (x - lo).rem_euclid(length);
+                let i = (wrapped / dx).floor() as isize;
+                i.rem_euclid(n as isize) as usize
+            } else {
+                let i = ((x - lo) / dx).floor() as isize;
+                i.clamp(0, n as isize - 1) as usize
+            };
+            AxisStencil {
+                entries: [(idx, 1.0), (0, 0.0)],
+                len: 1,
+            }
+        }
+        DepositionKernel::Trilinear => {
+            if periodic {
+                let wrapped = (x - lo).rem_euclid(length);
+                let s = wrapped / dx - 0.5;
+                let i0_s = s.floor() as isize;
+                let frac = s - i0_s as f64;
+                let i0 = i0_s.rem_euclid(n as isize) as usize;
+                let i1 = (i0_s + 1).rem_euclid(n as isize) as usize;
+                AxisStencil {
+                    entries: [(i0, 1.0 - frac), (i1, frac)],
+                    len: 2,
+                }
+            } else {
+                let s = (x - lo) / dx - 0.5;
+                if s <= 0.0 {
+                    AxisStencil {
+                        entries: [(0, 1.0), (0, 0.0)],
+                        len: 1,
+                    }
+                } else if s >= (n - 1) as f64 {
+                    AxisStencil {
+                        entries: [(n - 1, 1.0), (0, 0.0)],
+                        len: 1,
+                    }
+                } else {
+                    let i0 = s.floor() as usize;
+                    let frac = s - i0 as f64;
+                    AxisStencil {
+                        entries: [(i0, 1.0 - frac), (i0 + 1, frac)],
+                        len: 2,
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Summary returned by a deposition pass.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DepositionStats {
+    /// Total solid volume summed over all local cells `Σ_{c local} φ_c V_c` [m³].
+    pub deposited_volume_local: f64,
+    /// Number of local cells where `1 - φ < eps_min` triggered clamping of `eps`.
+    pub clamped_cells: usize,
+    /// Maximum local solid volume fraction `max_c φ_c`.
+    pub max_phi: f64,
+    /// Minimum local gas void fraction `min_c ε_c`.
+    pub min_eps: f64,
+}
+
+/// Deposit PD point volumes conservatively onto a serial (undecomposed)
+/// [`UniformMesh`].
+pub fn deposit_solid_fraction(
+    mesh: &UniformMesh,
+    points: &[PeriPoint],
+    porosity: &mut PorosityField,
+    cfg: PorosityConfig,
+) -> DepositionStats {
+    let global = GlobalUniformGrid::from_serial_mesh(mesh);
+    deposit_solid_fraction_global(mesh, &global, points, porosity, cfg)
+}
+
+/// Deposit PD point volumes conservatively onto a (possibly MPI-decomposed)
+/// [`UniformMesh`] using global grid coordinates.
+///
+/// Each rank accumulates only the stencil entries `(gi, gj, gk)` that fall
+/// within its owned global index box `[offset .. offset + local_dims)`. Because
+/// every global cell index belongs to a unique rank, summing
+/// `deposited_volume_local` across all ranks equals `Σ_p V_p` to machine
+/// round-off, regardless of decomposition or point motion across rank edges.
+pub fn deposit_solid_fraction_global(
+    mesh: &UniformMesh,
+    global: &GlobalUniformGrid,
+    points: &[PeriPoint],
+    porosity: &mut PorosityField,
+    cfg: PorosityConfig,
+) -> DepositionStats {
+    let n_total = mesh.n_cells_total();
+    porosity.reset_pure_gas(n_total);
+
+    let local_dims = mesh.dims();
+    let ng = mesh.n_ghost();
+    let offset = global.local_offset(mesh);
+
+    for p in points {
+        let sx = axis_stencil(
+            p.pos[0],
+            global.bounds_lo[0],
+            global.bounds_hi[0],
+            global.dims[0],
+            cfg.wrap.periodic[0],
+            cfg.kernel,
+        );
+        let sy = axis_stencil(
+            p.pos[1],
+            global.bounds_lo[1],
+            global.bounds_hi[1],
+            global.dims[1],
+            cfg.wrap.periodic[1],
+            cfg.kernel,
+        );
+        let sz = axis_stencil(
+            p.pos[2],
+            global.bounds_lo[2],
+            global.bounds_hi[2],
+            global.dims[2],
+            cfg.wrap.periodic[2],
+            cfg.kernel,
+        );
+
+        for &(gi, wx) in sx.as_slice() {
+            if gi < offset[0] || gi >= offset[0] + local_dims[0] {
+                continue;
+            }
+            let li = gi - offset[0];
+            for &(gj, wy) in sy.as_slice() {
+                if gj < offset[1] || gj >= offset[1] + local_dims[1] {
+                    continue;
+                }
+                let lj = gj - offset[1];
+                let wxy = wx * wy;
+                for &(gk, wz) in sz.as_slice() {
+                    if gk < offset[2] || gk >= offset[2] + local_dims[2] {
+                        continue;
+                    }
+                    let lk = gk - offset[2];
+                    let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
+                    porosity.solid_vol[c] += p.volume * (wxy * wz);
+                }
+            }
+        }
+    }
+
+    let mut stats = DepositionStats {
+        deposited_volume_local: 0.0,
+        clamped_cells: 0,
+        max_phi: 0.0,
+        min_eps: 1.0,
+    };
+
+    for k in 0..local_dims[2] {
+        for j in 0..local_dims[1] {
+            for i in 0..local_dims[0] {
+                let c = mesh.idx_raw(i + ng, j + ng, k + ng);
+                let vc = mesh.cell_volume(c);
+                let phi = porosity.solid_vol[c] / vc;
+                let raw_eps = 1.0 - phi;
+                if raw_eps < cfg.eps_min {
+                    stats.clamped_cells += 1;
+                }
+                let eps = raw_eps.clamp(cfg.eps_min, 1.0);
+                porosity.phi[c] = phi;
+                porosity.eps[c] = eps;
+                stats.deposited_volume_local += phi * vc;
+                if phi > stats.max_phi {
+                    stats.max_phi = phi;
+                }
+                if eps < stats.min_eps {
+                    stats.min_eps = eps;
+                }
+            }
+        }
+    }
+
+    stats
+}
+
+/// Total solid volume stored on owned cells of `mesh`: `Σ_{c local} φ_c V_c`.
+pub fn total_solid_volume<M: FvMesh>(mesh: &M, porosity: &PorosityField) -> f64 {
+    let mut sum = 0.0;
+    for c in 0..mesh.n_cells_total() {
+        if mesh.is_local_cell(c) {
+            sum += porosity.phi[c] * mesh.cell_volume(c);
+        }
+    }
+    sum
+}
+
+/// Relative volume conservation error `|V_deposited - V_points| / max(V_points, 1e-30)`.
+pub fn relative_volume_error(deposited_volume: f64, point_volume: f64) -> f64 {
+    (deposited_volume - point_volume).abs() / point_volume.abs().max(1e-30)
+}
