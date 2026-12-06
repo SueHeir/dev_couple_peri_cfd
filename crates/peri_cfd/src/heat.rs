@@ -1344,6 +1344,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn make_test_thermal_toml(
         nx: usize,
         ny: usize,

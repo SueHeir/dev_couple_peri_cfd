@@ -53,7 +53,7 @@ use grass_scheduler::prelude::*;
 use grass_scheduler::{Res, ResMut};
 
 #[cfg(feature = "mpi-routing")]
-use grass_mpi::CommResource;
+use grass_mpi::{CommBackend, CommResource};
 
 use crate::deposit::{DepositionStats, PeriPointSet, PorosityConfig, PorosityField};
 #[cfg(not(feature = "mpi-routing"))]
@@ -844,16 +844,34 @@ impl QuasiSteadySoaBuffers {
 
     /// Compute reference scales `[rho_ref, mom_ref, e_ref]` and characteristic
     /// acoustic timescale `ref_timescale = Δx_min / c_ref` from the current
-    /// local CFD state.
+    /// CFD state.
+    ///
+    /// When compiled with `mpi-routing` and given a multi-rank communicator,
+    /// reduces `(rho_sum, c_sum, e_sum, n_local)` via `all_reduce_sum_f64` and
+    /// `v_min` via `all_reduce_min_f64` so `ref_scales` and `ref_timescale` are
+    /// globally identical across CFD MPI ranks (allocation-free, no `f64`
+    /// atomics).
     pub fn update_ref_scales<M: FvMesh>(
         &mut self,
         mesh: &M,
         state: &CfdState,
         por: &PorosityField,
         eos: &dyn Eos,
+        #[cfg(feature = "mpi-routing")] comm: Option<&dyn CommBackend>,
     ) {
-        let (rho_sum, c_sum, e_sum, v_min, n_local) =
+        #[allow(unused_mut)]
+        let (mut rho_sum, mut c_sum, mut e_sum, mut v_min, mut n_local) =
             Self::ref_scale_local_totals(mesh, state, por, eos);
+        #[cfg(feature = "mpi-routing")]
+        if let Some(c) = comm {
+            if c.size() > 1 {
+                rho_sum = c.all_reduce_sum_f64(rho_sum);
+                c_sum = c.all_reduce_sum_f64(c_sum);
+                e_sum = c.all_reduce_sum_f64(e_sum);
+                v_min = c.all_reduce_min_f64(v_min);
+                n_local = c.all_reduce_sum_f64(n_local as f64).round() as usize;
+            }
+        }
         self.set_ref_scales_from_totals(rho_sum, c_sum, e_sum, v_min, n_local);
     }
 
@@ -1714,84 +1732,64 @@ fn advance_host<H: CfdAdvanceHost>(
         Some(QuasiSteadySoaBuffers::with_capacity(n_total))
     };
 
-    // Compute MPI-consistent reference scales and set up dual-time / preconditioning state.
-    #[allow(unused_mut)]
-    let (mut rho_sum, mut c_sum, mut e_sum, mut v_min, mut n_ref_cells) = host
-        .with_res::<UniformMesh, (f64, f64, f64, f64, usize)>(|mesh| {
-            host.with_res::<FieldRegistry, (f64, f64, f64, f64, usize)>(|reg| {
-                host.with_res::<EosResource, (f64, f64, f64, f64, usize)>(|eos| {
-                    let state = reg.expect::<CfdState>("CfdState not registered");
-                    let por = reg.expect::<PorosityField>("PorosityField not registered");
-                    QuasiSteadySoaBuffers::ref_scale_local_totals(mesh, &state, &por, &*eos.0)
-                })
-                .unwrap()
-            })
-            .unwrap()
-        })
-        .unwrap();
-
-    #[cfg(feature = "mpi-routing")]
-    {
-        if let Some((g_rho, g_c, g_e, g_vmin, g_n)) =
-            host.with_res::<CommResource, (f64, f64, f64, f64, usize)>(|comm_res| {
-                if comm_res.size() > 1 {
-                    (
-                        comm_res.0.all_reduce_sum_f64(rho_sum),
-                        comm_res.0.all_reduce_sum_f64(c_sum),
-                        comm_res.0.all_reduce_sum_f64(e_sum),
-                        comm_res.0.all_reduce_min_f64(v_min),
-                        comm_res.0.all_reduce_sum_f64(n_ref_cells as f64).round() as usize,
-                    )
+    // Compute MPI-consistent reference scales via `update_ref_scales` and set
+    // up dual-time / preconditioning state.
+    host.with_res::<UniformMesh, ()>(|mesh| {
+        host.with_res::<FieldRegistry, ()>(|reg| {
+            host.with_res::<EosResource, ()>(|eos| {
+                let state = reg.expect::<CfdState>("CfdState not registered");
+                let por = reg.expect::<PorosityField>("PorosityField not registered");
+                let update_scales = |bufs: &mut QuasiSteadySoaBuffers| {
+                    #[cfg(feature = "mpi-routing")]
+                    {
+                        let reduced = host.with_res::<CommResource, ()>(|comm_res| {
+                            bufs.update_ref_scales(mesh, &state, &por, &*eos.0, Some(&*comm_res.0));
+                        });
+                        if reduced.is_none() {
+                            bufs.update_ref_scales(mesh, &state, &por, &*eos.0, None);
+                        }
+                    }
+                    #[cfg(not(feature = "mpi-routing"))]
+                    bufs.update_ref_scales(mesh, &state, &por, &*eos.0);
+                };
+                if let Some(ref mut fb) = fallback_bufs {
+                    update_scales(fb);
+                    fb.snapshot_prev(&state, n_total);
                 } else {
-                    (rho_sum, c_sum, e_sum, v_min, n_ref_cells)
-                }
-            })
-        {
-            rho_sum = g_rho;
-            c_sum = g_c;
-            e_sum = g_e;
-            v_min = g_vmin;
-            n_ref_cells = g_n;
-        }
-    }
-
-    host.with_res::<FieldRegistry, ()>(|reg| {
-        let state = reg.expect::<CfdState>("CfdState not registered");
-        if let Some(ref mut fb) = fallback_bufs {
-            fb.set_ref_scales_from_totals(rho_sum, c_sum, e_sum, v_min, n_ref_cells);
-            fb.snapshot_prev(&state, n_total);
-        } else {
-            host.with_res_mut::<QuasiSteadySoaBuffers, ()>(|bufs| {
-                bufs.ensure_size(n_total);
-                bufs.set_ref_scales_from_totals(rho_sum, c_sum, e_sum, v_min, n_ref_cells);
-                bufs.snapshot_prev(&state, n_total);
-                bufs.active_precond = cfg.preconditioning;
-                bufs.active_cfl = solver_cfl;
-                bufs.last_dt_acoustic = 0.0;
-                bufs.last_dt_pseudo = 0.0;
-                if let LowMachPrecond::WeissSmith(ws) = cfg.preconditioning {
-                    if ws.anderson_depth > 0 {
-                        bufs.reset_aa_from_state(&state, n_total, ws.anderson_depth);
-                    }
-                }
-                match cfg.mode {
-                    PorousFlowAdvanceMode::QuasiSteady => {
-                        bufs.active_dt_solid = 0.0;
-                        bufs.active_alpha = [0.0; 3];
-                        bufs.active_point_implicit_scale = false;
-                    }
-                    PorousFlowAdvanceMode::DualTime {
-                        order,
-                        point_implicit_scale,
-                    } => {
-                        let alpha = bufs.begin_dual_time_step(&state, n_total, dt_solid, order);
-                        bufs.active_dt_solid = dt_solid;
-                        bufs.active_alpha = alpha;
-                        bufs.active_point_implicit_scale = point_implicit_scale;
-                    }
+                    host.with_res_mut::<QuasiSteadySoaBuffers, ()>(|bufs| {
+                        bufs.ensure_size(n_total);
+                        update_scales(bufs);
+                        bufs.snapshot_prev(&state, n_total);
+                        bufs.active_precond = cfg.preconditioning;
+                        bufs.active_cfl = solver_cfl;
+                        bufs.last_dt_acoustic = 0.0;
+                        bufs.last_dt_pseudo = 0.0;
+                        if let LowMachPrecond::WeissSmith(ws) = cfg.preconditioning {
+                            if ws.anderson_depth > 0 {
+                                bufs.reset_aa_from_state(&state, n_total, ws.anderson_depth);
+                            }
+                        }
+                        match cfg.mode {
+                            PorousFlowAdvanceMode::QuasiSteady => {
+                                bufs.active_dt_solid = 0.0;
+                                bufs.active_alpha = [0.0; 3];
+                                bufs.active_point_implicit_scale = false;
+                            }
+                            PorousFlowAdvanceMode::DualTime {
+                                order,
+                                point_implicit_scale,
+                            } => {
+                                let alpha =
+                                    bufs.begin_dual_time_step(&state, n_total, dt_solid, order);
+                                bufs.active_dt_solid = dt_solid;
+                                bufs.active_alpha = alpha;
+                                bufs.active_point_implicit_scale = point_implicit_scale;
+                            }
+                        }
+                    });
                 }
             });
-        }
+        });
     });
 
     let check_interval = cfg.check_interval.max(1);
@@ -2208,6 +2206,21 @@ pub fn tick_cfd_quasi_steady_system(
     state.total_substeps += report.substeps;
 }
 
+/// Prepare both coupled sub-Apps (`"peri"` and `"cfd"`) through
+/// `grass_multi::SubApps::prepare` so their `Setup` schedules run exactly once
+/// before the first `CouplePhase::Export`, and `tick_n_times` /
+/// `advance_subapp_quasi_steady` see `ParticipantState::Prepared` without
+/// re-running setup.
+fn prepare_coupled_subapps(parent: &App) {
+    if let Some(cell) = parent.resource_cell(TypeId::of::<SubApps>()) {
+        let mut br = cell.borrow_mut();
+        if let Some(subs) = br.downcast_mut::<SubApps>() {
+            subs.prepare("peri");
+            subs.prepare("cfd");
+        }
+    }
+}
+
 /// Assemble a `grass_multi` parent [`App`] for two-way Rung F2 momentum
 /// coupling using quasi-steady / dual-time sub-cycled porous-flow advancement.
 ///
@@ -2253,9 +2266,9 @@ pub fn couple_peri_cfd_momentum_quasi_steady(
     cfd.add_update_system(darcy_forchheimer_source_system, MeshScheduleSet::PostFlux);
     cfd.add_update_system(interpolate_gas_system, MeshScheduleSet::Output);
 
-    peri.prepare();
-    cfd.prepare();
-
+    // Note: do not call `peri.prepare()` / `cfd.prepare()` before
+    // `parent.add_subapp_typed` — preparing beforehand causes sub-App `Setup`
+    // systems (such as `PeriLatticePlugin::peri_lattice_insert`) to execute twice.
     let mut parent = App::new();
     parent.add_resource(qs_cfg);
     parent.add_resource(QuasiSteadyDriverState::new(dt_solid));
@@ -2267,6 +2280,7 @@ pub fn couple_peri_cfd_momentum_quasi_steady(
     parent.add_update_system(import_interphase_forces, CouplePhase::Import);
     parent.add_update_system(tick_n_times::<PeriNs>(1), CouplePhase::TickPeri);
     parent.prepare();
+    prepare_coupled_subapps(&parent);
     parent
 }
 
@@ -2337,9 +2351,9 @@ pub fn couple_peri_cfd_thermal_quasi_steady(
     );
     cfd.add_update_system(interpolate_gas_system, MeshScheduleSet::Output);
 
-    peri.prepare();
-    cfd.prepare();
-
+    // Note: do not call `peri.prepare()` / `cfd.prepare()` before
+    // `parent.add_subapp_typed` — preparing beforehand causes sub-App `Setup`
+    // systems (such as `PeriLatticePlugin::peri_lattice_insert`) to execute twice.
     let mut parent = App::new();
     parent.add_resource(qs_cfg);
     parent.add_resource(QuasiSteadyDriverState::new(dt_solid));
@@ -2354,5 +2368,6 @@ pub fn couple_peri_cfd_thermal_quasi_steady(
         CouplePhase::TickPeri,
     );
     parent.prepare();
+    prepare_coupled_subapps(&parent);
     parent
 }
