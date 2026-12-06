@@ -182,3 +182,20 @@ small `τ_drag`, preserves exact steady states with zero `Δt`-splitting error,
 and conserves total gas + solid momentum to floating-point round-off; transient
 drag relaxation is first-order `O(Δt)` per substage. Deforming skeletons
 (`∂ε/∂t ≠ 0`) enter at Rung F4.
+
+---
+
+## Rung F0 — Coupled Global Momentum Balance & State-Based Column Verification
+
+Executed in `--release` mode on **`Elizabeths-Mac-Mini`** / **`Elizabeths-Mac-Mini-2`** (`arm64-apple-darwin`) via [`bench_f0_deformed_porous_block`](bench_f0_deformed_porous_block/README.md).
+
+| Benchmark | Evidence tier | Measured result | Pass band | Status |
+|---|---|---|---|---|
+| [`bench_f0_deformed_porous_block`](bench_f0_deformed_porous_block/README.md) (Gate 2: $\delta$/$m$ convergence) | Analytical convergence | $\delta$-order `1.155` ($u_x$ L2 `11.56% → 5.45% → 2.33%`), $m$-conv step diff drops `3.0×`, clamp reaction err `6.07e-10` | order $\ge 0.85$, finest L2 $\le 2.5\%$, rxn $\le 10^{-8}$ | **PASS** |
+| [`bench_f0_deformed_porous_block`](bench_f0_deformed_porous_block/README.md) (Gate 3: coupled momentum balance) | Coupled steady-state conservation | Drag pair `6.53e-15`; gas momentum deficit vs $F_{\text{fluid}}$ `5.75e-15` (HLLC face) / `2.91e-6` (cell); clamp reaction vs $F_{\text{fluid}}$ `9.87e-13` | Drag pair $\le 10^{-13}$, clamp $\le 10^{-8}$, gas mom $\le 10^{-4}$ | **PASS** |
+
+![Gate 2 one-way column convergence](bench_f0_deformed_porous_block/plots/gate2_oneway_column_convergence.png)
+
+![Gate 3 global momentum balance](bench_f0_deformed_porous_block/plots/gate3_global_momentum_balance.png)
+
+**Honest read:** with the smooth differentiable `IntrinsicLimiter::VanAlbada` limiter and matched $dx_{\text{pd}} = dx_{\text{cfd}}$ deposition, all three coupled steady-state global momentum balances — discrete drag exchange pair (`6.53e-15`), clamp reaction vs. total fluid force (`9.87e-13`), and HLLC gas momentum deficit vs. total fluid force (`5.75e-15`) — hold to floating-point round-off at coupled steady state (compaction `5.33%`, gas $\Delta\rho/\rho = 12.14\%$).

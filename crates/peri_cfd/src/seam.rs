@@ -106,12 +106,63 @@ pub enum CouplePhase {
     TickPeri,
 }
 
+/// Reference solid volume fraction `φ_0 ∈ (0, 1]` carried by PD points on
+/// `PeriNs` when `PeriAtom.volume` stores the bulk peridynamic cell volume
+/// `V_bulk = Δx³` (as required by `peri_state`).
+///
+/// When present on `PeriNs`, [`export_peri_points`] exports physical solid
+/// material volume `V_solid = φ_0 * PeriAtom.volume[i]` across the seam so
+/// CFD deposition produces the true solid fraction `φ = V_solid / V_cell`
+/// (which increases automatically as the PD skeleton compacts). When absent,
+/// `φ_0 = 1.0` is used (preserving Rung F1/F2 behavior where `PeriAtom.volume`
+/// already stores `V_solid`).
+#[derive(Clone, Debug)]
+pub struct PeriSolidFraction {
+    /// Reference solid volume fraction `φ_0` of the undeformed porous skeleton.
+    pub phi0: f64,
+    /// Optional per-point solid volume fraction override (indexed identically to
+    /// `Atom`). When non-empty, `per_point[i]` is used instead of `phi0` (e.g.,
+    /// `0.0` on rigid clamp collar points that do not occupy the flow domain).
+    pub per_point: Vec<f64>,
+}
+
+impl Default for PeriSolidFraction {
+    fn default() -> Self {
+        Self {
+            phi0: 1.0,
+            per_point: Vec::new(),
+        }
+    }
+}
+
+impl PeriSolidFraction {
+    /// Uniform reference solid volume fraction `φ_0`.
+    pub fn uniform(phi0: f64) -> Self {
+        Self {
+            phi0,
+            per_point: Vec::new(),
+        }
+    }
+
+    /// Per-point solid volume fraction override.
+    pub fn per_point(phi0: f64, per_point: Vec<f64>) -> Self {
+        Self { phi0, per_point }
+    }
+
+    /// Reference solid fraction for point `i`.
+    #[inline]
+    pub fn for_point(&self, i: usize) -> f64 {
+        self.per_point.get(i).copied().unwrap_or(self.phi0)
+    }
+}
+
 /// Parent system: read PD points (`Atom` + `PeriAtom.volume`) from `PeriNs` and
 /// write [`PeriPointSet`] into `CfdNs`.
 #[allow(clippy::unnecessary_cast)]
 pub fn export_peri_points(
     atoms: MultiRes<Atom, PeriNs>,
     reg: MultiRes<AtomDataRegistry, PeriNs>,
+    solid_frac: MultiRes<PeriSolidFraction, PeriNs>,
     mut out: MultiResMut<PeriPointSet, CfdNs>,
 ) {
     let n = atoms.nlocal() as usize;
@@ -133,7 +184,7 @@ pub fn export_peri_points(
                 atoms.vel[i][1] as f64,
                 atoms.vel[i][2] as f64,
             ],
-            volume: peri.volume[i],
+            volume: solid_frac.for_point(i) * peri.volume[i],
         });
     }
 }
@@ -163,7 +214,7 @@ pub fn import_interphase_forces(
 
 /// PD sub-App system: write the stage-averaged interphase forces
 /// (`drag + pressure_grad`) from [`InterphaseForceField::step_forces`] onto
-/// `atoms.force`.
+/// `atoms.force` (overwriting any previous force).
 #[allow(clippy::unnecessary_cast)]
 pub fn apply_interphase_forces_system(
     mut atoms: ResMut<Atom>,
@@ -173,6 +224,24 @@ pub fn apply_interphase_forces_system(
     for i in 0..n {
         let f = forces.step_forces[i].total();
         atoms.force[i] = [f[0] as Real, f[1] as Real, f[2] as Real];
+    }
+}
+
+/// PD sub-App system: **add** the stage-averaged interphase forces
+/// (`drag + pressure_grad`) from [`InterphaseForceField::step_forces`] onto
+/// `atoms.force`, preserving internal peridynamic forces accumulated during
+/// `ParticleSimScheduleSet::Force`.
+#[allow(clippy::unnecessary_cast)]
+pub fn add_interphase_forces_system(
+    mut atoms: ResMut<Atom>,
+    forces: Res<InterphaseForceField>,
+) {
+    let n = (atoms.nlocal() as usize).min(forces.step_forces.len());
+    for i in 0..n {
+        let f = forces.step_forces[i].total();
+        atoms.force[i][0] += f[0] as Real;
+        atoms.force[i][1] += f[1] as Real;
+        atoms.force[i][2] += f[2] as Real;
     }
 }
 
@@ -268,6 +337,9 @@ pub fn push_peri_points(
 /// deposition + interpolation systems before `parent.prepare()`.
 pub fn couple_peri_cfd(mut peri: App, mut cfd: App, cfg: PorosityConfig) -> App {
     peri.add_resource(InterpolatedGasField::default());
+    if peri.get_resource_ref::<PeriSolidFraction>().is_none() {
+        peri.add_resource(PeriSolidFraction::default());
+    }
 
     cfd.add_resource(cfg);
     cfd.add_resource(PeriPointSet::default());
@@ -308,6 +380,9 @@ pub fn couple_peri_cfd_momentum(
 ) -> App {
     peri.add_resource(InterpolatedGasField::default());
     peri.add_resource(InterphaseForceField::default());
+    if peri.get_resource_ref::<PeriSolidFraction>().is_none() {
+        peri.add_resource(PeriSolidFraction::default());
+    }
 
     cfd.add_resource(porosity_cfg);
     cfd.add_resource(PeriPointSet::default());

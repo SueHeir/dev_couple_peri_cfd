@@ -306,9 +306,23 @@ pub enum IntrinsicLimiter {
     /// van Leer's monotonized-central TVD limiter (default for general flows).
     #[default]
     MonotonizedCentral,
+    /// Smooth differentiable van Albada TVD limiter (van Albada, van Leer &
+    /// Roberts 1982): 2nd-order accurate on smooth flows without the `r = 1`
+    /// slope kink that can stall steady-state residuals in a limit cycle.
+    VanAlbada,
     /// Unlimited central slope `0.5 * (u_hi - u_lo)` (pure 2nd-order Fromm
     /// reconstruction for smooth-flow MMS verification without extremum clipping).
     Unlimited,
+}
+
+#[inline]
+fn van_albada(a: f64, b: f64) -> f64 {
+    if a * b <= 0.0 {
+        return 0.0;
+    }
+    let a2 = a * a;
+    let b2 = b * b;
+    (a * b * (a + b)) / (a2 + b2 + 1e-30)
 }
 
 #[inline]
@@ -321,6 +335,7 @@ fn limited_slope_cons(fwd: ConsVar, bwd: ConsVar, limiter: IntrinsicLimiter) -> 
     let lim: fn(f64, f64) -> f64 = match limiter {
         IntrinsicLimiter::Minmod => minmod,
         IntrinsicLimiter::MonotonizedCentral => monotonized_central,
+        IntrinsicLimiter::VanAlbada => van_albada,
         IntrinsicLimiter::Unlimited => unlimited_central,
     };
     ConsVar::new(

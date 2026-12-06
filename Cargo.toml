@@ -40,6 +40,7 @@ peri_cfd = { path = "crates/peri_cfd" }
 dem_cfd = { git = "https://github.com/SueHeir/dev_couple_dem_cfd.git", branch = "main" }
 # Peridynamics side (dev_soil_peri).
 peri_atom    = { git = "https://github.com/SueHeir/dev_soil_peri.git", branch = "main", default-features = false }
+peri_state   = { git = "https://github.com/SueHeir/dev_soil_peri.git", branch = "main", default-features = false }
 peri_thermal = { git = "https://github.com/SueHeir/dev_soil_peri.git", branch = "main", default-features = false, features = ["precision-double"] }
 # CFD side (dev_field_efvm).
 cfd_boundary = { git = "https://github.com/SueHeir/dev_field_efvm.git", branch = "main" }
@@ -94,10 +95,15 @@ path = "examples/bench_f3_throughflow_slab/main.rs"
 name = "bench_f2_stiff_drag"
 path = "examples/bench_f2_stiff_drag/main.rs"
 
+[[example]]
+name = "bench_f0_deformed_porous_block"
+path = "examples/bench_f0_deformed_porous_block/main.rs"
+
 [dependencies]
 peri_cfd.workspace = true
 dem_cfd = { workspace = true, optional = true }
 peri_atom.workspace = true
+peri_state.workspace = true
 peri_thermal.workspace = true
 cfd_boundary.workspace = true
 cfd_eos.workspace = true

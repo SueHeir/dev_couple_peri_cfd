@@ -21,6 +21,7 @@ separately in [`VERIFICATION.md`](VERIFICATION.md).
 
 | Rung | Scope | Validation status |
 |---|---|---|
+| F0 | **First headline test**: compressible gas flow through a compressible porous PD solid ($\phi_0 = 0.14, \nu = 0.20$, Davies fibrous permeability), clamped downstream | **PASS (4/4 gates)** — Gates 1, 2, 4 below + Gate 3 (`6.53e-15` / `9.87e-13` / `5.75e-15`) in [`VERIFICATION.md`](VERIFICATION.md); 1080p 2-D MP4 delivered |
 | F1 | Conservative solid-volume deposition, adjoint gas interpolation, `grass_multi` host, well-balanced volume-averaged Euler (`p ∇ε`) | Numerical verification only — all 3 gates **PASS** in [`VERIFICATION.md`](VERIFICATION.md) |
 | F2 | Darcy–Forchheimer momentum exchange (porous-slab pressure drop vs. analytic over Re sweep; momentum conservation; static load under imposed Δp) | **PASS** — Gate 1 & Gate 3 below; Gate 2 in [`VERIFICATION.md`](VERIFICATION.md) |
 | F3 | Two-temperature heat exchange + solid conduction (equilibration ODE; steady throughflow slab) | **PASS** — see Rung F3 section below & [`VERIFICATION.md`](VERIFICATION.md) |
@@ -130,3 +131,25 @@ trivial); the steady finite-conduction LTNE BVP used here exercises both
 interphase heat transfer and `peri_thermal` conduction simultaneously.
 Transient thermal fronts with advection, simultaneous Darcy–Forchheimer
 pressure drop, and deforming solids belong to later rungs (Rung F4+).
+
+---
+
+## Rung F0 — First Headline Test: Compressible Gas Flow Through a Deforming Compressible Porous PD Block
+
+[`bench_f0_deformed_porous_block`](bench_f0_deformed_porous_block/README.md) couples the full volume-averaged compressible Euler solver (`dev_field_efvm` + `peri_cfd::euler_porous`) with a compressible ordinary state-based linear peridynamic solid (`dev_soil_peri::peri_state`, $\phi_0 = 0.14$, $\nu = 0.20 < 0.5$, finite bulk modulus) and Davies (1952/1953) + Ward (1964) fibrous-medium permeability evaluated at the local deformed solid volume fraction $\phi = 1 - \varepsilon$. All sweeps ran in `--release` mode on **`Elizabeths-Mac-Mini`** / **`Elizabeths-Mac-Mini-2`** (`arm64-apple-darwin`).
+
+| Gate | Evidence tier | Measured result | Pass band | Status |
+|---|---|---|---|---|
+| Gate 1 (Rigid Davies–DF Re/Mach sweep) | Analytical (compressible integral) | Max rel. $\Delta p$ err `0.430%` ($M_{\text{in}} \in [0.0057, 0.216]$, $\mathrm{Re}_K \in [0.032, 1.21]$); $\max(\Delta\rho/\rho) = 37.96\%$ (4 cases $> 10\%$); grid conv `0.838% → 0.340% → 0.125%` | Max rel. err $\le 2.5\%$, $\max(\Delta\rho/\rho) > 10\%$ | **PASS** |
+| Gate 2 (One-way clamped column, $\nu = 0.20$) | Analytical (quadratic $u_x$, linear $\theta$) | $\delta$-conv order `1.155`, finest L2 $u_x = 2.33\%$, $\theta = 2.18\%$; $m$-conv step diff drops `3.0×`; reaction err `6.07e-10` | Finest L2 $\le 2.5\%$, order $\ge 0.85$, rxn $\le 10^{-8}$ | **PASS** |
+| Gate 4 (Two-way coupled compaction vs one-way) | Coupled contrast + grid/$\delta$ convergence | High-compressibility ($\Delta\rho/\rho = 20.80\%$): $\Delta p$ `+6.03%`, compaction `+4.15%`, $\phi_{\max} = 0.1803$, $\theta_{\min} = -17.98\%$. Over $N_{x,\text{pd}} = 16, 32, 64$ ($N_{x,\text{cfd}} = 3 N_{x,\text{pd}}$): $\Delta p$ `21.73 → 22.08 → 22.26 kPa` (`0.347 → 0.181 kPa`, `1.92×` drop); compaction `8.321% → 8.272% → 8.230%` (`0.0491% → 0.0425%`, monotonic) | Two-way shift $\ge 2\%$, $\Delta\rho/\rho > 10\%$, monotonic step drop in both $\Delta p$ & compaction | **PASS** |
+
+![Gate 1 rigid Davies–DF Re/Mach sweep](bench_f0_deformed_porous_block/plots/gate1_rigid_re_mach_sweep.png)
+
+![Gate 4 two-way coupled compaction](bench_f0_deformed_porous_block/plots/gate4_twoway_compaction.png)
+
+![2-D two-way coupled animation poster frame](bench_f0_deformed_porous_block/plots/poster_frame.png)
+
+*Full 1080p H.264 animation (12.6 s, 2.72 MB, true scale 1.0×): [`deformed_porous_block_2d.mp4`](bench_f0_deformed_porous_block/deformed_porous_block_2d.mp4).*
+
+**Honest read:** All four gates pass their strict bands: Gates 1 and 2 match closed-form analytical references with full gas compressibility ($\Delta\rho/\rho$ up to $37.96\%$) and compressible state-based LPS solid mechanics ($\nu = 0.20$), Gate 3 holds global momentum balance to floating-point round-off (`9.87e-13` clamp, `5.75e-15` gas flux; see [`VERIFICATION.md`](VERIFICATION.md)), and Gate 4 shows monotonic grid/$\delta$ convergence and clear two-way compaction feedback (`+6.03%` $\Delta p$, `+4.15%` compaction, Davies permeability dropping to `0.62 K_0`). Remaining limitations: purely mechanical (no heat/damage/mass loss), 1-D-like uniaxial validation for quantitative gates (2-D flow-around-block is demonstrated in the animation), and mild $C^0$ trilinear ripple near the compressed downstream face.
