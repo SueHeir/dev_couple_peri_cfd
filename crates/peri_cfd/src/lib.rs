@@ -15,7 +15,7 @@
 //! - The PD and CFD sub-Apps are joined through a `grass_multi` host ([`seam`]).
 //!
 //! Modules are added along the coupling ladder documented in the repository
-//! README (this crate currently implements Rungs F1 and F2).
+//! README (this crate currently implements Rungs F1–F3).
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "dem-closures")]
@@ -24,6 +24,7 @@ pub use dem_cfd;
 pub mod deposit;
 pub mod drag;
 pub mod euler_porous;
+pub mod heat;
 pub mod interp;
 pub mod seam;
 
@@ -43,8 +44,17 @@ pub mod prelude {
     pub use crate::euler_porous::{
         init_porosity_system, mms_source_system, porosity_boundary_system, rk_stage_time,
         volume_averaged_flux_system, volume_averaged_muscl_flux_system, IntrinsicLimiter,
-        IntrinsicMusclSlopes, MmsSourceFn, MmsSourcePlugin, PorosityPlugin, PrescribedPorosity,
-        VolumeAveragedConfig, VolumeAveragedFluxPlugin, VolumeAveragedMusclPlugin,
+        IntrinsicMusclSlopes, MmsSourceFn, MmsSourcePlugin, PorosityPlugin, PorousPressureOutlet,
+        PorousSubsonicInflow, PrescribedPorosity, VolumeAveragedConfig, VolumeAveragedFluxPlugin,
+        VolumeAveragedMusclPlugin,
+    };
+    pub use crate::heat::{
+        apply_interphase_heat_source_system, build_peri_thermal_subapp, cfd_energy_source_system,
+        compute_heat_exchange_system, compute_interphase_heat_exchange,
+        compute_interphase_heat_exchange_global, couple_peri_cfd_thermal, equilibration_analytic,
+        export_peri_points_thermal, import_heat_exchange, steady_ltne_slab_analytic,
+        total_gas_energy, total_solid_energy, CfdEnergySourceField, HeatExchangeConfig,
+        HeatTransferCorrelation, InterphaseHeatTransfer, PeriPointThermal,
     };
     pub use crate::interp::{
         cell_intrinsic_pressure, cell_pressure_gradient, interpolate_gas_to_points,

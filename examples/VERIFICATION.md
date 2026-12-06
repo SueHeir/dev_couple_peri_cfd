@@ -140,3 +140,22 @@ and `crates/peri_cfd/src/seam.rs`:
 **Honest read:** proves exact discrete momentum conservation on periodic
 uniform Cartesian meshes with fixed `dt` and zero cell clamping; moving solid
 positions with `∂ε/∂t ≠ 0` enter at Rung F4.
+
+---
+
+## Rung F3 — Discrete Total Energy Conservation (`E_gas + E_solid`)
+
+[`bench_f3_thermal_equilibration`](bench_f3_thermal_equilibration/README.md)
+(run in `--release` mode on **`Elizabeths-Mac-Mini`**, `arm64-apple-darwin`)
+verifies discrete total energy conservation across the `grass_multi` seam
+(`crates/peri_cfd/src/heat.rs`):
+
+- **Discrete source/sink duality (`f3_ltne_tests`):** `|Σ_p Q̇_{gs,p} + Σ_c V_c S_{E,c}| / |Σ_p Q̇_{gs,p}| < 1e-14` for both `NearestCell` and `Trilinear` stencils on a non-uniform 3-D mesh.
+- **Equilibration ODE sweep:** max `|E_tot(t) - E_tot(0)| / E_tot(0) = 2.007e-14` (gate `≤ 1e-13`) across `WakaoKaguei` & `Gunn` × `Euler` & `RK3`.
+- **Simultaneous compressible flow + `peri_thermal` conduction + interphase exchange:** spatially non-uniform initial temperatures (`T_s = 300 + 150 sin(2πx)`, `T_g = 500 + 60 cos(2πx)`, `k_s = 25 W/(m·K)`) run for 400 coupled steps across all 8 combinations of `{order1, muscl2} × {euler, rk3} × {nearest, trilinear}` transferring `~125 kJ` between phases: max `|E_tot(t) - E_tot(0)| / E_tot(0) = 5.387e-15` (gate `≤ 1e-13`). **PASS**.
+
+![Total energy conservation with active conduction and compressible flow](bench_f3_thermal_equilibration/plots/energy_conservation.png)
+
+**Honest read:** verifies exact discrete energy conservation for stationary
+solids (`∂ε/∂t = 0`) on closed periodic domains; mechanical work `-p ∂ε/∂t`
+and drag dissipation belong to coupled thermo-mechanical rungs (Rung F4+).
