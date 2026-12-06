@@ -892,6 +892,12 @@ pub fn couple_peri_cfd_thermal(
     cfd.add_resource(InterphaseHeatTransfer::default());
     cfd.add_resource(CfdEnergySourceField::default());
     cfd.add_resource(crate::deposit::DepositionStats::default());
+    if cfd
+        .get_resource_ref::<crate::seam::PorosityRateTracker>()
+        .is_none()
+    {
+        cfd.add_resource(crate::seam::PorosityRateTracker::default());
+    }
 
     cfd.add_update_system(
         deposit_points_system.label("peri_cfd_deposit"),

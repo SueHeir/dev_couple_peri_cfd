@@ -407,20 +407,28 @@ fn unlimited_central(a: f64, b: f64) -> f64 {
     0.5 * (a + b)
 }
 
+impl IntrinsicLimiter {
+    /// Evaluate the scalar slope limiter on forward and backward differences
+    /// `(a, b) = (u_{i+1} - u_i, u_i - u_{i-1})`.
+    #[inline]
+    pub fn limit(self, a: f64, b: f64) -> f64 {
+        match self {
+            Self::Minmod => minmod(a, b),
+            Self::MonotonizedCentral => monotonized_central(a, b),
+            Self::VanAlbada => van_albada(a, b),
+            Self::Unlimited => unlimited_central(a, b),
+        }
+    }
+}
+
 #[inline]
 fn limited_slope_cons(fwd: ConsVar, bwd: ConsVar, limiter: IntrinsicLimiter) -> ConsVar {
-    let lim: fn(f64, f64) -> f64 = match limiter {
-        IntrinsicLimiter::Minmod => minmod,
-        IntrinsicLimiter::MonotonizedCentral => monotonized_central,
-        IntrinsicLimiter::VanAlbada => van_albada,
-        IntrinsicLimiter::Unlimited => unlimited_central,
-    };
     ConsVar::new(
-        lim(fwd.rho, bwd.rho),
-        lim(fwd.rho_u, bwd.rho_u),
-        lim(fwd.rho_v, bwd.rho_v),
-        lim(fwd.rho_w, bwd.rho_w),
-        lim(fwd.rho_e, bwd.rho_e),
+        limiter.limit(fwd.rho, bwd.rho),
+        limiter.limit(fwd.rho_u, bwd.rho_u),
+        limiter.limit(fwd.rho_v, bwd.rho_v),
+        limiter.limit(fwd.rho_w, bwd.rho_w),
+        limiter.limit(fwd.rho_e, bwd.rho_e),
     )
 }
 
