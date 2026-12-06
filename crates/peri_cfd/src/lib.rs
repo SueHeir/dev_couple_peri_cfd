@@ -62,11 +62,12 @@ pub mod prelude {
         VolumeAveragedConfig, VolumeAveragedFluxPlugin, VolumeAveragedMusclPlugin,
     };
     pub use crate::heat::{
-        apply_interphase_heat_source_system, bessel_i_scaled_all, build_peri_thermal_subapp,
-        cfd_energy_source_system, compute_heat_exchange_system, compute_interphase_heat_exchange,
-        compute_interphase_heat_exchange_global, couple_peri_cfd_thermal, equilibration_analytic,
-        export_peri_points_thermal, import_heat_exchange, schumann_analytic,
-        steady_ltne_slab_analytic, total_gas_energy, total_solid_energy, CfdEnergySourceField,
+        apply_interphase_heat_source_system, bessel_i_scaled_all, build_peri_thermal_plugin_subapp,
+        build_peri_thermal_subapp, cfd_energy_source_system, compute_heat_exchange_system,
+        compute_interphase_heat_exchange, compute_interphase_heat_exchange_global,
+        couple_peri_cfd_thermal, equilibration_analytic, export_peri_points_thermal,
+        import_heat_exchange, record_back_plane_flux, schumann_analytic, steady_ltne_slab_analytic,
+        total_gas_energy, total_solid_energy, BackPlaneFlux, CfdEnergySourceField,
         HeatExchangeConfig, HeatTransferCorrelation, InterphaseHeatTransfer, PeriPointThermal,
     };
     pub use crate::interp::{
