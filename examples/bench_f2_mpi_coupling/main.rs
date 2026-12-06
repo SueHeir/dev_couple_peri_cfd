@@ -45,51 +45,6 @@ use grass_app::prelude::*;
 use peri_cfd::prelude::*;
 use soil_core::{Atom, ParticleSimScheduleSet};
 
-#[cfg(feature = "mpi-routing")]
-use grass_mpi::{get_mpi_world, CommBackend, MpiCommBackend};
-
-struct CommHandle {
-    rank: i32,
-    size: i32,
-    #[cfg(feature = "mpi-routing")]
-    inner: MpiCommBackend,
-}
-
-impl CommHandle {
-    fn new() -> Self {
-        #[cfg(feature = "mpi-routing")]
-        {
-            let inner = MpiCommBackend::new(get_mpi_world());
-            let rank = inner.rank();
-            let size = inner.size();
-            Self { rank, size, inner }
-        }
-        #[cfg(not(feature = "mpi-routing"))]
-        {
-            Self { rank: 0, size: 1 }
-        }
-    }
-
-    fn all_reduce_sum(&self, v: f64) -> f64 {
-        #[cfg(feature = "mpi-routing")]
-        {
-            self.inner.all_reduce_sum_f64(v)
-        }
-        #[cfg(not(feature = "mpi-routing"))]
-        {
-            v
-        }
-    }
-
-    fn all_reduce_vec3(&self, v: Vec3) -> Vec3 {
-        [
-            self.all_reduce_sum(v[0]),
-            self.all_reduce_sum(v[1]),
-            self.all_reduce_sum(v[2]),
-        ]
-    }
-}
-
 fn norm3(v: Vec3) -> f64 {
     (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
 }
@@ -197,7 +152,7 @@ fn run_slab_gate(comm: &CommHandle, kernel: DepositionKernel, kname: &str) {
             id += 1;
         }
     }
-    let my_range = partition_range(all_pts.len(), comm.rank as usize, comm.size as usize);
+    let my_range = partition_range(all_pts.len(), comm.rank() as usize, comm.size() as usize);
     let local_pts = &all_pts[my_range];
 
     let mut peri = build_peri_subapp(local_pts, 1500.0, 1e-5);
@@ -367,10 +322,10 @@ fn run_slab_gate(comm: &CommHandle, kernel: DepositionKernel, kname: &str) {
         m.process_grid().0
     });
 
-    if comm.rank == 0 {
+    if comm.is_root() {
         println!(
             "SLAB,{},{},{},{},{},{:.12e},{:.12e},{:.6e},{:.12e},{:.12e},{:.12e},{:.6e},{:.6e}",
-            comm.size,
+            comm.size(),
             decomp[0],
             decomp[1],
             decomp[2],
@@ -388,7 +343,7 @@ fn run_slab_gate(comm: &CommHandle, kernel: DepositionKernel, kname: &str) {
             let x = (i as f64 + 0.5) * dx;
             println!(
                 "PROFILE,{},{},{},{:.6},{:.12e},{:.8e}",
-                comm.size, kname, i, x, p_prof[i], eps_prof[i]
+                comm.size(), kname, i, x, p_prof[i], eps_prof[i]
             );
         }
     }
@@ -442,7 +397,7 @@ fn run_momentum_symmetry_gate(comm: &CommHandle, kernel: DepositionKernel, kname
         }
     }
 
-    let my_range = partition_range(all_pts.len(), comm.rank as usize, comm.size as usize);
+    let my_range = partition_range(all_pts.len(), comm.rank() as usize, comm.size() as usize);
     let local_pts = &all_pts[my_range.clone()];
     let local_laws = all_laws[my_range].to_vec();
 
@@ -548,10 +503,10 @@ fn run_momentum_symmetry_gate(comm: &CommHandle, kernel: DepositionKernel, kname
         final_p_gas = p_gas;
         final_p_sol = p_sol;
 
-        if comm.rank == 0 && kname == "b2" {
+        if comm.is_root() && kname == "b2" {
             println!(
                 "TRAJ,{},{},{},{:.12e},{:.12e},{:.12e},{:.6e}",
-                comm.size,
+                comm.size(),
                 kname,
                 step,
                 p_gas[0],
@@ -565,10 +520,10 @@ fn run_momentum_symmetry_gate(comm: &CommHandle, kernel: DepositionKernel, kname
     let decomp = inspect_subapp_resource::<UniformMesh, [i32; 3]>(&parent, "cfd", |m| {
         m.process_grid().0
     });
-    if comm.rank == 0 {
+    if comm.is_root() {
         println!(
             "MOM_SYM,{},{},{},{},{},{:.12e},{:.12e},{:.12e},{:.12e},{:.6e}",
-            comm.size,
+            comm.size(),
             decomp[0],
             decomp[1],
             decomp[2],
@@ -586,8 +541,8 @@ fn run_momentum_symmetry_gate(comm: &CommHandle, kernel: DepositionKernel, kname
 fn run_scaling_check(comm: &CommHandle) {
     use std::time::Instant;
 
-    let rank = comm.rank;
-    let size = comm.size;
+    let rank = comm.rank();
+    let size = comm.size();
     let decomp = match size {
         1 => [1, 1, 1],
         2 => [2, 1, 1],
@@ -672,7 +627,7 @@ fn run_scaling_check(comm: &CommHandle) {
         &local_pts,
         &mut por,
         pcfg,
-        &comm.inner,
+        comm.backend(),
         &mut bufs,
     );
 
@@ -714,7 +669,7 @@ fn run_scaling_check(comm: &CommHandle) {
             &local_pts,
             por,
             pcfg,
-            &comm.inner,
+            comm.backend(),
             bufs,
         );
         let totals = assemble_darcy_forchheimer_exchange_mpi_with_dt(
@@ -727,7 +682,7 @@ fn run_scaling_check(comm: &CommHandle) {
             pcfg,
             dcfg,
             dt,
-            &comm.inner,
+            comm.backend(),
             bufs,
             forces,
         );
@@ -738,7 +693,7 @@ fn run_scaling_check(comm: &CommHandle) {
             por,
             &eos,
             pcfg,
-            &comm.inner,
+            comm.backend(),
             bufs,
             gas_out,
         );
@@ -749,7 +704,7 @@ fn run_scaling_check(comm: &CommHandle) {
         let _ = run_one_step(&mut por, &mut state, &mut bufs, &mut forces, &mut gas_out);
     }
 
-    comm.inner.barrier();
+    comm.barrier();
     let t0 = Instant::now();
     let mut last_vol = 0.0;
     let mut last_totals = DragExchangeTotals {
@@ -763,17 +718,17 @@ fn run_scaling_check(comm: &CommHandle) {
         last_totals = tot;
     }
     let local_ms = t0.elapsed().as_secs_f64() * 1e3;
-    comm.inner.barrier();
-    let max_ms = -comm.inner.all_reduce_min_f64(-local_ms);
-    let min_ms = comm.inner.all_reduce_min_f64(local_ms);
+    comm.barrier();
+    let max_ms = comm.all_reduce_max(local_ms);
+    let min_ms = comm.all_reduce_min(local_ms);
     let ms_per_step = max_ms / n_steps as f64;
     let min_ms_per_step = min_ms / n_steps as f64;
 
     let my_routed = bufs.global_points().len() as f64;
     let my_halo = bufs.global_points().len().saturating_sub(local_pts.len()) as f64;
-    let max_routed = (-comm.inner.all_reduce_min_f64(-my_routed)) as usize;
-    let max_halo = (-comm.inner.all_reduce_min_f64(-my_halo)) as usize;
-    let sum_routed = comm.inner.all_reduce_sum_f64(my_routed);
+    let max_routed = comm.all_reduce_max(my_routed) as usize;
+    let max_halo = comm.all_reduce_max(my_halo) as usize;
+    let sum_routed = comm.all_reduce_sum(my_routed);
     let avg_routed = sum_routed / size as f64;
     let routed_frac = max_routed as f64 / n_global as f64;
 
@@ -824,9 +779,5 @@ fn main() {
         }
     }
 
-    #[cfg(feature = "mpi-routing")]
-    {
-        drop(comm);
-        grass_mpi::finalize_mpi();
-    }
+    comm.finalize();
 }

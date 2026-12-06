@@ -51,58 +51,6 @@ use peri_cfd::prelude::*;
 use peri_thermal::{compute_min_stable_dt, PeriThermalAtom, ThermalConfig, ThermalTagIndex};
 use soil_core::{Atom, AtomDataRegistry, BondStore, Domain};
 
-#[cfg(feature = "mpi-routing")]
-use grass_mpi::{get_mpi_world, CommBackend, MpiCommBackend};
-
-struct CommHandle {
-    rank: i32,
-    size: i32,
-    #[cfg(feature = "mpi-routing")]
-    inner: MpiCommBackend,
-}
-
-impl CommHandle {
-    fn new() -> Self {
-        #[cfg(feature = "mpi-routing")]
-        {
-            let inner = MpiCommBackend::new(get_mpi_world());
-            let rank = inner.rank();
-            let size = inner.size();
-            Self { rank, size, inner }
-        }
-        #[cfg(not(feature = "mpi-routing"))]
-        {
-            Self { rank: 0, size: 1 }
-        }
-    }
-
-    fn all_reduce_sum(&self, v: f64) -> f64 {
-        #[cfg(feature = "mpi-routing")]
-        {
-            self.inner.all_reduce_sum_f64(v)
-        }
-        #[cfg(not(feature = "mpi-routing"))]
-        {
-            v
-        }
-    }
-
-    fn all_reduce_min(&self, v: f64) -> f64 {
-        #[cfg(feature = "mpi-routing")]
-        {
-            self.inner.all_reduce_min_f64(v)
-        }
-        #[cfg(not(feature = "mpi-routing"))]
-        {
-            v
-        }
-    }
-
-    fn all_reduce_max(&self, v: f64) -> f64 {
-        -self.all_reduce_min(-v)
-    }
-}
-
 fn expected_decomp(size: i32) -> [i32; 3] {
     match size {
         1 => [1, 1, 1],
@@ -218,7 +166,7 @@ fn current_heat_pair_error(parent: &App) -> f64 {
 /// `2×2×1`.
 fn run_steady_slab_gate(comm: &CommHandle, kernel: DepositionKernel, kname: &str) {
     let t_wall = Instant::now();
-    let [px, py, pz] = expected_decomp(comm.size);
+    let [px, py, pz] = expected_decomp(comm.size());
 
     let nx = 24usize;
     let ny = 16usize;
@@ -518,10 +466,10 @@ thermo = 1000000
     });
     let wall_s = t_wall.elapsed().as_secs_f64();
 
-    if comm.rank == 0 {
+    if comm.is_root() {
         println!(
             "SLAB,{},{},{},{},{},{:.12e},{:.12e},{:.12e},{:.12e},{:.12e},{:.12e},{:.12e},{:.12e},{:.6e},{:.6e},{:.6e},{:.2e},{:.3}",
-            comm.size,
+            comm.size(),
             decomp[0],
             decomp[1],
             decomp[2],
@@ -543,7 +491,7 @@ thermo = 1000000
         for i in 0..nx {
             println!(
                 "SLAB_PROFILE,{},{},{},{:.10},{:.14},{:.14},{:.14},{:.14}",
-                comm.size, kname, i, xs[i], tg_num[i], tg_ex_vec[i], ts_num[i], ts_ex_vec[i]
+                comm.size(), kname, i, xs[i], tg_num[i], tg_ex_vec[i], ts_num[i], ts_ex_vec[i]
             );
         }
     }
@@ -584,7 +532,7 @@ fn solve_wakao_dp_for_hv(
 /// `2×2×1`.
 fn run_schumann_gate(comm: &CommHandle, kernel: DepositionKernel, kname: &str) {
     let t_wall = Instant::now();
-    let [px, py, pz] = expected_decomp(comm.size);
+    let [px, py, pz] = expected_decomp(comm.size());
 
     let nx = 24usize;
     let ny = 16usize;
@@ -821,10 +769,10 @@ thermo = 1000000
                     bt_ts_sq += (th_s_num - th_s_ex).powi(2);
                     bt_cnt += 1;
                 }
-                if comm.rank == 0 {
+                if comm.is_root() {
                     println!(
                         "SCHUMANN_BT,{},{},{},{:.10},{:.14},{:.14},{:.14},{:.14}",
-                        comm.size, kname, step, z_out, th_g_num, th_g_ex, th_s_num, th_s_ex
+                        comm.size(), kname, step, z_out, th_g_num, th_g_ex, th_s_num, th_s_ex
                     );
                 }
             }
@@ -840,10 +788,10 @@ thermo = 1000000
                     let (th_g_ex, th_s_ex) = schumann_analytic(y, z);
                     tg_sq += (th_g_num - th_g_ex).powi(2);
                     ts_sq += (th_s_num - th_s_ex).powi(2);
-                    if comm.rank == 0 {
+                    if comm.is_root() {
                         println!(
                             "SCHUMANN_PROFILE,{},{},{:.2},{},{:.10},{:.14},{:.14},{:.14},{:.14}",
-                            comm.size, kname, z_ref, i, xs[i], th_g_num, th_g_ex, th_s_num, th_s_ex
+                            comm.size(), kname, z_ref, i, xs[i], th_g_num, th_g_ex, th_s_num, th_s_ex
                         );
                     }
                 }
@@ -851,10 +799,10 @@ thermo = 1000000
                 let ts_l2 = (ts_sq / nx as f64).sqrt();
                 snap_tg_l2_max = snap_tg_l2_max.max(tg_l2);
                 snap_ts_l2_max = snap_ts_l2_max.max(ts_l2);
-                if comm.rank == 0 {
+                if comm.is_root() {
                     println!(
                         "SCHUMANN_SNAP,{},{},{:.2},{:.12e},{:.12e}",
-                        comm.size, kname, z_ref, tg_l2, ts_l2
+                        comm.size(), kname, z_ref, tg_l2, ts_l2
                     );
                 }
             }
@@ -865,10 +813,10 @@ thermo = 1000000
     let bt_ts_l2 = (bt_ts_sq / bt_cnt.max(1) as f64).sqrt();
     let wall_s = t_wall.elapsed().as_secs_f64();
 
-    if comm.rank == 0 {
+    if comm.is_root() {
         println!(
             "SCHUMANN,{},{},{},{},{},{:.12e},{:.12e},{:.12e},{:.12e},{:.6e},{:.6e},{},{:.3}",
-            comm.size,
+            comm.size(),
             decomp[0],
             decomp[1],
             decomp[2],
@@ -917,9 +865,5 @@ fn main() {
         }
     }
 
-    #[cfg(feature = "mpi-routing")]
-    {
-        drop(comm);
-        grass_mpi::finalize_mpi();
-    }
+    comm.finalize();
 }
