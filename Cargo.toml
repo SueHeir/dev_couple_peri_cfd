@@ -7,17 +7,86 @@ repository = "https://github.com/SueHeir/dev_couple_peri_cfd"
 description = "Cross-substrate coupling: peridynamic solids (dev_soil_peri) <-> compressible CFD (dev_field_efvm) through a solid volume fraction"
 publish = false
 
+[features]
+default = []
+mpi-routing = [
+    "peri_cfd/mpi-routing",
+    "grass_multi/mpi",
+    "field_core/mpi_backend",
+    "soil_core/mpi_backend",
+    "dep:grass_mpi",
+]
+# Optional feature to pull in dev_couple_dem_cfd's `dem_cfd` crate directly.
+# Currently gated off by default because `dev_couple_dem_cfd` main (6b35fc44)
+# has not yet updated `crates/dem_cfd/src/config.rs:63` for the `x_edges` field
+# added to `field_core::UniformMeshConfig` on `field` main (4e1d1bfd). Once
+# `dev_couple_dem_cfd` adds `x_edges: None`, Rung F2 can make `dem_cfd` a
+# default dependency with zero `[patch]` and zero sibling paths.
+dem-closures = ["peri_cfd/dem-closures", "dep:dem_cfd"]
+
 # Own workspace root so cargo does not walk up into sibling tier workspaces.
 # The reusable coupling layer lives in crates/peri_cfd; examples ride on top.
 [workspace]
 members = ["crates/peri_cfd"]
 
 # Same single-source rule as dev_couple_dem_cfd: every crate resolves
-# grass/soil/field from branch = "main" of its own repo by git URL, so the PD
-# (SOIL) sub-App and the CFD (FIELD) sub-App share one grass_app::App type.
-# No [patch], no sibling `path = "../..."` dependencies.
+# grass/soil/field/dev_* from branch = "main" of its own repo by git URL, so the
+# PD (SOIL) sub-App and the CFD (FIELD) sub-App share one grass_app::App and
+# soil_core::Atom type across the seam. No [patch], no sibling relative-path
+# dependencies.
 [workspace.dependencies]
 peri_cfd = { path = "crates/peri_cfd" }
+# Reusable DEM<->CFD coupling seam & closures (reused by git dependency).
+dem_cfd = { git = "https://github.com/SueHeir/dev_couple_dem_cfd.git", branch = "main" }
+# Peridynamics side (dev_soil_peri).
+peri_atom = { git = "https://github.com/SueHeir/dev_soil_peri.git", branch = "main", default-features = false }
+# CFD side (dev_field_efvm).
+cfd_boundary = { git = "https://github.com/SueHeir/dev_field_efvm.git", branch = "main" }
+cfd_eos      = { git = "https://github.com/SueHeir/dev_field_efvm.git", branch = "main" }
+cfd_riemann  = { git = "https://github.com/SueHeir/dev_field_efvm.git", branch = "main" }
+cfd_solver   = { git = "https://github.com/SueHeir/dev_field_efvm.git", branch = "main" }
+cfd_state    = { git = "https://github.com/SueHeir/dev_field_efvm.git", branch = "main" }
+# Shared substrates + framework (single source).
+soil_core       = { git = "https://github.com/SueHeir/soil.git", branch = "main", default-features = false, features = ["precision-double"] }
+soil_verlet     = { git = "https://github.com/SueHeir/soil.git", branch = "main", default-features = false, features = ["precision-double"] }
+field_core      = { git = "https://github.com/SueHeir/field.git", branch = "main" }
+grass_app       = { git = "https://github.com/SueHeir/grass.git", branch = "main" }
+grass_io        = { git = "https://github.com/SueHeir/grass.git", branch = "main" }
+grass_multi     = { git = "https://github.com/SueHeir/grass.git", branch = "main" }
+grass_mpi       = { git = "https://github.com/SueHeir/grass.git", branch = "main" }
+grass_scheduler = { git = "https://github.com/SueHeir/grass.git", branch = "main" }
+serde = { version = "1", features = ["derive"] }
+
+[[example]]
+name = "bench_f1_volume_conservation"
+path = "examples/bench_f1_volume_conservation/main.rs"
+
+[[example]]
+name = "bench_f1_freestream_preservation"
+path = "examples/bench_f1_freestream_preservation/main.rs"
+
+[[example]]
+name = "bench_f1_porous_euler_mms"
+path = "examples/bench_f1_porous_euler_mms/main.rs"
 
 [dependencies]
-peri_cfd = { workspace = true }
+peri_cfd.workspace = true
+dem_cfd = { workspace = true, optional = true }
+peri_atom.workspace = true
+cfd_boundary.workspace = true
+cfd_eos.workspace = true
+cfd_riemann.workspace = true
+cfd_solver.workspace = true
+cfd_state.workspace = true
+soil_core.workspace = true
+soil_verlet.workspace = true
+field_core.workspace = true
+grass_app.workspace = true
+grass_io.workspace = true
+grass_multi.workspace = true
+grass_mpi = { workspace = true, optional = true }
+grass_scheduler.workspace = true
+serde.workspace = true
+
+[profile.release]
+opt-level = 3

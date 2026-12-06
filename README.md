@@ -36,9 +36,21 @@ deposition, exchange seam, closures) are reused rather than rewritten.
 | F5 | mass source from solid decomposition | global mass/energy conservation |
 | F6 | supersonic/hypersonic flow over a porous plug | impermeable limit reproduces solid-wall stagnation heating and pressure |
 
-Evidence follows the DIRT standard: `examples/VALIDATION.md` and
-`examples/VERIFICATION.md`, each benchmark in `examples/<name>/` with README,
+Evidence follows the DIRT standard: [`examples/VALIDATION.md`](examples/VALIDATION.md) and
+[`examples/VERIFICATION.md`](examples/VERIFICATION.md), each benchmark in `examples/<name>/` with README,
 sweep script, committed plots and PASS/FAIL.
+
+## Quick start (Rung F1)
+
+```bash
+# Serial unit & integration tests (deposition, adjoint interp, grass_multi host, well-balanced Euler)
+cargo test --release -p peri_cfd
+
+# Rung F1 verification benchmarks
+cargo run --release --example bench_f1_volume_conservation
+cargo run --release --example bench_f1_freestream_preservation
+cargo run --release --example bench_f1_porous_euler_mms
+```
 
 ## License
 
