@@ -1,0 +1,46 @@
+[set]
+name = "dev_couple_peri_cfd-validation"
+tier = "dev_couple_peri_cfd"
+description = "Skeptic-facing scientific validation gates for the volume-fraction peridynamics <-> compressible CFD coupling. Mirrors examples/VALIDATION.md. `mode`: smoke = fast (< 1 min); full = multi-resolution sweeps."
+
+[[validation]]
+id = "f2_darcy_forchheimer_sweep"
+mode = "full"
+kind = "cargo-example"
+command = "cargo run --release --example bench_f2_darcy_forchheimer_sweep"
+reference = "Compressible Darcy-Forchheimer integral + Ergun (1952) packed-bed cross-check over Re_K in [0.019, 21.3]; max rel delta-p error <= 2.0%."
+
+[[validation]]
+id = "f2_static_pressure_load"
+mode = "full"
+kind = "cargo-example"
+command = "cargo run --release --example bench_f2_static_pressure_load"
+reference = "Static porous-slab total load transfer F_drag - V grad(p) across phi in {0.14, 0.30, 0.50} with omit-grad-p negative control; |F_total/F_expected - 1| <= 2.0%."
+
+[[validation]]
+id = "f3_thermal_equilibration"
+mode = "smoke"
+kind = "cargo-example"
+command = "cargo run --release --example bench_f3_thermal_equilibration"
+reference = "Spatially uniform LTNE thermal equilibration ODE (Wakao-Kaguei 1979 & Gunn 1978, Euler & RK3) + active-conduction total energy conservation to <= 1e-13."
+
+[[validation]]
+id = "f3_throughflow_slab"
+mode = "full"
+kind = "cargo-example"
+command = "cargo run --release --example bench_f3_throughflow_slab"
+reference = "Steady 1-D finite-conduction LTNE throughflow slab (Amiri & Vafai 1994; Nield & Bejan 2017, §2.2) across 3 NTU regimes + grid/horizon convergence."
+
+[[validation]]
+id = "f0_deformed_porous_block"
+mode = "full"
+kind = "cargo-example"
+command = "cargo run --release --example bench_f0_deformed_porous_block"
+reference = "Rung F0 headline test: compressible gas through compressible LPS porous solid (phi_0 = 0.14, nu = 0.20, Davies permeability), Gates 1-4."
+
+[[validation]]
+id = "f3_schumann_step_response"
+mode = "full"
+kind = "cargo-example"
+command = "cargo run --release --example bench_f3_schumann"
+reference = "Schumann (1929, J. Franklin Inst. 208:405-416) transient zero-conduction (k_s = 0) step-response Bessel-series validation over NTU in {1, 2, 4}, live Wakao-Kaguei (1979), and N_x in {32, 64, 128, 256}; snap L2 <= 1e-2 (N=128) / 5e-3 (N=256), breakthrough L2 <= 1e-2, order >= 0.85."

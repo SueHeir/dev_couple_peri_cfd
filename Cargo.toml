@@ -103,6 +103,10 @@ path = "examples/bench_f0_deformed_porous_block/main.rs"
 name = "bench_f1_b2_compaction_gate"
 path = "examples/bench_f1_b2_compaction_gate/main.rs"
 
+[[example]]
+name = "bench_f3_schumann"
+path = "examples/bench_f3_schumann/main.rs"
+
 [dependencies]
 peri_cfd.workspace = true
 dem_cfd = { workspace = true, optional = true }
