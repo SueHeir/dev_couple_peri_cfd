@@ -81,6 +81,9 @@ pub fn build_peri_subapp(points: &[PeriPoint], density: f64, dt: f64) -> App {
 use crate::deposit::{
     deposit_solid_fraction, DepositionStats, PeriPoint, PeriPointSet, PorosityConfig, PorosityField,
 };
+use crate::drag::{
+    darcy_forchheimer_source_system, DragConfig, InterphaseForceField, PointPermeability,
+};
 use crate::interp::{interpolate_gas_to_points, InterpolatedGasField};
 
 /// Specific gas constant of air [J/(kg·K)], matching `IdealGas::air()`.
@@ -142,6 +145,55 @@ pub fn import_gas_state(
 ) {
     dst.states.clear();
     dst.states.extend_from_slice(&src.states);
+}
+
+/// Parent system: copy [`InterphaseForceField`] from `CfdNs` into `PeriNs`.
+pub fn import_interphase_forces(
+    src: MultiRes<InterphaseForceField, CfdNs>,
+    mut dst: MultiResMut<InterphaseForceField, PeriNs>,
+) {
+    dst.forces.clear();
+    dst.forces.extend_from_slice(&src.forces);
+    dst.step_forces.clear();
+    dst.step_forces.extend_from_slice(&src.step_forces);
+    dst.total_cfd_drag_sink = src.total_cfd_drag_sink;
+    dst.total_pd_drag_force = src.total_pd_drag_force;
+    dst.total_pd_pgrad_force = src.total_pd_pgrad_force;
+}
+
+/// PD sub-App system: write the stage-averaged interphase forces
+/// (`drag + pressure_grad`) from [`InterphaseForceField::step_forces`] onto
+/// `atoms.force`.
+#[allow(clippy::unnecessary_cast)]
+pub fn apply_interphase_forces_system(
+    mut atoms: ResMut<Atom>,
+    forces: Res<InterphaseForceField>,
+) {
+    let n = (atoms.nlocal() as usize).min(forces.step_forces.len());
+    for i in 0..n {
+        let f = forces.step_forces[i].total();
+        atoms.force[i] = [f[0] as Real, f[1] as Real, f[2] as Real];
+    }
+}
+
+/// PD sub-App system: advance PD point velocities by the exact impulse
+/// `dt * step_forces[i].total() / mass[i]` (keeping positions synchronized with
+/// the CFD step for exact discrete momentum conservation).
+#[allow(clippy::unnecessary_cast)]
+pub fn apply_interphase_velocity_kick_system(
+    mut atoms: ResMut<Atom>,
+    forces: Res<InterphaseForceField>,
+) {
+    let dt = atoms.dt as f64;
+    let n = (atoms.nlocal() as usize).min(forces.step_forces.len());
+    for i in 0..n {
+        let f = forces.step_forces[i].total();
+        let inv_m = atoms.inv_mass[i] as f64;
+        atoms.force[i] = [f[0] as Real, f[1] as Real, f[2] as Real];
+        atoms.vel[i][0] += (dt * inv_m * f[0]) as Real;
+        atoms.vel[i][1] += (dt * inv_m * f[1]) as Real;
+        atoms.vel[i][2] += (dt * inv_m * f[2]) as Real;
+    }
 }
 
 /// CFD sub-App system (`PreFlux`): conservatively deposit [`PeriPointSet`] into
@@ -221,7 +273,7 @@ pub fn couple_peri_cfd(mut peri: App, mut cfd: App, cfg: PorosityConfig) -> App 
     cfd.add_resource(PeriPointSet::default());
     cfd.add_resource(InterpolatedGasField::default());
     cfd.add_resource(DepositionStats::default());
-    cfd.add_update_system(deposit_points_system, MeshScheduleSet::PreFlux);
+    cfd.add_update_system(deposit_points_system, MeshScheduleSet::PreHalo);
     cfd.add_update_system(interpolate_gas_system, MeshScheduleSet::Output);
 
     peri.prepare();
@@ -233,6 +285,51 @@ pub fn couple_peri_cfd(mut peri: App, mut cfd: App, cfg: PorosityConfig) -> App 
     parent.add_update_system(export_peri_points, CouplePhase::Export);
     parent.add_update_system(tick_n_times::<CfdNs>(1), CouplePhase::TickCfd);
     parent.add_update_system(import_gas_state, CouplePhase::Import);
+    parent.add_update_system(tick_n_times::<PeriNs>(1), CouplePhase::TickPeri);
+    parent.prepare();
+    parent
+}
+
+/// Assemble a `grass_multi` parent [`App`] for two-way Rung F2 momentum
+/// coupling (`Export -> TickCfd (cfd_substeps) -> Import -> TickPeri`).
+///
+/// Wires [`darcy_forchheimer_source_system`] in `MeshScheduleSet::PostFlux` on
+/// the CFD sub-App and imports both [`InterpolatedGasField`] and
+/// [`InterphaseForceField`] into `PeriNs`. Pass `cfd_substeps = 3` for TVD-RK3
+/// (matching `StageWeightScheme::TvdRk3`) or `1` for Forward Euler (matching
+/// `StageWeightScheme::ForwardEuler`).
+pub fn couple_peri_cfd_momentum(
+    mut peri: App,
+    mut cfd: App,
+    porosity_cfg: PorosityConfig,
+    drag_cfg: DragConfig,
+    permeability: PointPermeability,
+    cfd_substeps: usize,
+) -> App {
+    peri.add_resource(InterpolatedGasField::default());
+    peri.add_resource(InterphaseForceField::default());
+
+    cfd.add_resource(porosity_cfg);
+    cfd.add_resource(PeriPointSet::default());
+    cfd.add_resource(InterpolatedGasField::default());
+    cfd.add_resource(DepositionStats::default());
+    cfd.add_resource(drag_cfg);
+    cfd.add_resource(permeability);
+    cfd.add_resource(InterphaseForceField::default());
+    cfd.add_update_system(deposit_points_system, MeshScheduleSet::PreHalo);
+    cfd.add_update_system(darcy_forchheimer_source_system, MeshScheduleSet::PostFlux);
+    cfd.add_update_system(interpolate_gas_system, MeshScheduleSet::Output);
+
+    peri.prepare();
+    cfd.prepare();
+
+    let mut parent = App::new();
+    parent.add_subapp_typed::<PeriNs>(peri);
+    parent.add_subapp_typed::<CfdNs>(cfd);
+    parent.add_update_system(export_peri_points, CouplePhase::Export);
+    parent.add_update_system(tick_n_times::<CfdNs>(cfd_substeps), CouplePhase::TickCfd);
+    parent.add_update_system(import_gas_state, CouplePhase::Import);
+    parent.add_update_system(import_interphase_forces, CouplePhase::Import);
     parent.add_update_system(tick_n_times::<PeriNs>(1), CouplePhase::TickPeri);
     parent.prepare();
     parent

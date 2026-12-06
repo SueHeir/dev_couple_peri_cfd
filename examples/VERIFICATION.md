@@ -107,3 +107,36 @@ and full 2nd-order convergence.
 
 **Honest read:** 1-D periodic smooth flow with stationary `ε(x)` only; shocks
 across porous interfaces and multi-D MMS are not yet covered.
+
+---
+
+## Rung F2 — Interphase Momentum Conservation to Round-Off
+
+All Rung F2 verification runs were executed in `--release` mode on
+**`Elizabeths-Mac-Mini-2`** (`arm64-apple-darwin`) and verified with
+`sweep.py`.
+
+| Benchmark | Evidence tier | Measured result | Pass band | Status |
+|---|---|---|---|---|
+| [`bench_f2_momentum_conservation`](bench_f2_momentum_conservation/README.md) | Discrete conservation (Euler & TVD-RK3) | Nozzle/pgrad duality: `9.108e-17` (`NearestCell`), `2.147e-16` (`Trilinear`); drag exchange pair: `0.000e+00 – 3.892e-15`; 50-step coupled total momentum drift: `1.057e-15 – 1.675e-15` (Euler & RK3, `Constant` varying, `KozenyCarman`, `Ergun`) | all conservation residuals `≤ 1e-13` | **PASS** |
+
+[`bench_f2_momentum_conservation`](bench_f2_momentum_conservation/README.md)
+verifies exact discrete momentum conservation for `crates/peri_cfd/src/drag.rs`
+and `crates/peri_cfd/src/seam.rs`:
+
+- **Drag exchange-pair conservation:** `Σ_c V_c S_mom,c + Σ_p F_drag,p = 0` to
+  **`3.892e-15`** across both `NearestCell` and `Trilinear` kernels and all
+  permeability laws (`Constant` spatially varying, `KozenyCarman`, `Ergun`).
+- **Nozzle / pressure-gradient duality:** on a periodic 2-D mesh with
+  non-uniform `ε(x, y)` and non-uniform `p(x, y)`,
+  `Σ_c V_c p_c (∇_h ε)_c + Σ_p (-V_p ∇_h p_p) = 0` to **`2.147e-16`**.
+- **Full 50-step coupled trajectory (`grass_multi`):** with stage-weighted
+  interphase force accumulation (`1.0` for Forward Euler; exact Shu–Osher
+  weights `1/6, 1/6, 2/3` for TVD-RK3), total gas + solid momentum
+  `P_tot(t) = P_gas(t) + P_solid(t)` is conserved to **`1.675e-15`**.
+
+![Total momentum conservation over 50 coupled RK3 steps](bench_f2_momentum_conservation/plots/momentum_conservation.png)
+
+**Honest read:** proves exact discrete momentum conservation on periodic
+uniform Cartesian meshes with fixed `dt` and zero cell clamping; moving solid
+positions with `∂ε/∂t ≠ 0` enter at Rung F4.

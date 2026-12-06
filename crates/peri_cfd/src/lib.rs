@@ -15,13 +15,14 @@
 //! - The PD and CFD sub-Apps are joined through a `grass_multi` host ([`seam`]).
 //!
 //! Modules are added along the coupling ladder documented in the repository
-//! README (this crate currently implements Rung F1).
+//! README (this crate currently implements Rungs F1 and F2).
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "dem-closures")]
 pub use dem_cfd;
 
 pub mod deposit;
+pub mod drag;
 pub mod euler_porous;
 pub mod interp;
 pub mod seam;
@@ -32,6 +33,12 @@ pub mod prelude {
         axis_stencil, deposit_solid_fraction, deposit_solid_fraction_global, relative_volume_error,
         total_solid_volume, AxisStencil, BoundaryWrap, DepositionKernel, DepositionStats,
         GlobalUniformGrid, PeriPoint, PeriPointSet, PorosityConfig, PorosityField,
+    };
+    pub use crate::drag::{
+        assemble_darcy_forchheimer_exchange, assemble_darcy_forchheimer_exchange_global,
+        compressible_darcy_forchheimer_dp, darcy_forchheimer_source_system, DarcyForchheimerPlugin,
+        DragConfig, DragExchangeTotals, InterphaseForceField, PermeabilityLaw, PointForce,
+        PointPermeability, PressureInlet, StageWeightScheme,
     };
     pub use crate::euler_porous::{
         init_porosity_system, mms_source_system, porosity_boundary_system, rk_stage_time,
@@ -44,9 +51,10 @@ pub mod prelude {
         interpolate_gas_to_points_global, GasStateAtPoint, InterpolatedGasField,
     };
     pub use crate::seam::{
-        build_peri_subapp, couple_peri_cfd, deposit_points_system, export_peri_points,
-        import_gas_state, init_peri_points_system, inspect_subapp_resource,
-        interpolate_gas_system, push_peri_points, read_subapp_resource, with_subapp_resource,
-        CfdNs, CouplePhase, InitialPeriPoints, PeriNs, R_GAS,
+        apply_interphase_forces_system, apply_interphase_velocity_kick_system, build_peri_subapp,
+        couple_peri_cfd, couple_peri_cfd_momentum, deposit_points_system, export_peri_points,
+        import_gas_state, import_interphase_forces, init_peri_points_system,
+        inspect_subapp_resource, interpolate_gas_system, push_peri_points, read_subapp_resource,
+        with_subapp_resource, CfdNs, CouplePhase, InitialPeriPoints, PeriNs, R_GAS,
     };
 }
