@@ -185,6 +185,7 @@ fn run_coupled_trajectory(
             StageWeightScheme::ForwardEuler
         },
         phi_min: 1e-12,
+        ..DragConfig::default()
     };
     let substeps = if use_rk3 { 3 } else { 1 };
     let mut parent = couple_peri_cfd_momentum(

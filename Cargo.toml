@@ -90,6 +90,10 @@ path = "examples/bench_f3_thermal_equilibration/main.rs"
 name = "bench_f3_throughflow_slab"
 path = "examples/bench_f3_throughflow_slab/main.rs"
 
+[[example]]
+name = "bench_f2_stiff_drag"
+path = "examples/bench_f2_stiff_drag/main.rs"
+
 [dependencies]
 peri_cfd.workspace = true
 dem_cfd = { workspace = true, optional = true }

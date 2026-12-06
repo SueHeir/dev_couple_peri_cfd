@@ -258,6 +258,25 @@ impl StageWeightScheme {
     }
 }
 
+/// Time-integration treatment for the Darcy–Forchheimer interphase drag source.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DragIntegration {
+    /// Explicit evaluation at the current stage velocity `u_g - u_s`.
+    /// Subject to the explicit drag-stiffness stability limit `dt <= O(τ_drag)`.
+    Explicit,
+    /// Point-implicit (exact quadratic backward-Euler) solve for the
+    /// Darcy–Forchheimer drag force density on each substage, using the
+    /// pre-drag predictor gas velocity
+    /// `u_g^pred = (m_g u_g + dt R_mom^inv) / (m_g + dt R_rho^inv)`.
+    ///
+    /// Removes the explicit `τ_drag` timestep restriction, preserves exact
+    /// steady states with zero `dt`-dependent splitting error, guarantees
+    /// non-negative drag dissipation, and conserves total gas + solid momentum
+    /// to floating-point round-off for both Forward Euler and TVD-RK3.
+    #[default]
+    PointImplicit,
+}
+
 /// Configuration for Darcy–Forchheimer interphase momentum exchange.
 #[derive(Clone, Copy, Debug)]
 pub struct DragConfig {
@@ -273,6 +292,8 @@ pub struct DragConfig {
     /// Lower floor on local solid fraction `φ_p = 1 - ε_p` when converting
     /// bulk drag density to per-point force `V_p / φ_p`.
     pub phi_min: f64,
+    /// Time-integration treatment for the drag source (`PointImplicit` by default).
+    pub integration: DragIntegration,
 }
 
 impl Default for DragConfig {
@@ -283,7 +304,88 @@ impl Default for DragConfig {
             include_drag_work: true,
             stage_weights: StageWeightScheme::TvdRk3,
             phi_min: 1e-12,
+            integration: DragIntegration::PointImplicit,
         }
+    }
+}
+
+/// Output of the exact point-implicit Darcy–Forchheimer quadratic solve at one point.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PointImplicitDrag {
+    /// Implicit bulk drag force density `f_d = β_DF(|u_rel^*|) u_rel^*` [N/m³].
+    pub force_density: Vec3,
+    /// Post-drag relative velocity `u_rel^* = u_g^* - u_s` [m/s].
+    pub rel_vel: Vec3,
+    /// Self-consistent interphase drag coefficient `β_DF(|u_rel^*|)` [kg/(m³·s)].
+    pub beta: f64,
+}
+
+/// Solve the exact point-implicit Darcy–Forchheimer momentum update for one
+/// substage of size `dt` [s]:
+///
+/// ```text
+///   (m_g_pred + dt β_DF(|w*|)) w* = m_g_pred w_pred,
+///   β_DF(w) = β_D + β_I w,
+///   β_D = ε² μ / K,   β_I = ε³ ρ β_F,
+/// ```
+///
+/// where `w_pred = u_g^pred - u_s` is the pre-drag predictor relative velocity
+/// and `m_g_pred = (ε ρ)^pred > 0` is the predictor bulk gas mass density.
+///
+/// Uses the cancellation-free Citardauq root formula so the result is smooth
+/// and accurate across both `dt / τ_drag -> 0` (exact explicit limit) and
+/// `dt / τ_drag -> ∞` (stiff equilibrium limit).
+#[inline]
+pub fn point_implicit_darcy_forchheimer(
+    law: PermeabilityLaw,
+    eps: f64,
+    rho: f64,
+    mu: f64,
+    m_g_pred: f64,
+    u_rel_pred: Vec3,
+    dt: f64,
+) -> PointImplicitDrag {
+    let eps = eps.clamp(1e-6, 1.0);
+    let (inv_k, beta_f) = law.inv_k_and_beta_f(eps);
+    let eps2 = eps * eps;
+    let beta_d = eps2 * mu * inv_k;
+    let beta_i = eps2 * eps * rho * beta_f;
+
+    let w_pred = (u_rel_pred[0] * u_rel_pred[0]
+        + u_rel_pred[1] * u_rel_pred[1]
+        + u_rel_pred[2] * u_rel_pred[2])
+        .sqrt();
+    if w_pred == 0.0 || (beta_d <= 0.0 && beta_i <= 0.0) {
+        let beta = beta_d + beta_i * w_pred;
+        return PointImplicitDrag {
+            force_density: [0.0; 3],
+            rel_vel: u_rel_pred,
+            beta,
+        };
+    }
+
+    let w_new = if dt <= 0.0 {
+        w_pred
+    } else {
+        let m = m_g_pred.max(1e-30);
+        let b = m + dt * beta_d;
+        let disc = (b * b + 4.0 * dt * beta_i * m * w_pred).sqrt();
+        (2.0 * m * w_pred) / (b + disc)
+    };
+
+    let beta = beta_d + beta_i * w_new;
+    let scale = w_new / w_pred;
+    let rel_vel = [
+        scale * u_rel_pred[0],
+        scale * u_rel_pred[1],
+        scale * u_rel_pred[2],
+    ];
+    let force_density = [beta * rel_vel[0], beta * rel_vel[1], beta * rel_vel[2]];
+
+    PointImplicitDrag {
+        force_density,
+        rel_vel,
+        beta,
     }
 }
 
@@ -369,7 +471,11 @@ pub struct DragExchangeTotals {
 
 /// Evaluate Darcy–Forchheimer drag + `-V_p ∇p` on each PD point and deposit the
 /// exact equal-and-opposite drag momentum sink (and optional drag work) into
-/// `state.rhs` on a serial [`UniformMesh`].
+/// `state.rhs` on a serial [`UniformMesh`] using explicit evaluation (`dt = 0`).
+///
+/// For point-implicit stiff-drag integration, call
+/// [`assemble_darcy_forchheimer_exchange_with_dt`] with the active substage
+/// timestep `dt > 0`.
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_darcy_forchheimer_exchange(
     mesh: &UniformMesh,
@@ -382,8 +488,37 @@ pub fn assemble_darcy_forchheimer_exchange(
     drag_cfg: DragConfig,
     out_forces: &mut Vec<PointForce>,
 ) -> DragExchangeTotals {
+    assemble_darcy_forchheimer_exchange_with_dt(
+        mesh,
+        state,
+        porosity,
+        eos,
+        points,
+        permeability,
+        porosity_cfg,
+        drag_cfg,
+        0.0,
+        out_forces,
+    )
+}
+
+/// Evaluate Darcy–Forchheimer drag + `-V_p ∇p` on a serial [`UniformMesh`] with
+/// substage timestep `dt` [s] (used by [`DragIntegration::PointImplicit`]).
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_darcy_forchheimer_exchange_with_dt(
+    mesh: &UniformMesh,
+    state: &mut CfdState,
+    porosity: &PorosityField,
+    eos: &dyn Eos,
+    points: &[PeriPoint],
+    permeability: &PointPermeability,
+    porosity_cfg: PorosityConfig,
+    drag_cfg: DragConfig,
+    dt: f64,
+    out_forces: &mut Vec<PointForce>,
+) -> DragExchangeTotals {
     let global = GlobalUniformGrid::from_serial_mesh(mesh);
-    assemble_darcy_forchheimer_exchange_global(
+    assemble_darcy_forchheimer_exchange_global_with_dt(
         mesh,
         &global,
         state,
@@ -393,14 +528,13 @@ pub fn assemble_darcy_forchheimer_exchange(
         permeability,
         porosity_cfg,
         drag_cfg,
+        dt,
         out_forces,
     )
 }
 
 /// Evaluate Darcy–Forchheimer drag + `-V_p ∇p` on a (possibly MPI-decomposed)
-/// [`UniformMesh`], depositing the equal-and-opposite drag sink into `state.rhs`
-/// using the exact same conservative stencil weights `w_{p,c}` as deposition and
-/// interpolation.
+/// [`UniformMesh`] using explicit evaluation (`dt = 0`).
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_darcy_forchheimer_exchange_global(
     mesh: &UniformMesh,
@@ -414,9 +548,52 @@ pub fn assemble_darcy_forchheimer_exchange_global(
     drag_cfg: DragConfig,
     out_forces: &mut Vec<PointForce>,
 ) -> DragExchangeTotals {
+    assemble_darcy_forchheimer_exchange_global_with_dt(
+        mesh,
+        global,
+        state,
+        porosity,
+        eos,
+        points,
+        permeability,
+        porosity_cfg,
+        drag_cfg,
+        0.0,
+        out_forces,
+    )
+}
+
+/// Evaluate Darcy–Forchheimer drag + `-V_p ∇p` on a (possibly MPI-decomposed)
+/// [`UniformMesh`] with substage timestep `dt` [s], depositing the
+/// equal-and-opposite drag sink into `state.rhs` using the exact same
+/// conservative stencil weights `w_{p,c}` as deposition and interpolation.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_darcy_forchheimer_exchange_global_with_dt(
+    mesh: &UniformMesh,
+    global: &GlobalUniformGrid,
+    state: &mut CfdState,
+    porosity: &PorosityField,
+    eos: &dyn Eos,
+    points: &[PeriPoint],
+    permeability: &PointPermeability,
+    porosity_cfg: PorosityConfig,
+    drag_cfg: DragConfig,
+    dt: f64,
+    out_forces: &mut Vec<PointForce>,
+) -> DragExchangeTotals {
     let local_dims = mesh.dims();
     let ng = mesh.n_ghost();
     let offset = global.local_offset(mesh);
+    let use_point_implicit =
+        drag_cfg.integration == DragIntegration::PointImplicit && dt > 0.0;
+
+    // Buffer drag sinks during point-implicit assembly so every point reads the
+    // uncontaminated pre-drag inviscid RHS `state.rhs` regardless of point order.
+    let mut drag_rhs = if use_point_implicit {
+        vec![[0.0f64; 4]; state.rhs.len()]
+    } else {
+        Vec::new()
+    };
 
     out_forces.clear();
     out_forces.reserve(points.len());
@@ -452,6 +629,8 @@ pub fn assemble_darcy_forchheimer_exchange_global(
         // 1. Gather intrinsic gas state and pressure gradient using adjoint weights.
         let mut rho = 0.0;
         let mut u_g = [0.0; 3];
+        let mut m_g_pred = 0.0;
+        let mut u_g_pred = [0.0; 3];
         let mut eps = 0.0;
         let mut grad_p = [0.0; 3];
         let mut stencil_cells = [(0usize, 0.0f64); 8];
@@ -489,6 +668,15 @@ pub fn assemble_darcy_forchheimer_exchange_global(
                     grad_p[1] += w * gp[1];
                     grad_p[2] += w * gp[2];
 
+                    if use_point_implicit {
+                        let m_pred_c = (state.u[c].rho + dt * state.rhs[c].rho).max(1e-30);
+                        let inv_m = 1.0 / m_pred_c;
+                        m_g_pred += w * m_pred_c;
+                        u_g_pred[0] += w * (state.u[c].rho_u + dt * state.rhs[c].rho_u) * inv_m;
+                        u_g_pred[1] += w * (state.u[c].rho_v + dt * state.rhs[c].rho_v) * inv_m;
+                        u_g_pred[2] += w * (state.u[c].rho_w + dt * state.rhs[c].rho_w) * inv_m;
+                    }
+
                     stencil_cells[n_stencil] = (c, w);
                     n_stencil += 1;
                 }
@@ -501,15 +689,38 @@ pub fn assemble_darcy_forchheimer_exchange_global(
         }
 
         // 2. Evaluate per-point Darcy–Forchheimer drag + pressure-gradient force.
-        let u_rel = [u_g[0] - p.vel[0], u_g[1] - p.vel[1], u_g[2] - p.vel[2]];
-        let rel_speed = (u_rel[0] * u_rel[0] + u_rel[1] * u_rel[1] + u_rel[2] * u_rel[2]).sqrt();
         let law = permeability.law_for(idx);
-        let beta = law.beta_df(eps, rho, drag_cfg.viscosity, rel_speed);
         let phi_p = (1.0 - eps).max(drag_cfg.phi_min);
         let v_bulk = p.volume / phi_p;
-        let coeff = v_bulk * beta;
+        let f_drag = if use_point_implicit {
+            let u_rel_pred = [
+                u_g_pred[0] - p.vel[0],
+                u_g_pred[1] - p.vel[1],
+                u_g_pred[2] - p.vel[2],
+            ];
+            let pi = point_implicit_darcy_forchheimer(
+                law,
+                eps,
+                rho,
+                drag_cfg.viscosity,
+                m_g_pred,
+                u_rel_pred,
+                dt,
+            );
+            [
+                v_bulk * pi.force_density[0],
+                v_bulk * pi.force_density[1],
+                v_bulk * pi.force_density[2],
+            ]
+        } else {
+            let u_rel = [u_g[0] - p.vel[0], u_g[1] - p.vel[1], u_g[2] - p.vel[2]];
+            let rel_speed =
+                (u_rel[0] * u_rel[0] + u_rel[1] * u_rel[1] + u_rel[2] * u_rel[2]).sqrt();
+            let beta = law.beta_df(eps, rho, drag_cfg.viscosity, rel_speed);
+            let coeff = v_bulk * beta;
+            [coeff * u_rel[0], coeff * u_rel[1], coeff * u_rel[2]]
+        };
 
-        let f_drag = [coeff * u_rel[0], coeff * u_rel[1], coeff * u_rel[2]];
         let f_pgrad = if drag_cfg.include_pressure_grad {
             [
                 -p.volume * grad_p[0],
@@ -530,11 +741,20 @@ pub fn assemble_darcy_forchheimer_exchange_global(
         for &(c, w) in &stencil_cells[..n_stencil] {
             let inv_vc = 1.0 / mesh.cell_volume(c);
             let w_inv_v = w * inv_vc;
-            state.rhs[c].rho_u -= f_drag[0] * w_inv_v;
-            state.rhs[c].rho_v -= f_drag[1] * w_inv_v;
-            state.rhs[c].rho_w -= f_drag[2] * w_inv_v;
-            if drag_cfg.include_drag_work {
-                state.rhs[c].rho_e -= drag_work * w_inv_v;
+            if use_point_implicit {
+                drag_rhs[c][0] += f_drag[0] * w_inv_v;
+                drag_rhs[c][1] += f_drag[1] * w_inv_v;
+                drag_rhs[c][2] += f_drag[2] * w_inv_v;
+                if drag_cfg.include_drag_work {
+                    drag_rhs[c][3] += drag_work * w_inv_v;
+                }
+            } else {
+                state.rhs[c].rho_u -= f_drag[0] * w_inv_v;
+                state.rhs[c].rho_v -= f_drag[1] * w_inv_v;
+                state.rhs[c].rho_w -= f_drag[2] * w_inv_v;
+                if drag_cfg.include_drag_work {
+                    state.rhs[c].rho_e -= drag_work * w_inv_v;
+                }
             }
             totals.cfd_drag_sink[0] -= w * f_drag[0];
             totals.cfd_drag_sink[1] -= w * f_drag[1];
@@ -552,6 +772,15 @@ pub fn assemble_darcy_forchheimer_exchange_global(
             drag: f_drag,
             pressure_grad: f_pgrad,
         });
+    }
+
+    if use_point_implicit {
+        for (rhs, d) in state.rhs.iter_mut().zip(drag_rhs.iter()) {
+            rhs.rho_u -= d[0];
+            rhs.rho_v -= d[1];
+            rhs.rho_w -= d[2];
+            rhs.rho_e -= d[3];
+        }
     }
 
     totals
@@ -576,7 +805,7 @@ pub fn darcy_forchheimer_source_system(
     let por = reg.expect::<PorosityField>("PorosityField not registered");
 
     let mut stage_forces = Vec::new();
-    let totals = assemble_darcy_forchheimer_exchange(
+    let totals = assemble_darcy_forchheimer_exchange_with_dt(
         &*mesh,
         &mut state,
         &por,
@@ -585,6 +814,7 @@ pub fn darcy_forchheimer_source_system(
         &permeability,
         *porosity_cfg,
         *drag_cfg,
+        solver.dt,
         &mut stage_forces,
     );
 
@@ -704,6 +934,43 @@ pub fn compressible_darcy_forchheimer_dp(
         }
     }
     p_in - p_out
+}
+
+/// Exact analytic 0-D relaxation speed `w(t) = |u_g(t) - u_s|` [m/s] for a
+/// spatially uniform gas of constant intrinsic density `ρ` and void fraction
+/// `ε` decelerating against a stationary porous medium (`∇p = 0`):
+///
+/// ```text
+///   dw/dt = -(β_D / (ε ρ)) w - (β_I / (ε ρ)) w²,    w(0) = w0.
+/// ```
+#[inline]
+pub fn darcy_forchheimer_relaxation_analytic(
+    law: PermeabilityLaw,
+    eps: f64,
+    rho: f64,
+    mu: f64,
+    w0: f64,
+    t: f64,
+) -> f64 {
+    if w0 <= 0.0 || t <= 0.0 {
+        return w0.max(0.0);
+    }
+    let eps = eps.clamp(1e-6, 1.0);
+    let m_g = (eps * rho).max(1e-30);
+    let (inv_k, beta_f) = law.inv_k_and_beta_f(eps);
+    let eps2 = eps * eps;
+    let a1 = (eps2 * mu * inv_k) / m_g;
+    let a2 = (eps2 * eps * rho * beta_f) / m_g;
+    if a1 <= 1e-30 && a2 <= 1e-30 {
+        w0
+    } else if a1 <= 1e-30 {
+        w0 / (1.0 + a2 * w0 * t)
+    } else if a2 <= 1e-30 {
+        w0 * (-a1 * t).exp()
+    } else {
+        let e = (-a1 * t).exp();
+        (a1 * w0 * e) / (a1 + a2 * w0 * (1.0 - e))
+    }
 }
 
 /// Cross-check bridge verifying bit-level agreement with `dem_cfd::drag`

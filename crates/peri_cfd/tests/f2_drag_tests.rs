@@ -116,10 +116,13 @@ fn total_solid_momentum(parent: &App) -> Vec3 {
 
 #[test]
 fn coupled_total_momentum_conserved_to_roundoff_euler_and_rk3() {
-    for &(use_rk3, kernel) in &[
-        (false, DepositionKernel::NearestCell),
-        (false, DepositionKernel::Trilinear),
-        (true, DepositionKernel::Trilinear),
+    for &(use_rk3, kernel, integration) in &[
+        (false, DepositionKernel::NearestCell, DragIntegration::Explicit),
+        (false, DepositionKernel::Trilinear, DragIntegration::Explicit),
+        (true, DepositionKernel::Trilinear, DragIntegration::Explicit),
+        (false, DepositionKernel::NearestCell, DragIntegration::PointImplicit),
+        (false, DepositionKernel::Trilinear, DragIntegration::PointImplicit),
+        (true, DepositionKernel::Trilinear, DragIntegration::PointImplicit),
     ] {
         let nx = 32;
         let ny = 8;
@@ -231,6 +234,7 @@ fn coupled_total_momentum_conserved_to_roundoff_euler_and_rk3() {
                 StageWeightScheme::ForwardEuler
             },
             phi_min: 1e-12,
+            integration,
         };
         let substeps = if use_rk3 { 3 } else { 1 };
         let mut parent = couple_peri_cfd_momentum(
@@ -373,6 +377,7 @@ fn steady_slab_pressure_drop_and_static_load_with_negative_control() {
             include_drag_work: true,
             stage_weights: StageWeightScheme::TvdRk3,
             phi_min: 1e-12,
+            ..DragConfig::default()
         };
         let mut parent = couple_peri_cfd_momentum(
             peri,
@@ -441,4 +446,512 @@ fn steady_slab_pressure_drop_and_static_load_with_negative_control() {
             );
         }
     }
+}
+
+#[test]
+fn point_implicit_quadratic_algebra_limits_and_steady_state() {
+    let eps = 0.50;
+    let rho = 1.2;
+    let mu = 1.85e-5;
+    let m_g = eps * rho;
+    let u_rel: Vec3 = [10.0, -3.0, 2.0];
+    let w0 = (u_rel[0] * u_rel[0] + u_rel[1] * u_rel[1] + u_rel[2] * u_rel[2]).sqrt();
+
+    let laws = [
+        PermeabilityLaw::Constant {
+            permeability: 1.0e-11,
+            forchheimer: 0.0,
+        },
+        PermeabilityLaw::Constant {
+            permeability: 1.0e-11,
+            forchheimer: 5.0e4,
+        },
+        PermeabilityLaw::Ergun { diameter: 4.0e-5 },
+        PermeabilityLaw::KozenyCarman {
+            k_ref: 1.0e-10,
+            eps_ref: 0.70,
+            forchheimer_ref: 2.0e4,
+        },
+    ];
+
+    for law in laws {
+        // 1. dt = 0 reduces identically to explicit drag.
+        let exp_beta = law.beta_df(eps, rho, mu, w0);
+        let r0 = point_implicit_darcy_forchheimer(law, eps, rho, mu, m_g, u_rel, 0.0);
+        for d in 0..3 {
+            let exp_f = exp_beta * u_rel[d];
+            assert!(
+                (r0.force_density[d] - exp_f).abs() <= 1e-14 * exp_f.abs().max(1.0),
+                "dt=0 mismatch on axis {d}"
+            );
+        }
+
+        // 2. Exact implicit residual across 12 decades of stiffness dt / tau_drag.
+        let tau = law.relaxation_timescale(eps, rho, mu, w0);
+        for &ratio in &[1e-6, 1e-2, 1.0, 1e2, 1e6] {
+            let dt = ratio * tau;
+            let r = point_implicit_darcy_forchheimer(law, eps, rho, mu, m_g, u_rel, dt);
+            for d in 0..3 {
+                let lhs = m_g * r.rel_vel[d] + dt * r.force_density[d];
+                let rhs = m_g * u_rel[d];
+                assert!(
+                    (lhs - rhs).abs() <= 1e-13 * rhs.abs().max(1.0),
+                    "implicit residual failed for ratio={ratio}: lhs={lhs}, rhs={rhs}"
+                );
+            }
+            // Non-negative dissipation: f_d · (w_pred + w*) / 2 >= 0.
+            let diss: f64 = (0..3)
+                .map(|d| r.force_density[d] * 0.5 * (u_rel[d] + r.rel_vel[d]))
+                .sum();
+            assert!(diss >= 0.0, "negative dissipation {diss}");
+
+            // 3. Exact steady-state invariance: w_pred = (1 + dt * beta(w0) / m_g) w0.
+            let factor = 1.0 + dt * exp_beta / m_g;
+            let u_pred_ss = [factor * u_rel[0], factor * u_rel[1], factor * u_rel[2]];
+            let r_ss = point_implicit_darcy_forchheimer(law, eps, rho, mu, m_g, u_pred_ss, dt);
+            for d in 0..3 {
+                assert!(
+                    (r_ss.rel_vel[d] - u_rel[d]).abs() <= 1e-12 * w0,
+                    "steady-state velocity drift for ratio={ratio}: got {}, expected {}",
+                    r_ss.rel_vel[d],
+                    u_rel[d]
+                );
+                let exp_f = exp_beta * u_rel[d];
+                assert!(
+                    (r_ss.force_density[d] - exp_f).abs() <= 1e-12 * exp_f.abs().max(1.0),
+                    "steady-state force drift for ratio={ratio}"
+                );
+            }
+        }
+    }
+}
+
+/// Helper for 0-D periodic uniform porous relaxation test.
+fn run_uniform_relaxation(
+    phi: f64,
+    law: PermeabilityLaw,
+    u0: f64,
+    dt: f64,
+    steps: usize,
+    use_rk3: bool,
+    kernel: DepositionKernel,
+    shift_points: bool,
+    integration: DragIntegration,
+) -> (bool, f64, f64) {
+    let nx = 8;
+    let lx = 0.08;
+    let ly = 0.01;
+    let lz = 0.01;
+    let dx = lx / nx as f64;
+    let eps = 1.0 - phi;
+    let rho0 = 1.2;
+    let p0 = 101_325.0;
+    let t0 = p0 / (rho0 * R_GAS);
+
+    let mut pts = Vec::with_capacity(nx);
+    let offset = if shift_points { 0.0 } else { 0.5 };
+    for i in 0..nx {
+        pts.push(PeriPoint {
+            id: (i + 1) as u64,
+            pos: [(i as f64 + offset) * dx, 0.5 * ly, 0.5 * lz],
+            vel: [0.0; 3],
+            volume: phi * dx * ly * lz,
+        });
+    }
+
+    let mut peri = build_peri_subapp(&pts, 1500.0, dt);
+    peri.add_update_system(
+        apply_interphase_forces_system,
+        ParticleSimScheduleSet::Force,
+    );
+
+    let cfg_mesh = UniformMeshConfig {
+        nx,
+        ny: 1,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [lx, ly, lz],
+        ..Default::default()
+    };
+    let mut bcs = BoundaryRegistry::default();
+    bcs.set(BoundarySide::XLo, Periodic);
+    bcs.set(BoundarySide::XHi, Periodic);
+    bcs.set(BoundarySide::YLo, SlipWall);
+    bcs.set(BoundarySide::YHi, SlipWall);
+    bcs.set(BoundarySide::ZLo, SlipWall);
+    bcs.set(BoundarySide::ZHi, SlipWall);
+
+    let init_gas = move |_x: Vec3| {
+        let eos = IdealGas::air();
+        eos.prim_to_cons(&PrimVar::new(rho0, u0, 0.0, 0.0, p0, t0)) * eps
+    };
+
+    let mut cfd = App::new();
+    cfd.add_plugins(FieldDefaultPlugins { mesh: cfg_mesh })
+        .add_plugins(CfdStatePlugin::new(init_gas))
+        .add_plugins(IdealGasPlugin)
+        .add_plugins(PorosityPlugin::pure_gas())
+        .add_plugins(StructuredBoundaryPlugin::<UniformMesh>::new(bcs))
+        .add_plugins(if use_rk3 {
+            IntegratorPlugin::rk3()
+        } else {
+            IntegratorPlugin::euler()
+        })
+        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+            cfl: 0.4,
+            fixed_dt: Some(dt),
+            viscous: false,
+        }))
+        .add_plugins(VolumeAveragedMusclPlugin::<UniformMesh>::new(
+            Hllc,
+            IntrinsicLimiter::MonotonizedCentral,
+        ));
+
+    let porosity_cfg = PorosityConfig {
+        kernel,
+        wrap: BoundaryWrap {
+            periodic: [true, false, false],
+        },
+        eps_min: 1e-6,
+    };
+    let drag_cfg = DragConfig {
+        viscosity: 1.85e-5,
+        include_pressure_grad: true,
+        include_drag_work: true,
+        stage_weights: if use_rk3 {
+            StageWeightScheme::TvdRk3
+        } else {
+            StageWeightScheme::ForwardEuler
+        },
+        phi_min: 1e-12,
+        integration,
+    };
+    let substeps = if use_rk3 { 3 } else { 1 };
+    let mut parent = couple_peri_cfd_momentum(
+        peri,
+        cfd,
+        porosity_cfg,
+        drag_cfg,
+        PointPermeability::uniform(law),
+        substeps,
+    );
+
+    for _ in 0..steps {
+        parent.run();
+    }
+
+    inspect_subapp_resource::<UniformMesh, (bool, f64, f64)>(&parent, "cfd", |mesh| {
+        inspect_subapp_resource::<FieldRegistry, (bool, f64, f64)>(&parent, "cfd", |reg| {
+            let state = reg.expect::<CfdState>("CfdState");
+            let por = reg.expect::<PorosityField>("PorosityField");
+            let eos = IdealGas::air();
+            let ng = mesh.n_ghost();
+            let mut ok = true;
+            let mut u_sum = 0.0;
+            let mut p_min = f64::INFINITY;
+            for i in 0..nx {
+                let c = mesh.idx_raw(i + ng, ng, ng);
+                let u_intr = state.u[c] * (1.0 / por.eps[c]);
+                let pr = eos.cons_to_prim(&u_intr);
+                if !pr.rho.is_finite() || !pr.u.is_finite() || !pr.p.is_finite() || pr.p <= 0.0 {
+                    ok = false;
+                }
+                u_sum += pr.u;
+                p_min = p_min.min(pr.p);
+            }
+            (ok, u_sum / nx as f64, p_min)
+        })
+    })
+}
+
+#[test]
+fn point_implicit_matches_explicit_rk3_in_non_stiff_regime() {
+    let phi = 0.14;
+    let eps = 1.0 - phi;
+    let rho0 = 1.2;
+    let mu = 1.85e-5;
+    let u0 = 10.0;
+    let law = PermeabilityLaw::Constant {
+        permeability: 1.0e-7,
+        forchheimer: 150.0,
+    };
+    let tau = law.relaxation_timescale(eps, rho0, mu, u0);
+    assert!(tau > 5.0e-4, "expected non-stiff tau_drag, got {tau:.3e}");
+
+    let dt = 2.0e-6; // dt / tau ~ 3e-3
+    let steps = 100;
+    let t_end = dt * steps as f64;
+    let u_exact = darcy_forchheimer_relaxation_analytic(law, eps, rho0, mu, u0, t_end);
+
+    let (ok_exp, u_exp, _) = run_uniform_relaxation(
+        phi,
+        law,
+        u0,
+        dt,
+        steps,
+        true,
+        DepositionKernel::Trilinear,
+        false,
+        DragIntegration::Explicit,
+    );
+    let (ok_imp, u_imp, _) = run_uniform_relaxation(
+        phi,
+        law,
+        u0,
+        dt,
+        steps,
+        true,
+        DepositionKernel::Trilinear,
+        false,
+        DragIntegration::PointImplicit,
+    );
+    assert!(ok_exp && ok_imp);
+    let diff = (u_imp - u_exp).abs() / u_exact;
+    let err_imp = (u_imp - u_exact).abs() / u_exact;
+    assert!(
+        diff < 2.0e-3,
+        "PointImplicit vs Explicit mismatch in non-stiff regime: u_imp={u_imp:.6}, u_exp={u_exp:.6}, rel_diff={diff:.3e}"
+    );
+    assert!(
+        err_imp < 2.0e-3,
+        "PointImplicit vs analytic mismatch: u_imp={u_imp:.6}, u_exact={u_exact:.6}, rel_err={err_imp:.3e}"
+    );
+}
+
+#[test]
+fn point_implicit_stiff_drag_stability_at_high_phi_and_speed() {
+    // High solid fraction (phi = 0.50 > 0.4) and speed (u = 10 m/s) with
+    // tau_drag ~ 0.3 us, integrated at dt = 10 us (dt / tau_drag ~ 33).
+    let phi = 0.50;
+    let eps = 1.0 - phi;
+    let rho0 = 1.2;
+    let mu = 1.85e-5;
+    let u0 = 10.0;
+    let law = PermeabilityLaw::Constant {
+        permeability: 3.0e-12,
+        forchheimer: 1.0e5,
+    };
+    let tau = law.relaxation_timescale(eps, rho0, mu, u0);
+    assert!(
+        tau > 1.0e-7 && tau < 5.0e-7,
+        "expected tau_drag ~ 0.3 us, got {tau:.3e}"
+    );
+
+    let dt = 1.0e-5; // dt / tau_drag ~ 33 (far beyond explicit RK3 limit ~2.5)
+    let steps = 20;
+
+    // Negative control: Explicit RK3 must blow up in this stiff regime.
+    let (ok_exp, u_exp, _) = run_uniform_relaxation(
+        phi,
+        law,
+        u0,
+        dt,
+        steps,
+        true,
+        DepositionKernel::NearestCell,
+        false,
+        DragIntegration::Explicit,
+    );
+    assert!(
+        !ok_exp || u_exp.abs() > 1e3 || u_exp < 0.0,
+        "expected explicit RK3 to destabilize at dt/tau={:.1}, got ok={ok_exp}, u={u_exp}",
+        dt / tau
+    );
+
+    // Point-implicit must remain stable, positive-pressure, and monotone across
+    // both Euler/RK3 and NearestCell/shifted-Trilinear stencils.
+    for &(use_rk3, kernel, shift) in &[
+        (false, DepositionKernel::NearestCell, false),
+        (true, DepositionKernel::NearestCell, false),
+        (true, DepositionKernel::Trilinear, false),
+        (true, DepositionKernel::Trilinear, true),
+    ] {
+        let (ok, u_end, p_min) = run_uniform_relaxation(
+            phi,
+            law,
+            u0,
+            dt,
+            steps,
+            use_rk3,
+            kernel,
+            shift,
+            DragIntegration::PointImplicit,
+        );
+        assert!(
+            ok && p_min > 0.0 && u_end >= 0.0 && u_end < 1e-2 * u0,
+            "PointImplicit failed stiff stability (rk3={use_rk3}, kernel={kernel:?}, shift={shift}): ok={ok}, u_end={u_end:.3e}, p_min={p_min:.3e}"
+        );
+    }
+}
+
+#[test]
+fn point_implicit_stiff_slab_steady_pressure_drop() {
+    // Full 1-D steady porous slab with phi = 0.50, u_sup(p_out) = 10 m/s,
+    // tau_drag ~ 0.32 us in ambient air (p_out = 1 atm), running at full
+    // acoustic CFL (dt_cfl ~ 6 * tau_drag).
+    let nx = 80;
+    let lx = 0.16; // dx = 2 mm -> dt_cfl ~ 2.0 us > 6 * tau_drag
+    let ly = 0.05;
+    let lz = 0.05;
+    let area = ly * lz;
+    let dx = lx / nx as f64;
+    let slab_i0 = 24;
+    let slab_i1 = 56; // 32-cell slab, L_slab = 64 mm
+    let slab_len = (slab_i1 - slab_i0) as f64 * dx;
+    let phi = 0.50;
+    let eps = 1.0 - phi;
+    let mu = 1.85e-5;
+    let p_out = 101_325.0;
+    let t0 = 300.0;
+    let rho_in = p_out / (R_GAS * t0);
+    let u_in = 10.0; // u_sup = 10 m/s at outlet, u_intr = 20 m/s inside slab
+    // K and beta_F giving tau_drag = eps * rho / beta_DF ~ 0.32 us at u_intr = 20 m/s.
+    let law = PermeabilityLaw::Constant {
+        permeability: 3.0e-12,
+        forchheimer: 1.0e5,
+    };
+    let tau = law.relaxation_timescale(eps, rho_in, mu, u_in / eps);
+    assert!(
+        tau > 1.0e-7 && tau < 6.0e-7,
+        "expected stiff slab tau_drag ~ 0.3 us, got {tau:.3e}"
+    );
+
+    let mut pts = Vec::new();
+    for i in slab_i0..slab_i1 {
+        pts.push(PeriPoint {
+            id: (i - slab_i0 + 1) as u64,
+            pos: [(i as f64 + 0.5) * dx, 0.5 * ly, 0.5 * lz],
+            vel: [0.0; 3],
+            volume: phi * dx * area,
+        });
+    }
+
+    let mut peri = build_peri_subapp(&pts, 1500.0, 1e-6);
+    peri.add_update_system(
+        apply_interphase_forces_system,
+        ParticleSimScheduleSet::Force,
+    );
+
+    let cfg_mesh = UniformMeshConfig {
+        nx,
+        ny: 1,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [lx, ly, lz],
+        ..Default::default()
+    };
+    let mut bcs = BoundaryRegistry::default();
+    let g_target = rho_in * u_in;
+    let dp_est = compressible_darcy_forchheimer_dp(law, eps, slab_len, g_target, mu, t0, p_out);
+    let p_in = p_out + dp_est;
+    bcs.set(BoundarySide::XLo, PressureInlet { p: p_in, t: t0 });
+    bcs.set(BoundarySide::XHi, PressureOutlet { p: p_out });
+    bcs.set(BoundarySide::YLo, SlipWall);
+    bcs.set(BoundarySide::YHi, SlipWall);
+    bcs.set(BoundarySide::ZLo, SlipWall);
+    bcs.set(BoundarySide::ZHi, SlipWall);
+
+    let x0_slab = slab_i0 as f64 * dx;
+    let x1_slab = slab_i1 as f64 * dx;
+    let init_gas = move |x: Vec3| {
+        let eos = IdealGas::air();
+        let (e, p_loc) = if x[0] < x0_slab {
+            (1.0, p_in)
+        } else if x[0] > x1_slab {
+            (1.0, p_out)
+        } else {
+            let s = (x[0] - x0_slab) / (x1_slab - x0_slab);
+            (eps, p_in + s * (p_out - p_in))
+        };
+        let rho_loc = p_loc / (R_GAS * t0);
+        let u_loc = g_target / (e * rho_loc);
+        let u_intr = eos.prim_to_cons(&PrimVar::new(rho_loc, u_loc, 0.0, 0.0, p_loc, t0));
+        u_intr * e
+    };
+
+    let mut cfd = App::new();
+    cfd.add_plugins(FieldDefaultPlugins { mesh: cfg_mesh })
+        .add_plugins(CfdStatePlugin::new(init_gas))
+        .add_plugins(IdealGasPlugin)
+        .add_plugins(PorosityPlugin::pure_gas())
+        .add_plugins(StructuredBoundaryPlugin::<UniformMesh>::new(bcs))
+        .add_plugins(IntegratorPlugin::rk3())
+        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+            cfl: 0.4,
+            fixed_dt: None,
+            viscous: false,
+        }))
+        .add_plugins(VolumeAveragedMusclPlugin::<UniformMesh>::new(
+            Hllc,
+            IntrinsicLimiter::MonotonizedCentral,
+        ));
+
+    let porosity_cfg = PorosityConfig {
+        kernel: DepositionKernel::Trilinear,
+        wrap: BoundaryWrap::NONE,
+        eps_min: 1e-6,
+    };
+    let drag_cfg = DragConfig {
+        viscosity: mu,
+        include_pressure_grad: true,
+        include_drag_work: true,
+        stage_weights: StageWeightScheme::TvdRk3,
+        phi_min: 1e-12,
+        integration: DragIntegration::PointImplicit,
+    };
+    let mut parent = couple_peri_cfd_momentum(
+        peri,
+        cfd,
+        porosity_cfg,
+        drag_cfg,
+        PointPermeability::uniform(law),
+        3,
+    );
+
+    for _ in 0..3000 {
+        parent.run();
+    }
+
+    let (p_up, p_dn, mdot_slab, t_slab, dt_cfl) = inspect_subapp_resource::<UniformMesh, _>(
+        &parent,
+        "cfd",
+        |mesh| {
+            inspect_subapp_resource::<FieldRegistry, _>(&parent, "cfd", |reg| {
+                let dt_cfl = inspect_subapp_resource::<cfd_solver::SolverState, f64>(
+                    &parent,
+                    "cfd",
+                    |s| s.dt,
+                );
+                let state = reg.expect::<CfdState>("CfdState");
+                let por = reg.expect::<PorosityField>("PorosityField");
+                let eos = IdealGas::air();
+                let ng = mesh.n_ghost();
+                let c_up = mesh.idx_raw(slab_i0 - 4 + ng, ng, ng);
+                let c_dn = mesh.idx_raw(slab_i1 + 4 + ng, ng, ng);
+                let c_mid = mesh.idx_raw((slab_i0 + slab_i1) / 2 + ng, ng, ng);
+                let p_up = cell_intrinsic_pressure(&state, &por, &eos, c_up);
+                let p_dn = cell_intrinsic_pressure(&state, &por, &eos, c_dn);
+                let pr_mid = eos.cons_to_prim(&(state.u[c_mid] * (1.0 / por.eps[c_mid])));
+                let t_slab = pr_mid.p / (pr_mid.rho * R_GAS);
+                (p_up, p_dn, state.u[c_mid].rho_u, t_slab, dt_cfl)
+            })
+        },
+    );
+
+    assert!(
+        dt_cfl > 2.5 * tau,
+        "expected stiff regime dt_cfl ({dt_cfl:.3e}) > 2.5 * tau ({tau:.3e})"
+    );
+    let dp_sim = p_up - p_dn;
+    let dp_analytic = compressible_darcy_forchheimer_dp(
+        law, eps, slab_len, mdot_slab, mu, t_slab, p_dn,
+    );
+    let rel_err = (dp_sim - dp_analytic).abs() / dp_analytic;
+    assert!(
+        rel_err < 0.03,
+        "stiff slab steady dp mismatch: sim={dp_sim:.2}, analytic={dp_analytic:.2}, rel_err={rel_err:.4}, dt/tau={:.2}",
+        dt_cfl / tau
+    );
 }

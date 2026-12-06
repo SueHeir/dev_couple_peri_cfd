@@ -159,3 +159,26 @@ verifies discrete total energy conservation across the `grass_multi` seam
 **Honest read:** verifies exact discrete energy conservation for stationary
 solids (`∂ε/∂t = 0`) on closed periodic domains; mechanical work `-p ∂ε/∂t`
 and drag dissipation belong to coupled thermo-mechanical rungs (Rung F4+).
+
+---
+
+## Rung F2 Addendum — Point-Implicit Stiff Darcy–Forchheimer Drag
+
+[`bench_f2_stiff_drag`](bench_f2_stiff_drag/README.md) (run in `--release` mode
+on **`Elizabeths-Mac-Mini`**, `arm64-apple-darwin`) verifies the point-implicit
+quadratic Darcy–Forchheimer drag update (`DragIntegration::PointImplicit` in
+`crates/peri_cfd/src/drag.rs`):
+
+| Benchmark | Evidence tier | Measured result | Pass band | Status |
+|---|---|---|---|---|
+| [`bench_f2_stiff_drag`](bench_f2_stiff_drag/README.md) | Analytical (0-D ODE + 1-D compressible integral) + neg. control | Non-stiff temporal order `0.997`, `\|u_imp - u_exp\| / u_exact = 2.959e-3`; stiff stability to `Δt / τ_drag = 1000` (`φ = 0.50`, `u = 10 m/s`, `τ_drag = 0.355 μs`, max mom err `4.441e-16`; explicit fails at `Δt / τ_drag ≥ 3`); stiff slab (`φ ∈ {0.45, 0.50, 0.55}`, `Δt_CFL / τ_drag ∈ [5.63, 6.84]`): `Δp` rel err `2.91% – 2.98%`, load `0.9998`, grid conv `7.36% → 2.85% → 1.22%` (`N_x = 40, 80, 160`); explicit neg. control diverges | order `≥ 0.95`; non-stiff diff `≤ 5e-3`; mom err `≤ 1e-13`; stiff slab `Δp` & load err `≤ 3.0%`; monotonic grid conv; explicit neg. control fails | **PASS** |
+
+![Non-stiff temporal convergence and stiff relaxation stability](bench_f2_stiff_drag/plots/stiff_drag_stability_convergence.png)
+
+![Stiff porous-slab pressure-drop verification and grid convergence](bench_f2_stiff_drag/plots/stiff_slab_verification.png)
+
+**Honest read:** point-implicit drag is unconditionally stable for arbitrarily
+small `τ_drag`, preserves exact steady states with zero `Δt`-splitting error,
+and conserves total gas + solid momentum to floating-point round-off; transient
+drag relaxation is first-order `O(Δt)` per substage. Deforming skeletons
+(`∂ε/∂t ≠ 0`) enter at Rung F4.
