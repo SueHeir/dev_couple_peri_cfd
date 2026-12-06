@@ -1,6 +1,8 @@
 //! Unit tests for Davies (1952/1953) fibrous permeability, `PeriSolidFraction`
 //! export scaling, and state-based LPS solid coupling (`peri_cfd::solid`).
 
+#![allow(clippy::unnecessary_cast)]
+
 use peri_cfd::prelude::*;
 use peri_state::{InfluenceFn, PartialVolumeScheme, StateConfig, SurfaceCorrection, WeightedVolumeMode};
 use soil_core::{Atom, AtomDataRegistry};

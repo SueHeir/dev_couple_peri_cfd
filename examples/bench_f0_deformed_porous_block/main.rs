@@ -26,6 +26,8 @@
 //!   and around the block), saving transient-to-steady-state snapshots for
 //!   `make_video.py`.
 
+#![allow(clippy::unnecessary_cast)]
+
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -182,7 +184,7 @@ fn run_rigid_slab(nx: usize, u_in: f64, min_steps: usize, max_steps: usize) -> R
         }))
         .add_plugins(VolumeAveragedMusclPlugin::<UniformMesh>::new(
             Hllc,
-            IntrinsicLimiter::MonotonizedCentral,
+            IntrinsicLimiter::VanAlbada,
         ));
 
     let porosity_cfg = PorosityConfig {
@@ -196,6 +198,7 @@ fn run_rigid_slab(nx: usize, u_in: f64, min_steps: usize, max_steps: usize) -> R
         include_drag_work: true,
         stage_weights: StageWeightScheme::TvdRk3,
         phi_min: 1e-12,
+        ..DragConfig::default()
     };
 
     let mut parent = couple_peri_cfd_momentum(
@@ -693,7 +696,7 @@ fn run_coupled_1d(
         }))
         .add_plugins(VolumeAveragedMusclPlugin::<UniformMesh>::new(
             Hllc,
-            IntrinsicLimiter::MonotonizedCentral,
+            IntrinsicLimiter::VanAlbada,
         ));
 
     let porosity_cfg = PorosityConfig {
@@ -707,6 +710,7 @@ fn run_coupled_1d(
         include_drag_work: true,
         stage_weights: StageWeightScheme::TvdRk3,
         phi_min: 1e-12,
+        ..DragConfig::default()
     };
 
     let mut parent = couple_peri_cfd_momentum(
@@ -1014,7 +1018,7 @@ fn run_coupled_1d(
 }
 
 fn run_gate3() {
-    let r = run_coupled_1d(96, 24, 3, 30.0, true, true, false);
+    let r = run_coupled_1d(72, 24, 3, 30.0, true, true, false);
     let err_drag_pair = (r.f_drag_pd - r.f_drag_cfd).abs() / r.f_drag_pd.abs().max(1e-30);
     let err_clamp_vs_fluid = (r.r_clamp - r.f_fluid).abs() / r.f_fluid.abs().max(1e-30);
     let err_gas_vs_fluid = (r.dp_gas_mom - r.f_fluid).abs() / r.f_fluid.abs().max(1e-30);
@@ -1037,18 +1041,25 @@ fn run_gate3() {
     );
 }
 
-fn run_gate4() {
-    // 1. Baseline low-Mach (M ~ 0.086, drho ~ 11%) and high-compressibility (M ~ 0.13, drho ~ 19%)
+fn run_gate4(only: Option<&str>) {
+    // 1. Baseline low-Mach (M ~ 0.086, drho ~ 12%) and high-compressibility (M ~ 0.13, drho ~ 21%)
+    // Use nx_cfd = 3 * nx_pd so dx_pd == dx_cfd at rest and dx_pd < dx_cfd under compaction
+    // (avoiding beat-frequency deposition aliasing).
     let cases = [
-        ("baseline_m009", 96usize, 24usize, 30.0f64, true),
-        ("highcomp_m013", 96usize, 24usize, 45.0f64, true),
-        // 2. Grid / delta convergence ladder at u_in = 40 m/s (drho > 15%)
-        ("conv_coarse", 48usize, 12usize, 40.0f64, false),
-        ("conv_medium", 96usize, 24usize, 40.0f64, true),
-        ("conv_fine", 192usize, 48usize, 40.0f64, false),
+        ("baseline_m009", 72usize, 24usize, 30.0f64, true),
+        ("highcomp_m013", 72usize, 24usize, 45.0f64, true),
+        // 2. Grid / delta convergence ladder in the asymptotic regime (delta/L = 0.1875, 0.09375, 0.046875)
+        ("conv_coarse", 48usize, 16usize, 40.0f64, false),
+        ("conv_medium", 96usize, 32usize, 40.0f64, true),
+        ("conv_fine", 192usize, 64usize, 40.0f64, false),
     ];
 
     for &(label, nx_cfd, nx_pd, u_in, capture) in &cases {
+        if let Some(target) = only {
+            if label != target {
+                continue;
+            }
+        }
         for &two_way in &[false, true] {
             let mode = if two_way { "two_way" } else { "one_way" };
             let r = run_coupled_1d(nx_cfd, nx_pd, 3, u_in, two_way, false, capture);
@@ -1208,7 +1219,7 @@ fn run_video_2d(frames_dir: &str) {
         }))
         .add_plugins(VolumeAveragedMusclPlugin::<UniformMesh>::new(
             Hllc,
-            IntrinsicLimiter::MonotonizedCentral,
+            IntrinsicLimiter::VanAlbada,
         ));
 
     let porosity_cfg = PorosityConfig {
@@ -1222,6 +1233,7 @@ fn run_video_2d(frames_dir: &str) {
         include_drag_work: true,
         stage_weights: StageWeightScheme::TvdRk3,
         phi_min: 1e-12,
+        ..DragConfig::default()
     };
 
     let mut parent = couple_peri_cfd_momentum(
@@ -1360,6 +1372,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut mode = "all".to_string();
     let mut frames_dir = "examples/bench_f0_deformed_porous_block/frames".to_string();
+    let mut only: Option<String> = None;
     let mut i = 1usize;
     while i < args.len() {
         if args[i] == "--mode" && i + 1 < args.len() {
@@ -1367,6 +1380,9 @@ fn main() {
             i += 2;
         } else if args[i] == "--frames-dir" && i + 1 < args.len() {
             frames_dir = args[i + 1].clone();
+            i += 2;
+        } else if args[i] == "--only" && i + 1 < args.len() {
+            only = Some(args[i + 1].clone());
             i += 2;
         } else {
             i += 1;
@@ -1377,13 +1393,13 @@ fn main() {
         "gate1" => run_gate1(),
         "gate2" => run_gate2(),
         "gate3" => run_gate3(),
-        "gate4" => run_gate4(),
+        "gate4" => run_gate4(only.as_deref()),
         "video" => run_video_2d(&frames_dir),
         "all" => {
             run_gate1();
             run_gate2();
             run_gate3();
-            run_gate4();
+            run_gate4(None);
         }
         other => {
             eprintln!("Unknown --mode '{other}'; expected gate1|gate2|gate3|gate4|video|all");

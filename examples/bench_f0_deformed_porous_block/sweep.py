@@ -361,7 +361,7 @@ def plot_gate4(data):
     l2 = ax4.plot(nx_pds, comp_tw, "o-", color="#d62728", lw=2.0, label="Two-way compaction [%]")
     l3 = ax4_r.plot(nx_pds, dp_ow, "s--", color="#2ca02c", lw=1.6, label="One-way $\\Delta p$ [kPa]")
     l4 = ax4_r.plot(nx_pds, dp_tw, "s-", color="#ff7f0e", lw=1.8, label="Two-way $\\Delta p$ [kPa]")
-    ax4.set_xlabel(r"PD axial resolution $N_{x,\mathrm{pd}}$ ($N_{x,\mathrm{cfd}} = 4 N_{x,\mathrm{pd}}$, $m=3$)")
+    ax4.set_xlabel(r"PD axial resolution $N_{x,\mathrm{pd}}$ ($N_{x,\mathrm{cfd}} = 3 N_{x,\mathrm{pd}}$, $m=3$)")
     ax4.set_ylabel("Block compaction $-\\Delta L / L_b$ [%]")
     ax4_r.set_ylabel("Pressure drop $\\Delta p$ [kPa]")
     ax4.set_title("(d) Grid & $\\delta$ Convergence ($u_{\\mathrm{in}} = 40$ m/s)")

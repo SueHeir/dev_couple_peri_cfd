@@ -384,10 +384,10 @@ pub fn init_state_families_serial(
         }
         ((s * nb as f64).floor() as usize).min(nb - 1)
     };
-    for i in 0..n {
-        let ix = bin_coord(pd.ref_pos[i][0], domain.boundaries_low[0], box_size[0], nbx, pflags[0]);
-        let iy = bin_coord(pd.ref_pos[i][1], domain.boundaries_low[1], box_size[1], nby, pflags[1]);
-        let iz = bin_coord(pd.ref_pos[i][2], domain.boundaries_low[2], box_size[2], nbz, pflags[2]);
+    for (i, pos) in pd.ref_pos.iter().enumerate().take(n) {
+        let ix = bin_coord(pos[0], domain.boundaries_low[0], box_size[0], nbx, pflags[0]);
+        let iy = bin_coord(pos[1], domain.boundaries_low[1], box_size[1], nby, pflags[1]);
+        let iz = bin_coord(pos[2], domain.boundaries_low[2], box_size[2], nbz, pflags[2]);
         bins[(ix * nby + iy) * nbz + iz].push(i);
     }
 
@@ -495,10 +495,10 @@ pub fn init_state_families_serial(
             let mut dil_sum = 0.0;
             let mut dev_sum = 0.0;
             let mut count = 0.0;
-            for i in 0..n {
-                if probes[i].m_discrete >= (1.0 - INTERIOR_SLACK) * m_max {
-                    dil_sum += probes[i].dilatational;
-                    dev_sum += probes[i].deviatoric;
+            for probe in probes.iter().take(n) {
+                if probe.m_discrete >= (1.0 - INTERIOR_SLACK) * m_max {
+                    dil_sum += probe.dilatational;
+                    dev_sum += probe.deviatoric;
                     count += 1.0;
                 }
             }
