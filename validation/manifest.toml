@@ -44,3 +44,10 @@ mode = "full"
 kind = "cargo-example"
 command = "cargo run --release --example bench_f3_schumann"
 reference = "Schumann (1929, J. Franklin Inst. 208:405-416) transient zero-conduction (k_s = 0) step-response Bessel-series validation over NTU in {1, 2, 4}, live Wakao-Kaguei (1979), and N_x in {32, 64, 128, 256}; snap L2 <= 1e-2 (N=128) / 5e-3 (N=256), breakthrough L2 <= 1e-2, order >= 0.85."
+
+[[validation]]
+id = "f2_quasi_steady_advance"
+mode = "full"
+kind = "cargo-example"
+command = "cargo run --release --example bench_f2_quasi_steady_advance"
+reference = "Quasi-steady and Jameson (1991) dual-time BDF1/BDF2 porous-flow advance driver across a 10^4x timestep-ratio sweep (dt_solid / dt_acoustic in [1, 10^4]) vs exact 1-D compressible Darcy-Forchheimer (<= 2.0%), steady LTNE BVP (Amiri & Vafai 1994, <= 1.5%), explicit RK3 reference (<= 1e-3 / 2e-3), and BDF1/BDF2 temporal orders (>= 0.90 / 1.80)."

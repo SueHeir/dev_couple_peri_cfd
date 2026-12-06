@@ -111,6 +111,10 @@ path = "examples/bench_f3_schumann/main.rs"
 name = "bench_f2_mpi_coupling"
 path = "examples/bench_f2_mpi_coupling/main.rs"
 
+[[example]]
+name = "bench_f2_quasi_steady_advance"
+path = "examples/bench_f2_quasi_steady_advance/main.rs"
+
 [dependencies]
 peri_cfd.workspace = true
 dem_cfd = { workspace = true, optional = true }
