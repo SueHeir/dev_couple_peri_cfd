@@ -104,7 +104,7 @@ impl<B: BoundaryCondition> BoundaryCondition for VolumeAveragedBc<B> {
 pub struct SubsonicVelocityTempInflow {
     /// Prescribed interstitial velocity `[u, v, w]` [m/s].
     pub vel: Vec3,
-    /// Prescribed static gas temperature `T_in` [K].
+    /// Prescribed static gas temperature `T_in` \[K\].
     pub temp: f64,
     /// Specific gas constant `R` [J/(kg·K)].
     pub r_gas: f64,
@@ -135,7 +135,7 @@ impl BoundaryCondition for SubsonicVelocityTempInflow {
 /// static pressure `p_out`, and recomputes `T = p_out / (ρ * r_gas)`.
 #[derive(Clone, Copy, Debug)]
 pub struct BackPressureOutlet {
-    /// Prescribed static back pressure `p_out` [Pa].
+    /// Prescribed static back pressure `p_out` \[Pa\].
     pub p_out: f64,
     /// Specific gas constant `R` [J/(kg·K)].
     pub r_gas: f64,
@@ -166,7 +166,7 @@ pub struct PorousSubsonicInflow {
     pub eps: f64,
     /// Prescribed interstitial velocity `[u, v, w]` [m/s].
     pub vel: Vec3,
-    /// Prescribed gas temperature `T_in` [K].
+    /// Prescribed gas temperature `T_in` \[K\].
     pub temp: f64,
     /// Specific gas constant `R` [J/(kg·K)].
     pub r_gas: f64,
@@ -197,7 +197,7 @@ impl BoundaryCondition for PorousSubsonicInflow {
 pub struct PorousPressureOutlet {
     /// Void fraction `ε` at the boundary face.
     pub eps: f64,
-    /// Prescribed intrinsic back pressure `p_out` [Pa].
+    /// Prescribed intrinsic back pressure `p_out` \[Pa\].
     pub p_out: f64,
     /// Specific gas constant `R` [J/(kg·K)].
     pub r_gas: f64,

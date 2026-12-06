@@ -27,9 +27,9 @@ pub struct GasStateAtPoint {
     pub rho: f64,
     /// Interstitial gas velocity `u` [m/s].
     pub vel: Vec3,
-    /// Intrinsic gas pressure `p` [Pa].
+    /// Intrinsic gas pressure `p` \[Pa\].
     pub p: f64,
-    /// Gas temperature `T` [K].
+    /// Gas temperature `T` \[K\].
     pub temp: f64,
     /// Local gas void fraction `ε` (dimensionless).
     pub eps: f64,

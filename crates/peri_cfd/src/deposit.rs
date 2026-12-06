@@ -1,7 +1,7 @@
 //! Conservative solid volume-fraction deposition from peridynamic (PD) material
 //! points onto a finite-volume CFD mesh.
 //!
-//! Each PD point carries a physical solid volume `V_p` [m³] (from `PeriAtom.volume`).
+//! Each PD point carries a physical solid volume `V_p` \[m³\] (from `PeriAtom.volume`).
 //! The deposition operator assigns weights `w_{p,c} >= 0` to a local cell stencil
 //! such that `Σ_c w_{p,c} = 1` identically — including at periodic and
 //! non-periodic domain boundaries and across MPI rank decompositions — so that
@@ -28,11 +28,11 @@ use field_core::{extent_offset, FvMesh, StructuredMesh, UniformMesh, UniformMesh
 pub struct PeriPoint {
     /// Stable point identifier across migration and repartitioning.
     pub id: u64,
-    /// Current world-space position [m].
+    /// Current world-space position \[m\].
     pub pos: Vec3,
     /// Current world-space velocity [m/s].
     pub vel: Vec3,
-    /// Solid material volume represented by this PD point [m³].
+    /// Solid material volume represented by this PD point \[m³\].
     pub volume: f64,
 }
 
@@ -122,7 +122,7 @@ pub struct PorosityField {
     /// before applying the `eps_min` floor to `eps`).
     #[forward]
     pub phi: Vec<f64>,
-    /// Deposited solid volume `Σ_p w_{p,c} V_p` in each cell [m³].
+    /// Deposited solid volume `Σ_p w_{p,c} V_p` in each cell \[m³\].
     pub solid_vol: Vec<f64>,
     /// Time rate of change of gas void fraction `∂ε/∂t` [1/s] in each cell.
     /// Zero for stationary porous solids; populated by [`Self::update_deps_dt`]
@@ -205,9 +205,9 @@ impl PorosityField {
 pub struct GlobalUniformGrid {
     /// Global interior cell counts `[nx, ny, nz]`.
     pub dims: [usize; 3],
-    /// Global domain lower corner [m].
+    /// Global domain lower corner \[m\].
     pub bounds_lo: Vec3,
-    /// Global domain upper corner [m].
+    /// Global domain upper corner \[m\].
     pub bounds_hi: Vec3,
 }
 
@@ -430,7 +430,7 @@ pub fn axis_stencil(
 /// Summary returned by a deposition pass.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DepositionStats {
-    /// Total solid volume summed over all local cells `Σ_{c local} φ_c V_c` [m³].
+    /// Total solid volume summed over all local cells `Σ_{c local} φ_c V_c` \[m³\].
     pub deposited_volume_local: f64,
     /// Number of local cells where `1 - φ < eps_min` triggered clamping of `eps`.
     pub clamped_cells: usize,

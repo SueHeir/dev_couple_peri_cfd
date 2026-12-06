@@ -21,6 +21,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libopenmpi-dev openmpi-bin
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Reject private and sibling-only dependencies
         run: |
@@ -34,5 +36,26 @@ jobs:
           MPI_BIN=$(cargo test -p peri_cfd --features mpi-routing --test f1_mpi_volume_conservation --no-run --message-format=json \
             | python3 -c 'import json,sys; [print(m["executable"]) for line in sys.stdin if (m:=json.loads(line)).get("executable") and "f1_mpi_volume_conservation" in m["executable"]]' | tail -n 1)
           timeout 60 mpirun --oversubscribe -np 4 "$MPI_BIN" --nocapture
-      - name: Build Rung F1 verification examples
+      - name: Test peri_cfd (1/2/4-rank MPI coupled exchange)
+        env:
+          OMPI_MCA_rmaps_base_oversubscribe: "1"
+        run: |
+          set -euo pipefail
+          MPI_BIN=$(cargo test -p peri_cfd --features mpi-routing --test f2_mpi_coupled_exchange --no-run --message-format=json \
+            | python3 -c 'import json,sys; [print(m["executable"]) for line in sys.stdin if (m:=json.loads(line)).get("executable") and "f2_mpi_coupled_exchange" in m["executable"]]' | tail -n 1)
+          test -n "$MPI_BIN"
+          for np in 1 2 4; do
+            timeout 60 mpirun --oversubscribe -np "$np" "$MPI_BIN" --nocapture
+          done
+      - name: Clippy (workspace, all targets)
+        run: |
+          timeout 180 cargo clippy --workspace --all-targets -- -D warnings
+          timeout 180 cargo clippy --workspace --all-targets --features mpi-routing -- -D warnings
+      - name: Rustdoc (workspace, no warnings)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: |
+          timeout 180 cargo doc --no-deps --workspace
+          timeout 180 cargo doc --no-deps --workspace --features mpi-routing
+      - name: Build verification examples
         run: timeout 180 cargo build --examples
