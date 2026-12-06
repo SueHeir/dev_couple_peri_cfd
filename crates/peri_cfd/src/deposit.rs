@@ -17,7 +17,7 @@
 //! gas state back to points, making the deposition and interpolation operators
 //! discrete adjoints.
 
-use field_core::{extent_offset, FvMesh, StructuredMesh, UniformMesh, Vec3};
+use field_core::{extent_offset, FvMesh, StructuredMesh, UniformMesh, UniformMeshConfig, Vec3};
 
 /// Kinematics and solid volume of one PD material point crossing the
 /// PD → CFD seam.
@@ -212,6 +212,16 @@ pub struct GlobalUniformGrid {
 }
 
 impl GlobalUniformGrid {
+    /// Construct from a [`UniformMeshConfig`], preserving the full global
+    /// domain bounds and cell counts even when `UniformMesh` is MPI-decomposed.
+    pub fn from_mesh_config(cfg: &UniformMeshConfig) -> Self {
+        Self {
+            dims: [cfg.nx, cfg.ny, cfg.nz],
+            bounds_lo: cfg.bounds_lo,
+            bounds_hi: cfg.bounds_hi,
+        }
+    }
+
     /// Construct from a serial (undecomposed) [`UniformMesh`].
     pub fn from_serial_mesh(mesh: &UniformMesh) -> Self {
         let dims = mesh.dims();

@@ -501,12 +501,63 @@ pub fn compute_intrinsic_slopes_system<M: StructuredMesh + CartesianMesh>(
         }
     }
 
-    // Wrap interior-edge slopes into the 1st ghost layer on periodic axes so
-    // both sides of every periodic face reconstruct with identical opposite-edge
-    // slopes (strictly conservative and full 2nd-order across periodic seams).
-    if let Some(bcs) = bcs {
-        let [ni, nj, nk] = mesh.dims();
-        let ng = mesh.n_ghost();
+    // Populate 1st-ghost-layer axis-normal slopes when `ng >= 2` so both sides
+    // of every MPI rank-boundary face (and periodic seam) reconstruct with the
+    // exact same opposite-cell slope as a serial mesh.
+    let [ni, nj, nk] = mesh.dims();
+    let ng = mesh.n_ghost();
+    if ng >= 2 {
+        // X-axis 1st ghost layers: ir = ng - 1 and ir = ni + ng
+        if ni > 0 {
+            for k in 0..nk {
+                for j in 0..nj {
+                    for &ir in &[ng - 1, ni + ng] {
+                        let c = mesh.idx_raw(ir, j + ng, k + ng);
+                        let c_lo = mesh.idx_raw(ir - 1, j + ng, k + ng);
+                        let c_hi = mesh.idx_raw(ir + 1, j + ng, k + ng);
+                        let uc = state.u[c] * (1.0 / por.eps[c]);
+                        let u_lo = state.u[c_lo] * (1.0 / por.eps[c_lo]);
+                        let u_hi = state.u[c_hi] * (1.0 / por.eps[c_hi]);
+                        slopes.0[c][0] = limited_slope_cons(u_hi - uc, uc - u_lo, lim);
+                    }
+                }
+            }
+        }
+        // Y-axis 1st ghost layers: jr = ng - 1 and jr = nj + ng
+        if nj > 0 {
+            for k in 0..nk {
+                for i in 0..ni {
+                    for &jr in &[ng - 1, nj + ng] {
+                        let c = mesh.idx_raw(i + ng, jr, k + ng);
+                        let c_lo = mesh.idx_raw(i + ng, jr - 1, k + ng);
+                        let c_hi = mesh.idx_raw(i + ng, jr + 1, k + ng);
+                        let uc = state.u[c] * (1.0 / por.eps[c]);
+                        let u_lo = state.u[c_lo] * (1.0 / por.eps[c_lo]);
+                        let u_hi = state.u[c_hi] * (1.0 / por.eps[c_hi]);
+                        slopes.0[c][1] = limited_slope_cons(u_hi - uc, uc - u_lo, lim);
+                    }
+                }
+            }
+        }
+        // Z-axis 1st ghost layers: kr = ng - 1 and kr = nk + ng
+        if nk > 0 {
+            for j in 0..nj {
+                for i in 0..ni {
+                    for &kr in &[ng - 1, nk + ng] {
+                        let c = mesh.idx_raw(i + ng, j + ng, kr);
+                        let c_lo = mesh.idx_raw(i + ng, j + ng, kr - 1);
+                        let c_hi = mesh.idx_raw(i + ng, j + ng, kr + 1);
+                        let uc = state.u[c] * (1.0 / por.eps[c]);
+                        let u_lo = state.u[c_lo] * (1.0 / por.eps[c_lo]);
+                        let u_hi = state.u[c_hi] * (1.0 / por.eps[c_hi]);
+                        slopes.0[c][2] = limited_slope_cons(u_hi - uc, uc - u_lo, lim);
+                    }
+                }
+            }
+        }
+    } else if let Some(bcs) = bcs {
+        // Fallback for single-ghost-layer (`ng == 1`) serial periodic runs:
+        // wrap interior-edge slopes into the 1st ghost layer.
         if ng >= 1 {
             if ni > 0 && bcs.is_periodic(BoundarySide::XLo) && bcs.is_periodic(BoundarySide::XHi) {
                 for k in 0..nk {
@@ -602,7 +653,7 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
         } else {
             u_owner_intr
         };
-        let u_r = if reconstruct && (mesh.is_local_cell(f.other) || is_periodic_face) {
+        let u_r = if reconstruct {
             reconstruct_intrinsic(
                 u_other_intr,
                 &slopes[f.other],

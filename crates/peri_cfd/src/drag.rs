@@ -276,7 +276,7 @@ pub enum StageWeightScheme {
 
 impl StageWeightScheme {
     #[inline]
-    fn weight_and_reset(self, stage: RkStage) -> (f64, bool) {
+    pub(crate) fn weight_and_reset(self, stage: RkStage) -> (f64, bool) {
         match self {
             Self::ForwardEuler => (1.0, true),
             Self::TvdRk3 => match stage {
@@ -663,7 +663,7 @@ pub fn assemble_darcy_forchheimer_exchange_global_with_dt(
         let mut u_g_pred = [0.0; 3];
         let mut eps = 0.0;
         let mut grad_p = [0.0; 3];
-        let mut stencil_cells = [(0usize, 0.0f64); 8];
+        let mut stencil_cells = [(0usize, 0.0f64); 27];
         let mut n_stencil = 0usize;
 
         for &(gi, wx) in sx.as_slice() {
@@ -898,6 +898,20 @@ impl Plugin for DarcyForchheimerPlugin {
         app.add_resource(self.config);
         app.add_resource(self.permeability.clone());
         app.add_resource(InterphaseForceField::default());
+        #[cfg(feature = "mpi-routing")]
+        {
+            if app
+                .get_resource_ref::<crate::seam::MpiCouplingBuffers>()
+                .is_none()
+            {
+                app.add_resource(crate::seam::MpiCouplingBuffers::default());
+            }
+            app.add_update_system(
+                crate::seam::darcy_forchheimer_source_mpi_system,
+                MeshScheduleSet::PostFlux,
+            );
+        }
+        #[cfg(not(feature = "mpi-routing"))]
         app.add_update_system(darcy_forchheimer_source_system, MeshScheduleSet::PostFlux);
     }
 }

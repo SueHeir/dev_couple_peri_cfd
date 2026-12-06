@@ -79,6 +79,14 @@ pub mod prelude {
         point_mass_energy_source_system, total_gas_mass, PointMassEnergySourceField,
         PointMassEnergySourcePlugin,
     };
+    #[cfg(feature = "mpi-routing")]
+    pub use crate::seam::{
+        assemble_darcy_forchheimer_exchange_mpi_with_dt, compute_heat_exchange_mpi_system,
+        compute_interphase_heat_exchange_mpi, darcy_forchheimer_source_mpi_system,
+        deposit_point_mass_energy_rates_mpi, deposit_point_mass_energy_sources_mpi,
+        deposit_solid_fraction_mpi, interpolate_gas_to_points_mpi_into, sync_mpi_thermal_system,
+        MpiCouplingBuffers,
+    };
     pub use crate::seam::{
         add_interphase_forces_system, apply_interphase_forces_system,
         apply_interphase_velocity_kick_system, build_peri_subapp, couple_peri_cfd,
