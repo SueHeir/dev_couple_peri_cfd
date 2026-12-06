@@ -558,6 +558,121 @@ pub fn steady_ltne_slab_analytic(
     (t_g, t_s)
 }
 
+/// Compute exponentially scaled modified Bessel functions of the first kind,
+/// `I_m_scaled(w) = exp(-w) * I_m(w)` for `m = 0..=m_max`, via Miller's
+/// downward recurrence normalized by `I_0(w) + 2 Σ_{m=1}^∞ I_m(w) = exp(w)`.
+///
+/// Rescales intermediate values when approaching `f64` overflow so large
+/// arguments `w` remain accurate without overflow or underflow.
+pub fn bessel_i_scaled_all(w: f64, m_max: usize) -> Vec<f64> {
+    debug_assert!(w >= 0.0, "bessel_i_scaled_all requires w >= 0, got {w}");
+    if w == 0.0 {
+        let mut out = vec![0.0; m_max + 1];
+        out[0] = 1.0;
+        return out;
+    }
+    let m_top = (m_max + 40).max((w + 40.0 + 10.0 * w.sqrt()).ceil() as usize);
+    let mut vals = vec![0.0f64; m_top + 2];
+    vals[m_top] = 1.0e-300;
+    let inv_w = 1.0 / w;
+    for m in (1..=m_top).rev() {
+        let next = (2.0 * m as f64) * inv_w * vals[m] + vals[m + 1];
+        vals[m - 1] = next;
+        // Rescale if approaching f64 overflow (1e250).
+        if next > 1.0e250 {
+            let scale = 1.0e-250;
+            for v in vals[(m - 1)..=m_top].iter_mut() {
+                *v *= scale;
+            }
+        }
+    }
+    let mut norm = vals[0];
+    for &v in vals[1..=m_top].iter() {
+        norm += 2.0 * v;
+    }
+    let inv_norm = 1.0 / norm;
+    vals[..=m_max].iter().map(|&v| v * inv_norm).collect()
+}
+
+/// Exact transient zero-conduction two-temperature porous-medium step-response
+/// solution (T. E. W. Schumann 1929, "Heat transfer: a liquid flowing through
+/// a porous prism," *J. Franklin Inst.* 208(3), 405–416,
+/// doi:10.1016/S0016-0032(29)91186-8).
+///
+/// Solves the dimensionless coupled hyperbolic system on `y >= 0, z >= 0`:
+///
+/// ```text
+///   ∂Θ_g / ∂y = -(Θ_g - Θ_s)
+///   ∂Θ_s / ∂z = +(Θ_g - Θ_s)
+/// ```
+///
+/// where
+/// - `y = h_v * x / (ṁ'' * c_{p,g})` is the local number of transfer units,
+/// - `z = (h_v / (φ * ρ_s * c_s)) * (t - x / u_g)` is the retarded
+///   dimensionless time (`z < 0` ahead of the advective front `x = u_g * t`),
+/// - `Θ_g = (T_g - T_0) / (T_in - T_0)`, `Θ_s = (T_s - T_0) / (T_in - T_0)`.
+///
+/// For `z <= y`, evaluates the direct Bessel series
+/// `Θ_s = exp(-(y+z)) Σ_{m=1}^∞ (z/y)^{m/2} I_m(2 √(y z))`,
+/// `Θ_g = Θ_s + exp(-(y+z)) I_0(2 √(y z))`; for `z > y`, uses the complementary
+/// series in `(y/z)^{m/2} < 1` so every term stays positive and geometrically
+/// decaying.
+///
+/// Returns `(Θ_g(y, z), Θ_s(y, z))` for `y >= 0` and any real `z`.
+pub fn schumann_analytic(y: f64, z: f64) -> (f64, f64) {
+    debug_assert!(y >= 0.0, "schumann_analytic requires y >= 0, got {y}");
+    if z < 0.0 {
+        return (0.0, 0.0);
+    }
+    if y == 0.0 {
+        return (1.0, 1.0 - (-z).exp());
+    }
+    if z == 0.0 {
+        return ((-y).exp(), 0.0);
+    }
+
+    let sy = y.sqrt();
+    let sz = z.sqrt();
+    let w = 2.0 * sy * sz;
+    let diff = sy - sz;
+    let env = (-diff * diff).exp();
+
+    let m_max = (w + 60.0 + 12.0 * w.sqrt()).ceil() as usize;
+    let ive = bessel_i_scaled_all(w, m_max);
+
+    if z <= y {
+        let r = sz / sy; // <= 1
+        let mut r_pow = r;
+        let mut sum = 0.0f64;
+        for &im in ive[1..=m_max].iter() {
+            let term = r_pow * im;
+            sum += term;
+            r_pow *= r;
+            if term < 1.0e-17 * (sum + 1.0e-30) {
+                break;
+            }
+        }
+        let theta_s = env * sum;
+        let theta_g = theta_s + env * ive[0];
+        (theta_g.clamp(0.0, 1.0), theta_s.clamp(0.0, 1.0))
+    } else {
+        let r = sy / sz; // < 1
+        let mut r_pow = r;
+        let mut sum = 0.0f64;
+        for &im in ive[1..=m_max].iter() {
+            let term = r_pow * im;
+            sum += term;
+            r_pow *= r;
+            if term < 1.0e-17 * (sum + 1.0e-30) {
+                break;
+            }
+        }
+        let theta_g = 1.0 - env * sum;
+        let theta_s = theta_g - env * ive[0];
+        (theta_g.clamp(0.0, 1.0), theta_s.clamp(0.0, 1.0))
+    }
+}
+
 // ─── GRASS sub-App builder & coupling systems ────────────────────────────────
 
 /// Minimum-image displacement vector `xj - xi` respecting periodic `Domain` flags.
@@ -932,4 +1047,160 @@ pub fn couple_peri_cfd_thermal(
     );
     parent.prepare();
     parent
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{bessel_i_scaled_all, schumann_analytic};
+
+    /// Direct power-series reference for `exp(-w) * I_m(w)` at moderate `w`.
+    fn bessel_i_scaled_series(w: f64, m: usize) -> f64 {
+        let half = 0.5 * w;
+        let mut term = half.powi(m as i32);
+        for k in 1..=m {
+            term /= k as f64;
+        }
+        let mut sum = term;
+        let half_sq = half * half;
+        for k in 1..200 {
+            term *= half_sq / ((k as f64) * ((k + m) as f64));
+            sum += term;
+            if term <= 1e-17 * sum {
+                break;
+            }
+        }
+        (-w).exp() * sum
+    }
+
+    #[test]
+    fn bessel_i_scaled_all_zero_normalization_and_recurrence() {
+        let z0 = bessel_i_scaled_all(0.0, 6);
+        assert_eq!(z0.len(), 7);
+        assert_eq!(z0[0], 1.0);
+        for &v in &z0[1..] {
+            assert_eq!(v, 0.0);
+        }
+
+        // Includes large w (up to 500) to exercise Miller overflow rescaling.
+        for &w in &[0.1_f64, 1.0, 5.0, 20.0, 100.0, 500.0] {
+            let m_max = (w + 60.0 + 12.0 * w.sqrt()).ceil() as usize;
+            let ive = bessel_i_scaled_all(w, m_max);
+            assert_eq!(ive.len(), m_max + 1);
+
+            // Normalization: e^{-w} (I_0 + 2 sum_{m>=1} I_m) == 1.
+            let norm = ive[0] + 2.0 * ive[1..].iter().sum::<f64>();
+            assert!(
+                (norm - 1.0).abs() < 1e-13,
+                "w={w}: normalization error = {:.3e}",
+                (norm - 1.0).abs()
+            );
+
+            // Non-negativity and monotone decrease in order m.
+            for m in 0..m_max {
+                assert!(ive[m] >= 0.0, "w={w}, m={m}: negative value {}", ive[m]);
+                assert!(
+                    ive[m] >= ive[m + 1],
+                    "w={w}, m={m}: non-monotone {} < {}",
+                    ive[m],
+                    ive[m + 1]
+                );
+            }
+
+            // Three-term recurrence: I_{m-1} - I_{m+1} = (2m / w) I_m.
+            for m in 1..m_max.min(40) {
+                let lhs = ive[m - 1] - ive[m + 1];
+                let rhs = (2.0 * m as f64 / w) * ive[m];
+                let scale = ive[m - 1].max(1e-30);
+                assert!(
+                    (lhs - rhs).abs() / scale < 1e-13,
+                    "w={w}, m={m}: recurrence err = {:.3e}",
+                    (lhs - rhs).abs() / scale
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bessel_i_scaled_all_matches_power_series() {
+        for &w in &[0.5, 1.0, 2.5, 5.0] {
+            let ive = bessel_i_scaled_all(w, 8);
+            for (m, &got) in ive.iter().enumerate() {
+                let exact = bessel_i_scaled_series(w, m);
+                assert!(
+                    (got - exact).abs() < 1e-14,
+                    "w={w}, m={m}: got={got:.16e}, exact={exact:.16e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn schumann_analytic_limits_duality_continuity_and_pde() {
+        // Ahead of the advective front (z < 0).
+        for &y in &[0.0, 0.5, 2.0, 10.0] {
+            assert_eq!(schumann_analytic(y, -1e-6), (0.0, 0.0));
+            assert_eq!(schumann_analytic(y, -3.5), (0.0, 0.0));
+        }
+
+        // Exact boundary limits at z = 0 and y = 0.
+        for &y in &[0.0, 0.5, 1.0, 2.0, 4.0, 8.0] {
+            let (tg0, ts0) = schumann_analytic(y, 0.0);
+            assert!((tg0 - (-y).exp()).abs() < 1e-14);
+            assert!(ts0.abs() < 1e-14);
+
+            let (tg_in, ts_in) = schumann_analytic(0.0, y);
+            assert!((tg_in - 1.0).abs() < 1e-14);
+            assert!((ts_in - (1.0 - (-y).exp())).abs() < 1e-14);
+        }
+
+        // Diagonal identity and continuity across the z <= y / z > y branch switch.
+        for &y in &[0.5, 2.0, 8.0, 25.0] {
+            let (tg, ts) = schumann_analytic(y, y);
+            let i0_scaled = bessel_i_scaled_all(2.0 * y, 0)[0];
+            assert!(
+                ((tg - ts) - i0_scaled).abs() < 1e-14,
+                "diagonal gap at y={y}: {} vs {i0_scaled}",
+                tg - ts
+            );
+            let eps = 1e-9;
+            let (tg_lo, ts_lo) = schumann_analytic(y, y - eps);
+            let (tg_hi, ts_hi) = schumann_analytic(y, y + eps);
+            assert!((tg_hi - tg_lo).abs() < 1e-7);
+            assert!((ts_hi - ts_lo).abs() < 1e-7);
+        }
+
+        // Exact Schumann duality Θ_s(y, z) + Θ_g(z, y) = 1 and PDE residuals.
+        for &y in &[0.3, 1.0, 2.0, 4.0, 6.0, 20.0] {
+            for &z in &[0.2, 1.0, 2.0, 3.5, 6.0, 25.0] {
+                let (tg_yz, ts_yz) = schumann_analytic(y, z);
+                assert!((0.0..=1.0).contains(&tg_yz));
+                assert!((0.0..=1.0).contains(&ts_yz));
+                assert!(tg_yz + 1e-15 >= ts_yz);
+
+                let (tg_zy, _ts_zy) = schumann_analytic(z, y);
+                assert!(
+                    (ts_yz + tg_zy - 1.0).abs() < 1e-13,
+                    "duality failed at ({y}, {z}): {} vs 1",
+                    ts_yz + tg_zy
+                );
+
+                let h = 1.0e-5;
+                let (tg_yp, _) = schumann_analytic(y + h, z);
+                let (tg_ym, _) = schumann_analytic(y - h, z);
+                let dtg_dy = (tg_yp - tg_ym) / (2.0 * h);
+                assert!(
+                    (dtg_dy + (tg_yz - ts_yz)).abs() < 1e-8,
+                    "gas PDE residual at ({y}, {z})"
+                );
+
+                let (_, ts_zp) = schumann_analytic(y, z + h);
+                let (_, ts_zm) = schumann_analytic(y, z - h);
+                let dts_dz = (ts_zp - ts_zm) / (2.0 * h);
+                assert!(
+                    (dts_dz - (tg_yz - ts_yz)).abs() < 1e-8,
+                    "solid PDE residual at ({y}, {z})"
+                );
+            }
+        }
+    }
 }

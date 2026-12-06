@@ -51,98 +51,10 @@ use peri_thermal::kernel::Dim;
 use peri_thermal::{PeriThermalAtom, ThermalConfig};
 use soil_core::{AtomDataRegistry, BoundaryType, Domain};
 
-// ─── Exact Schumann (1929) Bessel-series analytical solution ─────────────────
+// ─── Analytical evaluator sanity check (implemented in peri_cfd::heat) ───────
 
-/// Compute exponentially scaled modified Bessel functions
-/// `I_m_scaled(w) = exp(-w) * I_m(w)` for `m = 0..=m_max` via Miller's
-/// downward recurrence normalized by `I_0(w) + 2 Σ_{m=1}^∞ I_m(w) = exp(w)`.
-fn bessel_i_scaled_all(w: f64, m_max: usize) -> Vec<f64> {
-    if w == 0.0 {
-        let mut out = vec![0.0; m_max + 1];
-        out[0] = 1.0;
-        return out;
-    }
-    let m_top = (m_max + 40).max((w + 40.0 + 10.0 * w.sqrt()).ceil() as usize);
-    let mut vals = vec![0.0f64; m_top + 2];
-    vals[m_top] = 1.0e-300;
-    let inv_w = 1.0 / w;
-    for m in (1..=m_top).rev() {
-        let next = (2.0 * m as f64) * inv_w * vals[m] + vals[m + 1];
-        vals[m - 1] = next;
-        // Rescale if approaching f64 overflow (1e250).
-        if next > 1.0e250 {
-            let scale = 1.0e-250;
-            for v in vals[(m - 1)..=m_top].iter_mut() {
-                *v *= scale;
-            }
-        }
-    }
-    let mut norm = vals[0];
-    for &v in vals[1..=m_top].iter() {
-        norm += 2.0 * v;
-    }
-    let inv_norm = 1.0 / norm;
-    vals[..=m_max].iter().map(|&v| v * inv_norm).collect()
-}
-
-/// Exact Schumann (1929) dimensionless gas and solid temperatures
-/// `(Θ_g(y, z), Θ_s(y, z))` for `y >= 0` and any real `z`.
-fn schumann_analytic(y: f64, z: f64) -> (f64, f64) {
-    debug_assert!(y >= 0.0);
-    if z < 0.0 {
-        return (0.0, 0.0);
-    }
-    if y == 0.0 {
-        return (1.0, 1.0 - (-z).exp());
-    }
-    if z == 0.0 {
-        return ((-y).exp(), 0.0);
-    }
-
-    let sy = y.sqrt();
-    let sz = z.sqrt();
-    let w = 2.0 * sy * sz;
-    let diff = sy - sz;
-    let env = (-diff * diff).exp();
-
-    let m_max = (w + 60.0 + 12.0 * w.sqrt()).ceil() as usize;
-    let ive = bessel_i_scaled_all(w, m_max);
-
-    if z <= y {
-        let r = sz / sy; // <= 1
-        let mut r_pow = r;
-        let mut sum = 0.0f64;
-        for &im in ive[1..=m_max].iter() {
-            let term = r_pow * im;
-            sum += term;
-            r_pow *= r;
-            if term < 1.0e-17 * (sum + 1.0e-30) {
-                break;
-            }
-        }
-        let theta_s = env * sum;
-        let theta_g = theta_s + env * ive[0];
-        (theta_g.clamp(0.0, 1.0), theta_s.clamp(0.0, 1.0))
-    } else {
-        let r = sy / sz; // < 1
-        let mut r_pow = r;
-        let mut sum = 0.0f64;
-        for &im in ive[1..=m_max].iter() {
-            let term = r_pow * im;
-            sum += term;
-            r_pow *= r;
-            if term < 1.0e-17 * (sum + 1.0e-30) {
-                break;
-            }
-        }
-        let theta_g = 1.0 - env * sum;
-        let theta_s = theta_g - env * ive[0];
-        (theta_g.clamp(0.0, 1.0), theta_s.clamp(0.0, 1.0))
-    }
-}
-
-/// Verify Schumann analytical evaluator identities (duality, boundary limits,
-/// and PDE residuals) to catch any implementation bug before running cases.
+/// Verify `peri_cfd::heat::schumann_analytic` identities (duality, boundary
+/// limits, and PDE residuals) before running benchmark cases.
 fn verify_schumann_analytic() {
     for &y in &[0.0, 0.5, 1.0, 2.0, 4.0, 8.0] {
         let (tg0, ts0) = schumann_analytic(y, 0.0);
