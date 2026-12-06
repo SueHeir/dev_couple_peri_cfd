@@ -250,10 +250,10 @@ fn adjoint_interpolation_exact_constants_linear_and_duality() {
         lhs += p.volume * g.p;
     }
     let mut rhs = 0.0;
-    for c in 0..mesh.n_cells_total() {
+    for (c, &sv) in por_dep.solid_vol.iter().enumerate().take(mesh.n_cells_total()) {
         if mesh.is_local_cell(c) {
             let p_c = cell_intrinsic_pressure(&state, &por, &eos, c);
-            rhs += por_dep.solid_vol[c] * p_c;
+            rhs += sv * p_c;
         }
     }
     let rel = (lhs - rhs).abs() / rhs.abs().max(1e-30);

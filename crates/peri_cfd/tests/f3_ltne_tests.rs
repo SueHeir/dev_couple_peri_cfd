@@ -19,14 +19,16 @@ use peri_thermal::{PeriThermalAtom, ThermalConfig};
 use soil_core::{Atom, AtomDataRegistry, BoundaryType, Domain};
 
 fn make_periodic_domain(length: f64) -> Domain {
-    let mut d = Domain::default();
-    d.boundaries_low = [0.0, 0.0, 0.0];
-    d.boundaries_high = [length, 1.0, 1.0];
-    d.size = [length, 1.0, 1.0];
-    d.boundary_type = [BoundaryType::Periodic; 3];
-    d
+    Domain {
+        boundaries_low: [0.0, 0.0, 0.0],
+        boundaries_high: [length, 1.0, 1.0],
+        size: [length, 1.0, 1.0],
+        boundary_type: [BoundaryType::Periodic; 3],
+        ..Default::default()
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_periodic_1d_cfd_app(
     nx: usize,
     length: f64,
@@ -459,9 +461,9 @@ fn mean_gas_temp(parent: &App, eps: f64) -> f64 {
             let state = reg.expect::<CfdState>("CfdState");
             let mut sum = 0.0;
             let mut cnt = 0usize;
-            for c in 0..mesh.n_cells_total() {
+            for (c, u_c) in state.u.iter().enumerate().take(mesh.n_cells_total()) {
                 if mesh.is_local_cell(c) {
-                    let u_intr = state.u[c] * (1.0 / eps);
+                    let u_intr = *u_c * (1.0 / eps);
                     sum += eos.cons_to_prim(&u_intr).t;
                     cnt += 1;
                 }

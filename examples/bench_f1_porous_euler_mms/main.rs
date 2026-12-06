@@ -160,13 +160,12 @@ fn run_mms_case(nx: usize, scheme: &str, t_end: f64) {
     let (mut l1_rho, mut l1_rhou, mut l1_rhoe) = (0.0, 0.0, 0.0);
     let (mut l2_rho, mut l2_rhou, mut l2_rhoe) = (0.0, 0.0, 0.0);
     let mut n_local = 0usize;
-    for c in 0..mesh.n_cells_total() {
+    for (c, &u) in state.u.iter().enumerate().take(mesh.n_cells_total()) {
         if !mesh.is_local_cell(c) {
             continue;
         }
         let x = mesh.cell_centroid(c)[0];
         let exact = mms_exact_cons(x, t_final);
-        let u = state.u[c];
         let er = (u.rho - exact.rho).abs();
         let em = (u.rho_u - exact.rho_u).abs();
         let ee = (u.rho_e - exact.rho_e).abs();

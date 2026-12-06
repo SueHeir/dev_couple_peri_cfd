@@ -27,9 +27,9 @@ fn total_gas_momentum_x(parent: &App) -> f64 {
         inspect_subapp_resource::<FieldRegistry, f64>(parent, "cfd", |reg| {
             let state = reg.expect::<CfdState>("CfdState");
             let mut p = 0.0;
-            for c in 0..mesh.n_cells_total() {
+            for (c, u_c) in state.u.iter().enumerate().take(mesh.n_cells_total()) {
                 if mesh.is_local_cell(c) {
-                    p += state.u[c].rho_u * mesh.cell_volume(c);
+                    p += u_c.rho_u * mesh.cell_volume(c);
                 }
             }
             p
@@ -41,7 +41,7 @@ fn total_solid_momentum_x(parent: &App) -> f64 {
     inspect_subapp_resource::<Atom, f64>(parent, "peri", |atoms| {
         let mut p = 0.0;
         for i in 0..(atoms.nlocal() as usize) {
-            p += atoms.mass[i] as f64 * atoms.vel[i][0] as f64;
+            p += atoms.mass[i] * atoms.vel[i][0];
         }
         p
     })
@@ -435,7 +435,7 @@ fn run_stiff_slab(
 
     let f_atoms_x: f64 = inspect_subapp_resource::<Atom, f64>(&parent, "peri", |atoms| {
         (0..(atoms.nlocal() as usize))
-            .map(|i| atoms.force[i][0] as f64)
+            .map(|i| atoms.force[i][0])
             .sum()
     });
     let dp_sim = p_up - p_dn;

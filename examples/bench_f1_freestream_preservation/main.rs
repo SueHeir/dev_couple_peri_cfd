@@ -21,6 +21,7 @@ use field_core::{
 use grass_app::prelude::*;
 use peri_cfd::prelude::*;
 
+#[allow(clippy::too_many_arguments)]
 fn run_freestream_case(
     name: &str,
     nx: usize,

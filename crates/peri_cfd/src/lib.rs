@@ -21,6 +21,7 @@
 #[cfg(feature = "dem-closures")]
 pub use dem_cfd;
 
+pub mod boundary;
 pub mod deposit;
 pub mod drag;
 pub mod euler_porous;
@@ -30,6 +31,11 @@ pub mod seam;
 
 /// Common imports for coupled PD ↔ CFD drivers and verification benchmarks.
 pub mod prelude {
+    pub use crate::boundary::{
+        volume_averaged_boundary_system, BackPressureOutlet, PorousPressureOutlet,
+        PorousSubsonicInflow, SubsonicVelocityTempInflow, VolumeAveragedBc,
+        VolumeAveragedBoundaryPlugin,
+    };
     pub use crate::deposit::{
         axis_stencil, deposit_solid_fraction, deposit_solid_fraction_global, relative_volume_error,
         total_solid_volume, AxisStencil, BoundaryWrap, DepositionKernel, DepositionStats,
@@ -47,9 +53,8 @@ pub mod prelude {
     pub use crate::euler_porous::{
         init_porosity_system, mms_source_system, porosity_boundary_system, rk_stage_time,
         volume_averaged_flux_system, volume_averaged_muscl_flux_system, IntrinsicLimiter,
-        IntrinsicMusclSlopes, MmsSourceFn, MmsSourcePlugin, PorosityPlugin, PorousPressureOutlet,
-        PorousSubsonicInflow, PrescribedPorosity, VolumeAveragedConfig, VolumeAveragedFluxPlugin,
-        VolumeAveragedMusclPlugin,
+        IntrinsicMusclSlopes, MmsSourceFn, MmsSourcePlugin, PorosityPlugin, PrescribedPorosity,
+        VolumeAveragedConfig, VolumeAveragedFluxPlugin, VolumeAveragedMusclPlugin,
     };
     pub use crate::heat::{
         apply_interphase_heat_source_system, build_peri_thermal_subapp, cfd_energy_source_system,

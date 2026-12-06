@@ -35,16 +35,17 @@ struct SlabCase {
 }
 
 fn make_slab_domain(length: f64, extra_hi: f64) -> Domain {
-    let mut d = Domain::default();
-    d.boundaries_low = [0.0, 0.0, 0.0];
-    d.boundaries_high = [length + extra_hi, 1.0, 1.0];
-    d.size = [length + extra_hi, 1.0, 1.0];
-    d.boundary_type = [
-        BoundaryType::Fixed,
-        BoundaryType::Periodic,
-        BoundaryType::Periodic,
-    ];
-    d
+    Domain {
+        boundaries_low: [0.0, 0.0, 0.0],
+        boundaries_high: [length + extra_hi, 1.0, 1.0],
+        size: [length + extra_hi, 1.0, 1.0],
+        boundary_type: [
+            BoundaryType::Fixed,
+            BoundaryType::Periodic,
+            BoundaryType::Periodic,
+        ],
+        ..Default::default()
+    }
 }
 
 fn run_slab_case(case: &SlabCase) {
@@ -239,7 +240,7 @@ fn run_slab_case(case: &SlabCase) {
     let mut parent = couple_peri_cfd_thermal(peri, cfd, por_cfg, corr, 3, 1);
 
     // March to steady state from linear-ramp initial condition.
-    let max_steps = (80 * nx * nx).max(30_000).min(250_000);
+    let max_steps = (80 * nx * nx).clamp(30_000, 250_000);
     let check_interval = 500usize;
     let mut prev_tg = vec![t_in; nx];
     let mut prev_ts = vec![t_in; n_phys];
@@ -312,7 +313,7 @@ fn run_slab_case(case: &SlabCase) {
     let flux_balance_err = (q_cond_in - q_adv_num).abs() / q_adv_ex.abs();
 
     println!(
-        "SLAB,{},{},{:.4e},{:.2},{:.2},{:.3},{:.3},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{},{}",
+        "SLAB,{},{},{:.4e},{:.2},{:.2},{:.3},{:.3},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{},{:.2e}",
         case.name,
         nx,
         case.d_p,
@@ -327,7 +328,7 @@ fn run_slab_case(case: &SlabCase) {
         flux_balance_err,
         mdot_rel_spread,
         converged_step,
-        format!("{final_res:.2e}")
+        final_res
     );
 }
 

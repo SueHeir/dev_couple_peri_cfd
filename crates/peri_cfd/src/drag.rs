@@ -806,7 +806,7 @@ pub fn darcy_forchheimer_source_system(
 
     let mut stage_forces = Vec::new();
     let totals = assemble_darcy_forchheimer_exchange_with_dt(
-        &*mesh,
+        &mesh,
         &mut state,
         &por,
         &*eos.0,

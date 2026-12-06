@@ -181,6 +181,7 @@ fn run_imposed_dp_case(
             |ff| {
                 let d = ff.total_step_drag()[0];
                 let p = ff.total_step_pgrad()[0];
+                #[allow(clippy::unnecessary_cast)]
                 let atoms_x: f64 =
                     inspect_subapp_resource::<Atom, f64>(&parent, "peri", |atoms| {
                         (0..(atoms.nlocal() as usize))
