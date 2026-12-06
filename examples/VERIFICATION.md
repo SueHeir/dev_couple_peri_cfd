@@ -199,3 +199,28 @@ Executed in `--release` mode on **`Elizabeths-Mac-Mini`** / **`Elizabeths-Mac-Mi
 ![Gate 3 global momentum balance](bench_f0_deformed_porous_block/plots/gate3_global_momentum_balance.png)
 
 **Honest read:** with the smooth differentiable `IntrinsicLimiter::VanAlbada` limiter and matched $dx_{\text{pd}} = dx_{\text{cfd}}$ deposition, all three coupled steady-state global momentum balances — discrete drag exchange pair (`6.53e-15`), clamp reaction vs. total fluid force (`9.87e-13`), and HLLC gas momentum deficit vs. total fluid force (`5.75e-15`) — hold to floating-point round-off at coupled steady state (compaction `5.33%`, gas $\Delta\rho/\rho = 12.14\%$).
+
+---
+
+## Rung F1 Addendum — C¹ Quadratic B-Spline (B2) Kernel & Compaction Work `-p ∂ε/∂t`
+
+[`bench_f1_b2_compaction_gate`](bench_f1_b2_compaction_gate/README.md) (run in
+`--release` mode on **`Elizabeths-Mac-Mini-2`**, `arm64-apple-darwin`) verifies
+the C¹ quadratic B-spline deposition/interpolation kernel
+(`DepositionKernel::QuadraticBSpline` in `crates/peri_cfd/src/deposit.rs` and
+`interp.rs`) and the compaction work term `-p ∂ε/∂t` in
+`crates/peri_cfd/src/euler_porous.rs`:
+
+| Benchmark | Evidence tier | Measured result | Pass band | Status |
+|---|---|---|---|---|
+| [`bench_f1_b2_compaction_gate`](bench_f1_b2_compaction_gate/README.md) | Conservation / MPI / adjoint / analytical ODE / transient MMS + neg. controls | B2 deform vol err `5.163e-16` (`clamped = 0`), decomp vol err `2.003e-16`, `\|Δφ\| = 0.000e+00`, adjoint `1.066e-15`, interp L2 orders `p = 1.999`, `u = 1.999`, `∇p = 1.998`; aliasing RMS max `5.192e-2` (Trilinear) → `9.878e-3` (B2, `5.3×` reduction); adiabatic compaction ODE RK3 order `3.006`, finest `p/T/(p/ρ^γ)` err `4.267e-9` (neg. control `0.225`); transient MMS L2 orders `2.892 / 1.996 / 1.866` (neg. control `224×` worse) | vol/adjoint `≤ 1e-13`; `\|Δφ\| ≤ 1e-14`; interp `≥ 1.90 / 1.85`; aliasing `≥ 4×`; RK3 `≥ 2.80`, finest `≤ 1e-6`, neg. control `≥ 0.20`; MMS `≥ 1.85`, neg. control `≥ 50×` | **PASS** |
+
+![B2 aliasing suppression and interpolation convergence](bench_f1_b2_compaction_gate/plots/b2_aliasing_and_interp.png)
+
+![Compaction work RK3 temporal and transient MMS spatial convergence](bench_f1_b2_compaction_gate/plots/compaction_work_convergence.png)
+
+**Honest read:** B2 conservation, adjointness, and beat-frequency suppression
+are verified on uniform Cartesian meshes, and `-p ∂ε/∂t` is verified against
+prescribed analytic `ε(x, t)` in 0-D adiabatic compression and 1-D transient
+MMS; two-way coupled deforming porous mechanics with live solid constitutive
+stresses belongs to Rung F4.

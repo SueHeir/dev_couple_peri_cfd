@@ -54,6 +54,12 @@ pub enum DepositionKernel {
     /// and non-periodic boundaries.
     #[default]
     Trilinear,
+    /// Conservative C¹ quadratic B-spline (Triangular-Shaped-Cloud / B2
+    /// B-spline) stencil: up to 27 cells (3 per axis) with weights summing
+    /// identically to `1.0`, including at periodic and non-periodic boundaries.
+    /// Continuous first derivatives eliminate cell-crossing noise and suppress
+    /// beat-frequency aliasing under solid deformation.
+    QuadraticBSpline,
 }
 
 /// Per-axis periodicity flags for deposition and interpolation stencils.
@@ -118,22 +124,30 @@ pub struct PorosityField {
     pub phi: Vec<f64>,
     /// Deposited solid volume `Σ_p w_{p,c} V_p` in each cell [m³].
     pub solid_vol: Vec<f64>,
+    /// Time rate of change of gas void fraction `∂ε/∂t` [1/s] in each cell.
+    /// Zero for stationary porous solids; populated by [`Self::update_deps_dt`]
+    /// or [`Self::set_prescribed_with_rate`] when the porous solid deforms.
+    pub deps_dt: Vec<f64>,
 }
 
 impl PorosityField {
-    /// Initialize every cell to pure gas (`ε = 1`, `φ = 0`, `solid_vol = 0`).
+    /// Initialize every cell to pure gas (`ε = 1`, `φ = 0`, `solid_vol = 0`,
+    /// `deps_dt = 0`). Reuses existing vector capacities (allocation-free after
+    /// the first call).
     pub fn reset_pure_gas(&mut self, n_cells: usize) {
         self.eps.resize(n_cells, 1.0);
         self.phi.resize(n_cells, 0.0);
         self.solid_vol.resize(n_cells, 0.0);
+        self.deps_dt.resize(n_cells, 0.0);
         self.eps.fill(1.0);
         self.phi.fill(0.0);
         self.solid_vol.fill(0.0);
+        self.deps_dt.fill(0.0);
     }
 
     /// Set a prescribed analytic void fraction `ε(x)` on all cells (including
-    /// ghosts, evaluated at each cell centroid). Useful for free-stream and MMS
-    /// verification gates.
+    /// ghosts, evaluated at each cell centroid) with `∂ε/∂t = 0`. Useful for
+    /// free-stream and stationary MMS verification gates.
     pub fn set_prescribed<M: FvMesh>(&mut self, mesh: &M, eps_fn: impl Fn(Vec3) -> f64) {
         let n = mesh.n_cells_total();
         self.reset_pure_gas(n);
@@ -142,6 +156,46 @@ impl PorosityField {
             self.eps[c] = e;
             self.phi[c] = 1.0 - e;
             self.solid_vol[c] = (1.0 - e) * mesh.cell_volume(c);
+        }
+    }
+
+    /// Set prescribed analytic void fraction `ε(x)` and rate `∂ε/∂t(x)` on all
+    /// cells (evaluated at each cell centroid). Reuses existing vector
+    /// capacities (allocation-free after the first call).
+    pub fn set_prescribed_with_rate<M: FvMesh>(
+        &mut self,
+        mesh: &M,
+        eps_fn: impl Fn(Vec3) -> f64,
+        deps_dt_fn: impl Fn(Vec3) -> f64,
+    ) {
+        let n = mesh.n_cells_total();
+        self.eps.resize(n, 1.0);
+        self.phi.resize(n, 0.0);
+        self.solid_vol.resize(n, 0.0);
+        self.deps_dt.resize(n, 0.0);
+        for c in 0..n {
+            let xc = mesh.cell_centroid(c);
+            let e = eps_fn(xc);
+            self.eps[c] = e;
+            self.phi[c] = 1.0 - e;
+            self.solid_vol[c] = (1.0 - e) * mesh.cell_volume(c);
+            self.deps_dt[c] = deps_dt_fn(xc);
+        }
+    }
+
+    /// Populate `deps_dt` from a previous void-fraction snapshot via backward
+    /// difference `(eps[c] - eps_prev[c]) / dt`. Allocation-free after first
+    /// resize; sets `deps_dt = 0` when `dt <= 0.0` or `eps_prev.len() < eps.len()`.
+    pub fn update_deps_dt(&mut self, eps_prev: &[f64], dt: f64) {
+        let n = self.eps.len();
+        self.deps_dt.resize(n, 0.0);
+        if dt <= 0.0 || eps_prev.len() < n {
+            self.deps_dt.fill(0.0);
+            return;
+        }
+        let inv_dt = 1.0 / dt;
+        for c in 0..n {
+            self.deps_dt[c] = (self.eps[c] - eps_prev[c]) * inv_dt;
         }
     }
 }
@@ -197,13 +251,13 @@ impl GlobalUniformGrid {
     }
 }
 
-/// 1-D conservative stencil along one uniform axis: 1 or 2 `(index, weight)`
-/// pairs whose weights sum identically to `1.0`.
+/// 1-D conservative stencil along one uniform axis: 1, 2, or 3 `(index, weight)`
+/// pairs with distinct cell indices whose weights sum identically to `1.0`.
 #[derive(Clone, Copy, Debug)]
 pub struct AxisStencil {
-    /// Active entries (`len` is 1 or 2).
-    pub entries: [(usize, f64); 2],
-    /// Number of valid entries (1 or 2).
+    /// Active entries (`len` is 1, 2, or 3).
+    pub entries: [(usize, f64); 3],
+    /// Number of valid entries (1, 2, or 3).
     pub len: usize,
 }
 
@@ -219,10 +273,10 @@ impl AxisStencil {
 /// uniform cells.
 ///
 /// Guarantees:
-/// - Every returned index lies in `0..n`.
+/// - Every returned index lies in `0..n` and all returned indices are distinct.
 /// - Every weight lies in `[0.0, 1.0]`.
-/// - The weights sum identically to `1.0` for all finite `x`, whether `periodic`
-///   is true or false.
+/// - The weights sum to `1.0` to floating-point round-off for all finite `x`,
+///   whether `periodic` is true or false.
 #[inline]
 pub fn axis_stencil(
     x: f64,
@@ -235,7 +289,7 @@ pub fn axis_stencil(
     debug_assert!(n >= 1, "axis must have at least one cell");
     if n == 1 {
         return AxisStencil {
-            entries: [(0, 1.0), (0, 0.0)],
+            entries: [(0, 1.0), (0, 0.0), (0, 0.0)],
             len: 1,
         };
     }
@@ -252,7 +306,7 @@ pub fn axis_stencil(
                 i.clamp(0, n as isize - 1) as usize
             };
             AxisStencil {
-                entries: [(idx, 1.0), (0, 0.0)],
+                entries: [(idx, 1.0), (0, 0.0), (0, 0.0)],
                 len: 1,
             }
         }
@@ -265,27 +319,97 @@ pub fn axis_stencil(
                 let i0 = i0_s.rem_euclid(n as isize) as usize;
                 let i1 = (i0_s + 1).rem_euclid(n as isize) as usize;
                 AxisStencil {
-                    entries: [(i0, 1.0 - frac), (i1, frac)],
+                    entries: [(i0, 1.0 - frac), (i1, frac), (0, 0.0)],
                     len: 2,
                 }
             } else {
                 let s = (x - lo) / dx - 0.5;
                 if s <= 0.0 {
                     AxisStencil {
-                        entries: [(0, 1.0), (0, 0.0)],
+                        entries: [(0, 1.0), (0, 0.0), (0, 0.0)],
                         len: 1,
                     }
                 } else if s >= (n - 1) as f64 {
                     AxisStencil {
-                        entries: [(n - 1, 1.0), (0, 0.0)],
+                        entries: [(n - 1, 1.0), (0, 0.0), (0, 0.0)],
                         len: 1,
                     }
                 } else {
                     let i0 = s.floor() as usize;
                     let frac = s - i0 as f64;
                     AxisStencil {
-                        entries: [(i0, 1.0 - frac), (i0 + 1, frac)],
+                        entries: [(i0, 1.0 - frac), (i0 + 1, frac), (0, 0.0)],
                         len: 2,
+                    }
+                }
+            }
+        }
+        DepositionKernel::QuadraticBSpline => {
+            if periodic {
+                let wrapped = (x - lo).rem_euclid(length);
+                let s = wrapped / dx - 0.5;
+                let ic = (s + 0.5).floor() as isize;
+                let delta = s - ic as f64;
+                let a = 0.5 - delta;
+                let b = 0.5 + delta;
+                let w_m = 0.5 * a * a;
+                let w_0 = 0.75 - delta * delta;
+                let w_p = 0.5 * b * b;
+                let ni = n as isize;
+                let im = (ic - 1).rem_euclid(ni) as usize;
+                let i0 = ic.rem_euclid(ni) as usize;
+                let ip = (ic + 1).rem_euclid(ni) as usize;
+                if n == 2 {
+                    // For n == 2, im == ip; merge so returned indices are distinct.
+                    AxisStencil {
+                        entries: [(i0, w_0), (im, w_m + w_p), (0, 0.0)],
+                        len: 2,
+                    }
+                } else {
+                    AxisStencil {
+                        entries: [(im, w_m), (i0, w_0), (ip, w_p)],
+                        len: 3,
+                    }
+                }
+            } else {
+                let s = (x - lo) / dx - 0.5;
+                let s_max = (n as f64) - 0.5;
+                if s <= -0.5 {
+                    AxisStencil {
+                        entries: [(0, 1.0), (0, 0.0), (0, 0.0)],
+                        len: 1,
+                    }
+                } else if s >= s_max {
+                    AxisStencil {
+                        entries: [(n - 1, 1.0), (0, 0.0), (0, 0.0)],
+                        len: 1,
+                    }
+                } else {
+                    let ic = ((s + 0.5).floor() as isize).clamp(0, n as isize - 1);
+                    let delta = s - ic as f64;
+                    let a = 0.5 - delta;
+                    let b = 0.5 + delta;
+                    let w_m = 0.5 * a * a;
+                    let w_0 = 0.75 - delta * delta;
+                    let w_p = 0.5 * b * b;
+                    let iu = ic as usize;
+                    if iu == 0 {
+                        // Fold out-of-domain index -1 onto cell 0 (C¹ at s = -0.5).
+                        AxisStencil {
+                            entries: [(0, w_m + w_0), (1, w_p), (0, 0.0)],
+                            len: 2,
+                        }
+                    } else if iu == n - 1 {
+                        // Fold out-of-domain index n onto cell n - 1 (C¹ at s = n - 0.5).
+                        AxisStencil {
+                            entries: [(n - 2, w_m), (n - 1, w_0 + w_p), (0, 0.0)],
+                            len: 2,
+                        }
+                    } else {
+                        AxisStencil {
+                            entries: [(iu - 1, w_m), (iu, w_0), (iu + 1, w_p)],
+                            len: 3,
+                        }
                     }
                 }
             }

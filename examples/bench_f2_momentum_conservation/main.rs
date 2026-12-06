@@ -249,6 +249,7 @@ fn run_coupled_trajectory(
     let kname = match kernel {
         DepositionKernel::NearestCell => "nearest",
         DepositionKernel::Trilinear => "trilinear",
+        DepositionKernel::QuadraticBSpline => "quadratic_bspline",
     };
     println!(
         "SUMMARY,{tag},{integ},{kname},{law_mode},{max_pair_err:.6e},{max_rel_err:.6e}"
@@ -385,6 +386,7 @@ fn check_nozzle_pgrad_duality(kernel: DepositionKernel) {
     let kname = match kernel {
         DepositionKernel::NearestCell => "nearest",
         DepositionKernel::Trilinear => "trilinear",
+        DepositionKernel::QuadraticBSpline => "quadratic_bspline",
     };
     println!(
         "NOZZLE_PGRAD,{kname},{:.6e},{:.6e},{rel:.6e}",

@@ -6,8 +6,10 @@
 //! - Any uniform intrinsic gas state `(ρ_0, u_0, p_0, T_0)` is reproduced at
 //!   every PD point to floating-point round-off.
 //! - Any linear field is reproduced exactly in the interior with
-//!   [`DepositionKernel::Trilinear`], and smooth fields converge at 2nd order
-//!   `O(h²)`.
+//!   [`crate::deposit::DepositionKernel::Trilinear`] and
+//!   [`crate::deposit::DepositionKernel::QuadraticBSpline`], and smooth fields
+//!   converge at 2nd order `O(h²)`. `QuadraticBSpline` additionally provides
+//!   `C¹` continuity across cell crossings.
 //! - The interpolation operator is the discrete adjoint of solid-volume
 //!   deposition, which is required for exact discrete momentum/energy balance
 //!   in two-way interphase exchange (Rungs F2–F4).
@@ -102,8 +104,24 @@ pub fn interpolate_gas_to_points(
     points: &[PeriPoint],
     cfg: PorosityConfig,
 ) -> Vec<GasStateAtPoint> {
+    let mut out = Vec::with_capacity(points.len());
+    interpolate_gas_to_points_into(mesh, state, porosity, eos, points, cfg, &mut out);
+    out
+}
+
+/// Allocation-free variant of [`interpolate_gas_to_points`] that reuses `out`'s
+/// buffer capacity across coupling steps.
+pub fn interpolate_gas_to_points_into(
+    mesh: &UniformMesh,
+    state: &CfdState,
+    porosity: &PorosityField,
+    eos: &dyn Eos,
+    points: &[PeriPoint],
+    cfg: PorosityConfig,
+    out: &mut Vec<GasStateAtPoint>,
+) {
     let global = GlobalUniformGrid::from_serial_mesh(mesh);
-    interpolate_gas_to_points_global(mesh, &global, state, porosity, eos, points, cfg)
+    interpolate_gas_to_points_global_into(mesh, &global, state, porosity, eos, points, cfg, out);
 }
 
 /// Interpolate intrinsic gas state on a (possibly MPI-decomposed) [`UniformMesh`].
@@ -120,11 +138,30 @@ pub fn interpolate_gas_to_points_global(
     points: &[PeriPoint],
     cfg: PorosityConfig,
 ) -> Vec<GasStateAtPoint> {
+    let mut out = Vec::with_capacity(points.len());
+    interpolate_gas_to_points_global_into(mesh, global, state, porosity, eos, points, cfg, &mut out);
+    out
+}
+
+/// Allocation-free variant of [`interpolate_gas_to_points_global`] that reuses
+/// `out`'s buffer capacity across coupling steps.
+#[allow(clippy::too_many_arguments)]
+pub fn interpolate_gas_to_points_global_into(
+    mesh: &UniformMesh,
+    global: &GlobalUniformGrid,
+    state: &CfdState,
+    porosity: &PorosityField,
+    eos: &dyn Eos,
+    points: &[PeriPoint],
+    cfg: PorosityConfig,
+    out: &mut Vec<GasStateAtPoint>,
+) {
     let local_dims = mesh.dims();
     let ng = mesh.n_ghost();
     let offset = global.local_offset(mesh);
 
-    let mut out = Vec::with_capacity(points.len());
+    out.clear();
+    out.reserve(points.len());
     for p in points {
         let sx = axis_stencil(
             p.pos[0],
@@ -190,5 +227,4 @@ pub fn interpolate_gas_to_points_global(
         }
         out.push(g);
     }
-    out
 }
