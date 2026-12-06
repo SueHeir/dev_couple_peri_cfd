@@ -153,3 +153,34 @@ pressure drop, and deforming solids belong to later rungs (Rung F4+).
 *Full 1080p H.264 animation (12.6 s, 2.72 MB, true scale 1.0×): [`deformed_porous_block_2d.mp4`](bench_f0_deformed_porous_block/deformed_porous_block_2d.mp4).*
 
 **Honest read:** All four gates pass their strict bands without relaxation: Gates 1 and 2 match closed-form analytical references with full gas compressibility ($\Delta\rho/\rho$ up to $37.96\%$) and compressible state-based LPS solid mechanics ($\nu = 0.20$), Gate 3 holds global momentum balance to floating-point round-off for both `Trilinear` and `QuadraticBSpline` (B2: `1.13e-13` clamp, `1.24e-14` gas flux; see [`VERIFICATION.md`](VERIFICATION.md)), and Gate 4 shows monotonic grid/$\delta$ convergence, clear two-way compaction feedback (B2: `+6.46%` $\Delta p$, `+4.63%` compaction), and `8.6×` max / `8.2×` RMS suppression of the $C^0$ interior $\phi(x)$ cell-boundary ripple (`7.77% → 0.91%`, `0` dips). Remaining limitations: purely mechanical (no heat/damage/mass loss), 1-D-like uniaxial validation for quantitative gates (2-D flow-around-block is demonstrated in the animation), and ~1-cell wider smooth face transition with B2's 3-cell stencil.
+
+---
+
+## Rung F3 (Gate 3) — Transient Zero-Conduction Schumann (1929) Step Response
+
+[`bench_f3_schumann`](bench_f3_schumann/README.md) validates transient 1-D
+advective–interphase heat exchange with zero solid conduction (`k_s = 0`)
+coupled through `couple_peri_cfd_thermal` (`VolumeAveragedMusclPlugin` + HLLC +
+TVD-RK3 + `peri_thermal`) against the exact Bessel-series step-response
+solution of Schumann (1929, *J. Franklin Inst.* 208(3), 405–416). All runs
+executed in `--release` mode on **`Elizabeths-Mac-Mini`** (`arm64-apple-darwin`)
+and were gated with `bench_f3_schumann/sweep.py`.
+
+| Benchmark | Evidence tier | Measured result | Pass band | Status |
+|---|---|---|---|---|
+| [`bench_f3_schumann`](bench_f3_schumann/README.md) | Analytical (transient PDE Bessel series, Schumann 1929) | Rust vs. Python Bessel cross-check `5.551e-15`; `NTU = 2.0` grid conv (`N_x = 32..256`): `Θ_g` order `1.195` (`1.873e-3 → 1.603e-4`), `Θ_s` order `1.491` (`1.613e-3 → 7.284e-5`); `N_x = 128` across `NTU ∈ {1, 2, 4}` + live `WakaoKaguei` (`Re_p = 1662`): max snap L2 `(2.716e-4, 2.162e-4)`, max breakthrough L2 `(2.341e-3, 2.071e-3)` | Cross-check `≤ 1e-12`; order `≥ 0.85` (monotonic); `N = 256` snap L2 `≤ 5e-3`; `N = 128` snap & breakthrough L2 `≤ 1e-2` | **PASS** |
+
+![Schumann (1929) outlet breakthrough curves](bench_f3_schumann/plots/schumann_breakthrough.png)
+
+![Schumann (1929) transient axial temperature profiles](bench_f3_schumann/plots/schumann_profiles.png)
+
+![Schumann (1929) spatial grid convergence](bench_f3_schumann/plots/schumann_convergence.png)
+
+**Honest read:** Validates the transient zero-conduction (`k_s = 0`) low-Mach
+(`Ma ≈ 0.029`), small-step (`ΔT/T_0 = 3.3e-4`) Schumann (1929) problem for both
+constant `h_v` and live `WakaoKaguei` (1979) closures. The initial inlet step
+advects as a contact discontinuity with standard `O(Δx)` MUSCL front smearing
+right at `z = 0`, so breakthrough L2 is gated on `z_out ≥ 0.25` and spatial
+convergence on `z_ref ∈ {1, 2, 3}` (while plotting the full `z ∈ [-1, z_max]`
+history). Finite solid conduction is validated separately in
+`bench_f3_throughflow_slab`.
