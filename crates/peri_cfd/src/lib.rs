@@ -27,6 +27,7 @@ pub mod drag;
 pub mod euler_porous;
 pub mod heat;
 pub mod interp;
+pub mod mpi_util;
 pub mod point_source;
 pub mod quasi_steady;
 pub mod seam;
@@ -75,6 +76,7 @@ pub mod prelude {
         interpolate_gas_to_points_global, interpolate_gas_to_points_global_into,
         interpolate_gas_to_points_into, GasStateAtPoint, InterpolatedGasField,
     };
+    pub use crate::mpi_util::CommHandle;
     pub use crate::point_source::{
         deposit_point_mass_energy_rates, deposit_point_mass_energy_rates_global,
         deposit_point_mass_energy_sources, deposit_point_mass_energy_sources_global,
