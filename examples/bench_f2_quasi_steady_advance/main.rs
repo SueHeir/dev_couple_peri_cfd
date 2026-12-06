@@ -289,6 +289,7 @@ fn run_df_quasi_steady(
     };
     let qs_cfg = QuasiSteadyConfig {
         mode,
+        preconditioning: LowMachPrecond::WeissSmith(WeissSmithPrecondConfig::default()),
         max_substeps,
         min_substeps: 20,
         check_interval: 25,
@@ -542,6 +543,7 @@ fn run_ltne_slab(nx: usize, ratio_target: Option<f64>) -> LtneSlabOut {
     let mut parent = if ratio_target.is_some() {
         let qs_cfg = QuasiSteadyConfig {
             mode: PorousFlowAdvanceMode::QuasiSteady,
+            preconditioning: LowMachPrecond::WeissSmith(WeissSmithPrecondConfig::default()),
             max_substeps: 6_000,
             min_substeps: 4,
             check_interval: 10,
@@ -804,6 +806,7 @@ fn run_transient_relaxation(
                     order: ord,
                     point_implicit_scale: true,
                 },
+                preconditioning: LowMachPrecond::None,
                 max_substeps: 2_000,
                 min_substeps: 4,
                 check_interval: 5,

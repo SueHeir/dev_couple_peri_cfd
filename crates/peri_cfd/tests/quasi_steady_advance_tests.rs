@@ -146,6 +146,7 @@ fn soa_buffers_zero_allocation_and_clock_sync() {
             order: DualTimeOrder::Bdf2,
             point_implicit_scale: true,
         },
+        preconditioning: LowMachPrecond::None,
         max_substeps: 50,
         min_substeps: 4,
         check_interval: 5,
@@ -237,6 +238,7 @@ fn quasi_steady_df_slab_accuracy_and_warm_start() {
 
     let qs_cfg = QuasiSteadyConfig {
         mode: PorousFlowAdvanceMode::QuasiSteady,
+        preconditioning: LowMachPrecond::None,
         max_substeps: 12_000,
         min_substeps: 20,
         check_interval: 25,
@@ -399,6 +401,7 @@ fn dual_time_bdf1_and_bdf2_temporal_convergence_and_stiff_stability() {
                 order,
                 point_implicit_scale: true,
             },
+            preconditioning: LowMachPrecond::None,
             max_substeps: 2_000,
             min_substeps: 4,
             check_interval: 5,
@@ -601,6 +604,7 @@ fn quasi_steady_fixed_point_mass_source_conservation() {
 
     let qs_cfg = QuasiSteadyConfig {
         mode: PorousFlowAdvanceMode::QuasiSteady,
+        preconditioning: LowMachPrecond::None,
         max_substeps: 30_000,
         min_substeps: 20,
         check_interval: 25,
@@ -658,6 +662,7 @@ fn negative_control_truncated_substeps_reports_unconverged() {
     };
     let qs_cfg = QuasiSteadyConfig {
         mode: PorousFlowAdvanceMode::QuasiSteady,
+        preconditioning: LowMachPrecond::None,
         max_substeps: 5,
         min_substeps: 4,
         check_interval: 5,
@@ -679,4 +684,177 @@ fn negative_control_truncated_substeps_reports_unconverged() {
         .unwrap();
     assert!(!rep.converged, "truncated 5-step run must not falsely report convergence");
     assert_eq!(rep.substeps, 5);
+}
+
+#[test]
+fn weiss_smith_precond_operator_identities_and_well_balanced_flux() {
+    use cfd_state::ConsVar;
+
+    let eos = IdealGas::air();
+    let u = eos.prim_to_cons(&PrimVar::new(1.2, 5.0, -2.0, 1.0, 101_325.0, 300.0));
+    let r = ConsVar::new(0.15, -12.3, 4.7, -1.9, 8450.0);
+
+    // 1. P * (P^-1 * R) == R and P^-1 * (P * R) == R to machine precision.
+    for &beta_sq in &[1.0, 0.25, 1e-2, 4e-4] {
+        let r_inv = apply_weiss_smith_precond_inv(r, &u, &eos, beta_sq);
+        let r_rt1 = apply_weiss_smith_precond_fwd(r_inv, &u, &eos, beta_sq);
+        let r_fwd = apply_weiss_smith_precond_fwd(r, &u, &eos, beta_sq);
+        let r_rt2 = apply_weiss_smith_precond_inv(r_fwd, &u, &eos, beta_sq);
+        for (a, b) in [
+            (r_rt1.rho, r.rho),
+            (r_rt1.rho_u, r.rho_u),
+            (r_rt1.rho_v, r.rho_v),
+            (r_rt1.rho_w, r.rho_w),
+            (r_rt1.rho_e, r.rho_e),
+            (r_rt2.rho, r.rho),
+            (r_rt2.rho_u, r.rho_u),
+            (r_rt2.rho_v, r.rho_v),
+            (r_rt2.rho_w, r.rho_w),
+            (r_rt2.rho_e, r.rho_e),
+        ] {
+            assert!(
+                (a - b).abs() <= 1e-11 * b.abs().max(1.0),
+                "beta_sq={beta_sq}: round-trip mismatch {a} vs {b}"
+            );
+        }
+    }
+
+    // 2. Well-balanced flux: F(U, U, n) == F_phys(U) * n and F(U_L, U_R, n) == -F(U_R, U_L, -n).
+    let ws = WeissSmithPrecondConfig::default();
+    let n = [0.6, 0.8, 0.0];
+    let n_neg = [-0.6, -0.8, 0.0];
+    let u2 = eos.prim_to_cons(&PrimVar::new(1.18, 5.4, -1.7, 0.8, 100_900.0, 299.0));
+    let f_eq = weiss_smith_preconditioned_flux_normal(&u, &u, &eos, n, &ws);
+    let un = 5.0 * n[0] + (-2.0) * n[1];
+    assert!((f_eq.rho - 1.2 * un).abs() < 1e-12);
+    assert!((f_eq.rho_u - (1.2 * 5.0 * un + 101_325.0 * n[0])).abs() < 1e-9);
+
+    let f_lr = weiss_smith_preconditioned_flux_normal(&u, &u2, &eos, n, &ws);
+    let f_rl = weiss_smith_preconditioned_flux_normal(&u2, &u, &eos, n_neg, &ws);
+    assert!((f_lr.rho + f_rl.rho).abs() < 1e-12);
+    assert!((f_lr.rho_u + f_rl.rho_u).abs() < 1e-9);
+    assert!((f_lr.rho_v + f_rl.rho_v).abs() < 1e-9);
+    assert!((f_lr.rho_w + f_rl.rho_w).abs() < 1e-9);
+    assert!((f_lr.rho_e + f_rl.rho_e).abs() < 1e-6);
+}
+
+#[test]
+fn weiss_smith_precond_cuts_cold_start_substeps_with_unchanged_steady_accuracy() {
+    let phi = 0.14;
+    let eps = 1.0 - phi;
+    let u_in = 5.0;
+    let p_out = 101_325.0;
+    let t0 = 300.0;
+    let mu = 1.85e-5;
+    let law = PermeabilityLaw::Constant {
+        permeability: 1e-7,
+        forchheimer: 150.0,
+    };
+    let dt_solid = 0.5;
+
+    let run_case = |precond: LowMachPrecond, max_substeps: usize| {
+        let qs_cfg = QuasiSteadyConfig {
+            mode: PorousFlowAdvanceMode::QuasiSteady,
+            preconditioning: precond,
+            max_substeps,
+            min_substeps: 20,
+            check_interval: 20,
+            consecutive_checks: 2,
+            rel_residual_tol: 1e-5,
+            abs_residual_tol: 1e-7,
+            state_change_tol: 1e-6,
+            sync_physical_clock: true,
+            zero_porosity_rate: true,
+        };
+        let (mut parent, slab_i0, slab_i1, slab_len, _area) =
+            build_df_slab_parent(40, phi, law, u_in, p_out, t0, dt_solid, qs_cfg);
+        parent.run();
+        let rep = parent
+            .get_resource_ref::<QuasiSteadyDriverState>()
+            .unwrap()
+            .last_report
+            .unwrap();
+        let (dp_sim, p_dn, mdot_mid, caps_1, ptrs_1) =
+            inspect_subapp_resource::<UniformMesh, _>(&parent, "cfd", |mesh| {
+                inspect_subapp_resource::<FieldRegistry, _>(&parent, "cfd", |reg| {
+                    inspect_subapp_resource::<QuasiSteadySoaBuffers, _>(&parent, "cfd", |b| {
+                        let state = reg.expect::<CfdState>("CfdState");
+                        let por = reg.expect::<PorosityField>("PorosityField");
+                        let eos = IdealGas::air();
+                        let ng = mesh.n_ghost();
+                        let c_up = mesh.idx_raw(slab_i0 - 3 + ng, ng, ng);
+                        let c_dn = mesh.idx_raw(slab_i1 + 3 + ng, ng, ng);
+                        let c_mid = mesh.idx_raw((slab_i0 + slab_i1) / 2 + ng, ng, ng);
+                        let p_u = cell_intrinsic_pressure(&state, &por, &eos, c_up);
+                        let p_d = cell_intrinsic_pressure(&state, &por, &eos, c_dn);
+                        let caps = [
+                            b.cell_beta_sq.capacity(),
+                            b.local_dt_scale.capacity(),
+                            b.inv_hx.capacity(),
+                        ];
+                        let ptrs = [
+                            b.cell_beta_sq.as_ptr() as usize,
+                            b.local_dt_scale.as_ptr() as usize,
+                            b.inv_hx.as_ptr() as usize,
+                        ];
+                        (p_u - p_d, p_d, state.u[c_mid].rho_u, caps, ptrs)
+                    })
+                })
+            });
+
+        // Verify zero reallocation on a second macroscopic step.
+        parent.run();
+        let (caps_2, ptrs_2) =
+            inspect_subapp_resource::<QuasiSteadySoaBuffers, _>(&parent, "cfd", |b| {
+                (
+                    [
+                        b.cell_beta_sq.capacity(),
+                        b.local_dt_scale.capacity(),
+                        b.inv_hx.capacity(),
+                    ],
+                    [
+                        b.cell_beta_sq.as_ptr() as usize,
+                        b.local_dt_scale.as_ptr() as usize,
+                        b.inv_hx.as_ptr() as usize,
+                    ],
+                )
+            });
+        assert_eq!(caps_2, caps_1, "SoA precond buffers resized on step 2");
+        assert_eq!(ptrs_2, ptrs_1, "SoA precond buffers reallocated on step 2");
+
+        let dp_analytic =
+            compressible_darcy_forchheimer_dp(law, eps, slab_len, mdot_mid, mu, t0, p_dn);
+        (rep, dp_sim, dp_analytic)
+    };
+
+    let (rep_base, dp_base, dp_ana_base) = run_case(LowMachPrecond::None, 12_000);
+    let ws_cfg = WeissSmithPrecondConfig::default();
+    let (rep_ws, dp_ws, dp_ana_ws) = run_case(LowMachPrecond::WeissSmith(ws_cfg), 2_000);
+
+    assert!(rep_base.converged, "baseline did not converge: {rep_base:?}");
+    assert!(rep_ws.converged, "Weiss-Smith did not converge: {rep_ws:?}");
+    assert!(!rep_ws.diverged);
+    assert!(
+        rep_ws.substeps < 1_000,
+        "expected O(10^2) cold-start substeps with Weiss-Smith, got {} (baseline {})",
+        rep_ws.substeps,
+        rep_base.substeps
+    );
+    assert!(
+        rep_ws.substeps * 10 < rep_base.substeps,
+        "expected >=10x cold-start substep reduction: ws={} vs base={}",
+        rep_ws.substeps,
+        rep_base.substeps
+    );
+    let dp_diff_rel = (dp_ws - dp_base).abs() / dp_base.abs().max(1e-12);
+    let err_ana_ws = (dp_ws - dp_ana_ws).abs() / dp_ana_ws.abs().max(1e-12);
+    let err_ana_base = (dp_base - dp_ana_base).abs() / dp_ana_base.abs().max(1e-12);
+    assert!(
+        dp_diff_rel < 2e-3,
+        "steady-state dp changed: ws={dp_ws:.3} vs base={dp_base:.3} (rel={dp_diff_rel:.4e})"
+    );
+    assert!(
+        err_ana_ws < 0.02,
+        "Weiss-Smith analytic err too large: {err_ana_ws:.4} (baseline {err_ana_base:.4})"
+    );
 }

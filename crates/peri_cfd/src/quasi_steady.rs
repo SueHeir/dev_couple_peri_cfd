@@ -44,7 +44,7 @@ use std::any::TypeId;
 use std::marker::PhantomData;
 
 use cfd_eos::{Eos, EosResource};
-use cfd_solver::{RkStage, SolverState, TimeIntegratorResource};
+use cfd_solver::{RkStage, SolverConfig, SolverState, TimeIntegratorResource};
 use cfd_state::{CfdState, ConsVar};
 use field_core::{FieldRegistry, FvMesh, MeshScheduleSet, UniformMesh};
 use grass_app::prelude::*;
@@ -111,11 +111,79 @@ pub enum PorousFlowAdvanceMode {
     },
 }
 
+/// Configuration for Weiss–Smith (1995) low-Mach pseudo-time preconditioning,
+/// optional cell-local pseudo-time stepping, and optional Anderson acceleration.
+///
+/// Preconditioning scales the pseudo-time acoustic wave speeds from `O(c)` down
+/// to `O(U_r)` where `U_r = min(c, max(|u|, min_velocity, min_mach * c))`, and
+/// matrix-free Anderson acceleration (Walker & Ni 2011) accelerates both
+/// convective flushing and porous pressure diffusion, cutting cold-start
+/// low-Mach relaxation from `O(10⁴)` to `O(10²)` pseudo-steps while leaving
+/// the discrete steady-state residual `R(U_ε) = 0` unchanged.
+#[derive(Clone, Copy, Debug)]
+pub struct WeissSmithPrecondConfig {
+    /// Minimum cutoff Mach number `M_cut ∈ (0, 1]` used to bound the
+    /// preconditioning reference velocity `U_r = min(c, max(|u|, M_cut * c))`
+    /// near stagnation points (default `0.05`).
+    pub min_mach: f64,
+    /// Optional physical velocity floor [m/s] included in `U_r` (default `0.0`).
+    pub min_velocity: f64,
+    /// Optional pseudo-time CFL override. When `None`, uses `SolverConfig.cfl`
+    /// (default `Some(1.0)` for TVD-RK3 pseudo-time marching).
+    pub cfl_pseudo: Option<f64>,
+    /// When `true`, scale each cell's RHS by `Δτ_c / Δτ_global` (capped by
+    /// `max_local_dt_ratio`) using an allocation-free SoA column so stretched
+    /// or non-uniform-speed meshes advance at their local preconditioned CFL
+    /// limit.
+    pub local_time_stepping: bool,
+    /// Upper bound on `Δτ_c / Δτ_global` when `local_time_stepping` is `true`
+    /// (default `4.0`).
+    pub max_local_dt_ratio: f64,
+    /// History depth `m` (`0..=8`) for allocation-free SoA Type-II Anderson
+    /// acceleration applied every `anderson_interval` pseudo-steps (`0`
+    /// disables Anderson acceleration; default `8`).
+    pub anderson_depth: usize,
+    /// Number of pseudo-time steps between Anderson acceleration updates
+    /// (default `10`).
+    pub anderson_interval: usize,
+    /// Relative Tikhonov regularization for the `m × m` Anderson normal
+    /// equations (default `1e-10`).
+    pub anderson_reg: f64,
+}
+
+impl Default for WeissSmithPrecondConfig {
+    fn default() -> Self {
+        Self {
+            min_mach: 0.05,
+            min_velocity: 0.0,
+            cfl_pseudo: Some(1.0),
+            local_time_stepping: true,
+            max_local_dt_ratio: 4.0,
+            anderson_depth: 8,
+            anderson_interval: 10,
+            anderson_reg: 1e-10,
+        }
+    }
+}
+
+/// Pseudo-time convergence acceleration strategy for [`QuasiSteadyConfig`].
+#[derive(Clone, Copy, Debug, Default)]
+pub enum LowMachPrecond {
+    /// Unpreconditioned global acoustic CFL pseudo-time marching.
+    #[default]
+    None,
+    /// Weiss–Smith (1995) low-Mach preconditioning with optional cell-local
+    /// pseudo-time stepping.
+    WeissSmith(WeissSmithPrecondConfig),
+}
+
 /// Configuration for the quasi-steady / dual-time porous-flow advance driver.
 #[derive(Clone, Copy, Debug)]
 pub struct QuasiSteadyConfig {
     /// Advance mode (`QuasiSteady` or `DualTime`).
     pub mode: PorousFlowAdvanceMode,
+    /// Pseudo-time low-Mach preconditioning / local pseudo-time stepping.
+    pub preconditioning: LowMachPrecond,
     /// Hard safety cap on pseudo-time steps per macroscopic solid step.
     pub max_substeps: usize,
     /// Minimum pseudo-time steps before convergence may be declared.
@@ -146,6 +214,7 @@ impl Default for QuasiSteadyConfig {
     fn default() -> Self {
         Self {
             mode: PorousFlowAdvanceMode::QuasiSteady,
+            preconditioning: LowMachPrecond::None,
             max_substeps: 20_000,
             min_substeps: 4,
             check_interval: 10,
@@ -156,6 +225,225 @@ impl Default for QuasiSteadyConfig {
             sync_physical_clock: true,
             zero_porosity_rate: true,
         }
+    }
+}
+
+// ─── Weiss–Smith (1995) low-Mach preconditioning math ────────────────────────
+
+/// Compute the Weiss–Smith preconditioning parameter `β² = (U_r / c)² ∈ (0, 1]`
+/// from squared velocity magnitude `speed_sq`, sound speed `c`, and `cfg`.
+#[inline]
+pub fn weiss_smith_beta_sq(speed_sq: f64, c: f64, cfg: &WeissSmithPrecondConfig) -> f64 {
+    let c_safe = c.max(1e-12);
+    let m_cut = cfg.min_mach.clamp(1e-4, 1.0);
+    let u_mag = speed_sq.max(0.0).sqrt();
+    let u_r = u_mag
+        .max(cfg.min_velocity.max(0.0))
+        .max(m_cut * c_safe)
+        .min(c_safe);
+    let beta = (u_r / c_safe).clamp(1e-4, 1.0);
+    beta * beta
+}
+
+/// Maximum preconditioned characteristic speed `|u'_n| + c'` for normal
+/// velocity `un`, sound speed `c`, and Weiss–Smith parameter `beta_sq`.
+#[inline]
+pub fn weiss_smith_max_wave_speed(un: f64, c: f64, beta_sq: f64) -> f64 {
+    let u_prime = 0.5 * (1.0 + beta_sq) * un;
+    let diff = (1.0 - beta_sq) * un;
+    let c_prime = 0.5 * (diff * diff + 4.0 * beta_sq * c * c).sqrt();
+    u_prime.abs() + c_prime
+}
+
+/// Apply the inverse Weiss–Smith preconditioning matrix `P⁻¹ = M Γ⁻¹` to a
+/// conserved residual `rhs` at intrinsic state `u_intr`:
+///
+/// ```text
+///   P⁻¹ R = R - (1 - β²) (R_p / c²) [1, u, v, w, H]^T,
+///   R_p   = (γ - 1) (R_{ρE} - u·R_{ρu} + ½ |u|² R_ρ).
+/// ```
+///
+/// Exact rank-1 analytic operator: `P⁻¹ R = 0 ⟺ R = 0` for all `β² > 0`, and
+/// `P⁻¹ = I` identically at `β² = 1`.
+#[inline]
+pub fn apply_weiss_smith_precond_inv(
+    rhs: ConsVar,
+    u_intr: &ConsVar,
+    eos: &dyn Eos,
+    beta_sq: f64,
+) -> ConsVar {
+    if beta_sq >= 1.0 - 1e-12 {
+        return rhs;
+    }
+    let inv_rho = 1.0 / u_intr.rho.max(1e-30);
+    let ux = u_intr.rho_u * inv_rho;
+    let uy = u_intr.rho_v * inv_rho;
+    let uz = u_intr.rho_w * inv_rho;
+    let q2 = ux * ux + uy * uy + uz * uz;
+    let p = eos.pressure(u_intr).max(1e-30);
+    let c = eos.sound_speed(u_intr).max(1e-12);
+    let c2 = c * c;
+    let gamma = (c2 * u_intr.rho / p).clamp(1.01, 3.0);
+    let h_total = (u_intr.rho_e + p) * inv_rho;
+
+    let r_p = (gamma - 1.0)
+        * (rhs.rho_e - (ux * rhs.rho_u + uy * rhs.rho_v + uz * rhs.rho_w) + 0.5 * q2 * rhs.rho);
+    let delta_rho = -(1.0 - beta_sq) * (r_p / c2);
+    ConsVar {
+        rho: rhs.rho + delta_rho,
+        rho_u: rhs.rho_u + ux * delta_rho,
+        rho_v: rhs.rho_v + uy * delta_rho,
+        rho_w: rhs.rho_w + uz * delta_rho,
+        rho_e: rhs.rho_e + h_total * delta_rho,
+    }
+}
+
+/// Apply the forward Weiss–Smith preconditioning matrix `P = Γ M⁻¹` to a
+/// conserved state jump `du` at intrinsic state `u_intr`:
+///
+/// ```text
+///   P ΔU = ΔU + ((1 - β²) / β²) (ΔU_p / c²) [1, u, v, w, H]^T.
+/// ```
+#[inline]
+pub fn apply_weiss_smith_precond_fwd(
+    du: ConsVar,
+    u_intr: &ConsVar,
+    eos: &dyn Eos,
+    beta_sq: f64,
+) -> ConsVar {
+    if beta_sq >= 1.0 - 1e-12 {
+        return du;
+    }
+    let inv_rho = 1.0 / u_intr.rho.max(1e-30);
+    let ux = u_intr.rho_u * inv_rho;
+    let uy = u_intr.rho_v * inv_rho;
+    let uz = u_intr.rho_w * inv_rho;
+    let q2 = ux * ux + uy * uy + uz * uz;
+    let p = eos.pressure(u_intr).max(1e-30);
+    let c = eos.sound_speed(u_intr).max(1e-12);
+    let c2 = c * c;
+    let gamma = (c2 * u_intr.rho / p).clamp(1.01, 3.0);
+    let h_total = (u_intr.rho_e + p) * inv_rho;
+
+    let du_p = (gamma - 1.0)
+        * (du.rho_e - (ux * du.rho_u + uy * du.rho_v + uz * du.rho_w) + 0.5 * q2 * du.rho);
+    let delta_rho = ((1.0 - beta_sq) / beta_sq.max(1e-8)) * (du_p / c2);
+    ConsVar {
+        rho: du.rho + delta_rho,
+        rho_u: du.rho_u + ux * delta_rho,
+        rho_v: du.rho_v + uy * delta_rho,
+        rho_w: du.rho_w + uz * delta_rho,
+        rho_e: du.rho_e + h_total * delta_rho,
+    }
+}
+
+#[inline]
+fn euler_physical_normal_flux(u: &ConsVar, p: f64, nhat: [f64; 3]) -> ConsVar {
+    let inv_rho = 1.0 / u.rho.max(1e-30);
+    let ux = u.rho_u * inv_rho;
+    let uy = u.rho_v * inv_rho;
+    let uz = u.rho_w * inv_rho;
+    let un = ux * nhat[0] + uy * nhat[1] + uz * nhat[2];
+    ConsVar {
+        rho: u.rho * un,
+        rho_u: u.rho_u * un + p * nhat[0],
+        rho_v: u.rho_v * un + p * nhat[1],
+        rho_w: u.rho_w * un + p * nhat[2],
+        rho_e: (u.rho_e + p) * un,
+    }
+}
+
+/// Weiss–Smith (1995) / Luo–Baum–Löhner (2005) preconditioned HLLC normal flux
+/// for intrinsic states `(u_l, u_r)`.
+///
+/// Replaces the acoustic signal speeds `u_n ± c` in HLLC with the Weiss–Smith
+/// preconditioned speeds `u'_n ± c'`, scaling both acoustic and dissipative
+/// eigenvalues of `P⁻¹ R(U)` to `O(U_r / Δx)` while preserving sharp contact
+/// resolution, strict `L ↔ R` symmetry (MPI rank-boundary invariance), and
+/// exact well-balancing (`F(U, U; n̂) = F_phys(U) · n̂`).
+#[inline]
+pub fn weiss_smith_preconditioned_flux_normal(
+    u_l: &ConsVar,
+    u_r: &ConsVar,
+    eos: &dyn Eos,
+    nhat: [f64; 3],
+    cfg: &WeissSmithPrecondConfig,
+) -> ConsVar {
+    let p_l = eos.pressure(u_l).max(1e-30);
+    let p_r = eos.pressure(u_r).max(1e-30);
+    let rho_l = u_l.rho.max(1e-30);
+    let rho_r = u_r.rho.max(1e-30);
+    let inv_rho_l = 1.0 / rho_l;
+    let inv_rho_r = 1.0 / rho_r;
+
+    let ul = [
+        u_l.rho_u * inv_rho_l,
+        u_l.rho_v * inv_rho_l,
+        u_l.rho_w * inv_rho_l,
+    ];
+    let ur = [
+        u_r.rho_u * inv_rho_r,
+        u_r.rho_v * inv_rho_r,
+        u_r.rho_w * inv_rho_r,
+    ];
+    let q2_l = ul[0] * ul[0] + ul[1] * ul[1] + ul[2] * ul[2];
+    let q2_r = ur[0] * ur[0] + ur[1] * ur[1] + ur[2] * ur[2];
+    let c_l = eos.sound_speed(u_l).max(1e-12);
+    let c_r = eos.sound_speed(u_r).max(1e-12);
+
+    let beta_sq = weiss_smith_beta_sq(q2_l, c_l, cfg).max(weiss_smith_beta_sq(q2_r, c_r, cfg));
+    let un_l = ul[0] * nhat[0] + ul[1] * nhat[1] + ul[2] * nhat[2];
+    let un_r = ur[0] * nhat[0] + ur[1] * nhat[1] + ur[2] * nhat[2];
+
+    let up_l = 0.5 * (1.0 + beta_sq) * un_l;
+    let cp_l = 0.5 * (((1.0 - beta_sq) * un_l).powi(2) + 4.0 * beta_sq * c_l * c_l).sqrt();
+    let up_r = 0.5 * (1.0 + beta_sq) * un_r;
+    let cp_r = 0.5 * (((1.0 - beta_sq) * un_r).powi(2) + 4.0 * beta_sq * c_r * c_r).sqrt();
+
+    let s_l = (up_l - cp_l).min(up_r - cp_r).min(un_l).min(un_r);
+    let s_r = (up_l + cp_l).max(up_r + cp_r).max(un_l).max(un_r);
+
+    let f_l = euler_physical_normal_flux(u_l, p_l, nhat);
+    if s_l >= 0.0 {
+        return f_l;
+    }
+    let f_r = euler_physical_normal_flux(u_r, p_r, nhat);
+    if s_r <= 0.0 {
+        return f_r;
+    }
+
+    let dl = rho_l * (s_l - un_l);
+    let dr = rho_r * (s_r - un_r);
+    let denom = dl - dr;
+    if denom.abs() < 1e-30 {
+        return (f_l + f_r) * 0.5;
+    }
+    let s_star = (p_r - p_l + dl * un_l - dr * un_r) / denom;
+
+    if s_star >= 0.0 {
+        let d_star = (s_l - s_star).abs().max(1e-30) * if s_l - s_star < 0.0 { -1.0 } else { 1.0 };
+        let factor = rho_l * (s_l - un_l) / d_star;
+        let e_l = u_l.rho_e * inv_rho_l;
+        let u_star = ConsVar {
+            rho: factor,
+            rho_u: factor * (ul[0] + (s_star - un_l) * nhat[0]),
+            rho_v: factor * (ul[1] + (s_star - un_l) * nhat[1]),
+            rho_w: factor * (ul[2] + (s_star - un_l) * nhat[2]),
+            rho_e: factor * (e_l + (s_star - un_l) * (s_star + p_l / dl)),
+        };
+        f_l + (u_star - *u_l) * s_l
+    } else {
+        let d_star = (s_r - s_star).abs().max(1e-30) * if s_r - s_star < 0.0 { -1.0 } else { 1.0 };
+        let factor = rho_r * (s_r - un_r) / d_star;
+        let e_r = u_r.rho_e * inv_rho_r;
+        let u_star = ConsVar {
+            rho: factor,
+            rho_u: factor * (ur[0] + (s_star - un_r) * nhat[0]),
+            rho_v: factor * (ur[1] + (s_star - un_r) * nhat[1]),
+            rho_w: factor * (ur[2] + (s_star - un_r) * nhat[2]),
+            rho_e: factor * (e_r + (s_star - un_r) * (s_star + p_r / dr)),
+        };
+        f_r + (u_star - *u_r) * s_r
     }
 }
 
@@ -222,6 +510,32 @@ pub struct QuasiSteadySoaBuffers {
     pub u_nm1_rho_w: Vec<f64>,
     pub u_nm1_rho_e: Vec<f64>,
 
+    // Per-cell Weiss–Smith preconditioning & local pseudo-time stepping SoA columns.
+    pub cell_beta_sq: Vec<f64>,
+    pub local_dt_scale: Vec<f64>,
+    pub inv_hx: Vec<f64>,
+    pub inv_hy: Vec<f64>,
+    pub inv_hz: Vec<f64>,
+    /// Whether `inv_h*` geometry inverse spacings have been cached for the
+    /// current mesh size.
+    pub geom_initialized: bool,
+
+    // Flat SoA Anderson Acceleration scratch & history columns (allocation-free
+    // after initial sizing to `n_cells` and `aa_max_depth`).
+    pub aa_x_prev: Vec<f64>,
+    pub aa_g_prev: Vec<f64>,
+    pub aa_f_prev: Vec<f64>,
+    pub aa_f_curr: Vec<f64>,
+    pub aa_cand: Vec<f64>,
+    /// Ring buffer of `Δg` columns (`aa_max_depth * 5 * n_cells`).
+    pub aa_dg: Vec<f64>,
+    /// Ring buffer of `Δf` columns (`aa_max_depth * 5 * n_cells`).
+    pub aa_df: Vec<f64>,
+    pub aa_max_depth: usize,
+    pub aa_count: usize,
+    pub aa_head: usize,
+    pub aa_has_prev: bool,
+
     /// Whether `u_n_*` holds a valid physical-time snapshot.
     pub has_u_n: bool,
     /// Whether `u_nm1_*` holds a valid physical-time snapshot.
@@ -236,6 +550,16 @@ pub struct QuasiSteadySoaBuffers {
     pub active_alpha: [f64; 3],
     /// Whether to apply Melson–Sanetrik–Atkins point-implicit scaling in `PreUpdate`.
     pub active_point_implicit_scale: bool,
+    /// Active low-Mach preconditioning configuration (disarmed outside driver).
+    pub active_precond: LowMachPrecond,
+    /// Active CFL number for preconditioned pseudo-time stepping.
+    pub active_cfl: f64,
+    /// Last unpreconditioned acoustic CFL timestep `Δt_acoustic` (s) captured
+    /// before preconditioned CFL override (used for invariant residual scaling
+    /// and `QuasiSteadyReport::dt_acoustic_mean`).
+    pub last_dt_acoustic: f64,
+    /// Last pseudo-timestep `Δτ` (s) used to advance the step.
+    pub last_dt_pseudo: f64,
 
     /// Reference scales `[rho_ref, mom_ref, e_ref]` used to nondimensionalize
     /// state changes and residuals.
@@ -282,7 +606,100 @@ impl QuasiSteadySoaBuffers {
             self.u_nm1_rho_v.resize(n_cells, 0.0);
             self.u_nm1_rho_w.resize(n_cells, 0.0);
             self.u_nm1_rho_e.resize(n_cells, 0.0);
+
+            self.cell_beta_sq.resize(n_cells, 1.0);
+            self.local_dt_scale.resize(n_cells, 1.0);
+            self.inv_hx.resize(n_cells, 0.0);
+            self.inv_hy.resize(n_cells, 0.0);
+            self.inv_hz.resize(n_cells, 0.0);
+            self.geom_initialized = false;
         }
+    }
+
+    /// Cache per-cell inverse directional spacings `inv_h_d = (0.5 Σ |A_f,d|) / V_c`
+    /// into flat SoA columns once per mesh size (allocation-free after first call,
+    /// works for any `FvMesh` and is identical across MPI decompositions).
+    pub fn ensure_mesh_geometry<M: FvMesh>(&mut self, mesh: &M) {
+        let n_total = mesh.n_cells_total();
+        self.ensure_size(n_total);
+        if self.geom_initialized {
+            return;
+        }
+        self.inv_hx[..n_total].fill(0.0);
+        self.inv_hy[..n_total].fill(0.0);
+        self.inv_hz[..n_total].fill(0.0);
+        // Track which axes have at least one interior face (including MPI halo
+        // faces) so 1-cell-thick degenerate axes on 1-D/2-D slabs do not
+        // artificially restrict the pseudo-time CFL.
+        let mut active_x = false;
+        let mut active_y = false;
+        let mut active_z = false;
+        mesh.for_each_face(&mut |f| {
+            let ax = f.area_normal[0].abs();
+            let ay = f.area_normal[1].abs();
+            let az = f.area_normal[2].abs();
+            if f.patch.is_none() {
+                if ax > 0.0 {
+                    active_x = true;
+                }
+                if ay > 0.0 {
+                    active_y = true;
+                }
+                if az > 0.0 {
+                    active_z = true;
+                }
+            }
+            let inv_2vo = 0.5 / mesh.cell_volume(f.owner).max(1e-30);
+            self.inv_hx[f.owner] += ax * inv_2vo;
+            self.inv_hy[f.owner] += ay * inv_2vo;
+            self.inv_hz[f.owner] += az * inv_2vo;
+            if f.patch.is_none() && mesh.is_local_cell(f.other) {
+                let inv_2vr = 0.5 / mesh.cell_volume(f.other).max(1e-30);
+                self.inv_hx[f.other] += ax * inv_2vr;
+                self.inv_hy[f.other] += ay * inv_2vr;
+                self.inv_hz[f.other] += az * inv_2vr;
+            }
+        });
+        if !active_x && (active_y || active_z) {
+            self.inv_hx[..n_total].fill(0.0);
+        }
+        if !active_y && (active_x || active_z) {
+            self.inv_hy[..n_total].fill(0.0);
+        }
+        if !active_z && (active_x || active_y) {
+            self.inv_hz[..n_total].fill(0.0);
+        }
+        self.geom_initialized = true;
+    }
+
+    /// Pre-size flat Anderson Acceleration SoA scratch and ring-buffer columns
+    /// once per `(n_cells, depth)` pair (allocation-free on all subsequent steps).
+    pub fn ensure_aa_size(&mut self, n_cells: usize, depth: usize) {
+        let m = depth.min(8);
+        let vec_len = 5 * n_cells;
+        if self.aa_x_prev.len() != vec_len {
+            self.aa_x_prev.resize(vec_len, 0.0);
+            self.aa_g_prev.resize(vec_len, 0.0);
+            self.aa_f_prev.resize(vec_len, 0.0);
+            self.aa_f_curr.resize(vec_len, 0.0);
+            self.aa_cand.resize(vec_len, 0.0);
+        }
+        let hist_len = m * vec_len;
+        if self.aa_dg.len() != hist_len || self.aa_max_depth != m {
+            self.aa_dg.resize(hist_len, 0.0);
+            self.aa_df.resize(hist_len, 0.0);
+            self.aa_max_depth = m;
+        }
+    }
+
+    /// Reset Anderson Acceleration history and seed `aa_x_prev` from `state.u`
+    /// without allocating.
+    pub fn reset_aa_from_state(&mut self, state: &CfdState, n_cells: usize, depth: usize) {
+        self.ensure_aa_size(n_cells, depth);
+        self.aa_count = 0;
+        self.aa_head = 0;
+        self.aa_has_prev = false;
+        copy_state_to_flat(state, n_cells, &mut self.aa_x_prev);
     }
 
     /// Current column length.
@@ -366,16 +783,15 @@ impl QuasiSteadySoaBuffers {
         self.active_alpha = [0.0; 3];
     }
 
-    /// Compute reference scales `[rho_ref, mom_ref, e_ref]` and characteristic
-    /// acoustic timescale `ref_timescale = Δx_min / c_ref` from the current
-    /// local CFD state.
-    pub fn update_ref_scales<M: FvMesh>(
-        &mut self,
+    /// Compute raw local sums `(rho_sum, c_sum, e_sum, v_min, n_local)` for
+    /// reference scaling so MPI callers can all-reduce before calling
+    /// [`Self::set_ref_scales_from_totals`].
+    pub fn ref_scale_local_totals<M: FvMesh>(
         mesh: &M,
         state: &CfdState,
         por: &PorosityField,
         eos: &dyn Eos,
-    ) {
+    ) -> (f64, f64, f64, f64, usize) {
         let n_total = mesh.n_cells_total();
         let mut rho_sum = 0.0;
         let mut c_sum = 0.0;
@@ -383,12 +799,12 @@ impl QuasiSteadySoaBuffers {
         let mut v_min = f64::INFINITY;
         let mut n_local = 0usize;
 
-        for c in 0..n_total {
+        for (c, &u_c) in state.u.iter().enumerate().take(n_total) {
             if !mesh.is_local_cell(c) {
                 continue;
             }
             let eps = por.eps.get(c).copied().unwrap_or(1.0).max(1e-12);
-            let u_intr = state.u[c] * (1.0 / eps);
+            let u_intr = u_c * (1.0 / eps);
             let rho = u_intr.rho.abs().max(1e-12);
             let c_snd = eos.sound_speed(&u_intr).abs().max(1.0);
             let e = u_intr.rho_e.abs().max(1.0);
@@ -399,7 +815,20 @@ impl QuasiSteadySoaBuffers {
             n_local += 1;
         }
 
-        let denom = n_local.max(1) as f64;
+        (rho_sum, c_sum, e_sum, v_min, n_local)
+    }
+
+    /// Finalize `ref_scales` and `ref_timescale` from (possibly MPI-reduced)
+    /// domain totals.
+    pub fn set_ref_scales_from_totals(
+        &mut self,
+        rho_sum: f64,
+        c_sum: f64,
+        e_sum: f64,
+        v_min: f64,
+        n_cells: usize,
+    ) {
+        let denom = n_cells.max(1) as f64;
         let rho_ref = (rho_sum / denom).max(1e-6);
         let c_ref = (c_sum / denom).max(1.0);
         let e_ref = (e_sum / denom).max(1.0);
@@ -411,6 +840,21 @@ impl QuasiSteadySoaBuffers {
 
         self.ref_scales = [rho_ref, rho_ref * c_ref, e_ref];
         self.ref_timescale = (dx_ref / c_ref).max(1e-15);
+    }
+
+    /// Compute reference scales `[rho_ref, mom_ref, e_ref]` and characteristic
+    /// acoustic timescale `ref_timescale = Δx_min / c_ref` from the current
+    /// local CFD state.
+    pub fn update_ref_scales<M: FvMesh>(
+        &mut self,
+        mesh: &M,
+        state: &CfdState,
+        por: &PorosityField,
+        eos: &dyn Eos,
+    ) {
+        let (rho_sum, c_sum, e_sum, v_min, n_local) =
+            Self::ref_scale_local_totals(mesh, state, por, eos);
+        self.set_ref_scales_from_totals(rho_sum, c_sum, e_sum, v_min, n_local);
     }
 
     /// Compute dimensionless L2 and L∞ norms of `state.u - prev_*` over local
@@ -476,11 +920,10 @@ impl QuasiSteadySoaBuffers {
         let mut max_abs = 0.0f64;
         let mut n_local = 0usize;
 
-        for c in 0..n_total {
+        for (c, &r) in state.rhs.iter().enumerate().take(n_total) {
             if !mesh.is_local_cell(c) {
                 continue;
             }
-            let r = state.rhs[c];
             let r0 = r.rho * s_rho;
             let r1 = r.rho_u * s_mom;
             let r2 = r.rho_v * s_mom;
@@ -500,10 +943,123 @@ impl QuasiSteadySoaBuffers {
     }
 }
 
+// ─── PreHalo preconditioned CFL & local pseudo-time stepping system ──────────
+
+/// `MeshScheduleSet::PreHalo` system that records the unpreconditioned acoustic
+/// CFL timestep (`bufs.last_dt_acoustic`) and, when Weiss–Smith low-Mach
+/// preconditioning is active, computes per-cell `β_c²`, global preconditioned
+/// pseudo-timestep `Δτ`, and optional cell-local pseudo-time step multipliers
+/// `Δτ_c / Δτ_global` in allocation-free SoA columns.
+pub fn precond_cfl_system<M: FvMesh>(
+    mesh: Res<M>,
+    reg: Res<FieldRegistry>,
+    eos: Option<Res<EosResource>>,
+    mut solver: ResMut<SolverState>,
+    mut bufs: ResMut<QuasiSteadySoaBuffers>,
+    #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
+) {
+    if solver.rk_stage != RkStage::First {
+        return;
+    }
+
+    // Always capture the acoustic CFL timestep computed by `cfl_system` in `Setup`.
+    bufs.last_dt_acoustic = solver.dt;
+    bufs.last_dt_pseudo = solver.dt;
+
+    let LowMachPrecond::WeissSmith(ws) = bufs.active_precond else {
+        return;
+    };
+    let Some(eos_res) = eos else {
+        return;
+    };
+    let eos: &dyn Eos = &*eos_res.0;
+    let state = reg.expect::<CfdState>("CfdState not registered");
+    let por = reg.expect::<PorosityField>("PorosityField not registered");
+    let n_total = mesh.n_cells_total();
+    bufs.ensure_mesh_geometry(&*mesh);
+
+    let cfl = ws
+        .cfl_pseudo
+        .unwrap_or(if bufs.active_cfl > 0.0 {
+            bufs.active_cfl
+        } else {
+            0.4
+        })
+        .max(1e-3);
+
+    #[allow(unused_mut)]
+    let mut dt_min = f64::INFINITY;
+
+    for c in 0..n_total {
+        if !mesh.is_local_cell(c) {
+            bufs.cell_beta_sq[c] = 1.0;
+            bufs.local_dt_scale[c] = 1.0;
+            continue;
+        }
+        let eps = por.eps.get(c).copied().unwrap_or(1.0).max(1e-12);
+        let u_intr = state.u[c] * (1.0 / eps);
+        if u_intr.rho <= 0.0 || !u_intr.rho.is_finite() {
+            bufs.cell_beta_sq[c] = 1.0;
+            bufs.local_dt_scale[c] = 1.0;
+            continue;
+        }
+        let inv_rho = 1.0 / u_intr.rho;
+        let ux = u_intr.rho_u * inv_rho;
+        let uy = u_intr.rho_v * inv_rho;
+        let uz = u_intr.rho_w * inv_rho;
+        let q2 = ux * ux + uy * uy + uz * uz;
+        let c_snd = eos.sound_speed(&u_intr).max(1e-12);
+
+        let beta_sq = weiss_smith_beta_sq(q2, c_snd, &ws);
+        bufs.cell_beta_sq[c] = beta_sq;
+
+        let lam_x = weiss_smith_max_wave_speed(ux, c_snd, beta_sq);
+        let lam_y = weiss_smith_max_wave_speed(uy, c_snd, beta_sq);
+        let lam_z = weiss_smith_max_wave_speed(uz, c_snd, beta_sq);
+        let lam_c = lam_x * bufs.inv_hx[c] + lam_y * bufs.inv_hy[c] + lam_z * bufs.inv_hz[c];
+        if lam_c > 0.0 && lam_c.is_finite() {
+            let dt_c = cfl / lam_c;
+            bufs.local_dt_scale[c] = dt_c;
+            dt_min = dt_min.min(dt_c);
+        } else {
+            bufs.local_dt_scale[c] = 0.0;
+        }
+    }
+
+    #[cfg(feature = "mpi-routing")]
+    if let Some(comm_res) = comm.as_deref() {
+        if comm_res.size() > 1 {
+            dt_min = comm_res.0.all_reduce_min_f64(dt_min);
+        }
+    }
+
+    if !dt_min.is_finite() || dt_min <= 0.0 {
+        bufs.local_dt_scale[..n_total].fill(1.0);
+        return;
+    }
+
+    solver.dt = dt_min;
+    bufs.last_dt_pseudo = dt_min;
+
+    if ws.local_time_stepping {
+        let max_ratio = ws.max_local_dt_ratio.max(1.0);
+        let inv_dt_min = 1.0 / dt_min;
+        for (c, scale) in bufs.local_dt_scale.iter_mut().enumerate().take(n_total) {
+            if mesh.is_local_cell(c) && *scale > 0.0 {
+                *scale = (*scale * inv_dt_min).clamp(1.0, max_ratio);
+            } else {
+                *scale = 1.0;
+            }
+        }
+    } else {
+        bufs.local_dt_scale[..n_total].fill(1.0);
+    }
+}
+
 // ─── PreUpdate dual-time source & residual-monitoring system ─────────────────
 
-/// `MeshScheduleSet::PreUpdate` system for dual-time stepping and exact
-/// unscaled PDE residual monitoring.
+/// `MeshScheduleSet::PreUpdate` system for dual-time stepping, exact unscaled
+/// PDE residual monitoring, and Weiss–Smith low-Mach preconditioning.
 ///
 /// Runs after all flux (`Flux`) and interphase source (`PostFlux`) systems and
 /// immediately before `Update`:
@@ -512,19 +1068,22 @@ impl QuasiSteadySoaBuffers {
 ///    `CfdState.rhs`.
 /// 2. On `RkStage::First`, records the exact unscaled dimensionless L2 and L∞
 ///    norms of `CfdState.rhs` into `bufs.last_residual_l2` /
-///    `bufs.last_residual_linf`.
-/// 3. When `bufs.active_dt_solid > 0.0 && bufs.active_point_implicit_scale`,
-///    applies Melson–Sanetrik–Atkins (1993) diagonal scaling
-///    `1 / (1 + α_0 Δτ / Δt_solid)` to `CfdState.rhs` for unconditional
-///    pseudo-time stability.
+///    `bufs.last_residual_linf` (scaled by the acoustic timescale so residual
+///    magnitudes are directly comparable with or without preconditioning).
+/// 3. Applies Weiss–Smith `P⁻¹ = M Γ⁻¹` preconditioning (when active),
+///    Melson–Sanetrik–Atkins (1993) diagonal scaling (when dual-time point-
+///    implicit scaling is active), and optional cell-local pseudo-timestep
+///    scaling `Δτ_c / Δτ_global`.
 pub fn dual_time_pre_update_system<M: FvMesh>(
     mesh: Res<M>,
     reg: Res<FieldRegistry>,
+    eos: Option<Res<EosResource>>,
     solver: Res<SolverState>,
     mut bufs: ResMut<QuasiSteadySoaBuffers>,
     #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
 ) {
     let mut state = reg.expect_mut::<CfdState>("CfdState not registered");
+    let por = reg.get::<PorosityField>();
     let n_total = mesh.n_cells_total();
     bufs.pre_update_active = true;
 
@@ -567,12 +1126,19 @@ pub fn dual_time_pre_update_system<M: FvMesh>(
     }
 
     if solver.rk_stage == RkStage::First && bufs.ref_scales[0] > 0.0 {
+        let dt_res_scale = if bufs.last_dt_acoustic > 0.0 {
+            bufs.last_dt_acoustic
+        } else {
+            solver.dt
+        };
         #[allow(unused_mut)]
-        let (mut sum_sq, max_abs, mut n_local) = bufs.compute_rhs_norms(&*mesh, &state, solver.dt);
+        let (mut sum_sq, mut max_abs, mut n_local) =
+            bufs.compute_rhs_norms(&*mesh, &state, dt_res_scale);
         #[cfg(feature = "mpi-routing")]
         if let Some(comm_res) = comm.as_deref() {
             if comm_res.size() > 1 {
                 sum_sq = comm_res.0.all_reduce_sum_f64(sum_sq);
+                max_abs = -comm_res.0.all_reduce_min_f64(-max_abs);
                 n_local = comm_res.0.all_reduce_sum_f64(n_local as f64).round() as usize;
             }
         }
@@ -581,23 +1147,61 @@ pub fn dual_time_pre_update_system<M: FvMesh>(
         bufs.last_residual_linf = max_abs;
     }
 
-    if use_dual && bufs.active_point_implicit_scale {
+    let use_ws = matches!(bufs.active_precond, LowMachPrecond::WeissSmith(_)) && eos.is_some();
+    let use_lts = match bufs.active_precond {
+        LowMachPrecond::WeissSmith(ws) => ws.local_time_stepping,
+        LowMachPrecond::None => false,
+    };
+    let use_pi = use_dual && bufs.active_point_implicit_scale;
+
+    if use_ws {
+        let eos_ref: &dyn Eos = &*eos.as_deref().unwrap().0;
         let a0 = bufs.active_alpha[0];
-        let factor = 1.0 / (1.0 + a0 * solver.dt / dt_solid);
+        let has_beta = bufs.cell_beta_sq.len() >= n_total;
+        let has_lts = use_lts && bufs.local_dt_scale.len() >= n_total;
+
         for c in 0..n_total {
             if !mesh.is_local_cell(c) {
                 continue;
             }
-            state.rhs[c] = state.rhs[c] * factor;
+            let eps = por
+                .as_ref()
+                .and_then(|p| p.eps.get(c).copied())
+                .unwrap_or(1.0)
+                .max(1e-12);
+            let u_intr = state.u[c] * (1.0 / eps);
+            let beta_sq = if has_beta { bufs.cell_beta_sq[c] } else { 1.0 };
+            let lts = if has_lts { bufs.local_dt_scale[c] } else { 1.0 };
+
+            if use_pi {
+                let sigma = a0 * (solver.dt * lts) / dt_solid;
+                let beta_eff_sq = (beta_sq * (1.0 + sigma) / (1.0 + sigma * beta_sq)).clamp(1e-8, 1.0);
+                let factor = lts / (1.0 + sigma);
+                let r_prec = apply_weiss_smith_precond_inv(state.rhs[c], &u_intr, eos_ref, beta_eff_sq);
+                state.rhs[c] = r_prec * factor;
+            } else {
+                let r_prec = apply_weiss_smith_precond_inv(state.rhs[c], &u_intr, eos_ref, beta_sq);
+                state.rhs[c] = if has_lts { r_prec * lts } else { r_prec };
+            }
+        }
+    } else if use_pi {
+        let a0 = bufs.active_alpha[0];
+        let factor = 1.0 / (1.0 + a0 * solver.dt / dt_solid);
+        for (c, rhs_c) in state.rhs.iter_mut().enumerate().take(n_total) {
+            if !mesh.is_local_cell(c) {
+                continue;
+            }
+            *rhs_c = *rhs_c * factor;
         }
     }
 }
 
-/// Plugin registering [`QuasiSteadySoaBuffers`] and
-/// [`dual_time_pre_update_system`] in `MeshScheduleSet::PreUpdate` on a CFD
-/// sub-App.
+/// Plugin registering [`QuasiSteadySoaBuffers`], [`precond_cfl_system`] in
+/// `MeshScheduleSet::PreHalo`, and [`dual_time_pre_update_system`] in
+/// `MeshScheduleSet::PreUpdate` on a CFD sub-App.
 ///
-/// Required for [`PorousFlowAdvanceMode::DualTime`] and recommended for
+/// Required for [`PorousFlowAdvanceMode::DualTime`] and
+/// [`LowMachPrecond::WeissSmith`], and recommended for
 /// [`PorousFlowAdvanceMode::QuasiSteady`] (enables exact `RkStage::First`
 /// discrete PDE residual monitoring with zero heap allocations).
 pub struct QuasiSteadyAdvancePlugin<M: FvMesh> {
@@ -624,6 +1228,7 @@ impl<M: FvMesh> Plugin for QuasiSteadyAdvancePlugin<M> {
         if app.get_resource_ref::<QuasiSteadySoaBuffers>().is_none() {
             app.add_resource(QuasiSteadySoaBuffers::default());
         }
+        app.add_update_system(precond_cfl_system::<M>, MeshScheduleSet::PreHalo);
         app.add_update_system(dual_time_pre_update_system::<M>, MeshScheduleSet::PreUpdate);
     }
 }
@@ -679,6 +1284,329 @@ impl CfdAdvanceHost for SubAppHost<'_> {
     }
 }
 
+fn copy_state_to_flat(state: &CfdState, n_cells: usize, dst: &mut [f64]) {
+    for (c, &u) in state.u.iter().enumerate().take(n_cells) {
+        let base = 5 * c;
+        dst[base] = u.rho;
+        dst[base + 1] = u.rho_u;
+        dst[base + 2] = u.rho_v;
+        dst[base + 3] = u.rho_w;
+        dst[base + 4] = u.rho_e;
+    }
+}
+
+/// Solve an `m × m` (`m <= 8`) linear system `A x = b` via Gaussian elimination
+/// with partial pivoting on fixed-size stack arrays (zero heap allocations).
+fn solve_small_linear(m: usize, a_in: &[[f64; 8]; 8], b_in: &[f64; 8]) -> Option<[f64; 8]> {
+    let mut a = *a_in;
+    let mut b = *b_in;
+    for k in 0..m {
+        let mut piv = k;
+        let mut max_val = a[k][k].abs();
+        for (i, row) in a.iter().enumerate().take(m).skip(k + 1) {
+            if row[k].abs() > max_val {
+                max_val = row[k].abs();
+                piv = i;
+            }
+        }
+        if !max_val.is_finite() || max_val < 1e-30 {
+            return None;
+        }
+        if piv != k {
+            a.swap(k, piv);
+            b.swap(k, piv);
+        }
+        let inv_diag = 1.0 / a[k][k];
+        for i in (k + 1)..m {
+            let factor = a[i][k] * inv_diag;
+            for j in k..m {
+                a[i][j] -= factor * a[k][j];
+            }
+            b[i] -= factor * b[k];
+        }
+    }
+    let mut x = [0.0f64; 8];
+    for i in (0..m).rev() {
+        let mut sum = b[i];
+        for j in (i + 1)..m {
+            sum -= a[i][j] * x[j];
+        }
+        let val = sum / a[i][i];
+        if !val.is_finite() {
+            return None;
+        }
+        x[i] = val;
+    }
+    Some(x)
+}
+
+/// Perform one allocation-free, MPI-consistent, positivity-guarded Type-II
+/// Anderson Acceleration update on `CfdState.u` using the flat SoA buffers in
+/// `QuasiSteadySoaBuffers`. Returns `true` if `state.u` was updated.
+fn apply_anderson_step<H: CfdAdvanceHost>(host: &mut H, reg_rel: f64) -> bool {
+    let n_total = host
+        .with_res::<UniformMesh, usize>(|m| m.n_cells_total())
+        .unwrap_or(0);
+    if n_total == 0 {
+        return false;
+    }
+
+    // Phase 1: compute f_curr = g_k - x_k, update ring buffer, and assemble
+    // local normal matrix H and RHS b on stack arrays.
+    let (m_cur, h_local, b_local) = host
+        .with_res::<UniformMesh, (usize, [[f64; 8]; 8], [f64; 8])>(|mesh| {
+            host.with_res::<FieldRegistry, (usize, [[f64; 8]; 8], [f64; 8])>(|reg| {
+                let state = reg.expect::<CfdState>("CfdState");
+                host.with_res_mut::<QuasiSteadySoaBuffers, (usize, [[f64; 8]; 8], [f64; 8])>(
+                    |bufs| {
+                        let m_max = bufs.aa_max_depth.min(8);
+                        let vec_len = 5 * n_total;
+                        if m_max == 0 || bufs.aa_x_prev.len() < vec_len {
+                            return (0, [[0.0; 8]; 8], [0.0; 8]);
+                        }
+                        // Compute f_curr = g_k - x_k (stored in aa_f_curr) and copy g_k into aa_cand.
+                        for (c, &u) in state.u.iter().enumerate().take(n_total) {
+                            let base = 5 * c;
+                            bufs.aa_cand[base] = u.rho;
+                            bufs.aa_cand[base + 1] = u.rho_u;
+                            bufs.aa_cand[base + 2] = u.rho_v;
+                            bufs.aa_cand[base + 3] = u.rho_w;
+                            bufs.aa_cand[base + 4] = u.rho_e;
+                            for k in 0..5 {
+                                bufs.aa_f_curr[base + k] =
+                                    bufs.aa_cand[base + k] - bufs.aa_x_prev[base + k];
+                            }
+                        }
+
+                        if !bufs.aa_has_prev {
+                            bufs.aa_f_prev[..vec_len].copy_from_slice(&bufs.aa_f_curr[..vec_len]);
+                            bufs.aa_g_prev[..vec_len].copy_from_slice(&bufs.aa_cand[..vec_len]);
+                            bufs.aa_x_prev[..vec_len].copy_from_slice(&bufs.aa_cand[..vec_len]);
+                            bufs.aa_has_prev = true;
+                            return (0, [[0.0; 8]; 8], [0.0; 8]);
+                        }
+
+                        // Push Δf = f_k - f_{k-1} and Δg = g_k - g_{k-1} into ring slot.
+                        let slot = bufs.aa_head;
+                        let off = slot * vec_len;
+                        for idx in 0..vec_len {
+                            bufs.aa_df[off + idx] = bufs.aa_f_curr[idx] - bufs.aa_f_prev[idx];
+                            bufs.aa_dg[off + idx] = bufs.aa_cand[idx] - bufs.aa_g_prev[idx];
+                        }
+                        bufs.aa_head = (slot + 1) % m_max;
+                        if bufs.aa_count < m_max {
+                            bufs.aa_count += 1;
+                        }
+                        let m_cur = bufs.aa_count;
+
+                        let w = [
+                            1.0 / bufs.ref_scales[0].max(1e-30),
+                            1.0 / bufs.ref_scales[1].max(1e-30),
+                            1.0 / bufs.ref_scales[1].max(1e-30),
+                            1.0 / bufs.ref_scales[1].max(1e-30),
+                            1.0 / bufs.ref_scales[2].max(1e-30),
+                        ];
+                        let w2 = [w[0] * w[0], w[1] * w[1], w[2] * w[2], w[3] * w[3], w[4] * w[4]];
+
+                        let mut h_mat = [[0.0f64; 8]; 8];
+                        let mut b_vec = [0.0f64; 8];
+                        for c in 0..n_total {
+                            if !mesh.is_local_cell(c) {
+                                continue;
+                            }
+                            let base = 5 * c;
+                            for i in 0..m_cur {
+                                let off_i = i * vec_len + base;
+                                let mut bi = 0.0;
+                                for k in 0..5 {
+                                    bi += w2[k] * bufs.aa_df[off_i + k] * bufs.aa_f_curr[base + k];
+                                }
+                                b_vec[i] += bi;
+                                for (j, hij_slot) in
+                                    h_mat[i].iter_mut().enumerate().take(m_cur).skip(i)
+                                {
+                                    let off_j = j * vec_len + base;
+                                    let mut hij = 0.0;
+                                    for k in 0..5 {
+                                        hij += w2[k]
+                                            * bufs.aa_df[off_i + k]
+                                            * bufs.aa_df[off_j + k];
+                                    }
+                                    *hij_slot += hij;
+                                }
+                            }
+                        }
+                        for i in 0..m_cur {
+                            for j in 0..i {
+                                h_mat[i][j] = h_mat[j][i];
+                            }
+                        }
+                        (m_cur, h_mat, b_vec)
+                    },
+                )
+                .unwrap()
+            })
+            .unwrap()
+        })
+        .unwrap();
+
+    if m_cur == 0 {
+        return false;
+    }
+
+    // Phase 2: MPI all-reduce of the tiny m_cur × m_cur normal matrix and RHS.
+    #[allow(unused_mut)]
+    let mut h_mat = h_local;
+    #[allow(unused_mut)]
+    let mut b_vec = b_local;
+    #[cfg(feature = "mpi-routing")]
+    {
+        let _ = host.with_res::<CommResource, ()>(|comm_res| {
+            if comm_res.size() > 1 {
+                for i in 0..m_cur {
+                    b_vec[i] = comm_res.0.all_reduce_sum_f64(b_vec[i]);
+                    for j in i..m_cur {
+                        let g = comm_res.0.all_reduce_sum_f64(h_mat[i][j]);
+                        h_mat[i][j] = g;
+                        h_mat[j][i] = g;
+                    }
+                }
+            }
+        });
+    }
+
+    // Add relative Tikhonov regularization and solve for weights γ.
+    let mut trace = 0.0;
+    for (i, row) in h_mat.iter().enumerate().take(m_cur) {
+        trace += row[i].abs();
+    }
+    let reg = reg_rel.max(1e-14) * (trace / m_cur as f64).max(1e-30);
+    for (i, row) in h_mat.iter_mut().enumerate().take(m_cur) {
+        row[i] += reg;
+    }
+
+    let gamma = solve_small_linear(m_cur, &h_mat, &b_vec);
+
+    // Phase 3: form candidate x_cand = g_k - Σ γ_j Δg_j and check positivity.
+    #[allow(unused_mut)]
+    let mut ok_local = if let Some(g) = gamma {
+        host.with_res::<UniformMesh, bool>(|mesh| {
+            host.with_res::<FieldRegistry, bool>(|reg| {
+                host.with_res::<EosResource, bool>(|eos| {
+                    let por = reg.expect::<PorosityField>("PorosityField");
+                    let eos_ref: &dyn Eos = &*eos.0;
+                    host.with_res_mut::<QuasiSteadySoaBuffers, bool>(|bufs| {
+                        let vec_len = 5 * n_total;
+                        // Save f_prev, g_prev BEFORE mutating aa_cand.
+                        bufs.aa_f_prev[..vec_len].copy_from_slice(&bufs.aa_f_curr[..vec_len]);
+                        bufs.aa_g_prev[..vec_len].copy_from_slice(&bufs.aa_cand[..vec_len]);
+
+                        let mut ok = true;
+                        for c in 0..n_total {
+                            if !mesh.is_local_cell(c) {
+                                continue;
+                            }
+                            let base = 5 * c;
+                            for (j, &gj) in g.iter().enumerate().take(m_cur) {
+                                let off_j = j * vec_len + base;
+                                for k in 0..5 {
+                                    bufs.aa_cand[base + k] -= gj * bufs.aa_dg[off_j + k];
+                                }
+                            }
+                            let eps = por.eps.get(c).copied().unwrap_or(1.0).max(1e-12);
+                            let u_cand = ConsVar {
+                                rho: bufs.aa_cand[base],
+                                rho_u: bufs.aa_cand[base + 1],
+                                rho_v: bufs.aa_cand[base + 2],
+                                rho_w: bufs.aa_cand[base + 3],
+                                rho_e: bufs.aa_cand[base + 4],
+                            };
+                            let u_intr = u_cand * (1.0 / eps);
+                            let p = eos_ref.pressure(&u_intr);
+                            if !u_intr.rho.is_finite()
+                                || !u_intr.rho_e.is_finite()
+                                || !p.is_finite()
+                                || u_intr.rho <= 0.0
+                                || p <= 0.0
+                            {
+                                ok = false;
+                            }
+                        }
+                        ok
+                    })
+                    .unwrap()
+                })
+                .unwrap()
+            })
+            .unwrap()
+        })
+        .unwrap()
+    } else {
+        // Singular solve: update f_prev, g_prev, x_prev to g_k and reset history.
+        let _ = host.with_res_mut::<QuasiSteadySoaBuffers, ()>(|bufs| {
+            let vec_len = 5 * n_total;
+            bufs.aa_f_prev[..vec_len].copy_from_slice(&bufs.aa_f_curr[..vec_len]);
+            bufs.aa_g_prev[..vec_len].copy_from_slice(&bufs.aa_cand[..vec_len]);
+            bufs.aa_x_prev[..vec_len].copy_from_slice(&bufs.aa_cand[..vec_len]);
+            bufs.aa_count = 0;
+            bufs.aa_head = 0;
+        });
+        return false;
+    };
+
+    #[cfg(feature = "mpi-routing")]
+    {
+        if let Some(bad_global) = host.with_res::<CommResource, f64>(|comm_res| {
+            if comm_res.size() > 1 {
+                comm_res.0.all_reduce_sum_f64(if ok_local { 0.0 } else { 1.0 })
+            } else if ok_local {
+                0.0
+            } else {
+                1.0
+            }
+        }) {
+            if bad_global > 0.0 {
+                ok_local = false;
+            }
+        }
+    }
+
+    // Phase 4: commit candidate to CfdState.u if globally positive, else fall back.
+    if ok_local {
+        host.with_res::<UniformMesh, ()>(|mesh| {
+            host.with_res::<FieldRegistry, ()>(|reg| {
+                let mut state = reg.expect_mut::<CfdState>("CfdState");
+                host.with_res_mut::<QuasiSteadySoaBuffers, ()>(|bufs| {
+                    let vec_len = 5 * n_total;
+                    for (c, u_c) in state.u.iter_mut().enumerate().take(n_total) {
+                        if !mesh.is_local_cell(c) {
+                            continue;
+                        }
+                        let base = 5 * c;
+                        *u_c = ConsVar {
+                            rho: bufs.aa_cand[base],
+                            rho_u: bufs.aa_cand[base + 1],
+                            rho_v: bufs.aa_cand[base + 2],
+                            rho_w: bufs.aa_cand[base + 3],
+                            rho_e: bufs.aa_cand[base + 4],
+                        };
+                    }
+                    bufs.aa_x_prev[..vec_len].copy_from_slice(&bufs.aa_cand[..vec_len]);
+                });
+            });
+        });
+        true
+    } else {
+        let _ = host.with_res_mut::<QuasiSteadySoaBuffers, ()>(|bufs| {
+            let vec_len = 5 * n_total;
+            bufs.aa_x_prev[..vec_len].copy_from_slice(&bufs.aa_g_prev[..vec_len]);
+            bufs.aa_count = 0;
+            bufs.aa_head = 0;
+        });
+        false
+    }
+}
+
 fn check_positivity<M: FvMesh>(
     mesh: &M,
     state: &CfdState,
@@ -688,7 +1616,7 @@ fn check_positivity<M: FvMesh>(
     let mut ok = true;
     let mut min_p = f64::INFINITY;
     let mut min_rho = f64::INFINITY;
-    for c in 0..mesh.n_cells_total() {
+    for (c, &u_c) in state.u.iter().enumerate().take(mesh.n_cells_total()) {
         if !mesh.is_local_cell(c) {
             continue;
         }
@@ -697,7 +1625,7 @@ fn check_positivity<M: FvMesh>(
             ok = false;
             continue;
         }
-        let u_intr = state.u[c] * (1.0 / eps);
+        let u_intr = u_c * (1.0 / eps);
         let rho = u_intr.rho;
         let p = eos.pressure(&u_intr);
         if !rho.is_finite()
@@ -738,6 +1666,16 @@ fn advance_host<H: CfdAdvanceHost>(
             "PorousFlowAdvanceMode::DualTime requires QuasiSteadyAdvancePlugin::<UniformMesh> on the CFD App"
         );
     }
+    if matches!(cfg.preconditioning, LowMachPrecond::WeissSmith(_)) {
+        assert!(
+            has_bufs,
+            "LowMachPrecond::WeissSmith requires QuasiSteadyAdvancePlugin::<UniformMesh> on the CFD App"
+        );
+    }
+
+    let solver_cfl = host
+        .with_res::<SolverConfig, f64>(|c| c.cfl)
+        .unwrap_or(0.4);
 
     let n_stages = host
         .with_res::<TimeIntegratorResource, usize>(|ti| ti.integrator().n_substeps() as usize)
@@ -776,41 +1714,84 @@ fn advance_host<H: CfdAdvanceHost>(
         Some(QuasiSteadySoaBuffers::with_capacity(n_total))
     };
 
-    // Compute reference scales and set up dual-time history if active.
-    host.with_res::<UniformMesh, ()>(|mesh| {
-        host.with_res::<FieldRegistry, ()>(|reg| {
-            host.with_res::<EosResource, ()>(|eos| {
-                let state = reg.expect::<CfdState>("CfdState not registered");
-                let por = reg.expect::<PorosityField>("PorosityField not registered");
-                if let Some(ref mut fb) = fallback_bufs {
-                    fb.update_ref_scales(mesh, &state, &por, &*eos.0);
-                    fb.snapshot_prev(&state, n_total);
+    // Compute MPI-consistent reference scales and set up dual-time / preconditioning state.
+    #[allow(unused_mut)]
+    let (mut rho_sum, mut c_sum, mut e_sum, mut v_min, mut n_ref_cells) = host
+        .with_res::<UniformMesh, (f64, f64, f64, f64, usize)>(|mesh| {
+            host.with_res::<FieldRegistry, (f64, f64, f64, f64, usize)>(|reg| {
+                host.with_res::<EosResource, (f64, f64, f64, f64, usize)>(|eos| {
+                    let state = reg.expect::<CfdState>("CfdState not registered");
+                    let por = reg.expect::<PorosityField>("PorosityField not registered");
+                    QuasiSteadySoaBuffers::ref_scale_local_totals(mesh, &state, &por, &*eos.0)
+                })
+                .unwrap()
+            })
+            .unwrap()
+        })
+        .unwrap();
+
+    #[cfg(feature = "mpi-routing")]
+    {
+        if let Some((g_rho, g_c, g_e, g_vmin, g_n)) =
+            host.with_res::<CommResource, (f64, f64, f64, f64, usize)>(|comm_res| {
+                if comm_res.size() > 1 {
+                    (
+                        comm_res.0.all_reduce_sum_f64(rho_sum),
+                        comm_res.0.all_reduce_sum_f64(c_sum),
+                        comm_res.0.all_reduce_sum_f64(e_sum),
+                        comm_res.0.all_reduce_min_f64(v_min),
+                        comm_res.0.all_reduce_sum_f64(n_ref_cells as f64).round() as usize,
+                    )
                 } else {
-                    host.with_res_mut::<QuasiSteadySoaBuffers, ()>(|bufs| {
-                        bufs.ensure_size(n_total);
-                        bufs.update_ref_scales(mesh, &state, &por, &*eos.0);
-                        bufs.snapshot_prev(&state, n_total);
-                        match cfg.mode {
-                            PorousFlowAdvanceMode::QuasiSteady => {
-                                bufs.active_dt_solid = 0.0;
-                                bufs.active_alpha = [0.0; 3];
-                                bufs.active_point_implicit_scale = false;
-                            }
-                            PorousFlowAdvanceMode::DualTime {
-                                order,
-                                point_implicit_scale,
-                            } => {
-                                let alpha =
-                                    bufs.begin_dual_time_step(&state, n_total, dt_solid, order);
-                                bufs.active_dt_solid = dt_solid;
-                                bufs.active_alpha = alpha;
-                                bufs.active_point_implicit_scale = point_implicit_scale;
-                            }
-                        }
-                    });
+                    (rho_sum, c_sum, e_sum, v_min, n_ref_cells)
+                }
+            })
+        {
+            rho_sum = g_rho;
+            c_sum = g_c;
+            e_sum = g_e;
+            v_min = g_vmin;
+            n_ref_cells = g_n;
+        }
+    }
+
+    host.with_res::<FieldRegistry, ()>(|reg| {
+        let state = reg.expect::<CfdState>("CfdState not registered");
+        if let Some(ref mut fb) = fallback_bufs {
+            fb.set_ref_scales_from_totals(rho_sum, c_sum, e_sum, v_min, n_ref_cells);
+            fb.snapshot_prev(&state, n_total);
+        } else {
+            host.with_res_mut::<QuasiSteadySoaBuffers, ()>(|bufs| {
+                bufs.ensure_size(n_total);
+                bufs.set_ref_scales_from_totals(rho_sum, c_sum, e_sum, v_min, n_ref_cells);
+                bufs.snapshot_prev(&state, n_total);
+                bufs.active_precond = cfg.preconditioning;
+                bufs.active_cfl = solver_cfl;
+                bufs.last_dt_acoustic = 0.0;
+                bufs.last_dt_pseudo = 0.0;
+                if let LowMachPrecond::WeissSmith(ws) = cfg.preconditioning {
+                    if ws.anderson_depth > 0 {
+                        bufs.reset_aa_from_state(&state, n_total, ws.anderson_depth);
+                    }
+                }
+                match cfg.mode {
+                    PorousFlowAdvanceMode::QuasiSteady => {
+                        bufs.active_dt_solid = 0.0;
+                        bufs.active_alpha = [0.0; 3];
+                        bufs.active_point_implicit_scale = false;
+                    }
+                    PorousFlowAdvanceMode::DualTime {
+                        order,
+                        point_implicit_scale,
+                    } => {
+                        let alpha = bufs.begin_dual_time_step(&state, n_total, dt_solid, order);
+                        bufs.active_dt_solid = dt_solid;
+                        bufs.active_alpha = alpha;
+                        bufs.active_point_implicit_scale = point_implicit_scale;
+                    }
                 }
             });
-        });
+        }
     });
 
     let check_interval = cfg.check_interval.max(1);
@@ -818,6 +1799,7 @@ fn advance_host<H: CfdAdvanceHost>(
 
     let mut substeps = 0usize;
     let mut pseudo_time_elapsed = 0.0f64;
+    let mut acoustic_time_elapsed = 0.0f64;
     let mut initial_residual_l2 = f64::NAN;
     let mut final_residual_l2 = f64::NAN;
     let mut final_state_change_l2 = f64::NAN;
@@ -834,7 +1816,17 @@ fn advance_host<H: CfdAdvanceHost>(
         steps_since_check += 1;
 
         let dt_pseudo = host.with_res::<SolverState, f64>(|s| s.dt).unwrap_or(0.0);
+        let dt_ac = host
+            .with_res::<QuasiSteadySoaBuffers, f64>(|b| {
+                if b.last_dt_acoustic > 0.0 {
+                    b.last_dt_acoustic
+                } else {
+                    dt_pseudo
+                }
+            })
+            .unwrap_or(dt_pseudo);
         pseudo_time_elapsed += dt_pseudo;
+        acoustic_time_elapsed += dt_ac;
 
         if cfg.zero_porosity_rate && step == 1 {
             // Ensure deps_dt stays zero if deposit_points_system updated tracker on step 1.
@@ -966,13 +1958,35 @@ fn advance_host<H: CfdAdvanceHost>(
                 pass_streak = 0;
             }
         }
+
+        // Optional Anderson Acceleration update (after convergence check so
+        // residual and state-change norms are never distorted by an AA jump).
+        if fallback_bufs.is_none() {
+            if let LowMachPrecond::WeissSmith(ws) = cfg.preconditioning {
+                let aa_int = ws.anderson_interval.max(1);
+                if ws.anderson_depth > 0
+                    && step % aa_int == 0
+                    && step < cfg.max_substeps
+                    && apply_anderson_step(host, ws.anderson_reg)
+                {
+                    host.with_res::<FieldRegistry, ()>(|reg| {
+                        let state = reg.expect::<CfdState>("CfdState");
+                        host.with_res_mut::<QuasiSteadySoaBuffers, ()>(|bufs| {
+                            bufs.snapshot_prev(&state, n_total);
+                        });
+                    });
+                    steps_since_check = 0;
+                }
+            }
+        }
     }
 
-    // Disarm dual-time source outside the driver so any subsequent manual ticks
-    // behave normally.
+    // Disarm dual-time source and preconditioning outside the driver so any
+    // subsequent manual ticks behave normally.
     if fallback_bufs.is_none() {
         let _ = host.with_res_mut::<QuasiSteadySoaBuffers, ()>(|bufs| {
             bufs.active_dt_solid = 0.0;
+            bufs.active_precond = LowMachPrecond::None;
         });
     }
 
@@ -983,8 +1997,9 @@ fn advance_host<H: CfdAdvanceHost>(
         });
     }
 
-    // Final positivity diagnostics.
-    let (ok_end, min_pressure, min_density) = host
+    // Final positivity diagnostics (MPI-reduced across ranks when multi-rank).
+    #[allow(unused_mut)]
+    let (mut ok_end, mut min_pressure, mut min_density) = host
         .with_res::<UniformMesh, (bool, f64, f64)>(|mesh| {
             host.with_res::<FieldRegistry, (bool, f64, f64)>(|reg| {
                 host.with_res::<EosResource, (bool, f64, f64)>(|eos| {
@@ -997,13 +2012,37 @@ fn advance_host<H: CfdAdvanceHost>(
             .unwrap()
         })
         .unwrap();
+
+    #[cfg(feature = "mpi-routing")]
+    {
+        if let Some((g_bad, g_min_p, g_min_rho)) =
+            host.with_res::<CommResource, (f64, f64, f64)>(|comm_res| {
+                if comm_res.size() > 1 {
+                    (
+                        comm_res.0.all_reduce_sum_f64(if ok_end { 0.0 } else { 1.0 }),
+                        comm_res.0.all_reduce_min_f64(min_pressure),
+                        comm_res.0.all_reduce_min_f64(min_density),
+                    )
+                } else {
+                    (if ok_end { 0.0 } else { 1.0 }, min_pressure, min_density)
+                }
+            })
+        {
+            if g_bad > 0.0 {
+                ok_end = false;
+            }
+            min_pressure = g_min_p;
+            min_density = g_min_rho;
+        }
+    }
+
     if !ok_end {
         diverged = true;
         converged = false;
     }
 
     let dt_acoustic_mean = if substeps > 0 {
-        pseudo_time_elapsed / substeps as f64
+        acoustic_time_elapsed / substeps as f64
     } else {
         0.0
     };
@@ -1041,7 +2080,8 @@ fn read_current_residual<H: CfdAdvanceHost>(
 ) -> f64 {
     let dt_scale = host.with_res::<SolverState, f64>(|s| s.dt).unwrap_or(0.0);
     if let Some(fb) = fallback_bufs {
-        let (sum_sq, _max_abs, n_local) = host
+        #[allow(unused_mut)]
+        let (mut sum_sq, _max_abs, mut n_local) = host
             .with_res::<UniformMesh, (f64, f64, usize)>(|mesh| {
                 host.with_res::<FieldRegistry, (f64, f64, usize)>(|reg| {
                     let state = reg.expect::<CfdState>("CfdState");
@@ -1050,13 +2090,28 @@ fn read_current_residual<H: CfdAdvanceHost>(
                 .unwrap()
             })
             .unwrap();
+        #[cfg(feature = "mpi-routing")]
+        if let Some((g_sq, g_n)) = host.with_res::<CommResource, (f64, usize)>(|comm_res| {
+            if comm_res.size() > 1 {
+                (
+                    comm_res.0.all_reduce_sum_f64(sum_sq),
+                    comm_res.0.all_reduce_sum_f64(n_local as f64).round() as usize,
+                )
+            } else {
+                (sum_sq, n_local)
+            }
+        }) {
+            sum_sq = g_sq;
+            n_local = g_n;
+        }
         (sum_sq / (5 * n_local.max(1)) as f64).sqrt()
     } else {
         host.with_res::<QuasiSteadySoaBuffers, f64>(|bufs| {
             if bufs.pre_update_active {
                 bufs.last_residual_l2
             } else {
-                let (sum_sq, _max_abs, n_local) = host
+                #[allow(unused_mut)]
+                let (mut sum_sq, _max_abs, mut n_local) = host
                     .with_res::<UniformMesh, (f64, f64, usize)>(|mesh| {
                         host.with_res::<FieldRegistry, (f64, f64, usize)>(|reg| {
                             let state = reg.expect::<CfdState>("CfdState");
@@ -1065,6 +2120,22 @@ fn read_current_residual<H: CfdAdvanceHost>(
                         .unwrap()
                     })
                     .unwrap();
+                #[cfg(feature = "mpi-routing")]
+                if let Some((g_sq, g_n)) =
+                    host.with_res::<CommResource, (f64, usize)>(|comm_res| {
+                        if comm_res.size() > 1 {
+                            (
+                                comm_res.0.all_reduce_sum_f64(sum_sq),
+                                comm_res.0.all_reduce_sum_f64(n_local as f64).round() as usize,
+                            )
+                        } else {
+                            (sum_sq, n_local)
+                        }
+                    })
+                {
+                    sum_sq = g_sq;
+                    n_local = g_n;
+                }
                 (sum_sq / (5 * n_local.max(1)) as f64).sqrt()
             }
         })
