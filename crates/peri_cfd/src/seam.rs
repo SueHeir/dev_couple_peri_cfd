@@ -14,6 +14,7 @@
 use std::any::TypeId;
 
 use cfd_eos::EosResource;
+use cfd_solver::{RkStage, SolverState};
 use cfd_state::CfdState;
 use field_core::{FieldRegistry, MeshScheduleSet, UniformMesh, Vec3};
 use grass_app::prelude::*;
@@ -265,17 +266,115 @@ pub fn apply_interphase_velocity_kick_system(
     }
 }
 
-/// CFD sub-App system (`PreFlux`): conservatively deposit [`PeriPointSet`] into
-/// [`PorosityField`] and record [`DepositionStats`].
+/// Per-cell previous-step void-fraction snapshot used by [`deposit_points_system`]
+/// to populate [`PorosityField::deps_dt`] automatically during transient
+/// deforming porous-solid runs.
+///
+/// Uses flat SoA columns (`eps_prev`, `eps_curr`) and an allocation-free hot
+/// loop after the first resize for future GPU compatibility.
+///
+/// Multi-stage integrators (such as TVD-RK3) invoke `PreHalo` once per stage
+/// while the exported PD point cloud stays fixed for the step. The tracker
+/// rotates snapshots only on `RkStage::First` (or every call when `SolverState`
+/// is absent) and re-applies the step's `deps_dt` on subsequent stages so the
+/// `-p ∂ε/∂t` compaction work term remains consistent across all RK stages.
+#[derive(Clone, Debug, Default)]
+pub struct PorosityRateTracker {
+    /// Previous-step void-fraction snapshot `ε^{n-1}` (flat SoA column).
+    pub eps_prev: Vec<f64>,
+    /// Current-step void-fraction snapshot `ε^n` (flat SoA column).
+    pub eps_curr: Vec<f64>,
+    /// Simulation time [s] at which `eps_curr` was recorded.
+    pub last_time: f64,
+    /// Effective timestep `Δt` [s] used for the current step's backward-difference rate.
+    pub step_dt: f64,
+    /// Optional fallback timestep [s] used when `SolverState` is not registered
+    /// or its clock has not advanced (e.g., standalone unit tests).
+    pub fallback_dt: Option<f64>,
+    /// Whether an initial snapshot has been recorded.
+    pub initialized: bool,
+}
+
+impl PorosityRateTracker {
+    /// Construct a tracker with a fallback timestep `dt` [s] for setups without
+    /// `SolverState`.
+    pub fn with_fallback_dt(dt: f64) -> Self {
+        Self {
+            fallback_dt: Some(dt),
+            ..Self::default()
+        }
+    }
+
+    /// Reset snapshot tracking state while retaining allocated vector capacity.
+    pub fn reset(&mut self) {
+        self.last_time = 0.0;
+        self.step_dt = 0.0;
+        self.initialized = false;
+    }
+
+    /// Record the freshly deposited `por.eps` snapshot and populate
+    /// `por.deps_dt` via [`PorosityField::update_deps_dt`].
+    ///
+    /// Allocation-free after the first call at a given mesh size `n`.
+    pub fn record_and_update(
+        &mut self,
+        por: &mut PorosityField,
+        current_time: f64,
+        is_new_step: bool,
+    ) {
+        let n = por.eps.len();
+        if !self.initialized || self.eps_curr.len() != n || self.eps_prev.len() != n {
+            self.eps_curr.resize(n, 1.0);
+            self.eps_prev.resize(n, 1.0);
+            self.eps_curr.copy_from_slice(&por.eps);
+            self.eps_prev.copy_from_slice(&por.eps);
+            self.last_time = current_time;
+            self.step_dt = 0.0;
+            self.initialized = true;
+            por.deps_dt.resize(n, 0.0);
+            por.deps_dt.fill(0.0);
+            return;
+        }
+
+        if is_new_step {
+            std::mem::swap(&mut self.eps_prev, &mut self.eps_curr);
+            self.eps_curr.copy_from_slice(&por.eps);
+            let elapsed = current_time - self.last_time;
+            let dt = if elapsed > 0.0 {
+                elapsed
+            } else {
+                self.fallback_dt.unwrap_or(0.0)
+            };
+            self.last_time = current_time;
+            self.step_dt = if dt > 0.0 { dt } else { 0.0 };
+        }
+
+        por.update_deps_dt(&self.eps_prev, self.step_dt);
+    }
+}
+
+/// CFD sub-App system (`PreHalo`): conservatively deposit [`PeriPointSet`] into
+/// [`PorosityField`], record [`DepositionStats`], and — when
+/// [`PorosityRateTracker`] is registered — populate [`PorosityField::deps_dt`]
+/// from the previous-step void-fraction snapshot.
 pub fn deposit_points_system(
     mesh: Res<UniformMesh>,
     reg: Res<FieldRegistry>,
     points: Res<PeriPointSet>,
     cfg: Res<PorosityConfig>,
+    solver: Option<Res<SolverState>>,
+    mut tracker: Option<ResMut<PorosityRateTracker>>,
     mut stats: ResMut<DepositionStats>,
 ) {
     let mut por = reg.expect_mut::<PorosityField>("PorosityField not registered");
     *stats = deposit_solid_fraction(&mesh, &points.points, &mut por, *cfg);
+    if let Some(tracker) = tracker.as_deref_mut() {
+        let (current_time, is_new_step) = match solver.as_deref() {
+            Some(s) => (s.time, s.rk_stage == RkStage::First),
+            None => (0.0, true),
+        };
+        tracker.record_and_update(&mut por, current_time, is_new_step);
+    }
 }
 
 /// CFD sub-App system (`Output`): interpolate intrinsic gas state back to each
@@ -353,6 +452,9 @@ pub fn couple_peri_cfd(mut peri: App, mut cfd: App, cfg: PorosityConfig) -> App 
     cfd.add_resource(PeriPointSet::default());
     cfd.add_resource(InterpolatedGasField::default());
     cfd.add_resource(DepositionStats::default());
+    if cfd.get_resource_ref::<PorosityRateTracker>().is_none() {
+        cfd.add_resource(PorosityRateTracker::default());
+    }
     cfd.add_update_system(deposit_points_system, MeshScheduleSet::PreHalo);
     cfd.add_update_system(interpolate_gas_system, MeshScheduleSet::Output);
 
@@ -396,6 +498,9 @@ pub fn couple_peri_cfd_momentum(
     cfd.add_resource(PeriPointSet::default());
     cfd.add_resource(InterpolatedGasField::default());
     cfd.add_resource(DepositionStats::default());
+    if cfd.get_resource_ref::<PorosityRateTracker>().is_none() {
+        cfd.add_resource(PorosityRateTracker::default());
+    }
     cfd.add_resource(drag_cfg);
     cfd.add_resource(permeability);
     cfd.add_resource(InterphaseForceField::default());

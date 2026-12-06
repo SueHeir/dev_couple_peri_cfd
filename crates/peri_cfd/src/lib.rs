@@ -84,7 +84,8 @@ pub mod prelude {
         couple_peri_cfd_momentum, deposit_points_system, export_peri_points, import_gas_state,
         import_interphase_forces, init_peri_points_system, inspect_subapp_resource,
         interpolate_gas_system, push_peri_points, read_subapp_resource, with_subapp_resource,
-        CfdNs, CouplePhase, InitialPeriPoints, PeriNs, PeriSolidFraction, R_GAS,
+        CfdNs, CouplePhase, InitialPeriPoints, PeriNs, PeriSolidFraction, PorosityRateTracker,
+        R_GAS,
     };
     pub use crate::solid::{
         apply_body_and_fluid_forces_system, build_state_peri_subapp,
