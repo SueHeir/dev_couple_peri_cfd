@@ -28,8 +28,6 @@
 
 #![allow(clippy::unnecessary_cast)]
 
-use std::fs::{self, File};
-use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use cfd_boundary::{
@@ -571,6 +569,14 @@ struct Coupled1DResult {
     gas_profile: Vec<(f64, f64, f64, f64, f64, f64)>, // (x, p, rho, u_gas, mach, eps)
 }
 
+fn kernel_name(kernel: DepositionKernel) -> &'static str {
+    match kernel {
+        DepositionKernel::NearestCell => "nearest",
+        DepositionKernel::Trilinear => "trilinear",
+        DepositionKernel::QuadraticBSpline => "b2",
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_coupled_1d(
     nx_cfd: usize,
@@ -580,6 +586,7 @@ fn run_coupled_1d(
     two_way: bool,
     tight_steady: bool,
     capture_profiles: bool,
+    kernel: DepositionKernel,
 ) -> Coupled1DResult {
     let lx = 0.030;
     let x_b0 = 0.010;
@@ -700,7 +707,7 @@ fn run_coupled_1d(
         ));
 
     let porosity_cfg = PorosityConfig {
-        kernel: DepositionKernel::Trilinear,
+        kernel,
         wrap: BoundaryWrap::NONE,
         eps_min: 1e-6,
     };
@@ -1017,31 +1024,35 @@ fn run_coupled_1d(
     }
 }
 
-fn run_gate3() {
-    let r = run_coupled_1d(72, 24, 3, 30.0, true, true, false);
-    let err_drag_pair = (r.f_drag_pd - r.f_drag_cfd).abs() / r.f_drag_pd.abs().max(1e-30);
-    let err_clamp_vs_fluid = (r.r_clamp - r.f_fluid).abs() / r.f_fluid.abs().max(1e-30);
-    let err_gas_vs_fluid = (r.dp_gas_mom - r.f_fluid).abs() / r.f_fluid.abs().max(1e-30);
-    let err_gas_cell_vs_fluid = (r.dp_gas_cell - r.f_fluid).abs() / r.f_fluid.abs().max(1e-30);
-    println!(
-        "GATE3_MOMENTUM,{:.12e},{:.12e},{:.12e},{:.12e},{:.12e},{:.12e},{:.12e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e}",
-        r.f_drag_pd,
-        r.f_drag_cfd,
-        r.f_pgrad_pd,
-        r.f_fluid,
-        r.r_clamp,
-        r.dp_gas_mom,
-        r.dp_gas_cell,
-        err_drag_pair,
-        err_clamp_vs_fluid,
-        err_gas_vs_fluid,
-        err_gas_cell_vs_fluid,
-        r.compaction_pct,
-        r.drho_frac
-    );
+fn run_gate3(kernels: &[DepositionKernel]) {
+    for &kernel in kernels {
+        let kname = kernel_name(kernel);
+        let r = run_coupled_1d(72, 24, 3, 30.0, true, true, false, kernel);
+        let err_drag_pair = (r.f_drag_pd - r.f_drag_cfd).abs() / r.f_drag_pd.abs().max(1e-30);
+        let err_clamp_vs_fluid = (r.r_clamp - r.f_fluid).abs() / r.f_fluid.abs().max(1e-30);
+        let err_gas_vs_fluid = (r.dp_gas_mom - r.f_fluid).abs() / r.f_fluid.abs().max(1e-30);
+        let err_gas_cell_vs_fluid =
+            (r.dp_gas_cell - r.f_fluid).abs() / r.f_fluid.abs().max(1e-30);
+        println!(
+            "GATE3_MOMENTUM,{kname},{:.12e},{:.12e},{:.12e},{:.12e},{:.12e},{:.12e},{:.12e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e}",
+            r.f_drag_pd,
+            r.f_drag_cfd,
+            r.f_pgrad_pd,
+            r.f_fluid,
+            r.r_clamp,
+            r.dp_gas_mom,
+            r.dp_gas_cell,
+            err_drag_pair,
+            err_clamp_vs_fluid,
+            err_gas_vs_fluid,
+            err_gas_cell_vs_fluid,
+            r.compaction_pct,
+            r.drho_frac
+        );
+    }
 }
 
-fn run_gate4(only: Option<&str>) {
+fn run_gate4(only: Option<&str>, kernels: &[DepositionKernel]) {
     // 1. Baseline low-Mach (M ~ 0.086, drho ~ 12%) and high-compressibility (M ~ 0.13, drho ~ 21%)
     // Use nx_cfd = 3 * nx_pd so dx_pd == dx_cfd at rest and dx_pd < dx_cfd under compaction
     // (avoiding beat-frequency deposition aliasing).
@@ -1054,32 +1065,39 @@ fn run_gate4(only: Option<&str>) {
         ("conv_fine", 192usize, 64usize, 40.0f64, false),
     ];
 
-    for &(label, nx_cfd, nx_pd, u_in, capture) in &cases {
-        if let Some(target) = only {
-            if label != target {
-                continue;
-            }
-        }
-        for &two_way in &[false, true] {
-            let mode = if two_way { "two_way" } else { "one_way" };
-            let r = run_coupled_1d(nx_cfd, nx_pd, 3, u_in, two_way, false, capture);
-            println!(
-                "GATE4_CASE,{label},{nx_cfd},{nx_pd},{u_in:.3},{mode},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e}",
-                r.dp_sim,
-                r.drho_frac,
-                r.compaction_pct,
-                r.u_max_mm,
-                r.phi_max,
-                r.theta_min,
-                r.r_clamp,
-                r.f_fluid
-            );
-            if capture {
-                for &(xr, xd, ux, th, ph) in &r.solid_profile {
-                    println!("GATE4_SOLID_PROFILE,{label},{mode},{xr:.6e},{xd:.6e},{ux:.6e},{th:.6e},{ph:.6e}");
+    for &kernel in kernels {
+        let kname = kernel_name(kernel);
+        for &(label, nx_cfd, nx_pd, u_in, capture) in &cases {
+            if let Some(target) = only {
+                if label != target {
+                    continue;
                 }
-                for &(x, p, rho, ug, ma, eps) in &r.gas_profile {
-                    println!("GATE4_GAS_PROFILE,{label},{mode},{x:.6e},{p:.6e},{rho:.6e},{ug:.6e},{ma:.6e},{eps:.6e}");
+            }
+            for &two_way in &[false, true] {
+                let mode = if two_way { "two_way" } else { "one_way" };
+                let r = run_coupled_1d(nx_cfd, nx_pd, 3, u_in, two_way, false, capture, kernel);
+                println!(
+                    "GATE4_CASE,{kname},{label},{nx_cfd},{nx_pd},{u_in:.3},{mode},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e}",
+                    r.dp_sim,
+                    r.drho_frac,
+                    r.compaction_pct,
+                    r.u_max_mm,
+                    r.phi_max,
+                    r.theta_min,
+                    r.r_clamp,
+                    r.f_fluid
+                );
+                if capture {
+                    for &(xr, xd, ux, th, ph) in &r.solid_profile {
+                        println!(
+                            "GATE4_SOLID_PROFILE,{kname},{label},{mode},{xr:.6e},{xd:.6e},{ux:.6e},{th:.6e},{ph:.6e}"
+                        );
+                    }
+                    for &(x, p, rho, ug, ma, eps) in &r.gas_profile {
+                        println!(
+                            "GATE4_GAS_PROFILE,{kname},{label},{mode},{x:.6e},{p:.6e},{rho:.6e},{ug:.6e},{ma:.6e},{eps:.6e}"
+                        );
+                    }
                 }
             }
         }
@@ -1088,17 +1106,8 @@ fn run_gate4(only: Option<&str>) {
 
 // ── Video Mode: 2-D channel with finite-height porous block (through & around) ─
 
-fn write_f64_slice(path: &Path, data: &[f64]) {
-    let f = File::create(path).expect("create frame bin");
-    let mut w = BufWriter::new(f);
-    for &v in data {
-        w.write_all(&v.to_le_bytes()).expect("write f64");
-    }
-}
-
-fn run_video_2d(frames_dir: &str) {
+fn run_video_2d(frames_dir: &str, kernel: DepositionKernel) {
     let out_dir = Path::new(frames_dir);
-    fs::create_dir_all(out_dir).expect("create frames dir");
 
     let lx = 0.036;
     let ly = 0.020;
@@ -1223,7 +1232,7 @@ fn run_video_2d(frames_dir: &str) {
         ));
 
     let porosity_cfg = PorosityConfig {
-        kernel: DepositionKernel::Trilinear,
+        kernel,
         wrap: BoundaryWrap::NONE,
         eps_min: 1e-6,
     };
@@ -1250,108 +1259,70 @@ fn run_video_2d(frames_dir: &str) {
     let stride = total_steps / n_frames; // every 60 steps
     let kz_mid = nz_pd / 2;
 
-    // Write metadata JSON.
+    // Precompute the mid-plane PD atom indices exported to each 2-D frame.
+    let mut pd_indices = Vec::with_capacity((nx_pd + n_collar) * ny_pd);
+    for ix in 0..(nx_pd + n_collar) {
+        for iy in 0..ny_pd {
+            pd_indices.push((ix * ny_pd + iy) * nz_pd + kz_mid);
+        }
+    }
+
+    // Initialize reusable coupled snapshot writer (meta.json, timeseries.csv, cfd_*.bin, pd_*.bin).
     let meta = format!(
-        "{{\n  \"lx\": {lx}, \"ly\": {ly}, \"lz\": {lz},\n  \"nx_cfd\": {nx_cfd}, \"ny_cfd\": {ny_cfd},\n  \"x_b0\": {x_b0}, \"lb\": {lb}, \"y_b0\": {y_b0}, \"hb\": {hb},\n  \"nx_pd\": {nx_pd}, \"ny_pd\": {ny_pd}, \"n_collar\": {n_collar},\n  \"phi0\": {PHI0}, \"youngs_mod\": {YOUNGS_MOD}, \"poisson_ratio\": {POISSON_RATIO},\n  \"u_in\": {u_in}, \"p_out\": {P_OUT}, \"t0\": {T0}, \"dt\": {dt_fixed},\n  \"total_steps\": {total_steps}, \"n_frames\": {}\n}}\n",
+        "{{\n  \"lx\": {lx}, \"ly\": {ly}, \"lz\": {lz},\n  \"nx_cfd\": {nx_cfd}, \"ny_cfd\": {ny_cfd},\n  \"x_b0\": {x_b0}, \"lb\": {lb}, \"y_b0\": {y_b0}, \"hb\": {hb},\n  \"nx_pd\": {nx_pd}, \"ny_pd\": {ny_pd}, \"n_collar\": {n_collar},\n  \"phi0\": {PHI0}, \"youngs_mod\": {YOUNGS_MOD}, \"poisson_ratio\": {POISSON_RATIO},\n  \"u_in\": {u_in}, \"p_out\": {P_OUT}, \"t0\": {T0}, \"dt\": {dt_fixed},\n  \"kernel\": \"{}\", \"total_steps\": {total_steps}, \"n_frames\": {}\n}}\n",
+        kernel_name(kernel),
         n_frames + 1
     );
-    fs::write(out_dir.join("meta.json"), meta).expect("write meta.json");
-
-    let mut ts_file = BufWriter::new(File::create(out_dir.join("timeseries.csv")).expect("ts csv"));
-    writeln!(
-        ts_file,
-        "frame,step,time_ms,dp_center_kpa,compaction_pct,max_phi,min_theta,max_mach,drho_pct"
+    let mut writer = SnapshotSeriesWriter::create(
+        out_dir,
+        Some(&meta),
+        "frame,step,time_ms,dp_center_kpa,compaction_pct,max_phi,min_theta,max_mach,drho_pct",
     )
-    .unwrap();
+    .expect("create snapshot writer");
 
     let mut save_frame = |frame_idx: usize, step: usize, parent: &App| {
         let time_ms = step as f64 * dt_fixed * 1000.0;
-        let (cfd_buf, dp_center, max_phi, max_mach, drho_pct) =
+        let (cfd_slice, dp_center, max_phi, max_mach, drho_pct) =
             inspect_subapp_resource::<UniformMesh, _>(parent, "cfd", |mesh| {
                 inspect_subapp_resource::<FieldRegistry, _>(parent, "cfd", |reg| {
                     let st = reg.expect::<CfdState>("CfdState");
                     let por = reg.expect::<PorosityField>("PorosityField");
                     let eos = IdealGas::air();
-                    let ng = mesh.n_ghost();
-                    let mut buf = Vec::with_capacity(nx_cfd * ny_cfd * 6);
-                    let mut max_phi = 0.0f64;
-                    let mut max_mach = 0.0f64;
-                    for j in 0..ny_cfd {
-                        for i in 0..nx_cfd {
-                            let c = mesh.idx_raw(i + ng, j + ng, ng);
-                            let ec = por.eps[c];
-                            let pr = eos.cons_to_prim(&(st.u[c] * (1.0 / ec)));
-                            let spd = (pr.u * pr.u + pr.v * pr.v).sqrt();
-                            let a_loc = (GAMMA_AIR * pr.p / pr.rho).sqrt();
-                            max_phi = max_phi.max(por.phi[c]);
-                            max_mach = max_mach.max(spd / a_loc);
-                            buf.push(pr.u);
-                            buf.push(pr.v);
-                            buf.push(spd);
-                            buf.push(pr.p);
-                            buf.push(pr.rho);
-                            buf.push(por.phi[c]);
-                        }
-                    }
+                    let slice = CfdSlice2D::extract(mesh, &st, &por, &eos, 0);
+                    let max_phi = slice.max_phi();
+                    let max_mach = slice.max_mach(GAMMA_AIR);
                     let j_mid = ny_cfd / 2;
-                    let c_up = mesh.idx_raw(((x_b0 - 0.002) / dx_cfd) as usize + ng, j_mid + ng, ng);
-                    let c_dn =
-                        mesh.idx_raw(((x_b0 + lb + 0.002) / dx_cfd) as usize + ng, j_mid + ng, ng);
-                    let pr_up = eos.cons_to_prim(&(st.u[c_up] * (1.0 / por.eps[c_up])));
-                    let pr_dn = eos.cons_to_prim(&(st.u[c_dn] * (1.0 / por.eps[c_dn])));
-                    let dp_c = (pr_up.p - pr_dn.p) / 1000.0;
-                    let drho = 100.0 * (pr_up.rho - pr_dn.rho).abs() / pr_up.rho.max(1e-30);
-                    (buf, dp_c, max_phi, max_mach, drho)
+                    let i_up = ((x_b0 - 0.002) / dx_cfd) as usize;
+                    let i_dn = ((x_b0 + lb + 0.002) / dx_cfd) as usize;
+                    let s_up = slice.sample(i_up, j_mid);
+                    let s_dn = slice.sample(i_dn, j_mid);
+                    let dp_c = (s_up.p - s_dn.p) / 1000.0;
+                    let drho = 100.0 * (s_up.rho - s_dn.rho).abs() / s_up.rho.max(1e-30);
+                    (slice, dp_c, max_phi, max_mach, drho)
                 })
             });
 
-        let (pd_buf, compaction_pct, min_theta) =
+        let (pd_slice, compaction_pct, min_theta) =
             inspect_subapp_resource::<Atom, _>(parent, "peri", |atoms| {
                 inspect_subapp_resource::<AtomDataRegistry, _>(parent, "peri", |reg| {
                     let pd = reg.expect::<PeriAtom>("video");
                     let st = reg.expect::<PeriStateAtom>("video");
-                    let mut buf = Vec::with_capacity((nx_pd + n_collar) * ny_pd * 8);
-                    let mut u_max = 0.0f64;
-                    let mut min_th = 0.0f64;
-                    for ix in 0..(nx_pd + n_collar) {
-                        for iy in 0..ny_pd {
-                            let idx = (ix * ny_pd + iy) * nz_pd + kz_mid;
-                            let xr = pd.ref_pos[idx][0];
-                            let yr = pd.ref_pos[idx][1];
-                            let xd = atoms.pos[idx][0] as f64;
-                            let yd = atoms.pos[idx][1] as f64;
-                            let ux = xd - xr;
-                            let uy = yd - yr;
-                            let th = st.theta[idx];
-                            let is_cl = if ix >= nx_pd { 1.0 } else { 0.0 };
-                            if ix < nx_pd {
-                                u_max = u_max.max(ux);
-                                min_th = min_th.min(th);
-                            }
-                            buf.push(xr);
-                            buf.push(yr);
-                            buf.push(xd);
-                            buf.push(yd);
-                            buf.push(ux);
-                            buf.push(uy);
-                            buf.push(th);
-                            buf.push(is_cl);
-                        }
-                    }
-                    (buf, 100.0 * u_max / lb, min_th)
+                    let slice =
+                        PdSlice2D::extract_indices(atoms, &pd, &st, &pd_indices, &clamped);
+                    let (u_max, min_th) = slice.free_displacement_and_min_theta();
+                    (slice, 100.0 * u_max / lb, min_th)
                 })
             });
 
-        write_f64_slice(&out_dir.join(format!("cfd_{frame_idx:04}.bin")), &cfd_buf);
-        write_f64_slice(&out_dir.join(format!("pd_{frame_idx:04}.bin")), &pd_buf);
-        writeln!(
-            ts_file,
+        let row = format!(
             "{frame_idx},{step},{time_ms:.6},{dp_center:.6},{compaction_pct:.6},{max_phi:.6},{min_theta:.6},{max_mach:.6},{drho_pct:.6}"
-        )
-        .unwrap();
+        );
+        writer
+            .write_coupled_frame(frame_idx, &cfd_slice, &pd_slice, &row)
+            .expect("write coupled frame");
     };
 
-    // Frame 0 (initial state before stepping, after 1 deposition pass? Run 1 step for frame 0.)
+    // Frame 0 (initial state before stepping).
     save_frame(0, 0, &parent);
     let mut frame_idx = 1usize;
     for step in 1..=total_steps {
@@ -1361,7 +1332,7 @@ fn run_video_2d(frames_dir: &str) {
             frame_idx += 1;
         }
     }
-    ts_file.flush().unwrap();
+    writer.flush().expect("flush timeseries");
     let _ = (dy_cfd, SolverState::default());
     println!(
         "VIDEO_DONE,frames={frame_idx},total_steps={total_steps},dir={frames_dir}"
@@ -1373,6 +1344,7 @@ fn main() {
     let mut mode = "all".to_string();
     let mut frames_dir = "examples/bench_f0_deformed_porous_block/frames".to_string();
     let mut only: Option<String> = None;
+    let mut kernel_arg = "both".to_string();
     let mut i = 1usize;
     while i < args.len() {
         if args[i] == "--mode" && i + 1 < args.len() {
@@ -1384,22 +1356,41 @@ fn main() {
         } else if args[i] == "--only" && i + 1 < args.len() {
             only = Some(args[i + 1].clone());
             i += 2;
+        } else if args[i] == "--kernel" && i + 1 < args.len() {
+            kernel_arg = args[i + 1].clone();
+            i += 2;
         } else {
             i += 1;
         }
     }
 
+    let kernels: Vec<DepositionKernel> = match kernel_arg.as_str() {
+        "trilinear" => vec![DepositionKernel::Trilinear],
+        "b2" | "quadratic" => vec![DepositionKernel::QuadraticBSpline],
+        "both" => vec![
+            DepositionKernel::Trilinear,
+            DepositionKernel::QuadraticBSpline,
+        ],
+        other => {
+            eprintln!("Unknown --kernel '{other}'; expected trilinear|b2|both");
+            std::process::exit(2);
+        }
+    };
+
     match mode.as_str() {
         "gate1" => run_gate1(),
         "gate2" => run_gate2(),
-        "gate3" => run_gate3(),
-        "gate4" => run_gate4(only.as_deref()),
-        "video" => run_video_2d(&frames_dir),
+        "gate3" => run_gate3(&kernels),
+        "gate4" => run_gate4(only.as_deref(), &kernels),
+        "video" => run_video_2d(
+            &frames_dir,
+            *kernels.last().unwrap_or(&DepositionKernel::QuadraticBSpline),
+        ),
         "all" => {
             run_gate1();
             run_gate2();
-            run_gate3();
-            run_gate4(None);
+            run_gate3(&kernels);
+            run_gate4(None, &kernels);
         }
         other => {
             eprintln!("Unknown --mode '{other}'; expected gate1|gate2|gate3|gate4|video|all");

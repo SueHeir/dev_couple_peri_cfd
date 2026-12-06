@@ -29,6 +29,7 @@ pub mod heat;
 pub mod interp;
 pub mod point_source;
 pub mod seam;
+pub mod snapshot;
 pub mod solid;
 
 /// Common imports for coupled PD ↔ CFD drivers and verification benchmarks.
@@ -86,6 +87,12 @@ pub mod prelude {
         interpolate_gas_system, push_peri_points, read_subapp_resource, with_subapp_resource,
         CfdNs, CouplePhase, InitialPeriPoints, PeriNs, PeriSolidFraction, PorosityRateTracker,
         R_GAS,
+    };
+    pub use crate::snapshot::{
+        frame_path, read_f64_frame, read_f64_slice, write_f64_frame, write_f64_slice,
+        CfdCell2DSample, CfdSlice2D, PdPoint2DSample, PdSlice2D, SnapshotSeriesReader,
+        SnapshotSeriesWriter, CFD_2D_STRIDE, DEFAULT_CFD_PREFIX, DEFAULT_META_FILENAME,
+        DEFAULT_PD_PREFIX, DEFAULT_TIMESERIES_FILENAME, PD_2D_STRIDE,
     };
     pub use crate::solid::{
         apply_body_and_fluid_forces_system, build_state_peri_subapp,
