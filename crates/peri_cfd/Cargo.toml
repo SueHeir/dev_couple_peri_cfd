@@ -1,0 +1,8 @@
+[package]
+name = "peri_cfd"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/SueHeir/dev_couple_peri_cfd"
+description = "Volume-fraction (porous overlap) coupling between peridynamic material points and a compressible finite-volume flow solver"
+publish = false

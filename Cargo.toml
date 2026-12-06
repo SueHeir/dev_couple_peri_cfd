@@ -1,0 +1,23 @@
+[package]
+name = "dev_couple_peri_cfd"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/SueHeir/dev_couple_peri_cfd"
+description = "Cross-substrate coupling: peridynamic solids (dev_soil_peri) <-> compressible CFD (dev_field_efvm) through a solid volume fraction"
+publish = false
+
+# Own workspace root so cargo does not walk up into sibling tier workspaces.
+# The reusable coupling layer lives in crates/peri_cfd; examples ride on top.
+[workspace]
+members = ["crates/peri_cfd"]
+
+# Same single-source rule as dev_couple_dem_cfd: every crate resolves
+# grass/soil/field from branch = "main" of its own repo by git URL, so the PD
+# (SOIL) sub-App and the CFD (FIELD) sub-App share one grass_app::App type.
+# No [patch], no sibling `path = "../..."` dependencies.
+[workspace.dependencies]
+peri_cfd = { path = "crates/peri_cfd" }
+
+[dependencies]
+peri_cfd = { workspace = true }

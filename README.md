@@ -1,0 +1,44 @@
+# dev_couple_peri_cfd
+
+Cross-substrate coupling between **peridynamic solids**
+([dev_soil_peri](https://github.com/SueHeir/dev_soil_peri), on SOIL) and
+**compressible CFD** ([dev_field_efvm](https://github.com/SueHeir/dev_field_efvm),
+on FIELD), in the same family as
+[dev_couple_dem_cfd](https://github.com/SueHeir/dev_couple_dem_cfd).
+
+> Research proof of concept. See [DISCLAIMER.md](DISCLAIMER.md).
+
+## Design: volume-fraction (porous overlap) coupling
+
+- The flow solver covers the **whole domain**.
+- PD material points occupy flow cells only through a **solid volume fraction**
+  deposited from the points (conservative, MPI-consistent).
+- All gas flow — including flow through a porous, deforming solid — is the flow
+  solver's job (volume-averaged compressible equations). The PD side never
+  solves fluid flow.
+- PD solves solid mechanics and solid heat conduction and receives interphase
+  drag (Darcy–Forchheimer), the pressure-gradient force and interphase heat
+  transfer (two-temperature); the flow side receives the equal-and-opposite
+  momentum and energy sources, and mass sources for gas released by the solid.
+
+The unresolved Euler–Lagrange pieces of dev_couple_dem_cfd (void-fraction
+deposition, exchange seam, closures) are reused rather than rewritten.
+
+## Ladder
+
+| rung | what | gate |
+|---|---|---|
+| F1 | fraction deposition + gas-state interpolation | solid volume conserved to round-off (incl. ranks, deforming solid); still porous block in uniform flow preserves the free stream; MMS for volume-averaged Euler with prescribed smooth fraction |
+| F2 | Darcy–Forchheimer momentum exchange | porous-slab pressure drop vs analytic over a Re sweep; total momentum conserved |
+| F3 | two-temperature heat exchange + solid conduction | equilibration ODE; steady throughflow porous slab vs classical two-temperature solution; total energy conserved |
+| F4 | two-way: deforming porous solid compacting under flow | one-way vs two-way, convergence in horizon, m and grid |
+| F5 | mass source from solid decomposition | global mass/energy conservation |
+| F6 | supersonic/hypersonic flow over a porous plug | impermeable limit reproduces solid-wall stagnation heating and pressure |
+
+Evidence follows the DIRT standard: `examples/VALIDATION.md` and
+`examples/VERIFICATION.md`, each benchmark in `examples/<name>/` with README,
+sweep script, committed plots and PASS/FAIL.
+
+## License
+
+MIT OR Apache-2.0.
