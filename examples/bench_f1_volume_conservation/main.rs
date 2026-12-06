@@ -71,7 +71,8 @@ fn run_deforming_host_sweep() {
         // Keep >= 2 PD points per CFD cell axis (unresolved volume-fraction regime).
         let np = (2 * n).max(16);
         let base_pts = make_block_points([0.15, 0.15, 0.05], [0.75, 0.75, 0.25], [np, np, 8], 0.14);
-        let total_v_pts: f64 = base_pts.iter().map(|p| p.volume).sum();
+        // Exact analytical total solid volume (avoids naive O(N*eps) sum drift at 131k points).
+        let total_v_pts: f64 = 0.14 * 0.6 * 0.6 * 0.2;
 
         for &(kname, kernel) in &[
             ("nearest", DepositionKernel::NearestCell),

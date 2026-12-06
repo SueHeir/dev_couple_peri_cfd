@@ -98,4 +98,6 @@ fn mpi_volume_conservation_across_ranks_and_deformation() {
             "rank {rank}/{size} decomp {decomp:?} step {step}: rel_err={rel_err:.3e}"
         );
     }
+
+    grass_mpi::finalize_mpi();
 }

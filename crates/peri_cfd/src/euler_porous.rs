@@ -65,7 +65,9 @@ use cfd_eos::{Eos, EosResource};
 use cfd_riemann::RiemannFlux;
 use cfd_solver::{RiemannFluxResource, RkStage, SolverState};
 use cfd_state::{CfdState, ConsVar};
-use field_core::{BoundarySide, CartesianMesh, FieldRegistry, FvMesh, MeshScheduleSet, Vec3};
+use field_core::{
+    BoundarySide, CartesianMesh, FieldRegistry, FvMesh, MeshScheduleSet, StructuredMesh, Vec3,
+};
 use grass_app::prelude::*;
 use grass_scheduler::{Res, ResMut};
 
@@ -366,16 +368,14 @@ fn reconstruct_intrinsic(
     u_cell + slopes[axis] * sign
 }
 
-/// Compute limited MUSCL slopes on **intrinsic** conserved states `U_intr = U_ε / ε`.
-///
-/// Slopes are computed for all local cells and also for 1st-layer ghost cells
-/// whose axis neighbours are populated (e.g. periodic/halo ghost bands with
-/// `ng >= 2`), so periodic faces receive full 2nd-order reconstruction on both
-/// sides of the seam.
-pub fn compute_intrinsic_slopes_system<M: CartesianMesh>(
+/// Compute limited MUSCL slopes on **intrinsic** conserved states `U_intr = U_ε / ε`,
+/// and wrap boundary-adjacent slopes into the first ghost layer on periodic axes
+/// so periodic seams remain strictly conservative and 2nd-order accurate.
+pub fn compute_intrinsic_slopes_system<M: StructuredMesh + CartesianMesh>(
     mesh: Res<M>,
     reg: Res<FieldRegistry>,
     limiter: Res<IntrinsicLimiter>,
+    bcs: Option<Res<BoundaryRegistry>>,
     mut slopes: ResMut<IntrinsicMusclSlopes>,
 ) {
     let state = reg.expect::<CfdState>("CfdState not registered");
@@ -385,23 +385,64 @@ pub fn compute_intrinsic_slopes_system<M: CartesianMesh>(
     let lim = *limiter;
 
     for c in 0..n_total {
-        if por.eps[c] <= 0.0 || state.u[c].rho <= 0.0 {
+        if !mesh.is_local_cell(c) {
             slopes.0[c] = [ConsVar::ZERO; 3];
             continue;
         }
         let uc = state.u[c] * (1.0 / por.eps[c]);
         for axis in 0..3 {
-            let hi_idx = mesh.axis_neighbors(c, axis, true);
-            let lo_idx = mesh.axis_neighbors(c, axis, false);
-            let valid = |idx: &[usize]| {
-                !idx.is_empty() && idx.iter().all(|&n| por.eps[n] > 0.0 && state.u[n].rho > 0.0)
+            let hi = neighbor_mean_intrinsic(mesh.axis_neighbors(c, axis, true), &state.u, &por.eps);
+            let lo =
+                neighbor_mean_intrinsic(mesh.axis_neighbors(c, axis, false), &state.u, &por.eps);
+            slopes.0[c][axis] = match (hi, lo) {
+                (Some(u_hi), Some(u_lo)) => limited_slope_cons(u_hi - uc, uc - u_lo, lim),
+                _ => ConsVar::ZERO,
             };
-            if valid(hi_idx) && valid(lo_idx) {
-                let u_hi = neighbor_mean_intrinsic(hi_idx, &state.u, &por.eps).unwrap();
-                let u_lo = neighbor_mean_intrinsic(lo_idx, &state.u, &por.eps).unwrap();
-                slopes.0[c][axis] = limited_slope_cons(u_hi - uc, uc - u_lo, lim);
-            } else {
-                slopes.0[c][axis] = ConsVar::ZERO;
+        }
+    }
+
+    // Wrap interior-edge slopes into the 1st ghost layer on periodic axes so
+    // both sides of every periodic face reconstruct with identical opposite-edge
+    // slopes (strictly conservative and full 2nd-order across periodic seams).
+    if let Some(bcs) = bcs {
+        let [ni, nj, nk] = mesh.dims();
+        let ng = mesh.n_ghost();
+        if ng >= 1 {
+            if ni > 0 && bcs.is_periodic(BoundarySide::XLo) && bcs.is_periodic(BoundarySide::XHi) {
+                for k in 0..nk {
+                    for j in 0..nj {
+                        let lo_int = mesh.idx_raw(ng, j + ng, k + ng);
+                        let hi_int = mesh.idx_raw(ni - 1 + ng, j + ng, k + ng);
+                        let lo_gh = mesh.idx_raw(ng - 1, j + ng, k + ng);
+                        let hi_gh = mesh.idx_raw(ni + ng, j + ng, k + ng);
+                        slopes.0[lo_gh] = slopes.0[hi_int];
+                        slopes.0[hi_gh] = slopes.0[lo_int];
+                    }
+                }
+            }
+            if nj > 0 && bcs.is_periodic(BoundarySide::YLo) && bcs.is_periodic(BoundarySide::YHi) {
+                for k in 0..nk {
+                    for i in 0..ni {
+                        let lo_int = mesh.idx_raw(i + ng, ng, k + ng);
+                        let hi_int = mesh.idx_raw(i + ng, nj - 1 + ng, k + ng);
+                        let lo_gh = mesh.idx_raw(i + ng, ng - 1, k + ng);
+                        let hi_gh = mesh.idx_raw(i + ng, nj + ng, k + ng);
+                        slopes.0[lo_gh] = slopes.0[hi_int];
+                        slopes.0[hi_gh] = slopes.0[lo_int];
+                    }
+                }
+            }
+            if nk > 0 && bcs.is_periodic(BoundarySide::ZLo) && bcs.is_periodic(BoundarySide::ZHi) {
+                for j in 0..nj {
+                    for i in 0..ni {
+                        let lo_int = mesh.idx_raw(i + ng, j + ng, ng);
+                        let hi_int = mesh.idx_raw(i + ng, j + ng, nk - 1 + ng);
+                        let lo_gh = mesh.idx_raw(i + ng, j + ng, ng - 1);
+                        let hi_gh = mesh.idx_raw(i + ng, j + ng, nk + ng);
+                        slopes.0[lo_gh] = slopes.0[hi_int];
+                        slopes.0[hi_gh] = slopes.0[lo_int];
+                    }
+                }
             }
         }
     }
@@ -505,14 +546,14 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
 
 /// Plugin registering 2nd-order MUSCL volume-averaged Euler flux assembly and
 /// its Riemann flux resource. Drop-in replacement for `cfd_solver::MusclPlugin`.
-pub struct VolumeAveragedMusclPlugin<M: CartesianMesh> {
+pub struct VolumeAveragedMusclPlugin<M: StructuredMesh + CartesianMesh> {
     flux: Arc<dyn RiemannFlux>,
     /// Slope limiter applied to intrinsic conserved variables.
     pub limiter: IntrinsicLimiter,
     _marker: PhantomData<M>,
 }
 
-impl<M: CartesianMesh> VolumeAveragedMusclPlugin<M> {
+impl<M: StructuredMesh + CartesianMesh> VolumeAveragedMusclPlugin<M> {
     /// Construct with the given Riemann flux scheme and slope limiter.
     pub fn new(flux: impl RiemannFlux + 'static, limiter: IntrinsicLimiter) -> Self {
         Self {
@@ -523,7 +564,7 @@ impl<M: CartesianMesh> VolumeAveragedMusclPlugin<M> {
     }
 }
 
-impl<M: CartesianMesh> Plugin for VolumeAveragedMusclPlugin<M> {
+impl<M: StructuredMesh + CartesianMesh> Plugin for VolumeAveragedMusclPlugin<M> {
     fn provides(&self) -> Vec<&str> {
         vec!["riemann_flux"]
     }

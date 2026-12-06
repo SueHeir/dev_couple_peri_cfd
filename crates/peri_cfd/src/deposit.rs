@@ -396,6 +396,10 @@ pub fn deposit_solid_fraction_global(
         min_eps: 1.0,
     };
 
+    // Neumaier compensated sum so large point clouds conserve volume to ~1 ULP.
+    let mut vol_sum = 0.0f64;
+    let mut vol_comp = 0.0f64;
+
     for k in 0..local_dims[2] {
         for j in 0..local_dims[1] {
             for i in 0..local_dims[0] {
@@ -409,7 +413,14 @@ pub fn deposit_solid_fraction_global(
                 let eps = raw_eps.clamp(cfg.eps_min, 1.0);
                 porosity.phi[c] = phi;
                 porosity.eps[c] = eps;
-                stats.deposited_volume_local += phi * vc;
+                let term = phi * vc;
+                let t = vol_sum + term;
+                if vol_sum.abs() >= term.abs() {
+                    vol_comp += (vol_sum - t) + term;
+                } else {
+                    vol_comp += (term - t) + vol_sum;
+                }
+                vol_sum = t;
                 if phi > stats.max_phi {
                     stats.max_phi = phi;
                 }
@@ -419,6 +430,7 @@ pub fn deposit_solid_fraction_global(
             }
         }
     }
+    stats.deposited_volume_local = vol_sum + vol_comp;
 
     stats
 }

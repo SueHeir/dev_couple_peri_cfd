@@ -1,0 +1,109 @@
+# dev_couple_peri_cfd Numerical and Software Verification
+
+This document records numerical and software verification evidence for the
+volume-fraction peridynamics ↔ compressible CFD coupling (`crates/peri_cfd`).
+These gates prove discrete conservation, MPI decomposition invariance, adjoint
+consistency, well-balancing (`p ∇ε`), and formal order of accuracy; they do not
+by themselves validate physical interphase closures against experiments or
+analytical porous-flow laws (tracked separately in
+[`VALIDATION.md`](VALIDATION.md)).
+
+All Rung F1 sweeps below were executed in `--release` mode on
+**`Elizabeths-Mac-Mini`** (`arm64-apple-darwin`) and verified with the
+corresponding `sweep.py` scripts.
+
+## Summary ledger (Rung F1)
+
+| Benchmark | Evidence tier | Measured result | Pass band | Status |
+|---|---|---|---|---|
+| [`bench_f1_volume_conservation`](bench_f1_volume_conservation/README.md) | Numerical / MPI / adjoint | Deform vol err `3.442e-16` (`clamped = 0`); decomp vol err `8.236e-15`, max `\|Δφ\| = 0.000e+00`; adjoint err `5.330e-16`; Trilinear L2 orders `p = 2.015`, `u = 2.011`, `∇p = 2.006` | vol/adjoint `≤ 1e-13`; `\|Δφ\| ≤ 1e-14`; Trilinear `p, u ≥ 1.90`, `∇p ≥ 1.85` | **PASS** |
+| [`bench_f1_freestream_preservation`](bench_f1_freestream_preservation/README.md) | Well-balancing + neg. control | Positive cases: max `\|Δρ\|/ρ_0 = 1.850e-16`, max `\|Δu\| = 1.059e-13 m/s`, max `\|Δp\|/p_0 = 2.872e-16`; neg. control (no `p ∇ε`): min `\|Δp\|/p_0 = 0.335` | `\|Δρ\|/ρ_0, \|Δp\|/p_0 ≤ 1e-12`; `\|Δu\| ≤ 1e-10`; neg. control `≥ 1e-2` | **PASS** |
+| [`bench_f1_porous_euler_mms`](bench_f1_porous_euler_mms/README.md) | MMS order of accuracy | `order1` L1/L2 = `0.968` all vars; `muscl2` L1 = `2.365 / 1.944 / 2.170`, L2 = `2.364 / 1.943 / 2.171` | `order1 ≥ 0.90`; `muscl2 ≥ 1.85` (all vars, L1 & L2) | **PASS** |
+
+---
+
+## Rung F1 — Fraction Deposition, Adjoint Interpolation, and Volume-Averaged Euler
+
+### 1. Conservative volume deposition, MPI rank invariance, and adjoint interpolation
+
+[`bench_f1_volume_conservation`](bench_f1_volume_conservation/README.md) tests
+three invariants of `crates/peri_cfd/src/deposit.rs` and
+`crates/peri_cfd/src/interp.rs`:
+
+- **Deforming solid through `grass_multi`:** a 3-D block of PD points (`φ = 0.14`)
+  deforms under a spatially varying shear/compression velocity field inside
+  `PeriNs` for 20 coupling steps across `N ∈ {8, 16, 32, 64}` (`N × N × 4`, up
+  to 131,072 PD points). Both `NearestCell` and `Trilinear` kernels conserve
+  total solid volume to **`3.442e-16`** with zero clamped cells.
+- **Multi-rank decomposition invariance:** depositing a sheared 3-D point cloud
+  onto `1×1×1`, `2×1×1`, `2×2×1`, `2×2×2`, and `4×2×1` decomposed `UniformMesh`
+  subdomains yields max global volume error **`8.236e-15`** and max cell-by-cell
+  `φ` difference vs. serial **`0.000e+00`**. A live 4-rank OpenMPI integration
+  test (`crates/peri_cfd/tests/f1_mpi_volume_conservation.rs`) also passes on
+  all 4 ranks under `mpirun --oversubscribe -np 4`.
+- **Adjoint gas-state interpolation:** on a smooth 2-D trigonometric field over
+  `N ∈ {8, 16, 32, 64, 128}`, `Trilinear` achieves L2 convergence orders
+  `2.015` (`p`), `2.011` (`u`), and `2.006` (`∇p`), `NearestCell` achieves
+  `1.024 / 1.022 / 1.020`, and the discrete adjointness residual
+  `|<I p, V>_p - <p, D V>_c| / |<p, D V>_c|` is **`5.330e-16`**.
+
+![Volume conservation and rank invariance](bench_f1_volume_conservation/plots/volume_conservation.png)
+
+![Adjoint gas-state interpolation convergence](bench_f1_volume_conservation/plots/interpolation_convergence.png)
+
+**Honest read:** verifies exact discrete conservation and adjointness on
+uniform Cartesian meshes only. Stretched/AMR meshes and live PD bond forces are
+not exercised here.
+
+### 2. Free-stream preservation and well-balanced `p ∇ε` treatment
+
+[`bench_f1_freestream_preservation`](bench_f1_freestream_preservation/README.md)
+verifies that the volume-averaged compressible Euler operator
+(`crates/peri_cfd/src/euler_porous.rs`) preserves a uniform free stream across a
+still porous block to machine precision when `p ∇ε` is discretized using the
+exact same face void fractions `ε_f = 0.5(ε_L + ε_R)` as the pressure flux and
+MUSCL slopes are reconstructed on intrinsic states `U_intr = U_ε / ε`:
+
+- **Positive cases** (quiescent sharp 2-D block, `u_∞ = 50 m/s` parallel to a
+  sharp porous slab, and uniform `ε = 0.86` medium; 1st-order and 2nd-order
+  MUSCL; 100 RK3 steps): max `|Δρ|/ρ_0 = 1.850e-16`, max `|Δu| = 1.059e-13 m/s`,
+  max `|Δp|/p_0 = 2.872e-16`.
+- **Negative controls** (`enable_nozzle_term = false`): omitting `p ∇ε` causes
+  immediate `33.5 % – 57.8 %` pressure blowup and `> 11 m/s` spurious velocity.
+- **Companion quasi-1D nozzle diagnostic** (`M = 2` flow normal to a smooth 1-D
+  porous bump, `u_∞ · ∇ε ≠ 0`): documents that normal flow through a porous
+  constriction obeys the quasi-1D variable-area nozzle invariants (`ε ρ u`,
+  `h_0`, `p / ρ^γ` conserved to `1.35e-3 / 6.01e-4 / 2.15e-5` on `N = 128`) and
+  recovers the free stream downstream.
+
+![Free-stream preservation vs negative control](bench_f1_freestream_preservation/plots/freestream_preservation.png)
+
+![Quasi-1D normal-flow nozzle diagnostic](bench_f1_freestream_preservation/plots/quasi1d_nozzle_diagnostic.png)
+
+**Honest read:** tests stationary `ε(x)` well-balancing only; the compaction
+work term `-p ∂ε/∂t` for deforming solids enters at Rung F4.
+
+### 3. Method of Manufactured Solutions (MMS) for volume-averaged Euler
+
+[`bench_f1_porous_euler_mms`](bench_f1_porous_euler_mms/README.md) verifies
+formal spatial order of accuracy on `N ∈ {16, 32, 64, 128, 256}` with smooth
+`ε(x) = 0.85 + 0.10 sin(2πx)` and time-dependent `(ρ, u, p)` integrated with
+TVD-RK3 to `t_end = 1e-3 s`:
+
+- `order1` (`VolumeAveragedFluxPlugin`): L1 and L2 orders **`0.968`** across
+  all three conserved variables `(ε ρ, ε ρ u, ε ρ E)`.
+- `muscl2` (`VolumeAveragedMusclPlugin` with `IntrinsicLimiter::Unlimited`):
+  L1 orders **`2.365 / 1.944 / 2.170`**, L2 orders **`2.364 / 1.943 / 2.171`**.
+  (`muscl2_mc` with `MonotonizedCentral` is also plotted to show textbook TVD
+  extremum clipping on smooth sine waves.)
+
+This gate caught a real defect during development: ghost-cell slopes on periodic
+seams were initially zero because `UniformMesh::axis_neighbors` returns `&[]`
+for ghost cells, degrading L2 convergence to `O(h)`. Wrapping interior-edge
+slopes into the first periodic ghost layer restored strict periodic conservation
+and full 2nd-order convergence.
+
+![Volume-averaged Euler MMS grid convergence](bench_f1_porous_euler_mms/plots/mms_convergence.png)
+
+**Honest read:** 1-D periodic smooth flow with stationary `ε(x)` only; shocks
+across porous interfaces and multi-D MMS are not yet covered.
