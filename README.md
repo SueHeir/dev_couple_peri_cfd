@@ -28,6 +28,7 @@ deposition, exchange seam, closures) are reused rather than rewritten.
 
 | rung | what | gate |
 |---|---|---|
+| F0 | **first headline test**: porous PD solid at ~14 % solid fraction, purely mechanical, deformed by slightly compressible (low-Mach) flow through it | rigid-block pressure drop vs Darcy–Forchheimer; analytic column displacement; momentum balance drag = clamp reaction; two-way compaction convergent |
 | F1 | fraction deposition + gas-state interpolation | solid volume conserved to round-off (incl. ranks, deforming solid); still porous block in uniform flow preserves the free stream; MMS for volume-averaged Euler with prescribed smooth fraction |
 | F2 | Darcy–Forchheimer momentum exchange | porous-slab pressure drop vs analytic over a Re sweep; total momentum conserved |
 | F3 | two-temperature heat exchange + solid conduction | equilibration ODE; steady throughflow porous slab vs classical two-temperature solution; total energy conserved |
