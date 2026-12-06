@@ -3,14 +3,21 @@
 //!
 //! ## Governing equations
 //!
-//! For a gas phase occupying volume fraction `ε(x) = 1 - φ(x)` (`0 < ε <= 1`)
-//! in a stationary porous solid (Rung F1, zero drag/heat):
+//! For a gas phase occupying volume fraction `ε(x, t) = 1 - φ(x, t)` (`0 < ε <= 1`)
+//! in a stationary or deforming porous solid (zero drag/heat):
 //!
 //! ```text
 //!   ∂(ε ρ)/∂t       + ∇·(ε ρ u)               = 0
 //!   ∂(ε ρ u)/∂t     + ∇·(ε ρ u ⊗ u + ε p I)   = p ∇ε
-//!   ∂(ε ρ E)/∂t     + ∇·(ε (ρ E + p) u)       = 0
+//!   ∂(ε ρ E)/∂t     + ∇·(ε (ρ E + p) u)       = -p ∂ε/∂t
 //! ```
+//!
+//! The compaction work term `-p ∂ε/∂t` on the total-energy RHS enforces exact
+//! transient gas thermodynamics during porous solid deformation: for uniform
+//! adiabatic compaction of a quiescent ideal gas (`u = 0`, `∇ε = 0`), it gives
+//! `d(ε p / (γ - 1))/dt = -p dε/dt`, i.e., exact isentropic compression
+//! `p ε^γ = const` and `T ∝ ε^{-(γ - 1)}`. For stationary solids (`∂ε/∂t = 0`)
+//! it vanishes identically.
 //!
 //! `CfdState.u[c]` stores the volume-averaged conserved vector
 //! `U_ε = (ε ρ, ε ρ u, ε ρ v, ε ρ w, ε ρ E)`. Intrinsic conserved variables
@@ -80,12 +87,18 @@ pub struct VolumeAveragedConfig {
     /// Always `true` in production; set `false` only in negative-control tests
     /// to verify that omitting `p ∇ε` breaks free-stream preservation.
     pub enable_nozzle_term: bool,
+    /// Whether to include the compaction work term `-p ∂ε/∂t` in the gas total
+    /// energy equation. Always `true` in production; set `false` only in
+    /// negative-control tests to verify that omitting `-p ∂ε/∂t` breaks
+    /// transient adiabatic gas thermodynamics during porous compaction.
+    pub enable_compaction_work: bool,
 }
 
 impl Default for VolumeAveragedConfig {
     fn default() -> Self {
         Self {
             enable_nozzle_term: true,
+            enable_compaction_work: true,
         }
     }
 }
@@ -99,21 +112,44 @@ pub struct MmsSourceFn(pub Arc<dyn Fn(Vec3, f64) -> ConsVar + Send + Sync>);
 pub struct IntrinsicMusclSlopes(pub Vec<[ConsVar; 3]>);
 
 /// Registers [`PorosityField`] on [`FieldRegistry`] and initializes it with a
-/// user-provided `ε(x)` closure (or pure gas `ε = 1` if none).
+/// user-provided `ε(x)` closure, a time-varying `(ε(x, t), ∂ε/∂t(x, t))` pair,
+/// or pure gas (`ε = 1`) if none.
 pub struct PorosityPlugin {
     init_eps: Option<Arc<dyn Fn(Vec3) -> f64 + Send + Sync>>,
+    transient: Option<PrescribedPorosityTransient>,
 }
 
 impl PorosityPlugin {
     /// Pure gas (`ε = 1`) initial porosity (updated later by PD deposition).
     pub fn pure_gas() -> Self {
-        Self { init_eps: None }
+        Self {
+            init_eps: None,
+            transient: None,
+        }
     }
 
-    /// Prescribed analytic void fraction `ε(x)` evaluated at each cell centroid.
+    /// Prescribed stationary analytic void fraction `ε(x)` evaluated at each
+    /// cell centroid (`∂ε/∂t = 0`).
     pub fn prescribed(f: impl Fn(Vec3) -> f64 + Send + Sync + 'static) -> Self {
         Self {
             init_eps: Some(Arc::new(f)),
+            transient: None,
+        }
+    }
+
+    /// Prescribed time-varying analytic void fraction `ε(x, t)` and rate
+    /// `∂ε/∂t(x, t)`, evaluated at each RK stage time. Useful for adiabatic
+    /// compaction and transient MMS verification gates.
+    pub fn prescribed_transient(
+        eps: impl Fn(Vec3, f64) -> f64 + Send + Sync + 'static,
+        deps_dt: impl Fn(Vec3, f64) -> f64 + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            init_eps: None,
+            transient: Some(PrescribedPorosityTransient {
+                eps: Arc::new(eps),
+                deps_dt: Arc::new(deps_dt),
+            }),
         }
     }
 }
@@ -133,26 +169,60 @@ impl Plugin for PorosityPlugin {
         if let Some(f) = &self.init_eps {
             app.add_resource(PrescribedPorosity(Arc::clone(f)));
         }
+        if let Some(tr) = &self.transient {
+            app.add_resource(tr.clone());
+        }
         app.add_resource(VolumeAveragedConfig::default());
     }
 }
 
-/// Resource storing an optional prescribed `ε(x)` initializer.
+/// Resource storing an optional prescribed stationary `ε(x)` initializer.
 pub struct PrescribedPorosity(pub Arc<dyn Fn(Vec3) -> f64 + Send + Sync>);
 
-/// Setup system that initializes `PorosityField` (and scales `CfdState.u` by
-/// `ε` if desired, or leaves `CfdState.u` as initialized).
+/// Resource storing an optional prescribed time-varying `(ε(x, t), ∂ε/∂t(x, t))`
+/// evaluated at each RK stage time.
+#[derive(Clone)]
+pub struct PrescribedPorosityTransient {
+    /// Void fraction `ε(x, t)`.
+    pub eps: Arc<dyn Fn(Vec3, f64) -> f64 + Send + Sync>,
+    /// Void fraction time derivative `∂ε/∂t(x, t)` [1/s].
+    pub deps_dt: Arc<dyn Fn(Vec3, f64) -> f64 + Send + Sync>,
+}
+
+/// Setup system that initializes `PorosityField`.
 pub fn init_porosity_system<M: FvMesh>(
     mesh: Res<M>,
     reg: Res<FieldRegistry>,
     prescribed: Option<Res<PrescribedPorosity>>,
+    transient: Option<Res<PrescribedPorosityTransient>>,
 ) {
     let mut por = reg.expect_mut::<PorosityField>("PorosityField not registered");
-    if let Some(p) = prescribed {
+    if let Some(tr) = transient {
+        por.set_prescribed_with_rate(&*mesh, |x| (tr.eps)(x, 0.0), |x| (tr.deps_dt)(x, 0.0));
+    } else if let Some(p) = prescribed {
         por.set_prescribed(&*mesh, |x| (p.0)(x));
     } else {
         por.reset_pure_gas(mesh.n_cells_total());
     }
+}
+
+/// `PreHalo` system: when [`PrescribedPorosityTransient`] is registered, update
+/// `PorosityField` (`eps`, `phi`, `solid_vol`, `deps_dt`) at the current RK
+/// stage time. No-op when absent.
+pub fn porosity_transient_system<M: FvMesh>(
+    mesh: Res<M>,
+    reg: Res<FieldRegistry>,
+    solver: Option<Res<SolverState>>,
+    transient: Option<Res<PrescribedPorosityTransient>>,
+) {
+    let Some(tr) = transient else {
+        return;
+    };
+    let t = solver
+        .map(|s| rk_stage_time(s.time, s.dt, s.rk_stage))
+        .unwrap_or(0.0);
+    let mut por = reg.expect_mut::<PorosityField>("PorosityField not registered");
+    por.set_prescribed_with_rate(&*mesh, |x| (tr.eps)(x, t), |x| (tr.deps_dt)(x, t));
 }
 
 /// Fill non-periodic physical-boundary ghost cells of [`PorosityField`] by
@@ -230,16 +300,22 @@ pub fn volume_averaged_flux_system<M: FvMesh>(
         }
     });
 
-    if cfg.enable_nozzle_term {
+    if cfg.enable_nozzle_term || cfg.enable_compaction_work {
+        let has_deps_dt = cfg.enable_compaction_work && por.deps_dt.len() >= n_total;
         for c in 0..n_total {
             if !mesh.is_local_cell(c) {
                 continue;
             }
             let u_intr = state.u[c] * (1.0 / por.eps[c]);
             let p = eos.pressure(&u_intr);
-            state.rhs[c].rho_u += p * grad_eps[c][0];
-            state.rhs[c].rho_v += p * grad_eps[c][1];
-            state.rhs[c].rho_w += p * grad_eps[c][2];
+            if cfg.enable_nozzle_term {
+                state.rhs[c].rho_u += p * grad_eps[c][0];
+                state.rhs[c].rho_v += p * grad_eps[c][1];
+                state.rhs[c].rho_w += p * grad_eps[c][2];
+            }
+            if has_deps_dt {
+                state.rhs[c].rho_e -= p * por.deps_dt[c];
+            }
         }
     }
 }
@@ -269,6 +345,7 @@ impl<M: FvMesh> Plugin for VolumeAveragedFluxPlugin<M> {
     fn build(&self, app: &mut App) {
         app.add_resource(RiemannFluxResource(Arc::clone(&self.flux)));
         app.add_setup_system(init_porosity_system::<M>, grass_app::ScheduleSetupSet::Setup);
+        app.add_update_system(porosity_transient_system::<M>, MeshScheduleSet::PreHalo);
         app.add_update_system(porosity_boundary_system::<M>, MeshScheduleSet::Boundary);
         app.add_update_system(volume_averaged_flux_system::<M>, MeshScheduleSet::Flux);
     }
@@ -545,16 +622,22 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
         }
     });
 
-    if cfg.enable_nozzle_term {
+    if cfg.enable_nozzle_term || cfg.enable_compaction_work {
+        let has_deps_dt = cfg.enable_compaction_work && por.deps_dt.len() >= n_total;
         for c in 0..n_total {
             if !mesh.is_local_cell(c) {
                 continue;
             }
             let u_intr = state.u[c] * (1.0 / por.eps[c]);
             let p = eos.pressure(&u_intr);
-            state.rhs[c].rho_u += p * grad_eps[c][0];
-            state.rhs[c].rho_v += p * grad_eps[c][1];
-            state.rhs[c].rho_w += p * grad_eps[c][2];
+            if cfg.enable_nozzle_term {
+                state.rhs[c].rho_u += p * grad_eps[c][0];
+                state.rhs[c].rho_v += p * grad_eps[c][1];
+                state.rhs[c].rho_w += p * grad_eps[c][2];
+            }
+            if has_deps_dt {
+                state.rhs[c].rho_e -= p * por.deps_dt[c];
+            }
         }
     }
 }
@@ -589,6 +672,7 @@ impl<M: StructuredMesh + CartesianMesh> Plugin for VolumeAveragedMusclPlugin<M> 
         app.add_resource(self.limiter);
         app.add_resource(IntrinsicMusclSlopes::default());
         app.add_setup_system(init_porosity_system::<M>, grass_app::ScheduleSetupSet::Setup);
+        app.add_update_system(porosity_transient_system::<M>, MeshScheduleSet::PreHalo);
         app.add_update_system(porosity_boundary_system::<M>, MeshScheduleSet::Boundary);
         app.add_update_system(
             compute_intrinsic_slopes_system::<M>,

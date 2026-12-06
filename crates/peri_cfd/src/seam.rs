@@ -84,7 +84,7 @@ use crate::deposit::{
 use crate::drag::{
     darcy_forchheimer_source_system, DragConfig, InterphaseForceField, PointPermeability,
 };
-use crate::interp::{interpolate_gas_to_points, InterpolatedGasField};
+use crate::interp::{interpolate_gas_to_points_into, InterpolatedGasField};
 
 /// Specific gas constant of air [J/(kg·K)], matching `IdealGas::air()`.
 pub const R_GAS: f64 = 287.058;
@@ -290,7 +290,15 @@ pub fn interpolate_gas_system(
 ) {
     let state = reg.expect::<CfdState>("CfdState not registered");
     let por = reg.expect::<PorosityField>("PorosityField not registered");
-    gas.states = interpolate_gas_to_points(&mesh, &state, &por, &*eos.0, &points.points, *cfg);
+    interpolate_gas_to_points_into(
+        &mesh,
+        &state,
+        &por,
+        &*eos.0,
+        &points.points,
+        *cfg,
+        &mut gas.states,
+    );
 }
 
 /// Populate a SOIL `Atom` + `PeriAtom` store with the given [`PeriPoint`]s via

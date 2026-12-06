@@ -53,9 +53,10 @@ pub mod prelude {
         PointPermeability, PressureInlet, StageWeightScheme,
     };
     pub use crate::euler_porous::{
-        init_porosity_system, mms_source_system, porosity_boundary_system, rk_stage_time,
-        volume_averaged_flux_system, volume_averaged_muscl_flux_system, IntrinsicLimiter,
-        IntrinsicMusclSlopes, MmsSourceFn, MmsSourcePlugin, PorosityPlugin, PrescribedPorosity,
+        init_porosity_system, mms_source_system, porosity_boundary_system,
+        porosity_transient_system, rk_stage_time, volume_averaged_flux_system,
+        volume_averaged_muscl_flux_system, IntrinsicLimiter, IntrinsicMusclSlopes, MmsSourceFn,
+        MmsSourcePlugin, PorosityPlugin, PrescribedPorosity, PrescribedPorosityTransient,
         VolumeAveragedConfig, VolumeAveragedFluxPlugin, VolumeAveragedMusclPlugin,
     };
     pub use crate::heat::{
@@ -68,7 +69,8 @@ pub mod prelude {
     };
     pub use crate::interp::{
         cell_intrinsic_pressure, cell_pressure_gradient, interpolate_gas_to_points,
-        interpolate_gas_to_points_global, GasStateAtPoint, InterpolatedGasField,
+        interpolate_gas_to_points_global, interpolate_gas_to_points_global_into,
+        interpolate_gas_to_points_into, GasStateAtPoint, InterpolatedGasField,
     };
     pub use crate::point_source::{
         deposit_point_mass_energy_rates, deposit_point_mass_energy_rates_global,
