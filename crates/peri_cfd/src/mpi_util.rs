@@ -1,6 +1,6 @@
 //! Lightweight MPI communicator handle with transparent serial fallback.
 //!
-//! [`CommHandle`] wraps [`grass_mpi::MpiCommBackend`] when `peri_cfd` is built
+//! [`CommHandle`] wraps `grass_mpi::MpiCommBackend` when `peri_cfd` is built
 //! with `--features mpi-routing` and transparently falls back to a single-rank
 //! pass-through communicator (`rank == 0`, `size == 1`) when built without MPI.
 //!

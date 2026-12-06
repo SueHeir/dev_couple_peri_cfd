@@ -77,6 +77,7 @@ fn state_based_lps_column_compacts_and_balances_clamp_reaction() {
             partial_volume: PartialVolumeScheme::Linear,
             weighted_volume: WeightedVolumeMode::Discrete,
             surface_correction: SurfaceCorrection::Directional,
+            ..Default::default()
         },
         box_lo: [0.0, 0.0, 0.0],
         box_hi: [lx_total, ly, lz],
