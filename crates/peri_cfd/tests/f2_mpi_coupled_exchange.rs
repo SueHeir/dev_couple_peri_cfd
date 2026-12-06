@@ -266,6 +266,62 @@ fn mpi_all_five_coupling_operations_match_serial_oracle() {
         );
         copy_porosity_with_ghosts(&serial_mesh, &serial_por, &sub_mesh, &global, &mut sub_por);
 
+        // Verify bounding-box neighborhood halo filtering: routed point count
+        // must match the exact set of points whose stencil overlaps this rank's
+        // CFD subdomain (strictly less than `n_total_pts` for `size > 1`).
+        let expected_routed = all_pts
+            .iter()
+            .filter(|p| {
+                let sx = axis_stencil(
+                    p.pos[0],
+                    global.bounds_lo[0],
+                    global.bounds_hi[0],
+                    global.dims[0],
+                    pcfg.wrap.periodic[0],
+                    pcfg.kernel,
+                );
+                let sy = axis_stencil(
+                    p.pos[1],
+                    global.bounds_lo[1],
+                    global.bounds_hi[1],
+                    global.dims[1],
+                    pcfg.wrap.periodic[1],
+                    pcfg.kernel,
+                );
+                let sz = axis_stencil(
+                    p.pos[2],
+                    global.bounds_lo[2],
+                    global.bounds_hi[2],
+                    global.dims[2],
+                    pcfg.wrap.periodic[2],
+                    pcfg.kernel,
+                );
+                sx.as_slice()
+                    .iter()
+                    .any(|&(g, _)| g >= offset[0] && g < offset[0] + lni)
+                    && sy
+                        .as_slice()
+                        .iter()
+                        .any(|&(g, _)| g >= offset[1] && g < offset[1] + lnj)
+                    && sz
+                        .as_slice()
+                        .iter()
+                        .any(|&(g, _)| g >= offset[2] && g < offset[2] + lnk)
+            })
+            .count();
+        assert_eq!(
+            bufs.global_points().len(),
+            expected_routed,
+            "kernel={kernel:?} rank={rank}/{size}: routed count mismatch"
+        );
+        if size > 1 {
+            assert!(
+                bufs.global_points().len() < n_total_pts,
+                "kernel={kernel:?} rank={rank}/{size}: expected bounding-box filtering (< {n_total_pts}), got {}",
+                bufs.global_points().len()
+            );
+        }
+
         let expected_v: f64 = all_pts.iter().map(|p| p.volume).sum();
         let vol_err = relative_volume_error(global_dep_vol, expected_v);
         assert!(
@@ -588,5 +644,200 @@ fn mpi_all_five_coupling_operations_match_serial_oracle() {
         }
     }
 
+    // ── 6. Localized porous slab with empty-sender and empty-receiver ranks ──
+    verify_localized_slab_and_empty_ranks(&comm);
+
     grass_mpi::finalize_mpi();
+}
+
+/// Verify sparse neighborhood halo routing on a non-periodic domain where a
+/// localized point cluster leaves outer CFD ranks with zero overlapping points
+/// and rank 0 owns zero local PD points (when `size > 1`).
+fn verify_localized_slab_and_empty_ranks(comm: &MpiCommBackend) {
+    let rank = comm.rank();
+    let size = comm.size();
+    let cfg_mesh = UniformMeshConfig {
+        nx: 32,
+        ny: 8,
+        nz: 4,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [1.0, 0.5, 0.25],
+        ..Default::default()
+    };
+    let global = GlobalUniformGrid::from_mesh_config(&cfg_mesh);
+    let serial_mesh = UniformMesh::from_config(&cfg_mesh);
+    let decomp = [size, 1, 1];
+    let sub_mesh =
+        UniformMesh::from_config_decomposed(&cfg_mesh, decomp, rank_pos(rank, decomp));
+    let offset = global.local_offset(&sub_mesh);
+    let [lni, lnj, lnk] = sub_mesh.dims();
+    let ng = sub_mesh.n_ghost();
+
+    // Cluster all PD points strictly in x in [0.40, 0.60], so for size >= 4
+    // outer ranks (x < 0.25 and x > 0.75) receive 0 routed points.
+    let mut all_pts = Vec::new();
+    let mut id = 1u64;
+    for k in 0..2 {
+        for j in 0..4 {
+            for i in 0..8 {
+                let x = 0.40 + (i as f64 + 0.5) * (0.20 / 8.0);
+                let y = (j as f64 + 0.5) * (0.5 / 4.0);
+                let z = (k as f64 + 0.5) * (0.25 / 2.0);
+                all_pts.push(PeriPoint {
+                    id,
+                    pos: [x, y, z],
+                    vel: [1.0, -0.2, 0.1],
+                    volume: 1.5e-4,
+                });
+                id += 1;
+            }
+        }
+    }
+    let n_total = all_pts.len();
+    // Give rank 0 zero local points when size > 1; distribute all points on ranks 1..size.
+    let my_range = if size <= 1 {
+        0..n_total
+    } else if rank == 0 {
+        0..0
+    } else {
+        let workers = (size - 1) as usize;
+        let w = (rank - 1) as usize;
+        let start = (w * n_total) / workers;
+        let end = ((w + 1) * n_total) / workers;
+        start..end
+    };
+    let local_pts = &all_pts[my_range.clone()];
+
+    let pcfg = PorosityConfig {
+        kernel: DepositionKernel::QuadraticBSpline,
+        wrap: BoundaryWrap::NONE,
+        eps_min: 1e-6,
+    };
+    let eos = IdealGas::air();
+    let mut bufs = MpiCouplingBuffers::default();
+
+    let mut serial_por = PorosityField::default();
+    deposit_solid_fraction(&serial_mesh, &all_pts, &mut serial_por, pcfg);
+    wrap_serial_porosity_ghosts(&serial_mesh, &global, &mut serial_por);
+
+    let mut sub_por = PorosityField::default();
+    let (_stats, global_vol) = deposit_solid_fraction_mpi(
+        &sub_mesh,
+        &global,
+        local_pts,
+        &mut sub_por,
+        pcfg,
+        comm,
+        &mut bufs,
+    );
+    copy_porosity_with_ghosts(&serial_mesh, &serial_por, &sub_mesh, &global, &mut sub_por);
+
+    let expected_v: f64 = all_pts.iter().map(|p| p.volume).sum();
+    assert!(relative_volume_error(global_vol, expected_v) < 1e-14);
+    if size >= 4 && (rank == 0 || rank == size - 1) {
+        assert_eq!(
+            bufs.global_points().len(),
+            0,
+            "outer rank {rank}/{size} should receive 0 routed points for centered slab"
+        );
+    }
+
+    let serial_state = populate_analytic_state(&serial_mesh, &global, &serial_por, &eos);
+    let mut sub_state = populate_analytic_state(&sub_mesh, &global, &sub_por, &eos);
+
+    // Interpolation with empty sender & receiver ranks.
+    let serial_gas =
+        interpolate_gas_to_points(&serial_mesh, &serial_state, &serial_por, &eos, &all_pts, pcfg);
+    let mut mpi_gas = Vec::new();
+    interpolate_gas_to_points_mpi_into(
+        &sub_mesh,
+        &global,
+        &sub_state,
+        &sub_por,
+        &eos,
+        pcfg,
+        comm,
+        &mut bufs,
+        &mut mpi_gas,
+    );
+    assert_eq!(mpi_gas.len(), local_pts.len());
+    for (k, g_mpi) in mpi_gas.iter().enumerate() {
+        let g_ser = serial_gas[my_range.start + k];
+        assert!((g_mpi.p - g_ser.p).abs() / g_ser.p.abs().max(1.0) < 1e-13);
+    }
+
+    // Drag with empty sender & receiver ranks.
+    let perm = PointPermeability::uniform(PermeabilityLaw::Constant {
+        permeability: 1.5e-7,
+        forchheimer: 140.0,
+    });
+    let dcfg = DragConfig {
+        viscosity: 1.85e-5,
+        include_pressure_grad: true,
+        include_drag_work: true,
+        stage_weights: StageWeightScheme::TvdRk3,
+        phi_min: 1e-12,
+        integration: DragIntegration::PointImplicit,
+    };
+    let mut serial_state_drag = populate_analytic_state(&serial_mesh, &global, &serial_por, &eos);
+    let mut serial_forces = Vec::new();
+    let serial_totals = assemble_darcy_forchheimer_exchange_with_dt(
+        &serial_mesh,
+        &mut serial_state_drag,
+        &serial_por,
+        &eos,
+        &all_pts,
+        &perm,
+        pcfg,
+        dcfg,
+        1e-5,
+        &mut serial_forces,
+    );
+    let mut mpi_forces = Vec::new();
+    let mpi_totals = assemble_darcy_forchheimer_exchange_mpi_with_dt(
+        &sub_mesh,
+        &global,
+        &mut sub_state,
+        &sub_por,
+        &eos,
+        &perm,
+        pcfg,
+        dcfg,
+        1e-5,
+        comm,
+        &mut bufs,
+        &mut mpi_forces,
+    );
+    assert_eq!(mpi_forces.len(), local_pts.len());
+    let pair_res = norm3([
+        mpi_totals.cfd_drag_sink[0] + mpi_totals.pd_drag_force[0],
+        mpi_totals.cfd_drag_sink[1] + mpi_totals.pd_drag_force[1],
+        mpi_totals.cfd_drag_sink[2] + mpi_totals.pd_drag_force[2],
+    ]) / norm3(mpi_totals.pd_drag_force).max(1e-30);
+    assert!(pair_res < 1e-13);
+    let tot_err = norm3([
+        mpi_totals.pd_drag_force[0] - serial_totals.pd_drag_force[0],
+        mpi_totals.pd_drag_force[1] - serial_totals.pd_drag_force[1],
+        mpi_totals.pd_drag_force[2] - serial_totals.pd_drag_force[2],
+    ]) / norm3(serial_totals.pd_drag_force).max(1e-30);
+    assert!(tot_err < 1e-13);
+
+    for k in 0..lnk {
+        for j in 0..lnj {
+            for i in 0..lni {
+                let c_sub = sub_mesh.idx_raw(i + ng, j + ng, k + ng);
+                let c_ser = serial_mesh.idx_raw(
+                    offset[0] + i + ng,
+                    offset[1] + j + ng,
+                    offset[2] + k + ng,
+                );
+                assert!(
+                    (sub_state.rhs[c_sub].rho_u - serial_state_drag.rhs[c_ser].rho_u).abs()
+                        / serial_state_drag.rhs[c_ser].rho_u.abs().max(1.0)
+                        < 1e-12
+                );
+            }
+        }
+    }
 }

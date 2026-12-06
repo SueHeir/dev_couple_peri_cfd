@@ -39,21 +39,38 @@ heat exchange, and point mass/energy sources) on 1, 2, and 4 ranks (`1×1×1`,
 
 ## Results & Pass Band
 
-Executed in `--release` mode on **`Elizabeths-Mac-Mini-2`** (`arm64-apple-darwin`, OpenMPI 5.0.11):
+Executed in `--release` mode on **`Elizabeths-Mac-Mini`** / **`Elizabeths-Mac-Mini-2`** (`arm64-apple-darwin`, OpenMPI 5.0.11):
 
 | Metric | Measured (`Trilinear` / `B2`, 1/2/4 ranks) | Pass band | Status |
 |---|---|---|---|
 | Slab `Δp` vs. analytic compressible Darcy–Forchheimer | `0.803%` (`Trilinear`), `1.962%` (`B2`) | `≤ 3.0%` | **PASS** |
 | Slab static pressure load balance `\|F_total / (Δp · A) - 1\|` | `0.062%` (`Trilinear`), `0.046%` (`B2`) | `≤ 3.0%` | **PASS** |
-| Interphase drag force symmetry `\|Σ_c V_c S_mom,c + Σ_p F_drag,p\| / \|Σ_p F_drag,p\|` | `9.10e-16 – 6.40e-15` (all ranks & gates) | `≤ 1e-13` | **PASS** |
+| Interphase drag force symmetry `\|Σ_c V_c S_mom,c + Σ_p F_drag,p\| / \|Σ_p F_drag,p\|` | `6.50e-16 – 6.40e-15` (all ranks & gates) | `≤ 1e-13` | **PASS** |
 | Slab rank invariance vs. serial (`Δp`, `F_drag`, `F_pgrad`, `max_x \|Δp(x)\| / Δp`) | `0.000e+00` (1, 2, and 4 ranks) | `≤ 1e-11` | **PASS** |
 | 50-step coupled trajectory rank invariance (`P_gas`, `P_solid`, `F_drag`, `F_pgrad`) | `0.000e+00` (1, 2, and 4 ranks) | `≤ 1e-11` | **PASS** |
+
+### 1/2/4/8-Rank Neighborhood Halo Scaling Check (`--scaling`)
+
+Measured on **`Elizabeths-Mac-Mini-2`** (`arm64-apple-darwin`, Apple M6: 2 Super + 4 Performance + 6 Efficiency cores, OpenMPI 5.0.11) on a `64×32×32` uniform mesh with `N_global = 65,536` spatially co-located PD points (`QuadraticBSpline` B2 kernel, `PointImplicit` drag, 50 full `deposit + drag + interpolate` steps after 5 warmup steps):
+
+| Ranks | Decomposition | Max routed pts / rank | Remote halo pts / rank | Routed / `N_global` | Wall time / step [ms] | Speedup | `vol_err` | `pair_err` |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | `1×1×1` | 65,536 | 0 | `100.00%` | 61.461 | `1.00×` | `0.000e+00` | `3.45e-14` |
+| 2 | `2×1×1` | 33,792 | 1,024 | `51.56%` | 32.913 | `1.87×` | `0.000e+00` | `2.32e-14` |
+| 4 | `2×2×1` | 17,952 | 1,568 | `27.39%` | 21.822 | `2.82×` | `0.000e+00` | `1.54e-14` |
+| 8 | `2×2×2` | 9,537 | 1,345 | `14.55%` | 22.527 | `2.73×` | `0.000e+00` | `5.05e-15` |
 
 ## Run & regenerate plots
 
 ```bash
 # Run serial + 1/2/4-rank MPI sweep and regenerate plots:
 python3 examples/bench_f2_mpi_coupling/sweep.py
+
+# Run 1/2/4/8-rank neighborhood halo scaling check:
+cargo build --release --features mpi-routing --example bench_f2_mpi_coupling
+for np in 1 2 4 8; do
+  mpirun -np $np target/release/examples/bench_f2_mpi_coupling --scaling
+done
 
 # Or regenerate plots from committed results.csv:
 python3 examples/bench_f2_mpi_coupling/sweep.py --from-csv examples/bench_f2_mpi_coupling/results.csv
@@ -67,13 +84,13 @@ python3 examples/bench_f2_mpi_coupling/sweep.py --from-csv examples/bench_f2_mpi
 
 ## Honest read
 
-Verifies exact multi-rank decomposition invariance and interphase force symmetry
+Verifies exact multi-rank decomposition invariance, interphase force symmetry,
+and `O(N_global / P + N_halo)` bounding-box-filtered neighborhood halo routing
 on uniform Cartesian meshes under SPMD `grass_multi` coupling with OpenMPI
-(`1×1×1`, `2×1×1`, `4×1×1` in the benchmark driver and `2×2×1` in the
-companion 5-operation integration test). Periodic CFD boundary wrapping across
-MPI ranks is deferred in `cfd_boundary` (serial-only), so Gate 2 uses a closed
-`SlipWall` domain; the cross-rank exchange currently uses `O(N_global)` SoA
-all-gather/all-reduce over `CommBackend` rather than bounding-box-filtered
-neighborhood routing, which is exact and allocation-free for moderate rank
-counts (`P ≤ 16`) and can be specialized to sparse halo routing at high core
-counts without changing the public API.
+(`1×1×1`, `2×1×1`, `4×1×1` in the invariance driver and `1×1×1`, `2×1×1`,
+`2×2×1`, `2×2×2` in the scaling check and companion 5-operation integration
+test). On Apple M6 (`2 Super + 4 Performance + 6 Efficiency` cores), wall-time
+speedup plateaus beyond 4 ranks when per-step scalar reductions synchronize on
+Efficiency-core ranks even though per-rank routed points drop `6.87×` and remote
+halo traffic is only `2.05%` of `N_global`. Periodic CFD boundary wrapping
+across MPI ranks remains deferred in `cfd_boundary`.

@@ -582,18 +582,251 @@ fn run_momentum_symmetry_gate(comm: &CommHandle, kernel: DepositionKernel, kname
     }
 }
 
-fn main() {
-    let comm = CommHandle::new();
+#[cfg(feature = "mpi-routing")]
+fn run_scaling_check(comm: &CommHandle) {
+    use std::time::Instant;
 
-    for &(kernel, kname) in &[
-        (DepositionKernel::Trilinear, "trilinear"),
-        (DepositionKernel::QuadraticBSpline, "b2"),
-    ] {
-        run_slab_gate(&comm, kernel, kname);
-        run_momentum_symmetry_gate(&comm, kernel, kname);
+    let rank = comm.rank;
+    let size = comm.size;
+    let decomp = match size {
+        1 => [1, 1, 1],
+        2 => [2, 1, 1],
+        4 => [2, 2, 1],
+        8 => [2, 2, 2],
+        n => [n, 1, 1],
+    };
+    let rpos = [
+        rank % decomp[0],
+        (rank / decomp[0]) % decomp[1],
+        rank / (decomp[0] * decomp[1]),
+    ];
+
+    let cfg_mesh = UniformMeshConfig {
+        nx: 64,
+        ny: 32,
+        nz: 32,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [1.0, 0.5, 0.5],
+        ..Default::default()
+    };
+    let global = GlobalUniformGrid::from_mesh_config(&cfg_mesh);
+    let sub_mesh = UniformMesh::from_config_decomposed(&cfg_mesh, decomp, rpos);
+    let offset = global.local_offset(&sub_mesh);
+    let [lni, lnj, lnk] = sub_mesh.dims();
+    let dx = global.spacing(0);
+    let dy = global.spacing(1);
+    let dz = global.spacing(2);
+
+    // 65,536 PD points spatially co-located with CFD subdomains (1 point per
+    // cell, shifted by non-aligned fractions so stencils straddle rank faces).
+    let n_global = cfg_mesh.nx * cfg_mesh.ny * cfg_mesh.nz;
+    let v_cell = dx * dy * dz;
+    let v_point = 0.20 * v_cell;
+    let mut local_pts = Vec::with_capacity(lni * lnj * lnk);
+    for lk in 0..lnk {
+        let gk = offset[2] + lk;
+        for lj in 0..lnj {
+            let gj = offset[1] + lj;
+            for li in 0..lni {
+                let gi = offset[0] + li;
+                let id = ((gk * cfg_mesh.ny + gj) * cfg_mesh.nx + gi + 1) as u64;
+                let x = global.bounds_lo[0] + (gi as f64 + 0.37) * dx;
+                let y = global.bounds_lo[1] + (gj as f64 + 0.61) * dy;
+                let z = global.bounds_lo[2] + (gk as f64 + 0.43) * dz;
+                local_pts.push(PeriPoint {
+                    id,
+                    pos: [x, y, z],
+                    vel: [0.5, -0.1, 0.05],
+                    volume: v_point,
+                });
+            }
+        }
     }
 
-    drop(comm);
+    let pcfg = PorosityConfig {
+        kernel: DepositionKernel::QuadraticBSpline,
+        wrap: BoundaryWrap::NONE,
+        eps_min: 1e-6,
+    };
+    let dcfg = DragConfig {
+        viscosity: 1.85e-5,
+        include_pressure_grad: true,
+        include_drag_work: true,
+        stage_weights: StageWeightScheme::TvdRk3,
+        phi_min: 1e-12,
+        integration: DragIntegration::PointImplicit,
+    };
+    let perm = PointPermeability::uniform(PermeabilityLaw::KozenyCarman {
+        k_ref: 1.2e-7,
+        eps_ref: 0.80,
+        forchheimer_ref: 120.0,
+    });
+    let eos = IdealGas::air();
+    let mut bufs = MpiCouplingBuffers::default();
+    let mut por = PorosityField::default();
+
+    let (_stats0, _gvol0) = deposit_solid_fraction_mpi(
+        &sub_mesh,
+        &global,
+        &local_pts,
+        &mut por,
+        pcfg,
+        &comm.inner,
+        &mut bufs,
+    );
+
+    // Populate smooth analytic gas state on all cells (including ghosts).
+    let n_total = sub_mesh.n_cells_total();
+    let mut state = CfdState {
+        u: vec![cfd_state::ConsVar::ZERO; n_total],
+        u0: vec![cfd_state::ConsVar::ZERO; n_total],
+        rhs: vec![cfd_state::ConsVar::ZERO; n_total],
+    };
+    for c in 0..n_total {
+        let x = sub_mesh.cell_centroid(c);
+        let sx = (2.0 * PI * x[0]).sin();
+        let cy = (2.0 * PI * x[1] / 0.5).cos();
+        let rho = 1.2 + 0.1 * sx;
+        let u = 12.0 + 2.0 * cy;
+        let p = 101_325.0 + 3000.0 * sx;
+        let t = p / (rho * R_GAS);
+        let eps = por.eps[c].clamp(pcfg.eps_min, 1.0);
+        state.u[c] = eos.prim_to_cons(&PrimVar::new(rho, u, -1.0, 0.5, p, t)) * eps;
+    }
+
+    let mut forces = Vec::new();
+    let mut gas_out = Vec::new();
+    let dt = 1.0e-5;
+    let n_warmup = 5usize;
+    let n_steps = 50usize;
+
+    let run_one_step = |por: &mut PorosityField,
+                        state: &mut CfdState,
+                        bufs: &mut MpiCouplingBuffers,
+                        forces: &mut Vec<PointForce>,
+                        gas_out: &mut Vec<GasStateAtPoint>|
+     -> (f64, DragExchangeTotals) {
+        state.rhs.fill(cfd_state::ConsVar::ZERO);
+        let (_st, gvol) = deposit_solid_fraction_mpi(
+            &sub_mesh,
+            &global,
+            &local_pts,
+            por,
+            pcfg,
+            &comm.inner,
+            bufs,
+        );
+        let totals = assemble_darcy_forchheimer_exchange_mpi_with_dt(
+            &sub_mesh,
+            &global,
+            state,
+            por,
+            &eos,
+            &perm,
+            pcfg,
+            dcfg,
+            dt,
+            &comm.inner,
+            bufs,
+            forces,
+        );
+        interpolate_gas_to_points_mpi_into(
+            &sub_mesh,
+            &global,
+            state,
+            por,
+            &eos,
+            pcfg,
+            &comm.inner,
+            bufs,
+            gas_out,
+        );
+        (gvol, totals)
+    };
+
+    for _ in 0..n_warmup {
+        let _ = run_one_step(&mut por, &mut state, &mut bufs, &mut forces, &mut gas_out);
+    }
+
+    comm.inner.barrier();
+    let t0 = Instant::now();
+    let mut last_vol = 0.0;
+    let mut last_totals = DragExchangeTotals {
+        cfd_drag_sink: [0.0; 3],
+        pd_drag_force: [0.0; 3],
+        pd_pgrad_force: [0.0; 3],
+    };
+    for _ in 0..n_steps {
+        let (gv, tot) = run_one_step(&mut por, &mut state, &mut bufs, &mut forces, &mut gas_out);
+        last_vol = gv;
+        last_totals = tot;
+    }
+    let local_ms = t0.elapsed().as_secs_f64() * 1e3;
+    comm.inner.barrier();
+    let max_ms = -comm.inner.all_reduce_min_f64(-local_ms);
+    let min_ms = comm.inner.all_reduce_min_f64(local_ms);
+    let ms_per_step = max_ms / n_steps as f64;
+    let min_ms_per_step = min_ms / n_steps as f64;
+
+    let my_routed = bufs.global_points().len() as f64;
+    let my_halo = bufs.global_points().len().saturating_sub(local_pts.len()) as f64;
+    let max_routed = (-comm.inner.all_reduce_min_f64(-my_routed)) as usize;
+    let max_halo = (-comm.inner.all_reduce_min_f64(-my_halo)) as usize;
+    let sum_routed = comm.inner.all_reduce_sum_f64(my_routed);
+    let avg_routed = sum_routed / size as f64;
+    let routed_frac = max_routed as f64 / n_global as f64;
+
+    let expected_vol = n_global as f64 * v_point;
+    let vol_err = relative_volume_error(last_vol, expected_vol);
+    let pair_err = norm3([
+        last_totals.cfd_drag_sink[0] + last_totals.pd_drag_force[0],
+        last_totals.cfd_drag_sink[1] + last_totals.pd_drag_force[1],
+        last_totals.cfd_drag_sink[2] + last_totals.pd_drag_force[2],
+    ]) / norm3(last_totals.pd_drag_force).max(1e-30);
+
+    if rank == 0 {
+        println!(
+            "SCALING,{},{},{},{},{},{},{},{:.1},{:.4},{:.3},{:.3},{:.3e},{:.3e}",
+            size,
+            decomp[0],
+            decomp[1],
+            decomp[2],
+            n_global,
+            max_routed,
+            max_halo,
+            avg_routed,
+            routed_frac,
+            ms_per_step,
+            min_ms_per_step,
+            vol_err,
+            pair_err,
+        );
+    }
+}
+
+fn main() {
+    let comm = CommHandle::new();
+    let scaling_mode = std::env::args().any(|a| a == "--scaling");
+
+    if scaling_mode {
+        #[cfg(feature = "mpi-routing")]
+        run_scaling_check(&comm);
+        #[cfg(not(feature = "mpi-routing"))]
+        eprintln!("--scaling requires --features mpi-routing");
+    } else {
+        for &(kernel, kname) in &[
+            (DepositionKernel::Trilinear, "trilinear"),
+            (DepositionKernel::QuadraticBSpline, "b2"),
+        ] {
+            run_slab_gate(&comm, kernel, kname);
+            run_momentum_symmetry_gate(&comm, kernel, kname);
+        }
+    }
+
     #[cfg(feature = "mpi-routing")]
-    grass_mpi::finalize_mpi();
+    {
+        drop(comm);
+        grass_mpi::finalize_mpi();
+    }
 }

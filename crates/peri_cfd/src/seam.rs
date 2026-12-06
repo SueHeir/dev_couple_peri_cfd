@@ -391,7 +391,7 @@ pub fn deposit_points_system(
     #[cfg(feature = "mpi-routing")]
     {
         if let (Some(comm_res), Some(bufs)) = (comm.as_deref(), mpi_bufs.as_deref_mut()) {
-            bufs.set_global_grid(global);
+            bufs.configure_subdomain(&mesh, global, *cfg);
             if is_new_step || !bufs.points_synced {
                 bufs.sync_points(comm_res.0.as_ref(), &points.points);
             }
@@ -440,7 +440,7 @@ pub fn interpolate_gas_system(
     {
         if let (Some(comm_res), Some(bufs)) = (comm.as_deref(), mpi_bufs.as_deref_mut()) {
             if comm_res.size() > 1 {
-                bufs.set_global_grid(global);
+                bufs.configure_subdomain(&mesh, global, *cfg);
                 if !bufs.points_synced {
                     bufs.sync_points(comm_res.0.as_ref(), &points.points);
                 }
@@ -653,7 +653,7 @@ mod mpi_routing {
     use cfd_solver::{RkStage, SolverState};
     use cfd_state::CfdState;
     use field_core::{FieldRegistry, FvMesh, StructuredMesh, UniformMesh};
-    use grass_mpi::{CommBackend, CommResource};
+    use grass_mpi::{CommBackend, CommResource, SendRecvOp};
     use grass_scheduler::{Res, ResMut};
 
     use crate::deposit::{
@@ -675,10 +675,6 @@ mod mpi_routing {
     /// `[id, pos_x, pos_y, pos_z, vel_x, vel_y, vel_z, volume]`.
     const POINT_STRIDE: usize = 8;
 
-    /// Stride (number of `f64`s) for flat SoA packing of [`PermeabilityLaw`]:
-    /// `[tag, p0, p1, p2]`.
-    const LAW_STRIDE: usize = 4;
-
     /// Stride (number of `f64`s) for flat SoA reduction of [`GasStateAtPoint`]:
     /// `[rho, u, v, w, p, temp, eps, gp_x, gp_y, gp_z]`.
     const GAS_STATE_STRIDE: usize = 10;
@@ -686,6 +682,10 @@ mod mpi_routing {
     /// Stride (number of `f64`s) for flat SoA reduction of drag gather state:
     /// `[rho, u, v, w, eps, gp_x, gp_y, gp_z, m_g_pred, u_pred_x, u_pred_y, u_pred_z]`.
     const DRAG_GATHER_STRIDE: usize = 12;
+
+    /// Stride (number of `f64`s) for forward scatter of drag closure results:
+    /// `[f_drag_x, f_drag_y, f_drag_z, drag_work]`.
+    const DRAG_SCATTER_STRIDE: usize = 4;
 
     /// Stride (number of `f64`s) for flat SoA reduction of LTNE heat gather state:
     /// `[rho_g, u_g, v_g, w_g, t_g, eps_g]`.
@@ -703,146 +703,38 @@ mod mpi_routing {
         *sum = t;
     }
 
-    #[inline]
-    fn pack_law(law: PermeabilityLaw) -> [f64; LAW_STRIDE] {
-        match law {
-            PermeabilityLaw::Zero => [0.0, 0.0, 0.0, 0.0],
-            PermeabilityLaw::Constant {
-                permeability,
-                forchheimer,
-            } => [1.0, permeability, forchheimer, 0.0],
-            PermeabilityLaw::KozenyCarman {
-                k_ref,
-                eps_ref,
-                forchheimer_ref,
-            } => [2.0, k_ref, eps_ref, forchheimer_ref],
-            PermeabilityLaw::Ergun { diameter } => [3.0, diameter, 0.0, 0.0],
-            PermeabilityLaw::MacDonald { diameter } => [4.0, diameter, 0.0, 0.0],
-            PermeabilityLaw::DaviesFibrous {
-                fiber_diameter,
-                forchheimer_cf,
-            } => [5.0, fiber_diameter, forchheimer_cf, 0.0],
-        }
-    }
+    /// Cache key for per-rank CFD bounding boxes:
+    /// `(comm_size, global_dims, process_grid_dims, local_offset, local_dims)`.
+    type BoxesCacheKey = (usize, [usize; 3], [i32; 3], [usize; 3], [usize; 3]);
 
+    /// Deduplicate up to 3 axis rank coordinates on the stack.
     #[inline]
-    fn unpack_law(s: &[f64]) -> PermeabilityLaw {
-        match s[0] as u8 {
-            1 => PermeabilityLaw::Constant {
-                permeability: s[1],
-                forchheimer: s[2],
-            },
-            2 => PermeabilityLaw::KozenyCarman {
-                k_ref: s[1],
-                eps_ref: s[2],
-                forchheimer_ref: s[3],
-            },
-            3 => PermeabilityLaw::Ergun { diameter: s[1] },
-            4 => PermeabilityLaw::MacDonald { diameter: s[1] },
-            5 => PermeabilityLaw::DaviesFibrous {
-                fiber_diameter: s[1],
-                forchheimer_cf: s[2],
-            },
-            _ => PermeabilityLaw::Zero,
-        }
-    }
-
-    /// Allocation-free exchange of per-rank item counts and prefix displacements.
-    fn allgather_counts(
-        comm: &dyn CommBackend,
-        local_count: usize,
-        counts: &mut Vec<usize>,
-        displs: &mut Vec<usize>,
+    fn unique_axis_ranks(
+        stencil: &[(usize, f64)],
+        cell_to_axis_rank: &[usize],
+        out: &mut [usize; 3],
     ) -> usize {
-        let size = comm.size().max(1) as usize;
-        let rank = comm.rank().max(0) as usize;
-        counts.resize(size, 0);
-        displs.resize(size, 0);
-        counts[rank] = local_count;
-        if size > 1 {
-            let send = [local_count as f64];
-            let mut recv = [0.0f64];
-            for step in 1..size {
-                let dest = ((rank + step) % size) as i32;
-                let src = ((rank + size - step) % size) as i32;
-                comm.sendrecv_f64_into(dest, &send, src, &mut recv);
-                counts[src as usize] = recv[0] as usize;
+        let mut len = 0usize;
+        for &(g, _) in stencil {
+            let r = cell_to_axis_rank[g];
+            let mut seen = false;
+            for &prev in &out[..len] {
+                if prev == r {
+                    seen = true;
+                    break;
+                }
+            }
+            if !seen {
+                out[len] = r;
+                len += 1;
             }
         }
-        let mut total = 0usize;
-        for r in 0..size {
-            displs[r] = total;
-            total += counts[r];
-        }
-        total
-    }
-
-    /// Allocation-free variable-length all-gather of strided `f64` buffers.
-    fn allgatherv_f64_into(
-        comm: &dyn CommBackend,
-        counts: &[usize],
-        displs: &[usize],
-        stride: usize,
-        local_data: &[f64],
-        global_out: &mut Vec<f64>,
-    ) {
-        let size = comm.size().max(1) as usize;
-        let rank = comm.rank().max(0) as usize;
-        let total_items: usize = counts.iter().sum();
-        global_out.resize(total_items * stride, 0.0);
-
-        let own_off = displs[rank] * stride;
-        let own_len = counts[rank] * stride;
-        debug_assert_eq!(local_data.len(), own_len);
-        if own_len > 0 {
-            global_out[own_off..own_off + own_len].copy_from_slice(local_data);
-        }
-        if size <= 1 {
-            return;
-        }
-        for step in 1..size {
-            let dest = ((rank + step) % size) as i32;
-            let src = ((rank + size - step) % size) as i32;
-            let recv_off = displs[src as usize] * stride;
-            let recv_len = counts[src as usize] * stride;
-            comm.sendrecv_f64_into(
-                dest,
-                local_data,
-                src,
-                &mut global_out[recv_off..recv_off + recv_len],
-            );
-        }
-    }
-
-    /// Allocation-free elementwise sum-reduction of a flat `f64` buffer across
-    /// all MPI ranks.
-    fn allreduce_sum_f64_slice_into(
-        comm: &dyn CommBackend,
-        local_vals: &[f64],
-        out_vals: &mut Vec<f64>,
-        recv_tmp: &mut Vec<f64>,
-    ) {
-        let len = local_vals.len();
-        out_vals.resize(len, 0.0);
-        out_vals.copy_from_slice(local_vals);
-        let size = comm.size().max(1) as usize;
-        if size <= 1 || len == 0 {
-            return;
-        }
-        let rank = comm.rank().max(0) as usize;
-        recv_tmp.resize(len, 0.0);
-        for step in 1..size {
-            let dest = ((rank + step) % size) as i32;
-            let src = ((rank + size - step) % size) as i32;
-            comm.sendrecv_f64_into(dest, local_vals, src, recv_tmp);
-            for (acc, &v) in out_vals.iter_mut().zip(recv_tmp.iter()) {
-                *acc += v;
-            }
-        }
+        len
     }
 
     /// Reusable Structure-of-Arrays (SoA) cross-rank exchange buffers for
-    /// MPI-routed PD ↔ CFD coupling.
+    /// MPI-routed PD ↔ CFD coupling using bounding-box-filtered neighborhood
+    /// halo routing.
     ///
     /// Registered automatically on `CfdNs` by [`crate::seam::couple_peri_cfd`],
     /// [`crate::seam::couple_peri_cfd_momentum`],
@@ -850,7 +742,15 @@ mod mpi_routing {
     /// [`crate::drag::DarcyForchheimerPlugin`] when `feature = "mpi-routing"`
     /// is enabled.
     ///
-    /// All staging, gather, and reduction arrays are contiguous `Vec<f64>`
+    /// Each rank caches the per-rank CFD cell bounding boxes and routes only
+    /// those PD points whose deposition/interpolation stencil overlaps each
+    /// target CFD rank's bounding box (`O(N_local + N_halo)` compute and
+    /// storage per rank instead of `O(N_global)` all-gather/all-reduce).
+    /// Interpolated gas states are reduced back only to owning PD ranks, where
+    /// nonlinear interphase closures are evaluated once per owned point and
+    /// scattered forward only to overlapping CFD ranks.
+    ///
+    /// All staging, gather, and reduction arrays are contiguous flat `Vec`
     /// buffers reused across timesteps with zero per-step heap allocations once
     /// sized (and zero `f64` atomics or per-point hash maps for future GPU
     /// compatibility).
@@ -860,40 +760,81 @@ mod mpi_routing {
         pub global_grid: Option<GlobalUniformGrid>,
         /// Number of local PD points owned by each rank (`len == comm.size()`).
         pub counts: Vec<usize>,
-        /// Prefix displacement of each rank's points inside `global_points`.
+        /// Prefix displacement of each rank's points in the global point ordering.
         pub displs: Vec<usize>,
         /// This rank's index in `0..num_ranks`.
         pub local_rank: usize,
         /// Total number of ranks observed at the last sync.
         pub num_ranks: usize,
-        /// Starting index of this rank's local points inside `global_points`.
+        /// Starting index of this rank's local points in the global point ordering.
         pub local_offset: usize,
         /// Number of this rank's local points.
         pub local_count: usize,
-        /// Global concatenated PD point list across all ranks.
+        /// Routed PD points whose deposition/interpolation stencil overlaps this
+        /// rank's CFD subdomain (falls back to all points when no CFD subdomain
+        /// has been configured).
         pub global_points: Vec<PeriPoint>,
-        /// Whether `global_points` has been synced at least once.
+        /// Whether routed points have been synced at least once.
         pub(crate) points_synced: bool,
-        /// Global per-point permeability laws (empty when uniform law is used).
+        /// Per-point permeability laws for this rank's owned PD points (empty
+        /// when a uniform law is used).
         pub global_laws: Vec<PermeabilityLaw>,
         /// Whether `global_laws` has been synced for the current step.
         pub(crate) laws_synced: bool,
-        /// Global per-point solid temperatures [K] for LTNE heat exchange.
+        /// Per-point solid temperatures [K] for this rank's owned PD points.
         pub global_solid_temps: Vec<f64>,
         /// Local `PeriNs` atom indices corresponding to this rank's thermal points.
         pub local_point_indices: Vec<usize>,
-        /// Global per-point mass injection rates [kg/s].
+        /// Routed per-point mass injection rates [kg/s] overlapping this rank's
+        /// CFD subdomain.
         pub global_mdot: Vec<f64>,
-        /// Global per-point energy injection rates [W].
+        /// Routed per-point energy injection rates [W] overlapping this rank's
+        /// CFD subdomain.
         pub global_edot: Vec<f64>,
 
+        // ── Bounding-box-filtered neighborhood routing state ─────────────────
+        /// Cached local PD points owned by this rank (`len == local_count`).
+        local_points: Vec<PeriPoint>,
+        /// Whether local CFD subdomain metadata has been configured.
+        subdomain_configured: bool,
+        local_cfd_offset: [usize; 3],
+        local_cfd_dims: [usize; 3],
+        process_grid_dims: [i32; 3],
+        routed_cfg: Option<PorosityConfig>,
+
+        /// Cached per-rank CFD cell bounding boxes `[i0, i1, j0, j1, k0, k1]`.
+        rank_boxes: Vec<[usize; 6]>,
+        boxes_cache_key: Option<BoxesCacheKey>,
+
+        /// O(1) Cartesian cell-to-rank lookup tables.
+        cartesian_lookup_valid: bool,
+        cart_dims: [usize; 3],
+        cell_to_px: Vec<usize>,
+        cell_to_py: Vec<usize>,
+        cell_to_pz: Vec<usize>,
+        grid_to_rank: Vec<usize>,
+
+        /// CSR forward routing plan: owned PD point indices routed to each CFD rank.
+        send_counts: Vec<usize>,
+        send_displs: Vec<usize>,
+        send_point_indices: Vec<usize>,
+        send_write_cursor: Vec<usize>,
+
+        /// CSR receive counts/displacements of routed PD points arriving from each
+        /// owning PD rank into `global_points`.
+        recv_counts: Vec<usize>,
+        recv_displs: Vec<usize>,
+
         // Flat SoA staging & reduction buffers (reused across steps).
-        pts_local_flat: Vec<f64>,
-        pts_global_flat: Vec<f64>,
-        law_local_flat: Vec<f64>,
-        law_global_flat: Vec<f64>,
+        meta_send_flat: Vec<f64>,
+        meta_recv_flat: Vec<f64>,
+        box_recv_flat: Vec<f64>,
+        send_flat: Vec<f64>,
+        recv_flat: Vec<f64>,
         partial_soa: Vec<f64>,
-        reduced_soa: Vec<f64>,
+        owned_reduced_soa: Vec<f64>,
+        owned_closure_flat: Vec<f64>,
+        routed_closure_flat: Vec<f64>,
         recv_scratch: Vec<f64>,
         drag_rhs_scratch: Vec<[f64; 4]>,
         stage_forces_scratch: Vec<PointForce>,
@@ -906,20 +847,497 @@ mod mpi_routing {
             self.global_grid = Some(global);
         }
 
-        /// Slice of all globally synchronized PD points across ranks.
+        /// Record this rank's CFD subdomain bounding box and deposition config
+        /// so subsequent point syncs use bounding-box-filtered neighborhood
+        /// halo routing.
+        #[inline]
+        pub(crate) fn configure_subdomain(
+            &mut self,
+            mesh: &UniformMesh,
+            global: GlobalUniformGrid,
+            cfg: PorosityConfig,
+        ) {
+            self.global_grid = Some(global);
+            self.local_cfd_offset = global.local_offset(mesh);
+            self.local_cfd_dims = mesh.dims();
+            self.process_grid_dims = mesh.process_grid().0;
+            self.routed_cfg = Some(cfg);
+            self.subdomain_configured = true;
+        }
+
+        /// Slice of PD points routed to this rank's CFD subdomain (all points
+        /// whose deposition/interpolation stencil overlaps this rank's owned
+        /// CFD bounding box).
         #[inline]
         pub fn global_points(&self) -> &[PeriPoint] {
             &self.global_points
         }
 
-        /// Index range within [`Self::global_points`] owned by this rank.
+        /// Index range in the global point ordering owned by this rank.
         #[inline]
         pub fn local_range(&self) -> Range<usize> {
             self.local_offset..(self.local_offset + self.local_count)
         }
 
-        /// Synchronize each rank's local exported PD points into the global
-        /// point list using allocation-free flat SoA staging buffers.
+        /// Exchange per-rank CFD cell bounding boxes `[i0, i1, j0, j1, k0, k1]`
+        /// once per mesh/decomposition configuration and build O(1) Cartesian
+        /// cell-to-rank lookup tables.
+        fn ensure_rank_boxes(&mut self, comm: &dyn CommBackend) {
+            let size = comm.size().max(1) as usize;
+            let rank = comm.rank().max(0) as usize;
+            let global = match self.global_grid {
+                Some(g) => g,
+                None => return,
+            };
+            let key = (
+                size,
+                global.dims,
+                self.process_grid_dims,
+                self.local_cfd_offset,
+                self.local_cfd_dims,
+            );
+            if self.boxes_cache_key == Some(key) && self.rank_boxes.len() == size {
+                return;
+            }
+
+            let my_box = [
+                self.local_cfd_offset[0],
+                self.local_cfd_offset[0] + self.local_cfd_dims[0],
+                self.local_cfd_offset[1],
+                self.local_cfd_offset[1] + self.local_cfd_dims[1],
+                self.local_cfd_offset[2],
+                self.local_cfd_offset[2] + self.local_cfd_dims[2],
+            ];
+
+            self.rank_boxes.resize(size, [0; 6]);
+            self.rank_boxes[rank] = my_box;
+
+            if size > 1 {
+                let send_box = [
+                    my_box[0] as f64,
+                    my_box[1] as f64,
+                    my_box[2] as f64,
+                    my_box[3] as f64,
+                    my_box[4] as f64,
+                    my_box[5] as f64,
+                ];
+                self.box_recv_flat.resize(size * 6, 0.0);
+                {
+                    let mut ops = Vec::with_capacity(size - 1);
+                    let mut rest = self.box_recv_flat.as_mut_slice();
+                    for r in 0..size {
+                        let (seg, tail) = rest.split_at_mut(6);
+                        rest = tail;
+                        if r != rank {
+                            ops.push(SendRecvOp {
+                                dest: r as i32,
+                                send_buf: &send_box,
+                                source: r as i32,
+                                recv_buf: seg,
+                            });
+                        }
+                    }
+                    comm.sendrecv_batch_f64_into(&mut ops);
+                }
+                for r in 0..size {
+                    if r == rank {
+                        continue;
+                    }
+                    let b = r * 6;
+                    self.rank_boxes[r] = [
+                        self.box_recv_flat[b] as usize,
+                        self.box_recv_flat[b + 1] as usize,
+                        self.box_recv_flat[b + 2] as usize,
+                        self.box_recv_flat[b + 3] as usize,
+                        self.box_recv_flat[b + 4] as usize,
+                        self.box_recv_flat[b + 5] as usize,
+                    ];
+                }
+            }
+
+            self.build_cartesian_lookup(global.dims);
+            self.boxes_cache_key = Some(key);
+        }
+
+        /// Attempt to build O(1) Cartesian cell-to-rank lookup tables from
+        /// `self.rank_boxes`. Falls back to O(P) box scanning if non-Cartesian.
+        fn build_cartesian_lookup(&mut self, global_dims: [usize; 3]) {
+            self.cartesian_lookup_valid = false;
+            let size = self.rank_boxes.len();
+            if size == 0 {
+                return;
+            }
+
+            let mut x_cuts: Vec<usize> = self.rank_boxes.iter().map(|b| b[0]).collect();
+            let mut y_cuts: Vec<usize> = self.rank_boxes.iter().map(|b| b[2]).collect();
+            let mut z_cuts: Vec<usize> = self.rank_boxes.iter().map(|b| b[4]).collect();
+            x_cuts.sort_unstable();
+            x_cuts.dedup();
+            y_cuts.sort_unstable();
+            y_cuts.dedup();
+            z_cuts.sort_unstable();
+            z_cuts.dedup();
+
+            let px = x_cuts.len();
+            let py = y_cuts.len();
+            let pz = z_cuts.len();
+            if px * py * pz != size {
+                return;
+            }
+
+            self.grid_to_rank.resize(size, usize::MAX);
+            self.grid_to_rank.fill(usize::MAX);
+
+            for (r, b) in self.rank_boxes.iter().enumerate() {
+                let ix = match x_cuts.binary_search(&b[0]) {
+                    Ok(v) => v,
+                    Err(_) => return,
+                };
+                let iy = match y_cuts.binary_search(&b[2]) {
+                    Ok(v) => v,
+                    Err(_) => return,
+                };
+                let iz = match z_cuts.binary_search(&b[4]) {
+                    Ok(v) => v,
+                    Err(_) => return,
+                };
+                let x_hi = if ix + 1 < px {
+                    x_cuts[ix + 1]
+                } else {
+                    global_dims[0]
+                };
+                let y_hi = if iy + 1 < py {
+                    y_cuts[iy + 1]
+                } else {
+                    global_dims[1]
+                };
+                let z_hi = if iz + 1 < pz {
+                    z_cuts[iz + 1]
+                } else {
+                    global_dims[2]
+                };
+                if b[1] != x_hi || b[3] != y_hi || b[5] != z_hi {
+                    return;
+                }
+                let slot = (ix * py + iy) * pz + iz;
+                if self.grid_to_rank[slot] != usize::MAX {
+                    return;
+                }
+                self.grid_to_rank[slot] = r;
+            }
+
+            if self.grid_to_rank.contains(&usize::MAX) {
+                return;
+            }
+
+            self.cell_to_px.resize(global_dims[0], 0);
+            for ix in 0..px {
+                let lo = x_cuts[ix];
+                let hi = if ix + 1 < px {
+                    x_cuts[ix + 1]
+                } else {
+                    global_dims[0]
+                };
+                for cell in &mut self.cell_to_px[lo..hi] {
+                    *cell = ix;
+                }
+            }
+            self.cell_to_py.resize(global_dims[1], 0);
+            for iy in 0..py {
+                let lo = y_cuts[iy];
+                let hi = if iy + 1 < py {
+                    y_cuts[iy + 1]
+                } else {
+                    global_dims[1]
+                };
+                for cell in &mut self.cell_to_py[lo..hi] {
+                    *cell = iy;
+                }
+            }
+            self.cell_to_pz.resize(global_dims[2], 0);
+            for iz in 0..pz {
+                let lo = z_cuts[iz];
+                let hi = if iz + 1 < pz {
+                    z_cuts[iz + 1]
+                } else {
+                    global_dims[2]
+                };
+                for cell in &mut self.cell_to_pz[lo..hi] {
+                    *cell = iz;
+                }
+            }
+
+            self.cart_dims = [px, py, pz];
+            self.cartesian_lookup_valid = true;
+        }
+
+        /// Find all distinct CFD ranks whose cell bounding box overlaps the
+        /// deposition/interpolation stencil of a point at `pos`.
+        #[inline]
+        fn overlapping_ranks_for_point(
+            &self,
+            pos: [f64; 3],
+            global: &GlobalUniformGrid,
+            cfg: PorosityConfig,
+            out: &mut [usize; 27],
+        ) -> usize {
+            let sx = axis_stencil(
+                pos[0],
+                global.bounds_lo[0],
+                global.bounds_hi[0],
+                global.dims[0],
+                cfg.wrap.periodic[0],
+                cfg.kernel,
+            );
+            let sy = axis_stencil(
+                pos[1],
+                global.bounds_lo[1],
+                global.bounds_hi[1],
+                global.dims[1],
+                cfg.wrap.periodic[1],
+                cfg.kernel,
+            );
+            let sz = axis_stencil(
+                pos[2],
+                global.bounds_lo[2],
+                global.bounds_hi[2],
+                global.dims[2],
+                cfg.wrap.periodic[2],
+                cfg.kernel,
+            );
+
+            if self.cartesian_lookup_valid {
+                let mut rx = [0usize; 3];
+                let mut ry = [0usize; 3];
+                let mut rz = [0usize; 3];
+                let nx = unique_axis_ranks(sx.as_slice(), &self.cell_to_px, &mut rx);
+                let ny = unique_axis_ranks(sy.as_slice(), &self.cell_to_py, &mut ry);
+                let nz = unique_axis_ranks(sz.as_slice(), &self.cell_to_pz, &mut rz);
+                let py = self.cart_dims[1];
+                let pz = self.cart_dims[2];
+                let mut n_out = 0usize;
+                for &ix in &rx[..nx] {
+                    for &iy in &ry[..ny] {
+                        let base = (ix * py + iy) * pz;
+                        for &iz in &rz[..nz] {
+                            out[n_out] = self.grid_to_rank[base + iz];
+                            n_out += 1;
+                        }
+                    }
+                }
+                return n_out;
+            }
+
+            // General non-Cartesian fallback: scan rank bounding boxes.
+            let mut n_out = 0usize;
+            for (r, b) in self.rank_boxes.iter().enumerate() {
+                let hit_x = sx.as_slice().iter().any(|&(g, _)| g >= b[0] && g < b[1]);
+                if !hit_x {
+                    continue;
+                }
+                let hit_y = sy.as_slice().iter().any(|&(g, _)| g >= b[2] && g < b[3]);
+                if !hit_y {
+                    continue;
+                }
+                let hit_z = sz.as_slice().iter().any(|&(g, _)| g >= b[4] && g < b[5]);
+                if hit_z {
+                    out[n_out] = r;
+                    n_out += 1;
+                }
+            }
+            n_out
+        }
+
+        /// Ensure the cached sparse routing plan matches `(mesh, global, cfg)`.
+        fn ensure_routing_matches(
+            &mut self,
+            mesh: &UniformMesh,
+            global: GlobalUniformGrid,
+            cfg: PorosityConfig,
+            comm: &dyn CommBackend,
+        ) {
+            let offset = global.local_offset(mesh);
+            let dims = mesh.dims();
+            let pgrid = mesh.process_grid().0;
+            let cfg_matches = self
+                .routed_cfg
+                .map(|c| c.kernel == cfg.kernel && c.wrap == cfg.wrap)
+                .unwrap_or(false);
+            let matches = self.subdomain_configured
+                && self.points_synced
+                && cfg_matches
+                && self.local_cfd_offset == offset
+                && self.local_cfd_dims == dims
+                && self.process_grid_dims == pgrid
+                && self.global_grid.map(|g| g.dims == global.dims).unwrap_or(false);
+            if !matches {
+                self.configure_subdomain(mesh, global, cfg);
+                let local_copy = std::mem::take(&mut self.local_points);
+                self.sync_points(comm, &local_copy);
+            }
+        }
+
+        /// Sparse forward exchange of `stride` `f64`s per owned PD point from
+        /// `self.owned_closure_flat` (length `local_count * stride`) to
+        /// `self.routed_closure_flat` (length `n_routed * stride`) along the
+        /// cached neighborhood routing plan.
+        fn forward_exchange_closure(&mut self, comm: &dyn CommBackend, stride: usize) {
+            let size = self.num_ranks.max(1);
+            let rank = self.local_rank;
+            let n_routed = self.global_points.len();
+            self.routed_closure_flat.resize(n_routed * stride, 0.0);
+
+            if size <= 1 {
+                if n_routed > 0 {
+                    self.routed_closure_flat
+                        .copy_from_slice(&self.owned_closure_flat[..n_routed * stride]);
+                }
+                return;
+            }
+
+            // Pack remote sends contiguously into `send_flat`.
+            let total_remote_send: usize = self
+                .send_counts
+                .iter()
+                .enumerate()
+                .filter(|&(r, _)| r != rank)
+                .map(|(_, &c)| c)
+                .sum();
+            self.send_flat.resize(total_remote_send * stride, 0.0);
+            let mut cursor = 0usize;
+            for r in 0..size {
+                if r == rank {
+                    continue;
+                }
+                let d = self.send_displs[r];
+                let c = self.send_counts[r];
+                for j in 0..c {
+                    let k = self.send_point_indices[d + j];
+                    let src_off = k * stride;
+                    self.send_flat[cursor..cursor + stride]
+                        .copy_from_slice(&self.owned_closure_flat[src_off..src_off + stride]);
+                    cursor += stride;
+                }
+            }
+
+            // Copy self-overlapping points directly and post sparse peer ops.
+            let mut ops = Vec::with_capacity(size.saturating_sub(1));
+            let mut routed_rest = self.routed_closure_flat.as_mut_slice();
+            let mut send_cursor = 0usize;
+            for r in 0..size {
+                let rc = self.recv_counts[r];
+                let (seg, tail) = routed_rest.split_at_mut(rc * stride);
+                routed_rest = tail;
+                if r == rank {
+                    let d = self.send_displs[rank];
+                    let c = self.send_counts[rank];
+                    debug_assert_eq!(c, rc);
+                    for j in 0..c {
+                        let k = self.send_point_indices[d + j];
+                        let src_off = k * stride;
+                        seg[j * stride..(j + 1) * stride]
+                            .copy_from_slice(&self.owned_closure_flat[src_off..src_off + stride]);
+                    }
+                    continue;
+                }
+                let sc = self.send_counts[r];
+                let send_slice = if sc > 0 {
+                    let s = &self.send_flat[send_cursor..send_cursor + sc * stride];
+                    send_cursor += sc * stride;
+                    s
+                } else {
+                    &[]
+                };
+                if sc > 0 || rc > 0 {
+                    ops.push(SendRecvOp {
+                        dest: if sc > 0 { r as i32 } else { -1 },
+                        send_buf: send_slice,
+                        source: if rc > 0 { r as i32 } else { -1 },
+                        recv_buf: seg,
+                    });
+                }
+            }
+            if !ops.is_empty() {
+                comm.sendrecv_batch_f64_into(&mut ops);
+            }
+        }
+
+        /// Sparse reverse scatter-reduce of `stride` `f64`s per routed point
+        /// from `self.partial_soa` (CFD side, length `n_routed * stride`) back
+        /// to owning PD ranks in `self.owned_reduced_soa` (length
+        /// `local_count * stride`), summed in deterministic CFD-rank order.
+        fn reverse_reduce_f64(&mut self, comm: &dyn CommBackend, stride: usize) {
+            let size = self.num_ranks.max(1);
+            let rank = self.local_rank;
+            self.owned_reduced_soa.resize(self.local_count * stride, 0.0);
+            self.owned_reduced_soa.fill(0.0);
+
+            if size <= 1 {
+                let n = self.local_count * stride;
+                if n > 0 {
+                    self.owned_reduced_soa
+                        .copy_from_slice(&self.partial_soa[..n]);
+                }
+                return;
+            }
+
+            let total_send = self.send_point_indices.len();
+            self.recv_flat.resize(total_send * stride, 0.0);
+            {
+                let mut ops = Vec::with_capacity(size.saturating_sub(1));
+                let mut recv_rest = self.recv_flat.as_mut_slice();
+                for r in 0..size {
+                    let sc = self.send_counts[r];
+                    let rc = self.recv_counts[r];
+                    let (seg, tail) = recv_rest.split_at_mut(sc * stride);
+                    recv_rest = tail;
+                    let partial_off = self.recv_displs[r] * stride;
+                    if r == rank {
+                        debug_assert_eq!(sc, rc);
+                        if rc > 0 {
+                            seg.copy_from_slice(
+                                &self.partial_soa[partial_off..partial_off + rc * stride],
+                            );
+                        }
+                        continue;
+                    }
+                    let send_slice = if rc > 0 {
+                        &self.partial_soa[partial_off..partial_off + rc * stride]
+                    } else {
+                        &[]
+                    };
+                    if rc > 0 || sc > 0 {
+                        ops.push(SendRecvOp {
+                            dest: if rc > 0 { r as i32 } else { -1 },
+                            send_buf: send_slice,
+                            source: if sc > 0 { r as i32 } else { -1 },
+                            recv_buf: seg,
+                        });
+                    }
+                }
+                if !ops.is_empty() {
+                    comm.sendrecv_batch_f64_into(&mut ops);
+                }
+            }
+
+            // Sum contributions from overlapping CFD ranks in deterministic rank order.
+            for r in 0..size {
+                let d = self.send_displs[r];
+                let c = self.send_counts[r];
+                for j in 0..c {
+                    let k = self.send_point_indices[d + j];
+                    let src_off = (d + j) * stride;
+                    let dst_off = k * stride;
+                    for m in 0..stride {
+                        self.owned_reduced_soa[dst_off + m] += self.recv_flat[src_off + m];
+                    }
+                }
+            }
+        }
+
+        /// Synchronize each rank's local exported PD points into this rank's
+        /// neighborhood-filtered point buffer using bounding-box stencil
+        /// overlap and allocation-free flat SoA staging buffers.
         pub fn sync_points(&mut self, comm: &dyn CommBackend, local_points: &[PeriPoint]) {
             let size = comm.size().max(1) as usize;
             let rank = comm.rank().max(0) as usize;
@@ -927,12 +1345,25 @@ mod mpi_routing {
             self.local_rank = rank;
             self.local_count = local_points.len();
 
+            self.local_points.clear();
+            self.local_points.extend_from_slice(local_points);
+
             if size <= 1 {
                 self.counts.resize(1, 0);
                 self.displs.resize(1, 0);
                 self.counts[0] = local_points.len();
                 self.displs[0] = 0;
                 self.local_offset = 0;
+                self.send_counts.resize(1, 0);
+                self.send_displs.resize(1, 0);
+                self.recv_counts.resize(1, 0);
+                self.recv_displs.resize(1, 0);
+                self.send_counts[0] = local_points.len();
+                self.send_displs[0] = 0;
+                self.recv_counts[0] = local_points.len();
+                self.recv_displs[0] = 0;
+                self.send_point_indices.clear();
+                self.send_point_indices.extend(0..local_points.len());
                 self.global_points.clear();
                 self.global_points.extend_from_slice(local_points);
                 self.points_synced = true;
@@ -940,120 +1371,196 @@ mod mpi_routing {
                 return;
             }
 
-            let n_global = allgather_counts(comm, local_points.len(), &mut self.counts, &mut self.displs);
-            self.local_offset = self.displs[rank];
+            let use_bbox_routing =
+                self.subdomain_configured && self.global_grid.is_some() && self.routed_cfg.is_some();
 
-            self.pts_local_flat.resize(local_points.len() * POINT_STRIDE, 0.0);
-            for (k, p) in local_points.iter().enumerate() {
-                let b = k * POINT_STRIDE;
-                self.pts_local_flat[b] = p.id as f64;
-                self.pts_local_flat[b + 1] = p.pos[0];
-                self.pts_local_flat[b + 2] = p.pos[1];
-                self.pts_local_flat[b + 3] = p.pos[2];
-                self.pts_local_flat[b + 4] = p.vel[0];
-                self.pts_local_flat[b + 5] = p.vel[1];
-                self.pts_local_flat[b + 6] = p.vel[2];
-                self.pts_local_flat[b + 7] = p.volume;
+            self.send_counts.resize(size, 0);
+            self.send_counts.fill(0);
+            self.send_displs.resize(size, 0);
+
+            if use_bbox_routing {
+                self.ensure_rank_boxes(comm);
+                let global = self.global_grid.unwrap();
+                let cfg = self.routed_cfg.unwrap();
+                let mut targets = [0usize; 27];
+
+                // Pass 1: count overlapping target CFD ranks for each owned point.
+                for p in local_points {
+                    let nt = self.overlapping_ranks_for_point(p.pos, &global, cfg, &mut targets);
+                    for &tr in &targets[..nt] {
+                        self.send_counts[tr] += 1;
+                    }
+                }
+
+                let mut total_send = 0usize;
+                for r in 0..size {
+                    self.send_displs[r] = total_send;
+                    total_send += self.send_counts[r];
+                }
+
+                // Pass 2: populate CSR `send_point_indices` preserving local index order.
+                self.send_point_indices.resize(total_send, 0);
+                self.send_write_cursor.resize(size, 0);
+                self.send_write_cursor.copy_from_slice(&self.send_displs);
+                for (k, p) in local_points.iter().enumerate() {
+                    let nt = self.overlapping_ranks_for_point(p.pos, &global, cfg, &mut targets);
+                    for &tr in &targets[..nt] {
+                        let slot = self.send_write_cursor[tr];
+                        self.send_point_indices[slot] = k;
+                        self.send_write_cursor[tr] = slot + 1;
+                    }
+                }
+            } else {
+                // Fallback when `sync_points` is called directly without a
+                // configured CFD subdomain: route all local points to all ranks.
+                self.send_counts.fill(local_points.len());
+                let mut total_send = 0usize;
+                for r in 0..size {
+                    self.send_displs[r] = total_send;
+                    total_send += self.send_counts[r];
+                }
+                self.send_point_indices.resize(total_send, 0);
+                for r in 0..size {
+                    let d = self.send_displs[r];
+                    for k in 0..local_points.len() {
+                        self.send_point_indices[d + k] = k;
+                    }
+                }
             }
 
-            allgatherv_f64_into(
-                comm,
-                &self.counts,
-                &self.displs,
-                POINT_STRIDE,
-                &self.pts_local_flat,
-                &mut self.pts_global_flat,
-            );
+            // Exchange `[send_counts[r], local_count]` across peers in one batch.
+            self.meta_send_flat.resize(size * 2, 0.0);
+            self.meta_recv_flat.resize(size * 2, 0.0);
+            for r in 0..size {
+                self.meta_send_flat[2 * r] = self.send_counts[r] as f64;
+                self.meta_send_flat[2 * r + 1] = local_points.len() as f64;
+            }
+            {
+                let mut ops = Vec::with_capacity(size - 1);
+                let mut recv_rest = self.meta_recv_flat.as_mut_slice();
+                for r in 0..size {
+                    let (seg, tail) = recv_rest.split_at_mut(2);
+                    recv_rest = tail;
+                    if r != rank {
+                        ops.push(SendRecvOp {
+                            dest: r as i32,
+                            send_buf: &self.meta_send_flat[2 * r..2 * r + 2],
+                            source: r as i32,
+                            recv_buf: seg,
+                        });
+                    }
+                }
+                comm.sendrecv_batch_f64_into(&mut ops);
+            }
 
-            self.global_points.clear();
-            self.global_points.reserve(n_global);
-            for k in 0..n_global {
+            self.counts.resize(size, 0);
+            self.displs.resize(size, 0);
+            self.recv_counts.resize(size, 0);
+            self.recv_displs.resize(size, 0);
+            for r in 0..size {
+                if r == rank {
+                    self.recv_counts[r] = self.send_counts[r];
+                    self.counts[r] = local_points.len();
+                } else {
+                    self.recv_counts[r] = self.meta_recv_flat[2 * r] as usize;
+                    self.counts[r] = self.meta_recv_flat[2 * r + 1] as usize;
+                }
+            }
+
+            let mut total_global = 0usize;
+            let mut n_routed = 0usize;
+            for r in 0..size {
+                self.displs[r] = total_global;
+                total_global += self.counts[r];
+                self.recv_displs[r] = n_routed;
+                n_routed += self.recv_counts[r];
+            }
+            self.local_offset = self.displs[rank];
+
+            // Pack owned points into `owned_closure_flat` (stride `POINT_STRIDE`)
+            // and run sparse forward exchange into `routed_closure_flat`.
+            self.owned_closure_flat
+                .resize(local_points.len() * POINT_STRIDE, 0.0);
+            for (k, p) in local_points.iter().enumerate() {
                 let b = k * POINT_STRIDE;
-                self.global_points.push(PeriPoint {
-                    id: self.pts_global_flat[b] as u64,
+                self.owned_closure_flat[b] = p.id as f64;
+                self.owned_closure_flat[b + 1] = p.pos[0];
+                self.owned_closure_flat[b + 2] = p.pos[1];
+                self.owned_closure_flat[b + 3] = p.pos[2];
+                self.owned_closure_flat[b + 4] = p.vel[0];
+                self.owned_closure_flat[b + 5] = p.vel[1];
+                self.owned_closure_flat[b + 6] = p.vel[2];
+                self.owned_closure_flat[b + 7] = p.volume;
+            }
+
+            // Temporarily size `global_points` length target via `n_routed` for
+            // `forward_exchange_closure`.
+            self.global_points.clear();
+            self.global_points.resize(n_routed, PeriPoint::default());
+            self.forward_exchange_closure(comm, POINT_STRIDE);
+
+            for (k, dst) in self.global_points.iter_mut().enumerate() {
+                let b = k * POINT_STRIDE;
+                *dst = PeriPoint {
+                    id: self.routed_closure_flat[b] as u64,
                     pos: [
-                        self.pts_global_flat[b + 1],
-                        self.pts_global_flat[b + 2],
-                        self.pts_global_flat[b + 3],
+                        self.routed_closure_flat[b + 1],
+                        self.routed_closure_flat[b + 2],
+                        self.routed_closure_flat[b + 3],
                     ],
                     vel: [
-                        self.pts_global_flat[b + 4],
-                        self.pts_global_flat[b + 5],
-                        self.pts_global_flat[b + 6],
+                        self.routed_closure_flat[b + 4],
+                        self.routed_closure_flat[b + 5],
+                        self.routed_closure_flat[b + 6],
                     ],
-                    volume: self.pts_global_flat[b + 7],
-                });
+                    volume: self.routed_closure_flat[b + 7],
+                };
             }
             self.points_synced = true;
             self.laws_synced = false;
         }
 
-        /// Synchronize per-point permeability laws across ranks when
-        /// `perm.laws` is non-empty. Uniform laws (`perm.laws.is_empty()`)
-        /// require zero communication.
-        pub fn sync_permeability(&mut self, comm: &dyn CommBackend, perm: &PointPermeability) {
-            let n_global = self.global_points.len();
+        /// Record per-point permeability laws for this rank's owned PD points.
+        ///
+        /// Because nonlinear drag closures are evaluated on owning PD ranks
+        /// after sparse reverse reduction, no cross-rank communication is
+        /// required for permeability laws.
+        pub fn sync_permeability(&mut self, _comm: &dyn CommBackend, perm: &PointPermeability) {
             if perm.laws.is_empty() {
                 self.global_laws.clear();
                 self.laws_synced = true;
                 return;
             }
-            if comm.size() <= 1 || (perm.laws.len() == n_global && self.local_count != n_global) {
-                self.global_laws.clear();
-                self.global_laws.extend_from_slice(&perm.laws);
-                self.laws_synced = true;
-                return;
-            }
-
-            self.law_local_flat.resize(self.local_count * LAW_STRIDE, 0.0);
-            for k in 0..self.local_count {
-                let packed = pack_law(perm.law_for(k));
-                let b = k * LAW_STRIDE;
-                self.law_local_flat[b..b + LAW_STRIDE].copy_from_slice(&packed);
-            }
-
-            allgatherv_f64_into(
-                comm,
-                &self.counts,
-                &self.displs,
-                LAW_STRIDE,
-                &self.law_local_flat,
-                &mut self.law_global_flat,
-            );
-
             self.global_laws.clear();
-            self.global_laws.reserve(n_global);
-            for k in 0..n_global {
-                let b = k * LAW_STRIDE;
-                self.global_laws
-                    .push(unpack_law(&self.law_global_flat[b..b + LAW_STRIDE]));
+            let n_global: usize = self.counts.iter().sum();
+            if perm.laws.len() == n_global && self.local_count != n_global {
+                let end = (self.local_offset + self.local_count).min(perm.laws.len());
+                if self.local_offset < end {
+                    self.global_laws
+                        .extend_from_slice(&perm.laws[self.local_offset..end]);
+                }
+            } else {
+                self.global_laws.extend_from_slice(&perm.laws);
             }
             self.laws_synced = true;
         }
 
-        /// Synchronize per-point solid temperatures across ranks for LTNE heat
-        /// exchange, retaining this rank's local `PeriNs` atom index map.
-        pub fn sync_thermal(&mut self, comm: &dyn CommBackend, point_th: &PeriPointThermal) {
+        /// Record per-point solid temperatures for this rank's owned PD points,
+        /// retaining this rank's local `PeriNs` atom index map.
+        ///
+        /// Because the nonlinear LTNE Nusselt correlation is evaluated on
+        /// owning PD ranks after sparse reverse reduction, no cross-rank
+        /// communication is required for solid temperatures.
+        pub fn sync_thermal(&mut self, _comm: &dyn CommBackend, point_th: &PeriPointThermal) {
             self.local_point_indices.clear();
             self.local_point_indices
                 .extend_from_slice(&point_th.point_indices);
-            if comm.size() <= 1 {
-                self.global_solid_temps.clear();
-                self.global_solid_temps.extend_from_slice(&point_th.temps);
-                return;
-            }
-            allgatherv_f64_into(
-                comm,
-                &self.counts,
-                &self.displs,
-                1,
-                &point_th.temps,
-                &mut self.global_solid_temps,
-            );
+            self.global_solid_temps.clear();
+            self.global_solid_temps.extend_from_slice(&point_th.temps);
         }
 
-        /// Synchronize per-point mass (`mdot`) and energy (`edot`) injection
-        /// rates across ranks.
+        /// Route per-point mass (`mdot`) and energy (`edot`) injection rates
+        /// along the neighborhood halo plan to overlapping CFD ranks.
         pub fn sync_point_sources(
             &mut self,
             comm: &dyn CommBackend,
@@ -1077,34 +1584,50 @@ mod mpi_routing {
                 self.global_edot.extend_from_slice(edot_local);
                 return;
             }
-            allgatherv_f64_into(
-                comm,
-                &self.counts,
-                &self.displs,
-                1,
-                mdot_local,
-                &mut self.global_mdot,
-            );
-            allgatherv_f64_into(
-                comm,
-                &self.counts,
-                &self.displs,
-                1,
-                edot_local,
-                &mut self.global_edot,
-            );
+            self.owned_closure_flat.resize(self.local_count * 2, 0.0);
+            for k in 0..self.local_count {
+                self.owned_closure_flat[2 * k] = mdot_local[k];
+                self.owned_closure_flat[2 * k + 1] = edot_local[k];
+            }
+            self.forward_exchange_closure(comm, 2);
+            let n_routed = self.global_points.len();
+            self.global_mdot.resize(n_routed, 0.0);
+            self.global_edot.resize(n_routed, 0.0);
+            for k in 0..n_routed {
+                self.global_mdot[k] = self.routed_closure_flat[2 * k];
+                self.global_edot[k] = self.routed_closure_flat[2 * k + 1];
+            }
         }
 
         #[inline]
-        fn law_for_global(&self, idx: usize, default_law: PermeabilityLaw) -> PermeabilityLaw {
-            self.global_laws.get(idx).copied().unwrap_or(default_law)
+        fn law_for_local(&self, local_idx: usize, perm: &PointPermeability) -> PermeabilityLaw {
+            if !self.global_laws.is_empty() {
+                return self
+                    .global_laws
+                    .get(local_idx)
+                    .copied()
+                    .unwrap_or(perm.default_law);
+            }
+            if perm.laws.is_empty() {
+                return perm.default_law;
+            }
+            let n_global: usize = self.counts.iter().sum();
+            if perm.laws.len() == n_global && self.local_count != n_global {
+                perm.laws
+                    .get(self.local_offset + local_idx)
+                    .copied()
+                    .unwrap_or(perm.default_law)
+            } else {
+                perm.law_for(local_idx)
+            }
         }
     }
 
     // ─── 1. Solid-fraction deposition (MPI-routed) ───────────────────────────
 
     /// Conservatively deposit each rank's local PD points onto an
-    /// MPI-decomposed [`UniformMesh`] using reusable SoA exchange buffers.
+    /// MPI-decomposed [`UniformMesh`] using bounding-box-filtered neighborhood
+    /// halo routing.
     ///
     /// Returns `(local_stats, global_deposited_volume)` where
     /// `global_deposited_volume = Σ_r stats_r.deposited_volume_local` equals
@@ -1118,7 +1641,7 @@ mod mpi_routing {
         comm: &dyn CommBackend,
         bufs: &mut MpiCouplingBuffers,
     ) -> (DepositionStats, f64) {
-        bufs.set_global_grid(*global);
+        bufs.configure_subdomain(mesh, *global, cfg);
         bufs.sync_points(comm, local_points);
         let stats =
             deposit_solid_fraction_global(mesh, global, bufs.global_points(), porosity, cfg);
@@ -1130,8 +1653,8 @@ mod mpi_routing {
 
     /// Interpolate intrinsic gas state and pressure gradient from an
     /// MPI-decomposed [`UniformMesh`] back to this rank's owned PD points,
-    /// reducing partial stencil contributions across ranks with zero per-step
-    /// heap allocations.
+    /// routing partial stencil contributions only to owning PD ranks with zero
+    /// per-step heap allocations.
     ///
     /// Requires [`MpiCouplingBuffers::sync_points`] to have been called for the
     /// current step. Writes `bufs.local_count` entries into `out`.
@@ -1147,8 +1670,10 @@ mod mpi_routing {
         bufs: &mut MpiCouplingBuffers,
         out: &mut Vec<GasStateAtPoint>,
     ) {
-        let n_global = bufs.global_points.len();
-        bufs.partial_soa.resize(n_global * GAS_STATE_STRIDE, 0.0);
+        bufs.ensure_routing_matches(mesh, *global, cfg, comm);
+
+        let n_routed = bufs.global_points.len();
+        bufs.partial_soa.resize(n_routed * GAS_STATE_STRIDE, 0.0);
         bufs.partial_soa.fill(0.0);
 
         let local_dims = mesh.dims();
@@ -1222,18 +1747,13 @@ mod mpi_routing {
             bufs.partial_soa[b..b + GAS_STATE_STRIDE].copy_from_slice(&acc);
         }
 
-        allreduce_sum_f64_slice_into(
-            comm,
-            &bufs.partial_soa,
-            &mut bufs.reduced_soa,
-            &mut bufs.recv_scratch,
-        );
+        bufs.reverse_reduce_f64(comm, GAS_STATE_STRIDE);
 
         out.clear();
         out.reserve(bufs.local_count);
-        for idx in bufs.local_range() {
-            let b = idx * GAS_STATE_STRIDE;
-            let s = &bufs.reduced_soa[b..b + GAS_STATE_STRIDE];
+        for k in 0..bufs.local_count {
+            let b = k * GAS_STATE_STRIDE;
+            let s = &bufs.owned_reduced_soa[b..b + GAS_STATE_STRIDE];
             out.push(GasStateAtPoint {
                 rho: s[0],
                 vel: [s[1], s[2], s[3]],
@@ -1247,19 +1767,20 @@ mod mpi_routing {
 
     // ─── 3. Darcy–Forchheimer drag + -V grad(p) forces (MPI-routed) ──────────
 
-    /// Two-phase MPI-routed Darcy–Forchheimer drag + `-V_p ∇p` interphase
+    /// Sparse neighborhood-routed Darcy–Forchheimer drag + `-V_p ∇p` interphase
     /// momentum exchange on a decomposed [`UniformMesh`].
     ///
-    /// 1. **Local gather:** each rank accumulates weighted partial gas states
-    ///    (and predictor states for `DragIntegration::PointImplicit`) for all
-    ///    global points into `bufs.partial_soa`.
-    /// 2. **Cross-rank reduction:** elementwise sum-reduction produces the exact
-    ///    global interpolated gas state at every point, including points whose
-    ///    deposition stencil straddles an MPI rank boundary.
-    /// 3. **Nonlinear closure & local scatter:** each rank evaluates the exact
-    ///    global `F_drag,p` and `F_pgrad,p`, scatters `-w_{p,c} F_drag,p / V_c`
-    ///    onto its owned cells in `state.rhs`, and records this rank's owned
-    ///    forces (`bufs.local_range()`) into `out_forces`.
+    /// 1. **CFD local gather:** each rank accumulates weighted partial gas
+    ///    states (and predictor states for `DragIntegration::PointImplicit`)
+    ///    only for PD points routed to its CFD bounding box (`bufs.global_points`).
+    /// 2. **Sparse reverse reduction:** partial stencil contributions are
+    ///    returned only to owning PD ranks and summed in deterministic rank order.
+    /// 3. **Owner-side nonlinear closure:** each PD rank evaluates the exact
+    ///    global `F_drag,p`, `F_pgrad,p`, and `drag_work` once per owned point
+    ///    and records `out_forces`.
+    /// 4. **Sparse forward scatter:** owning PD ranks route `(F_drag, drag_work)`
+    ///    back only to overlapping CFD ranks, which scatter
+    ///    `-w_{p,c} F_drag,p / V_c` onto their owned cells in `state.rhs`.
     ///
     /// Returns globally reduced [`DragExchangeTotals`] where
     /// `cfd_drag_sink + pd_drag_force == 0` to machine round-off on every rank.
@@ -1278,15 +1799,17 @@ mod mpi_routing {
         bufs: &mut MpiCouplingBuffers,
         out_forces: &mut Vec<PointForce>,
     ) -> DragExchangeTotals {
+        bufs.ensure_routing_matches(mesh, *global, porosity_cfg, comm);
+
         let local_dims = mesh.dims();
         let ng = mesh.n_ghost();
         let offset = global.local_offset(mesh);
         let use_point_implicit =
             drag_cfg.integration == DragIntegration::PointImplicit && dt > 0.0;
-        let n_global = bufs.global_points.len();
+        let n_routed = bufs.global_points.len();
 
-        // Pass 1: local weighted stencil gather into flat SoA buffer.
-        bufs.partial_soa.resize(n_global * DRAG_GATHER_STRIDE, 0.0);
+        // Pass 1: local weighted stencil gather over routed points only.
+        bufs.partial_soa.resize(n_routed * DRAG_GATHER_STRIDE, 0.0);
         bufs.partial_soa.fill(0.0);
 
         for (idx, p) in bufs.global_points.iter().enumerate() {
@@ -1363,40 +1886,28 @@ mod mpi_routing {
             bufs.partial_soa[b..b + DRAG_GATHER_STRIDE].copy_from_slice(&acc);
         }
 
-        // Pass 2: cross-rank sum-reduction so every rank sees the exact global
-        // interpolated gas state at every point (including rank-straddling stencils).
-        allreduce_sum_f64_slice_into(
-            comm,
-            &bufs.partial_soa,
-            &mut bufs.reduced_soa,
-            &mut bufs.recv_scratch,
-        );
+        // Pass 2: sparse reverse reduction to owning PD ranks.
+        bufs.reverse_reduce_f64(comm, DRAG_GATHER_STRIDE);
 
-        // Pass 3: evaluate nonlinear Darcy–Forchheimer closure using exact
-        // global state and scatter equal-and-opposite sink onto owned cells.
-        if use_point_implicit {
-            bufs.drag_rhs_scratch.resize(state.rhs.len(), [0.0; 4]);
-            bufs.drag_rhs_scratch.fill([0.0; 4]);
-        }
-
-        let local_range = bufs.local_range();
+        // Pass 3: evaluate nonlinear Darcy–Forchheimer closure once per owned PD point.
         out_forces.clear();
         out_forces.reserve(bufs.local_count);
+        bufs.owned_closure_flat
+            .resize(bufs.local_count * DRAG_SCATTER_STRIDE, 0.0);
 
-        let mut local_cfd_sink = [0.0f64; 3];
-        let mut pd_drag_force = [0.0f64; 3];
-        let mut pd_pgrad_force = [0.0f64; 3];
+        let mut local_pd_drag_force = [0.0f64; 3];
+        let mut local_pd_pgrad_force = [0.0f64; 3];
 
-        for idx in 0..n_global {
-            let p = bufs.global_points[idx];
-            let b = idx * DRAG_GATHER_STRIDE;
-            let s = &bufs.reduced_soa[b..b + DRAG_GATHER_STRIDE];
+        for k in 0..bufs.local_count {
+            let p = bufs.local_points[k];
+            let b = k * DRAG_GATHER_STRIDE;
+            let s = &bufs.owned_reduced_soa[b..b + DRAG_GATHER_STRIDE];
             let rho = s[0];
             let u_g = [s[1], s[2], s[3]];
             let eps = s[4];
             let grad_p = [s[5], s[6], s[7]];
 
-            let law = bufs.law_for_global(idx, permeability.default_law);
+            let law = bufs.law_for_local(k, permeability);
             let phi_p = (1.0 - eps).max(drag_cfg.phi_min);
             let v_bulk = p.volume / phi_p;
             let f_drag = if use_point_implicit {
@@ -1441,7 +1952,44 @@ mod mpi_routing {
                 0.0
             };
 
-            // Scatter equal-and-opposite drag sink onto owned cells.
+            out_forces.push(PointForce {
+                drag: f_drag,
+                pressure_grad: f_pgrad,
+            });
+            local_pd_drag_force[0] += f_drag[0];
+            local_pd_drag_force[1] += f_drag[1];
+            local_pd_drag_force[2] += f_drag[2];
+            local_pd_pgrad_force[0] += f_pgrad[0];
+            local_pd_pgrad_force[1] += f_pgrad[1];
+            local_pd_pgrad_force[2] += f_pgrad[2];
+
+            let ob = k * DRAG_SCATTER_STRIDE;
+            bufs.owned_closure_flat[ob] = f_drag[0];
+            bufs.owned_closure_flat[ob + 1] = f_drag[1];
+            bufs.owned_closure_flat[ob + 2] = f_drag[2];
+            bufs.owned_closure_flat[ob + 3] = drag_work;
+        }
+
+        // Pass 4: sparse forward exchange of `(f_drag, drag_work)` to overlapping CFD ranks.
+        bufs.forward_exchange_closure(comm, DRAG_SCATTER_STRIDE);
+
+        // Pass 5: scatter equal-and-opposite drag sink onto owned CFD cells.
+        if use_point_implicit {
+            bufs.drag_rhs_scratch.resize(state.rhs.len(), [0.0; 4]);
+            bufs.drag_rhs_scratch.fill([0.0; 4]);
+        }
+
+        let mut local_cfd_sink = [0.0f64; 3];
+        for idx in 0..n_routed {
+            let p = bufs.global_points[idx];
+            let rb = idx * DRAG_SCATTER_STRIDE;
+            let f_drag = [
+                bufs.routed_closure_flat[rb],
+                bufs.routed_closure_flat[rb + 1],
+                bufs.routed_closure_flat[rb + 2],
+            ];
+            let drag_work = bufs.routed_closure_flat[rb + 3];
+
             let sx = axis_stencil(
                 p.pos[0],
                 global.bounds_lo[0],
@@ -1508,20 +2056,6 @@ mod mpi_routing {
                     }
                 }
             }
-
-            pd_drag_force[0] += f_drag[0];
-            pd_drag_force[1] += f_drag[1];
-            pd_drag_force[2] += f_drag[2];
-            pd_pgrad_force[0] += f_pgrad[0];
-            pd_pgrad_force[1] += f_pgrad[1];
-            pd_pgrad_force[2] += f_pgrad[2];
-
-            if local_range.contains(&idx) {
-                out_forces.push(PointForce {
-                    drag: f_drag,
-                    pressure_grad: f_pgrad,
-                });
-            }
         }
 
         if use_point_implicit {
@@ -1533,14 +2067,26 @@ mod mpi_routing {
             }
         }
 
-        let cfd_drag_sink = if comm.size() > 1 {
-            [
-                comm.all_reduce_sum_f64(local_cfd_sink[0]),
-                comm.all_reduce_sum_f64(local_cfd_sink[1]),
-                comm.all_reduce_sum_f64(local_cfd_sink[2]),
-            ]
+        let (cfd_drag_sink, pd_drag_force, pd_pgrad_force) = if comm.size() > 1 {
+            (
+                [
+                    comm.all_reduce_sum_f64(local_cfd_sink[0]),
+                    comm.all_reduce_sum_f64(local_cfd_sink[1]),
+                    comm.all_reduce_sum_f64(local_cfd_sink[2]),
+                ],
+                [
+                    comm.all_reduce_sum_f64(local_pd_drag_force[0]),
+                    comm.all_reduce_sum_f64(local_pd_drag_force[1]),
+                    comm.all_reduce_sum_f64(local_pd_drag_force[2]),
+                ],
+                [
+                    comm.all_reduce_sum_f64(local_pd_pgrad_force[0]),
+                    comm.all_reduce_sum_f64(local_pd_pgrad_force[1]),
+                    comm.all_reduce_sum_f64(local_pd_pgrad_force[2]),
+                ],
+            )
         } else {
-            local_cfd_sink
+            (local_cfd_sink, local_pd_drag_force, local_pd_pgrad_force)
         };
 
         DragExchangeTotals {
@@ -1619,13 +2165,13 @@ mod mpi_routing {
 
     // ─── 4. LTNE heat exchange (MPI-routed) ──────────────────────────────────
 
-    /// Two-phase MPI-routed conservative LTNE gas ↔ solid interphase heat
+    /// Sparse neighborhood-routed conservative LTNE gas ↔ solid interphase heat
     /// exchange on a decomposed [`UniformMesh`].
     ///
-    /// Reduces partial stencil gas states `(ρ_g, u_g, T_g, ε_g)` across ranks
-    /// before evaluating the nonlinear Nusselt correlation, scatters
-    /// `-Q̇_{gs,p} w_{p,c} / V_c` onto owned cells, and writes this rank's owned
-    /// point slice into `out_heat`.
+    /// Returns partial stencil gas states `(ρ_g, u_g, T_g, ε_g)` only to owning
+    /// PD ranks, evaluates the nonlinear Nusselt correlation once per owned
+    /// point, routes `Q̇_{gs,p}` forward to overlapping CFD ranks, and scatters
+    /// `-Q̇_{gs,p} w_{p,c} / V_c` onto owned cells.
     #[allow(clippy::too_many_arguments)]
     pub fn compute_interphase_heat_exchange_mpi(
         mesh: &UniformMesh,
@@ -1640,13 +2186,15 @@ mod mpi_routing {
         out_heat: &mut InterphaseHeatTransfer,
         out_cfd_source: &mut CfdEnergySourceField,
     ) {
-        let n_global = bufs.global_points.len();
+        bufs.ensure_routing_matches(mesh, *global, cfg, comm);
+
         assert_eq!(
             bufs.global_solid_temps.len(),
-            n_global,
+            bufs.local_count,
             "sync_thermal must be called before compute_interphase_heat_exchange_mpi"
         );
 
+        let n_routed = bufs.global_points.len();
         let n_total = mesh.n_cells_total();
         out_cfd_source.s_e.resize(n_total, 0.0);
         out_cfd_source.s_e.fill(0.0);
@@ -1655,8 +2203,9 @@ mod mpi_routing {
         let ng = mesh.n_ghost();
         let offset = global.local_offset(mesh);
 
-        // Pass 1: local weighted stencil gather of (rho_g, vel_g[3], t_g, eps_g).
-        bufs.partial_soa.resize(n_global * HEAT_GATHER_STRIDE, 0.0);
+        // Pass 1: local weighted stencil gather of (rho_g, vel_g[3], t_g, eps_g)
+        // over routed points only.
+        bufs.partial_soa.resize(n_routed * HEAT_GATHER_STRIDE, 0.0);
         bufs.partial_soa.fill(0.0);
 
         for (idx, p) in bufs.global_points.iter().enumerate() {
@@ -1720,15 +2269,10 @@ mod mpi_routing {
             bufs.partial_soa[b..b + HEAT_GATHER_STRIDE].copy_from_slice(&acc);
         }
 
-        // Pass 2: cross-rank sum-reduction.
-        allreduce_sum_f64_slice_into(
-            comm,
-            &bufs.partial_soa,
-            &mut bufs.reduced_soa,
-            &mut bufs.recv_scratch,
-        );
+        // Pass 2: sparse reverse reduction to owning PD ranks.
+        bufs.reverse_reduce_f64(comm, HEAT_GATHER_STRIDE);
 
-        // Pass 3: evaluate nonlinear Nusselt correlation and scatter onto owned cells.
+        // Pass 3: evaluate nonlinear Nusselt correlation once per owned PD point.
         out_heat.point_indices.clear();
         out_heat
             .point_indices
@@ -1738,14 +2282,14 @@ mod mpi_routing {
         out_heat.q_dot_solid.reserve(bufs.local_count);
         out_heat.q_watts.reserve(bufs.local_count);
 
-        let local_range = bufs.local_range();
+        bufs.owned_closure_flat.resize(bufs.local_count, 0.0);
+
         let mut q_sum = 0.0f64;
         let mut q_comp = 0.0f64;
-
-        for idx in 0..n_global {
-            let p = bufs.global_points[idx];
-            let b = idx * HEAT_GATHER_STRIDE;
-            let s = &bufs.reduced_soa[b..b + HEAT_GATHER_STRIDE];
+        for k in 0..bufs.local_count {
+            let p = bufs.local_points[k];
+            let b = k * HEAT_GATHER_STRIDE;
+            let s = &bufs.owned_reduced_soa[b..b + HEAT_GATHER_STRIDE];
             let rho_g = s[0];
             let vel_g = [s[1], s[2], s[3]];
             let t_g = s[4];
@@ -1757,14 +2301,22 @@ mod mpi_routing {
             let rel_speed = (du * du + dv * dv + dw * dw).sqrt();
 
             let h_solid = corr.h_per_solid_vol(rho_g, rel_speed, eps_g);
-            let q_dot_solid = h_solid * (t_g - bufs.global_solid_temps[idx]);
+            let q_dot_solid = h_solid * (t_g - bufs.global_solid_temps[k]);
             let q_w = q_dot_solid * p.volume;
 
             neumaier_add(&mut q_sum, &mut q_comp, q_w);
-            if local_range.contains(&idx) {
-                out_heat.q_dot_solid.push(q_dot_solid);
-                out_heat.q_watts.push(q_w);
-            }
+            out_heat.q_dot_solid.push(q_dot_solid);
+            out_heat.q_watts.push(q_w);
+            bufs.owned_closure_flat[k] = q_w;
+        }
+
+        // Pass 4: sparse forward exchange of `q_w` to overlapping CFD ranks.
+        bufs.forward_exchange_closure(comm, 1);
+
+        // Pass 5: scatter `-q_w * w / V_c` onto owned CFD cells.
+        for idx in 0..n_routed {
+            let p = bufs.global_points[idx];
+            let q_w = bufs.routed_closure_flat[idx];
 
             let sx = axis_stencil(
                 p.pos[0],
@@ -1815,7 +2367,12 @@ mod mpi_routing {
             }
         }
 
-        out_heat.total_q_watts = q_sum + q_comp;
+        let local_q = q_sum + q_comp;
+        out_heat.total_q_watts = if comm.size() > 1 {
+            comm.all_reduce_sum_f64(local_q)
+        } else {
+            local_q
+        };
 
         let mut se_sum = 0.0f64;
         let mut se_comp = 0.0f64;
@@ -1839,7 +2396,7 @@ mod mpi_routing {
         };
     }
 
-    /// CFD sub-App `PreFlux` system (`feature = "mpi-routing"`): synchronize
+    /// CFD sub-App `PreFlux` system (`feature = "mpi-routing"`): record
     /// exported [`PeriPointThermal`] temperatures into [`MpiCouplingBuffers`]
     /// on `RkStage::First` prior to [`compute_heat_exchange_mpi_system`].
     pub fn sync_mpi_thermal_system(
@@ -1896,8 +2453,8 @@ mod mpi_routing {
 
     /// Conservatively deposit each rank's local per-point mass injection rates
     /// `mdot_pts` [kg/s] and specific injected total energies `e_inj_pts`
-    /// [J/kg] onto an MPI-decomposed [`UniformMesh`] using reusable SoA
-    /// exchange buffers.
+    /// [J/kg] onto an MPI-decomposed [`UniformMesh`] using bounding-box-filtered
+    /// neighborhood halo routing.
     ///
     /// Returns globally reduced `(total_mdot_kg_s, total_e_watts)` summing
     /// `out.total_mdot_kg_s` and `out.total_e_watts` across all ranks.
@@ -1950,7 +2507,8 @@ mod mpi_routing {
 
     /// Conservatively deposit each rank's local per-point mass injection rates
     /// `mdot_local` [kg/s] and energy injection rates `edot_local` [W] onto an
-    /// MPI-decomposed [`UniformMesh`] using reusable SoA exchange buffers.
+    /// MPI-decomposed [`UniformMesh`] using bounding-box-filtered neighborhood
+    /// halo routing.
     ///
     /// Returns globally reduced `(total_mdot_kg_s, total_e_watts)` matching
     /// `Σ_p ṁ_p` and `Σ_p Ė_p` to machine round-off across any decomposition.
@@ -1966,7 +2524,7 @@ mod mpi_routing {
         bufs: &mut MpiCouplingBuffers,
         out: &mut PointMassEnergySourceField,
     ) -> (f64, f64) {
-        bufs.set_global_grid(*global);
+        bufs.configure_subdomain(mesh, *global, cfg);
         bufs.sync_points(comm, local_points);
         bufs.sync_point_sources(comm, mdot_local, edot_local);
         deposit_point_mass_energy_rates_global(

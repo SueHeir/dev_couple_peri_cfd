@@ -228,34 +228,55 @@ stresses belongs to Rung F4.
 
 ---
 
-## Rung F2 Addendum — 1/2/4-Rank MPI-Routed Coupling Invariance
+## Rung F2 Addendum — 1/2/4-Rank MPI-Routed Coupling Invariance & 1/2/4/8-Rank Neighborhood Halo Scaling
 
 [`bench_f2_mpi_coupling`](bench_f2_mpi_coupling/README.md) (run in `--release`
-mode on **`Elizabeths-Mac-Mini-2`**, `arm64-apple-darwin`, OpenMPI 5.0.11)
+mode on **`Elizabeths-Mac-Mini`** / **`Elizabeths-Mac-Mini-2`**, `arm64-apple-darwin`, OpenMPI 5.0.11)
 verifies MPI-routed cross-rank coupling (`feature = "mpi-routing"` in
-`crates/peri_cfd/src/seam.rs`) across serial and 1/2/4-rank MPI decompositions
-using allocation-free Structure-of-Arrays (SoA) exchange buffers:
+`crates/peri_cfd/src/seam.rs`) using bounding-box-filtered neighborhood halo
+routing in `MpiCouplingBuffers` (exchanging only PD points whose deposition
+stencil overlaps each rank's CFD bounding box, reducing partial gas states only
+to owning PD ranks, and evaluating nonlinear interphase closures once per owned
+point) with zero public API changes:
 
 | Benchmark | Evidence tier | Measured result | Pass band | Status |
 |---|---|---|---|---|
-| [`bench_f2_mpi_coupling`](bench_f2_mpi_coupling/README.md) | 1/2/4-rank MPI decomposition invariance + force symmetry + analytical slab | Slab `Δp` err `0.803%` (`Trilinear`) / `1.962%` (`B2`), load balance `0.99938` / `0.99954`; drag force symmetry `9.10e-16 – 6.40e-15`; 1/2/4-rank invariance vs. serial (`Δp`, `F_drag`, `F_pgrad`, `max_x \|Δp(x)\|/Δp`, 50-step `P_gas`/`P_solid`) = `0.000e+00` across both `Trilinear` and `B2` | slab `Δp` & load `≤ 3.0%`; force symmetry `≤ 1e-13`; rank invariance vs. serial `≤ 1e-11` (unrelaxed) | **PASS** |
+| [`bench_f2_mpi_coupling`](bench_f2_mpi_coupling/README.md) (1/2/4-rank invariance gate, `Elizabeths-Mac-Mini`) | 1/2/4-rank MPI decomposition invariance + force symmetry + analytical slab | Slab `Δp` err `0.803%` (`Trilinear`) / `1.962%` (`B2`), load balance `0.99938` / `0.99954`; drag force symmetry `6.50e-16 – 6.40e-15`; 1/2/4-rank invariance vs. serial (`Δp`, `F_drag`, `F_pgrad`, `max_x \|Δp(x)\|/Δp`, 50-step `P_gas`/`P_solid`) = `0.000e+00` across both `Trilinear` and `B2` | slab `Δp` & load `≤ 3.0%`; force symmetry `≤ 1e-13`; rank invariance vs. serial `≤ 1e-11` (unrelaxed) | **PASS** |
+| [`bench_f2_mpi_coupling --scaling`](bench_f2_mpi_coupling/README.md) (1/2/4/8-rank scaling check, `Elizabeths-Mac-Mini-2`) | 1/2/4/8-rank strong-scaling & halo-filtering check (`64×32×32`, `65,536` PD pts, `B2` + `PointImplicit`, 50 steps) | Max routed pts/rank `65,536 → 33,792 → 17,952 → 9,537` (`100% → 51.6% → 27.4% → 14.6%`, `6.87×` reduction at 8 ranks; remote halo `1,345` pts = `2.05%` of `N_global`, `42.6×` less point traffic than all-gather); `61.46 → 32.91 → 21.82 → 22.53 ms/step` (`1.00× → 1.87× → 2.82× → 2.73×`); `vol_err = 0.000e+00`, `pair_err ≤ 3.45e-14` | Routed pts/rank `< N_global` for `P > 1`; `vol_err ≤ 1e-13`; `pair_err ≤ 1e-13` | **PASS** |
+
+- **1/2/4/8-rank scaling check detail** (`Elizabeths-Mac-Mini-2`, `arm64-apple-darwin`, Apple M6: 2 Super + 4 Performance + 6 Efficiency cores, OpenMPI 5.0.11; `64×32×32` uniform mesh, `N_global = 65,536` spatially co-located PD points, `QuadraticBSpline` B2 kernel, `PointImplicit` drag, 50 full `deposit + drag + interpolate` steps after 5 warmup steps):
+
+| Ranks | Decomposition | Max routed pts / rank | Remote halo pts / rank | Routed / `N_global` | Wall time / step [ms] | Speedup vs. 1 rank | `vol_err` | `pair_err` |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | `1×1×1` | 65,536 | 0 | `100.00%` | 61.461 | `1.00×` | `0.000e+00` | `3.45e-14` |
+| 2 | `2×1×1` | 33,792 | 1,024 | `51.56%` | 32.913 | `1.87×` | `0.000e+00` | `2.32e-14` |
+| 4 | `2×2×1` | 17,952 | 1,568 | `27.39%` | 21.822 | `2.82×` | `0.000e+00` | `1.54e-14` |
+| 8 | `2×2×2` | 9,537 | 1,345 | `14.55%` | 22.527 | `2.73×` | `0.000e+00` | `5.05e-15` |
 
 - **Companion 5-operation live MPI integration test**
   (`crates/peri_cfd/tests/f2_mpi_coupled_exchange.rs`, executed under
-  `mpirun --oversubscribe -np {1,2,4}` with `1×1×1`, `2×1×1`, and `2×2×1`
-  decompositions and non-aligned PD point partitions): verifies solid-fraction
-  deposition, adjoint gas-state interpolation, explicit and point-implicit
-  Darcy–Forchheimer drag + `-V ∇p` interphase forces, LTNE heat exchange, and
-  point mass/energy sources against a serial oracle across both `Trilinear` and
-  `QuadraticBSpline` kernels.
+  `mpirun --oversubscribe -np {1,2,4,8}` with `1×1×1`, `2×1×1`, `2×2×1`, and
+  `2×2×2` decompositions and non-aligned PD point partitions): verifies
+  solid-fraction deposition, exact bounding-box routed point counts, adjoint
+  gas-state interpolation, explicit and point-implicit Darcy–Forchheimer drag +
+  `-V ∇p` interphase forces, LTNE heat exchange, point mass/energy sources, and
+  empty-sender / empty-receiver rank handling against a serial oracle across
+  both `Trilinear` and `QuadraticBSpline` kernels.
 
 ![Coupled porous-slab pressure profile and 1/2/4-rank invariance vs serial](bench_f2_mpi_coupling/plots/mpi_pressure_drop_invariance.png)
 
 ![50-step coupled trajectory and interphase drag force symmetry across 1/2/4 ranks](bench_f2_mpi_coupling/plots/mpi_force_symmetry_invariance.png)
 
-**Honest read:** proves exact multi-rank decomposition invariance and
-interphase force symmetry on uniform Cartesian meshes under SPMD `grass_multi`
-coupling (including 2nd-order MUSCL slope reconstruction across rank boundaries
-with `ng >= 2`); periodic CFD boundary wrapping across MPI ranks remains
-deferred in `cfd_boundary`, and bounding-box-filtered neighborhood routing for
-high core counts (`P >> 16`) is left for future scaling work.
+**Honest read:** proves exact multi-rank decomposition invariance,
+interphase force symmetry, and `O(N_global / P + N_halo)` routed-point scaling
+on uniform Cartesian meshes under SPMD `grass_multi` coupling (including
+2nd-order MUSCL slope reconstruction across rank boundaries with `ng >= 2`).
+On `Elizabeths-Mac-Mini-2` (Apple M6 with 2 Super + 4 Performance + 6 Efficiency
+cores), wall time scales near-linearly across the 2 Super cores (`1.87×`),
+reaches `2.82×` at 4 ranks (spilling onto 2 Performance cores), and plateaus at
+`2.73×` at 8 ranks because per-step scalar reductions synchronize at the speed
+of the 2 ranks scheduled on Efficiency cores — even though per-rank routed work
+drops `6.87×` and remote halo traffic is only `2.05%` of `N_global`. Metadata
+count exchange remains `O(P)` scalar pairs per sync (negligible up to
+`P ~ 10³`), and periodic CFD boundary wrapping across MPI ranks remains
+deferred in `cfd_boundary`.
