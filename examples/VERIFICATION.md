@@ -225,3 +225,37 @@ are verified on uniform Cartesian meshes, and `-p ∂ε/∂t` is verified agains
 prescribed analytic `ε(x, t)` in 0-D adiabatic compression and 1-D transient
 MMS; two-way coupled deforming porous mechanics with live solid constitutive
 stresses belongs to Rung F4.
+
+---
+
+## Rung F2 Addendum — 1/2/4-Rank MPI-Routed Coupling Invariance
+
+[`bench_f2_mpi_coupling`](bench_f2_mpi_coupling/README.md) (run in `--release`
+mode on **`Elizabeths-Mac-Mini-2`**, `arm64-apple-darwin`, OpenMPI 5.0.11)
+verifies MPI-routed cross-rank coupling (`feature = "mpi-routing"` in
+`crates/peri_cfd/src/seam.rs`) across serial and 1/2/4-rank MPI decompositions
+using allocation-free Structure-of-Arrays (SoA) exchange buffers:
+
+| Benchmark | Evidence tier | Measured result | Pass band | Status |
+|---|---|---|---|---|
+| [`bench_f2_mpi_coupling`](bench_f2_mpi_coupling/README.md) | 1/2/4-rank MPI decomposition invariance + force symmetry + analytical slab | Slab `Δp` err `0.803%` (`Trilinear`) / `1.962%` (`B2`), load balance `0.99938` / `0.99954`; drag force symmetry `9.10e-16 – 6.40e-15`; 1/2/4-rank invariance vs. serial (`Δp`, `F_drag`, `F_pgrad`, `max_x \|Δp(x)\|/Δp`, 50-step `P_gas`/`P_solid`) = `0.000e+00` across both `Trilinear` and `B2` | slab `Δp` & load `≤ 3.0%`; force symmetry `≤ 1e-13`; rank invariance vs. serial `≤ 1e-11` (unrelaxed) | **PASS** |
+
+- **Companion 5-operation live MPI integration test**
+  (`crates/peri_cfd/tests/f2_mpi_coupled_exchange.rs`, executed under
+  `mpirun --oversubscribe -np {1,2,4}` with `1×1×1`, `2×1×1`, and `2×2×1`
+  decompositions and non-aligned PD point partitions): verifies solid-fraction
+  deposition, adjoint gas-state interpolation, explicit and point-implicit
+  Darcy–Forchheimer drag + `-V ∇p` interphase forces, LTNE heat exchange, and
+  point mass/energy sources against a serial oracle across both `Trilinear` and
+  `QuadraticBSpline` kernels.
+
+![Coupled porous-slab pressure profile and 1/2/4-rank invariance vs serial](bench_f2_mpi_coupling/plots/mpi_pressure_drop_invariance.png)
+
+![50-step coupled trajectory and interphase drag force symmetry across 1/2/4 ranks](bench_f2_mpi_coupling/plots/mpi_force_symmetry_invariance.png)
+
+**Honest read:** proves exact multi-rank decomposition invariance and
+interphase force symmetry on uniform Cartesian meshes under SPMD `grass_multi`
+coupling (including 2nd-order MUSCL slope reconstruction across rank boundaries
+with `ng >= 2`); periodic CFD boundary wrapping across MPI ranks remains
+deferred in `cfd_boundary`, and bounding-box-filtered neighborhood routing for
+high core counts (`P >> 16`) is left for future scaling work.

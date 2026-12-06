@@ -1013,11 +1013,30 @@ pub fn couple_peri_cfd_thermal(
     {
         cfd.add_resource(crate::seam::PorosityRateTracker::default());
     }
+    #[cfg(feature = "mpi-routing")]
+    if cfd
+        .get_resource_ref::<crate::seam::MpiCouplingBuffers>()
+        .is_none()
+    {
+        cfd.add_resource(crate::seam::MpiCouplingBuffers::default());
+    }
 
     cfd.add_update_system(
         deposit_points_system.label("peri_cfd_deposit"),
         MeshScheduleSet::PreHalo,
     );
+    #[cfg(feature = "mpi-routing")]
+    {
+        cfd.add_update_system(
+            crate::seam::sync_mpi_thermal_system.before("peri_cfd_heat_exchange"),
+            MeshScheduleSet::PreFlux,
+        );
+        cfd.add_update_system(
+            crate::seam::compute_heat_exchange_mpi_system.label("peri_cfd_heat_exchange"),
+            MeshScheduleSet::PreFlux,
+        );
+    }
+    #[cfg(not(feature = "mpi-routing"))]
     cfd.add_update_system(
         compute_heat_exchange_system.label("peri_cfd_heat_exchange"),
         MeshScheduleSet::PreFlux,
