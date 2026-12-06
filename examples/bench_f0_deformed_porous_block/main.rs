@@ -31,14 +31,15 @@
 use std::path::Path;
 
 use cfd_boundary::{
-    BoundaryRegistry, PressureOutlet, SlipWall, StructuredBoundaryPlugin, SubsonicInflow,
+    BoundaryCondition, BoundaryRegistry, Periodic, PressureOutlet, SlipWall,
+    StructuredBoundaryPlugin, SubsonicInflow,
 };
 use cfd_eos::{Eos, IdealGas};
 use cfd_riemann::{Hllc, RiemannFlux};
 use cfd_solver::{
     CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin, SolverState,
 };
-use cfd_state::{CfdState, PrimVar};
+use cfd_state::{CfdState, ConsVar, PrimVar};
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, StructuredMesh, UniformMesh,
     UniformMeshConfig, Vec3,
@@ -708,7 +709,9 @@ fn run_coupled_1d(
 
     let porosity_cfg = PorosityConfig {
         kernel,
-        wrap: BoundaryWrap::NONE,
+        wrap: BoundaryWrap {
+            periodic: [false, true, false],
+        },
         eps_min: 1e-6,
     };
     let drag_cfg = DragConfig {
@@ -1104,32 +1107,107 @@ fn run_gate4(only: Option<&str>, kernels: &[DepositionKernel]) {
     }
 }
 
-// ── Video Mode: 2-D channel with finite-height porous block (through & around) ─
+// ── Non-reflecting characteristic BCs for 2-D transient-to-steady video ──────
+//
+// In a finite-blockage 2-D channel with open bypass lanes (φ = 0), hard
+// `SubsonicInflow` (u' = 0 -> acoustic reflection R = +1) and hard
+// `PressureOutlet` (p' = 0 -> R = -1) trap quarter-wave acoustic sloshing
+// (period T_1 = 4 L_x / c_0 ≈ 0.42 ms) with zero radiation damping.
+//
+// The 1-D characteristic relaxation ghost-cell BCs below (Rudy–Strikwerda /
+// Poinsot–Lele LODI form) absorb outgoing acoustic waves with reflection
+// coefficient |R| = α ∈ (0, 1] while reducing identically to `SubsonicInflow`
+// (at u_i = u_in) and `PressureOutlet` (at p_i = p_out) at steady state.
 
-fn run_video_2d(frames_dir: &str, kernel: DepositionKernel) {
+#[derive(Clone, Copy, Debug)]
+struct CharacteristicSubsonicInflow {
+    rho: f64,
+    u: f64,
+    v: f64,
+    w: f64,
+    t: f64,
+    /// Characteristic relaxation parameter α ∈ (0, 1]. α = 1 is hard
+    /// reflective `SubsonicInflow`; smaller α absorbs left-running waves.
+    alpha: f64,
+}
+
+impl BoundaryCondition for CharacteristicSubsonicInflow {
+    fn ghost(&self, interior: &ConsVar, _side: BoundarySide, eos: &dyn Eos) -> ConsVar {
+        let prim = eos.cons_to_prim(interior);
+        let c = (GAMMA_AIR * prim.p / prim.rho).sqrt();
+        let a = self.alpha.clamp(1e-3, 1.0);
+        let du = self.u - prim.u;
+        let u_g = prim.u + a * du;
+        let p_g = (prim.p + a * prim.rho * c * du).max(1.0);
+        eos.prim_to_cons(&PrimVar::new(self.rho, u_g, self.v, self.w, p_g, self.t))
+    }
+
+    fn name(&self) -> &'static str {
+        "CharacteristicSubsonicInflow"
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CharacteristicPressureOutlet {
+    p: f64,
+    /// Characteristic relaxation parameter α ∈ (0, 1]. α = 1 is hard
+    /// reflective `PressureOutlet`; smaller α absorbs right-running waves.
+    alpha: f64,
+}
+
+impl BoundaryCondition for CharacteristicPressureOutlet {
+    fn ghost(&self, interior: &ConsVar, _side: BoundarySide, eos: &dyn Eos) -> ConsVar {
+        let mut prim = eos.cons_to_prim(interior);
+        let c = (GAMMA_AIR * prim.p / prim.rho).sqrt();
+        let a = self.alpha.clamp(1e-3, 1.0);
+        let dp = prim.p - self.p;
+        prim.p = (prim.p - a * dp).max(1.0);
+        prim.u += a * dp / (prim.rho * c);
+        prim.t = prim.p / (prim.rho * R_GAS);
+        eos.prim_to_cons(&prim)
+    }
+
+    fn name(&self) -> &'static str {
+        "CharacteristicPressureOutlet"
+    }
+}
+
+// ── Video Mode: Gate-4 `highcomp_m013` 2-D channel (transient → steady state) ─
+
+#[allow(clippy::too_many_arguments)]
+fn run_video_2d(
+    frames_dir: &str,
+    kernel: DepositionKernel,
+    bc_alpha: f64,
+    max_steps: usize,
+    stride: usize,
+    solid_damping: f64,
+    two_way: bool,
+    save_snapshots: bool,
+) {
     let out_dir = Path::new(frames_dir);
 
-    let lx = 0.036;
-    let ly = 0.020;
-    let nx_cfd = 90usize;
-    let ny_cfd = 50usize;
-    let dx_cfd = lx / nx_cfd as f64;
-    let dy_cfd = ly / ny_cfd as f64;
-
-    // Porous block occupies x in [0.012, 0.022] m, y in [0.005, 0.015] m
-    // (50% channel blockage -> gas flows both through and around the block).
-    let x_b0 = 0.012;
+    // Exact Gate-4 `highcomp_m013` parameters rendered on a 2-D (x, y) channel
+    // (30 mm × 10 mm, 72 × 24 CFD cells; 10 mm × 10 mm porous block, 24 × 24 × 8
+    // free PD points + 3-layer clamped downstream collar; dx_cfd == dx_pd at rest).
+    let lx = 0.030;
+    let x_b0 = 0.010;
     let lb = 0.010;
-    let y_b0 = 0.005;
-    let hb = 0.010;
-    let nx_pd = 20usize;
-    let ny_pd = 20usize;
+    let nx_cfd = 72usize;
+    let nx_pd = 24usize;
+    let ny_cfd = 24usize;
+    let ny_pd = 24usize;
     let m = 3usize;
     let n_collar = m;
     let nz_pd = 2 * m + 2; // 8 periodic layers in z
-    let dx_pd = lb / nx_pd as f64; // 5e-4 m
+    let dx_pd = lb / nx_pd as f64;
     let delta = m as f64 * dx_pd;
+    let y_b0 = 0.0;
+    let hb = ny_pd as f64 * dx_pd; // 10 mm (full channel height)
+    let ly = hb;
     let lz = nz_pd as f64 * dx_pd;
+    let dx_cfd = lx / nx_cfd as f64;
+    let dy_cfd = ly / ny_cfd as f64;
     let v_bulk = dx_pd * dx_pd * dx_pd;
 
     let mut pts = Vec::with_capacity((nx_pd + n_collar) * ny_pd * nz_pd);
@@ -1154,9 +1232,9 @@ fn run_video_2d(frames_dir: &str, kernel: DepositionKernel) {
         }
     }
 
-    let u_in = 50.0; // M_in ~ 0.144 -> strong compressible flow through & around block
+    let u_in = 45.0; // Gate-4 highcomp_m013: M_in ~ 0.13, Δρ/ρ ~ 20.8%
     let rho_in = P_OUT / (R_GAS * T0);
-    let dt_fixed = 2.8e-7; // CFL ~ 0.30 for dx = 4e-4 m, c + u ~ 450 m/s
+    let dt_fixed = 0.32 * dx_cfd / (sound_speed_0() + u_in + 60.0);
     let law = davies_law();
 
     let spec = StateSolidSpec {
@@ -1168,15 +1246,15 @@ fn run_video_2d(frames_dir: &str, kernel: DepositionKernel) {
         state_cfg: default_state_cfg(),
         box_lo: [0.0, 0.0, 0.0],
         box_hi: [lx, ly, lz],
-        periodic: [false, false, true], // 2-D plane strain (periodic in z, free top/bottom in y)
+        periodic: [false, true, true],
         dt: dt_fixed,
     };
 
     let mut clamp = ClampCollar::new(clamped.clone());
-    clamp.fluid_force_scale = 1.0;
-    clamp.damping = 1800.0;
+    clamp.fluid_force_scale = if two_way { 1.0 } else { 0.0 };
+    clamp.damping = solid_damping;
     clamp.quickmin = false;
-    clamp.uniaxial_x_only = false; // Full 2-D (x, y) deformation!
+    clamp.uniaxial_x_only = true;
 
     let peri = build_state_peri_subapp(&pts, &spec, clamp);
 
@@ -1190,27 +1268,48 @@ fn run_video_2d(frames_dir: &str, kernel: DepositionKernel) {
         ..Default::default()
     };
     let mut bcs = BoundaryRegistry::default();
-    bcs.set(
-        BoundarySide::XLo,
-        SubsonicInflow {
-            rho: rho_in,
-            u: u_in,
-            v: 0.0,
-            w: 0.0,
-            t: T0,
-        },
-    );
-    bcs.set(BoundarySide::XHi, PressureOutlet { p: P_OUT });
-    bcs.set(BoundarySide::YLo, SlipWall);
-    bcs.set(BoundarySide::YHi, SlipWall);
+    if bc_alpha >= 0.999 {
+        bcs.set(
+            BoundarySide::XLo,
+            SubsonicInflow {
+                rho: rho_in,
+                u: u_in,
+                v: 0.0,
+                w: 0.0,
+                t: T0,
+            },
+        );
+        bcs.set(BoundarySide::XHi, PressureOutlet { p: P_OUT });
+    } else {
+        bcs.set(
+            BoundarySide::XLo,
+            CharacteristicSubsonicInflow {
+                rho: rho_in,
+                u: u_in,
+                v: 0.0,
+                w: 0.0,
+                t: T0,
+                alpha: bc_alpha,
+            },
+        );
+        bcs.set(
+            BoundarySide::XHi,
+            CharacteristicPressureOutlet {
+                p: P_OUT,
+                alpha: bc_alpha,
+            },
+        );
+    }
+    bcs.set(BoundarySide::YLo, Periodic);
+    bcs.set(BoundarySide::YHi, Periodic);
     bcs.set(BoundarySide::ZLo, SlipWall);
     bcs.set(BoundarySide::ZHi, SlipWall);
 
     let init_gas = move |x: Vec3| {
         let eos = IdealGas::air();
-        let in_block = x[0] >= x_b0 && x[0] <= x_b0 + lb && x[1] >= y_b0 && x[1] <= y_b0 + hb;
+        let in_block = x[0] >= x_b0 && x[0] <= x_b0 + lb;
         let e = if in_block { EPS0 } else { 1.0 };
-        let u_intr = eos.prim_to_cons(&PrimVar::new(rho_in, u_in, 0.0, 0.0, P_OUT, T0));
+        let u_intr = eos.prim_to_cons(&PrimVar::new(rho_in, u_in / e, 0.0, 0.0, P_OUT, T0));
         u_intr * e
     };
 
@@ -1233,7 +1332,9 @@ fn run_video_2d(frames_dir: &str, kernel: DepositionKernel) {
 
     let porosity_cfg = PorosityConfig {
         kernel,
-        wrap: BoundaryWrap::NONE,
+        wrap: BoundaryWrap {
+            periodic: [false, true, false],
+        },
         eps_min: 1e-6,
     };
     let drag_cfg = DragConfig {
@@ -1254,12 +1355,7 @@ fn run_video_2d(frames_dir: &str, kernel: DepositionKernel) {
         3,
     );
 
-    let total_steps = 9000usize;
-    let n_frames = 150usize;
-    let stride = total_steps / n_frames; // every 60 steps
     let kz_mid = nz_pd / 2;
-
-    // Precompute the mid-plane PD atom indices exported to each 2-D frame.
     let mut pd_indices = Vec::with_capacity((nx_pd + n_collar) * ny_pd);
     for ix in 0..(nx_pd + n_collar) {
         for iy in 0..ny_pd {
@@ -1267,21 +1363,7 @@ fn run_video_2d(frames_dir: &str, kernel: DepositionKernel) {
         }
     }
 
-    // Initialize reusable coupled snapshot writer (meta.json, timeseries.csv, cfd_*.bin, pd_*.bin).
-    let meta = format!(
-        "{{\n  \"lx\": {lx}, \"ly\": {ly}, \"lz\": {lz},\n  \"nx_cfd\": {nx_cfd}, \"ny_cfd\": {ny_cfd},\n  \"x_b0\": {x_b0}, \"lb\": {lb}, \"y_b0\": {y_b0}, \"hb\": {hb},\n  \"nx_pd\": {nx_pd}, \"ny_pd\": {ny_pd}, \"n_collar\": {n_collar},\n  \"phi0\": {PHI0}, \"youngs_mod\": {YOUNGS_MOD}, \"poisson_ratio\": {POISSON_RATIO},\n  \"u_in\": {u_in}, \"p_out\": {P_OUT}, \"t0\": {T0}, \"dt\": {dt_fixed},\n  \"kernel\": \"{}\", \"total_steps\": {total_steps}, \"n_frames\": {}\n}}\n",
-        kernel_name(kernel),
-        n_frames + 1
-    );
-    let mut writer = SnapshotSeriesWriter::create(
-        out_dir,
-        Some(&meta),
-        "frame,step,time_ms,dp_center_kpa,compaction_pct,max_phi,min_theta,max_mach,drho_pct",
-    )
-    .expect("create snapshot writer");
-
-    let mut save_frame = |frame_idx: usize, step: usize, parent: &App| {
-        let time_ms = step as f64 * dt_fixed * 1000.0;
+    let sample_diag = |parent: &App| {
         let (cfd_slice, dp_center, max_phi, max_mach, drho_pct) =
             inspect_subapp_resource::<UniformMesh, _>(parent, "cfd", |mesh| {
                 inspect_subapp_resource::<FieldRegistry, _>(parent, "cfd", |reg| {
@@ -1292,8 +1374,8 @@ fn run_video_2d(frames_dir: &str, kernel: DepositionKernel) {
                     let max_phi = slice.max_phi();
                     let max_mach = slice.max_mach(GAMMA_AIR);
                     let j_mid = ny_cfd / 2;
-                    let i_up = ((x_b0 - 0.002) / dx_cfd) as usize;
-                    let i_dn = ((x_b0 + lb + 0.002) / dx_cfd) as usize;
+                    let i_up = nx_cfd / 6;
+                    let i_dn = (5 * nx_cfd) / 6;
                     let s_up = slice.sample(i_up, j_mid);
                     let s_dn = slice.sample(i_dn, j_mid);
                     let dp_c = (s_up.p - s_dn.p) / 1000.0;
@@ -1302,40 +1384,212 @@ fn run_video_2d(frames_dir: &str, kernel: DepositionKernel) {
                 })
             });
 
-        let (pd_slice, compaction_pct, min_theta) =
+        let (pd_slice, compaction_pct, min_theta, force_rel) =
             inspect_subapp_resource::<Atom, _>(parent, "peri", |atoms| {
                 inspect_subapp_resource::<AtomDataRegistry, _>(parent, "peri", |reg| {
-                    let pd = reg.expect::<PeriAtom>("video");
-                    let st = reg.expect::<PeriStateAtom>("video");
-                    let slice =
-                        PdSlice2D::extract_indices(atoms, &pd, &st, &pd_indices, &clamped);
-                    let (u_max, min_th) = slice.free_displacement_and_min_theta();
-                    (slice, 100.0 * u_max / lb, min_th)
+                    inspect_subapp_resource::<ClampCollar, _>(parent, "peri", |cl| {
+                        let pd = reg.expect::<PeriAtom>("video");
+                        let st = reg.expect::<PeriStateAtom>("video");
+                        let slice =
+                            PdSlice2D::extract_indices(atoms, &pd, &st, &pd_indices, &clamped);
+                        let (u_max, min_th) = slice.free_displacement_and_min_theta();
+                        let fext = cl.total_external_force[0].abs().max(1e-12);
+                        (slice, 100.0 * u_max / lb, min_th, cl.max_free_force / fext)
+                    })
                 })
             });
 
-        let row = format!(
-            "{frame_idx},{step},{time_ms:.6},{dp_center:.6},{compaction_pct:.6},{max_phi:.6},{min_theta:.6},{max_mach:.6},{drho_pct:.6}"
-        );
-        writer
-            .write_coupled_frame(frame_idx, &cfd_slice, &pd_slice, &row)
-            .expect("write coupled frame");
+        (
+            cfd_slice,
+            pd_slice,
+            dp_center,
+            compaction_pct,
+            max_phi,
+            min_theta,
+            max_mach,
+            drho_pct,
+            force_rel,
+        )
+    };
+
+    let mut writer_opt = if save_snapshots {
+        Some(
+            SnapshotSeriesWriter::create(
+                out_dir,
+                None,
+                "frame,step,time_ms,dp_center_kpa,compaction_pct,max_phi,min_theta,max_mach,drho_pct,force_rel",
+            )
+            .expect("create snapshot writer"),
+        )
+    } else {
+        None
+    };
+
+    let mut frame_idx = 0usize;
+    let mut record = |step: usize, parent: &App, writer_opt: &mut Option<SnapshotSeriesWriter>| {
+        let time_ms = step as f64 * dt_fixed * 1000.0;
+        let (
+            cfd_slice,
+            pd_slice,
+            dp_center,
+            compaction_pct,
+            max_phi,
+            min_theta,
+            max_mach,
+            drho_pct,
+            force_rel,
+        ) = sample_diag(parent);
+        if let Some(ref mut w) = writer_opt {
+            let row = format!(
+                "{frame_idx},{step},{time_ms:.6},{dp_center:.6},{compaction_pct:.6},{max_phi:.6},{min_theta:.6},{max_mach:.6},{drho_pct:.6},{force_rel:.6e}"
+            );
+            w.write_coupled_frame(frame_idx, &cfd_slice, &pd_slice, &row)
+                .expect("write coupled frame");
+        }
+        frame_idx += 1;
+        (dp_center, compaction_pct, max_phi, min_theta, max_mach, drho_pct, force_rel)
     };
 
     // Frame 0 (initial state before stepping).
-    save_frame(0, 0, &parent);
-    let mut frame_idx = 1usize;
-    for step in 1..=total_steps {
+    let _ = record(0, &parent, &mut writer_opt);
+
+    let check_interval = 500usize;
+    let mut prev_dp = f64::NAN;
+    let mut prev_comp = f64::NAN;
+    let mut conv_hits = 0usize;
+    let mut converged_step: Option<usize> = None;
+    let mut final_step = 0usize;
+    let mut last_metrics = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+
+    // After declaring convergence, run a short steady plateau tail so the
+    // animation time-series visibly holds flat on the converged state.
+    let plateau_tail_steps = 3000usize;
+
+    for step in 1..=max_steps {
         parent.run();
-        if step % stride == 0 && frame_idx <= n_frames {
-            save_frame(frame_idx, step, &parent);
-            frame_idx += 1;
+        final_step = step;
+
+        let is_stride = step % stride == 0;
+        let is_check = step % check_interval == 0;
+
+        if is_stride {
+            last_metrics = record(step, &parent, &mut writer_opt);
+        } else if is_check {
+            let (_, _, dp_c, comp, mphi, mth, mmach, drho, frel) = sample_diag(&parent);
+            last_metrics = (dp_c, comp, mphi, mth, mmach, drho, frel);
+        }
+
+        if is_check {
+            let (dp_c, comp, mphi, mth, mmach, drho, frel) = last_metrics;
+            let rel_dp = if prev_dp.is_finite() {
+                (dp_c - prev_dp).abs() / dp_c.abs().max(1e-3)
+            } else {
+                f64::INFINITY
+            };
+            let rel_comp = if prev_comp.is_finite() {
+                (comp - prev_comp).abs() / comp.abs().max(1e-3)
+            } else {
+                f64::INFINITY
+            };
+            let time_ms = step as f64 * dt_fixed * 1000.0;
+            if step % 1000 == 0 || converged_step.is_none() && step % 500 == 0 {
+                println!(
+                    "VIDEO_DIAG,step={step},t_ms={time_ms:.3},dp_kpa={dp_c:.4},comp_pct={comp:.4},drho_pct={drho:.3},phi_max={mphi:.5},theta_min={mth:.5},m_max={mmach:.3},f_rel={frel:.3e},rel_dp={rel_dp:.3e},rel_comp={rel_comp:.3e}"
+                );
+            }
+            if converged_step.is_none() && step >= 4000 {
+                let comp_ok = !two_way || (rel_comp < 2e-5 && frel < 1e-5);
+                if rel_dp < 2e-5 && comp_ok {
+                    conv_hits += 1;
+                    if conv_hits >= 3 {
+                        converged_step = Some(step);
+                        println!(
+                            "VIDEO_CONVERGED,step={step},t_ms={time_ms:.3},dp_kpa={dp_c:.5},comp_pct={comp:.5},drho_pct={drho:.4},phi_max={mphi:.5},theta_min={mth:.5}"
+                        );
+                    }
+                } else {
+                    conv_hits = 0;
+                }
+            }
+            prev_dp = dp_c;
+            prev_comp = comp;
+
+            if let Some(cstep) = converged_step {
+                if step >= cstep + plateau_tail_steps {
+                    break;
+                }
+            }
         }
     }
-    writer.flush().expect("flush timeseries");
+
+    // For one-way mode, relax the standalone PD solid under the converged rigid-block fluid forces.
+    let mut ow_comp_pct = last_metrics.1;
+    let mut ow_min_theta = last_metrics.3;
+    if !two_way {
+        let frozen_forces = inspect_subapp_resource::<InterphaseForceField, InterphaseForceField>(
+            &parent,
+            "peri",
+            |f| f.clone(),
+        );
+        let mut spec_ow = spec.clone();
+        spec_ow.dt = 0.25 * dx_pd / 23.0;
+        let mut clamp_ow = ClampCollar::new(clamped);
+        clamp_ow.fluid_force_scale = 1.0;
+        clamp_ow.damping = 0.0;
+        clamp_ow.quickmin = true;
+        clamp_ow.uniaxial_x_only = true;
+        let mut peri_ow = build_state_peri_subapp(&pts, &spec_ow, clamp_ow);
+        peri_ow.add_resource(frozen_forces);
+        peri_ow.prepare();
+        for step in 0..10000 {
+            peri_ow.run();
+            if step > 200 && step % 200 == 0 {
+                let cl = peri_ow.get_resource_ref::<ClampCollar>().unwrap();
+                let fext = cl.total_external_force[0].abs().max(1e-12);
+                if cl.max_free_force / fext < 1e-10 {
+                    break;
+                }
+            }
+        }
+        let a = peri_ow.get_resource_ref::<Atom>().unwrap();
+        let reg = peri_ow.get_resource_ref::<AtomDataRegistry>().unwrap();
+        let pd = reg.expect::<PeriAtom>("ow_2d");
+        let st = reg.expect::<PeriStateAtom>("ow_2d");
+        let mut u_max = 0.0f64;
+        let mut th_min = 0.0f64;
+        let cl_ref = peri_ow.get_resource_ref::<ClampCollar>().unwrap();
+        for &idx in &pd_indices {
+            if idx < a.pos.len() && !cl_ref.clamped[idx] {
+                u_max = u_max.max(a.pos[idx][0] as f64 - pd.ref_pos[idx][0]);
+                th_min = th_min.min(st.theta[idx]);
+            }
+        }
+        ow_comp_pct = 100.0 * u_max / lb;
+        ow_min_theta = th_min;
+    }
+
+    if let Some(mut w) = writer_opt {
+        w.flush().expect("flush timeseries");
+        let conv_s = converged_step.unwrap_or(final_step);
+        let conv_t_ms = conv_s as f64 * dt_fixed * 1000.0;
+        let meta = format!(
+            "{{\n  \"lx\": {lx}, \"ly\": {ly}, \"lz\": {lz},\n  \"nx_cfd\": {nx_cfd}, \"ny_cfd\": {ny_cfd},\n  \"x_b0\": {x_b0}, \"lb\": {lb}, \"y_b0\": {y_b0}, \"hb\": {hb},\n  \"nx_pd\": {nx_pd}, \"ny_pd\": {ny_pd}, \"n_collar\": {n_collar}, \"dx_pd\": {dx_pd},\n  \"phi0\": {PHI0}, \"youngs_mod\": {YOUNGS_MOD}, \"poisson_ratio\": {POISSON_RATIO},\n  \"u_in\": {u_in}, \"p_out\": {P_OUT}, \"t0\": {T0}, \"dt\": {dt_fixed},\n  \"kernel\": \"{}\", \"bc_alpha\": {bc_alpha}, \"solid_damping\": {solid_damping},\n  \"two_way\": {two_way}, \"total_steps\": {final_step}, \"converged_step\": {conv_s},\n  \"converged_time_ms\": {conv_t_ms:.6}, \"converged\": {}, \"n_frames\": {frame_idx}\n}}\n",
+            kernel_name(kernel),
+            converged_step.is_some(),
+        );
+        std::fs::write(out_dir.join("meta.json"), meta).expect("write meta.json");
+    }
+
     let _ = (dy_cfd, SolverState::default());
     println!(
-        "VIDEO_DONE,frames={frame_idx},total_steps={total_steps},dir={frames_dir}"
+        "VIDEO_DONE,two_way={two_way},bc_alpha={bc_alpha},frames={frame_idx},final_step={final_step},converged={},converged_step={},dp_kpa={:.5},comp_pct={:.5},drho_pct={:.4},phi_max={:.5},theta_min={:.5},dir={frames_dir}",
+        converged_step.is_some(),
+        converged_step.unwrap_or(0),
+        last_metrics.0,
+        if two_way { last_metrics.1 } else { ow_comp_pct },
+        last_metrics.5,
+        last_metrics.2,
+        if two_way { last_metrics.3 } else { ow_min_theta },
     );
 }
 
@@ -1345,6 +1599,12 @@ fn main() {
     let mut frames_dir = "examples/bench_f0_deformed_porous_block/frames".to_string();
     let mut only: Option<String> = None;
     let mut kernel_arg = "both".to_string();
+    let mut bc_alpha = 0.25f64;
+    let mut max_steps = 30000usize;
+    let mut stride = 50usize;
+    let mut solid_damping = 4500.0f64;
+    let mut two_way = true;
+    let mut no_snapshots = false;
     let mut i = 1usize;
     while i < args.len() {
         if args[i] == "--mode" && i + 1 < args.len() {
@@ -1359,6 +1619,24 @@ fn main() {
         } else if args[i] == "--kernel" && i + 1 < args.len() {
             kernel_arg = args[i + 1].clone();
             i += 2;
+        } else if args[i] == "--bc-alpha" && i + 1 < args.len() {
+            bc_alpha = args[i + 1].parse().expect("valid --bc-alpha");
+            i += 2;
+        } else if args[i] == "--max-steps" && i + 1 < args.len() {
+            max_steps = args[i + 1].parse().expect("valid --max-steps");
+            i += 2;
+        } else if args[i] == "--stride" && i + 1 < args.len() {
+            stride = args[i + 1].parse().expect("valid --stride");
+            i += 2;
+        } else if args[i] == "--solid-damping" && i + 1 < args.len() {
+            solid_damping = args[i + 1].parse().expect("valid --solid-damping");
+            i += 2;
+        } else if args[i] == "--one-way" {
+            two_way = false;
+            i += 1;
+        } else if args[i] == "--no-snapshots" {
+            no_snapshots = true;
+            i += 1;
         } else {
             i += 1;
         }
@@ -1385,6 +1663,12 @@ fn main() {
         "video" => run_video_2d(
             &frames_dir,
             *kernels.last().unwrap_or(&DepositionKernel::QuadraticBSpline),
+            bc_alpha,
+            max_steps,
+            stride,
+            solid_damping,
+            two_way,
+            !no_snapshots,
         ),
         "all" => {
             run_gate1();
