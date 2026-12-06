@@ -21,8 +21,8 @@ use grass_scheduler::{Res, ResMut};
 use peri_atom::{PeriAtom, PeriMaterial, PeriMaterialTable};
 use peri_state::{
     cell_spacing, directional_moment_matrix, probe_reference_family, solve_directional_weights,
-    state_based_force, state_dilatation, PeriStateAtom, RefBond, StateConfig, SurfaceCorrection,
-    WeightedVolumeMode, BOND_INTACT,
+    state_based_force, state_dilatation, PeriStateAtom, RefBond, StateConfig, StateWorkspace,
+    SurfaceCorrection, WeightedVolumeMode, BOND_INTACT,
 };
 use soil_core::{
     Atom, AtomDataRegistry, BondEntry, BondStore, BoundaryType, Domain, ParticleSimScheduleSet,
@@ -470,6 +470,8 @@ pub fn init_state_families_serial(
             WeightedVolumeMode::Analytic => cfg.influence.analytic_weighted_volume(delta),
         };
         st.weighted_volume[i] = m_used;
+        st.ref_weighted_volume[i] = m_used;
+        st.intact_weighted_volume[i] = m_discrete_raw;
         st.surface_dilatation[i] = 1.0;
         st.surface_deviatoric[i] = 1.0;
         st.surface_directional[i] = [1.0; 3];
@@ -622,6 +624,7 @@ pub fn build_state_peri_subapp(
 
     app.add_resource(table);
     app.add_resource(spec.state_cfg);
+    app.add_resource(StateWorkspace::default());
     app.add_resource(domain);
     app.add_resource(PeriSolidFraction::per_point(spec.phi0, per_point_phi0));
     app.add_resource(clamp);
