@@ -605,7 +605,7 @@ pub fn build_peri_thermal_subapp(
 
     let table = PeriMaterialTable {
         horizon,
-        materials: Vec::new(),
+        ..Default::default()
     };
     let pflags = domain.periodic_flags();
     let box_size = domain.size;

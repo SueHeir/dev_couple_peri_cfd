@@ -563,6 +563,7 @@ pub fn build_state_peri_subapp(
             micromodulus: c_bb,
             critical_stretch: f64::INFINITY,
         }],
+        ..Default::default()
     };
     let size = [
         spec.box_hi[0] - spec.box_lo[0],

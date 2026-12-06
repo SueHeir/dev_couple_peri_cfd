@@ -75,7 +75,7 @@ pub fn read_f64_slice(path: &Path) -> io::Result<Vec<f64>> {
     let f = File::open(path)?;
     let meta = f.metadata()?;
     let byte_len = meta.len() as usize;
-    if byte_len % 8 != 0 {
+    if !byte_len.is_multiple_of(8) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
@@ -89,11 +89,8 @@ pub fn read_f64_slice(path: &Path) -> io::Result<Vec<f64>> {
     let mut raw = vec![0u8; byte_len];
     r.read_exact(&mut raw)?;
     let mut out = Vec::with_capacity(byte_len / 8);
-    for chunk in raw.chunks_exact(8) {
-        let arr: [u8; 8] = [
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ];
-        out.push(f64::from_le_bytes(arr));
+    for chunk in raw.as_chunks::<8>().0 {
+        out.push(f64::from_le_bytes(*chunk));
     }
     Ok(out)
 }
@@ -248,7 +245,7 @@ impl CfdSlice2D {
     /// Peak deposited solid volume fraction across the slice.
     pub fn max_phi(&self) -> f64 {
         let mut out = 0.0f64;
-        for row in self.data.chunks_exact(CFD_2D_STRIDE) {
+        for row in self.data.as_chunks::<CFD_2D_STRIDE>().0 {
             out = out.max(row[5]);
         }
         out
@@ -258,7 +255,7 @@ impl CfdSlice2D {
     /// specific heats `gamma`.
     pub fn max_mach(&self, gamma: f64) -> f64 {
         let mut out = 0.0f64;
-        for row in self.data.chunks_exact(CFD_2D_STRIDE) {
+        for row in self.data.as_chunks::<CFD_2D_STRIDE>().0 {
             let spd = row[2];
             let p = row[3];
             let rho = row[4];
@@ -352,7 +349,7 @@ impl PdSlice2D {
     /// Build a `PdSlice2D` from a flat buffer, validating that its length is a
     /// multiple of [`PD_2D_STRIDE`].
     pub fn from_raw(data: Vec<f64>) -> io::Result<Self> {
-        if data.len() % PD_2D_STRIDE != 0 {
+        if !data.len().is_multiple_of(PD_2D_STRIDE) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -380,8 +377,8 @@ impl PdSlice2D {
         for &idx in indices {
             let xr = pd.ref_pos[idx][0];
             let yr = pd.ref_pos[idx][1];
-            let xd = atoms.pos[idx][0] as f64;
-            let yd = atoms.pos[idx][1] as f64;
+            let xd = atoms.pos[idx][0];
+            let yd = atoms.pos[idx][1];
             let ux = xd - xr;
             let uy = yd - yr;
             let theta = state.theta[idx];
@@ -426,7 +423,7 @@ impl PdSlice2D {
     pub fn free_displacement_and_min_theta(&self) -> (f64, f64) {
         let mut u_max = 0.0f64;
         let mut min_th = 0.0f64;
-        for row in self.data.chunks_exact(PD_2D_STRIDE) {
+        for row in self.data.as_chunks::<PD_2D_STRIDE>().0 {
             if row[7] < 0.5 {
                 u_max = u_max.max(row[4]);
                 min_th = min_th.min(row[6]);
