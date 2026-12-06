@@ -60,11 +60,11 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use cfd_boundary::BoundaryRegistry;
+use cfd_boundary::{BoundaryCondition, BoundaryRegistry};
 use cfd_eos::{Eos, EosResource};
 use cfd_riemann::RiemannFlux;
 use cfd_solver::{RiemannFluxResource, RkStage, SolverState};
-use cfd_state::{CfdState, ConsVar};
+use cfd_state::{CfdState, ConsVar, PrimVar};
 use field_core::{
     BoundarySide, CartesianMesh, FieldRegistry, FvMesh, MeshScheduleSet, StructuredMesh, Vec3,
 };
@@ -636,5 +636,73 @@ impl<M: FvMesh> Plugin for MmsSourcePlugin<M> {
     fn build(&self, app: &mut App) {
         app.add_resource(MmsSourceFn(Arc::clone(&self.source)));
         app.add_update_system(mms_source_system::<M>, MeshScheduleSet::PostFlux);
+    }
+}
+
+// ─── Volume-averaged subsonic boundary conditions ────────────────────────────
+
+/// Subsonic velocity + temperature inlet for volume-averaged `CfdState`
+/// (`U_ε = ε U_intr`).
+///
+/// Extrapolates intrinsic pressure `p_intr = eos.pressure(U_ε) / eps` from the
+/// adjacent interior cell, computes `ρ_intr = p_intr / (r_gas * t)`, and
+/// returns the volume-averaged conserved state `ε · prim_to_cons(ρ, u, v, w, p, T)`.
+#[derive(Clone, Copy, Debug)]
+pub struct PorousSubsonicInflow {
+    /// Void fraction `ε` at the boundary face.
+    pub eps: f64,
+    /// Prescribed interstitial velocity `[u, v, w]` [m/s].
+    pub vel: Vec3,
+    /// Prescribed gas temperature `T_in` [K].
+    pub temp: f64,
+    /// Specific gas constant `R` [J/(kg·K)].
+    pub r_gas: f64,
+}
+
+impl BoundaryCondition for PorousSubsonicInflow {
+    fn ghost(&self, interior: &ConsVar, _side: BoundarySide, eos: &dyn Eos) -> ConsVar {
+        let p_intr = eos.pressure(interior) / self.eps;
+        let rho_intr = p_intr / (self.r_gas * self.temp);
+        let u_intr = eos.prim_to_cons(&PrimVar::new(
+            rho_intr,
+            self.vel[0],
+            self.vel[1],
+            self.vel[2],
+            p_intr,
+            self.temp,
+        ));
+        u_intr * self.eps
+    }
+
+    fn name(&self) -> &'static str {
+        "PorousSubsonicInflow"
+    }
+}
+
+/// Subsonic back-pressure outlet for volume-averaged `CfdState` (`U_ε = ε U_intr`).
+///
+/// Extrapolates intrinsic density and velocity from the adjacent interior cell,
+/// imposes intrinsic pressure `p_out`, and returns `ε · prim_to_cons(...)`.
+#[derive(Clone, Copy, Debug)]
+pub struct PorousPressureOutlet {
+    /// Void fraction `ε` at the boundary face.
+    pub eps: f64,
+    /// Prescribed intrinsic back pressure `p_out` [Pa].
+    pub p_out: f64,
+    /// Specific gas constant `R` [J/(kg·K)].
+    pub r_gas: f64,
+}
+
+impl BoundaryCondition for PorousPressureOutlet {
+    fn ghost(&self, interior: &ConsVar, _side: BoundarySide, eos: &dyn Eos) -> ConsVar {
+        let u_intr = *interior * (1.0 / self.eps);
+        let mut prim = eos.cons_to_prim(&u_intr);
+        prim.p = self.p_out;
+        prim.t = self.p_out / (prim.rho * self.r_gas);
+        eos.prim_to_cons(&prim) * self.eps
+    }
+
+    fn name(&self) -> &'static str {
+        "PorousPressureOutlet"
     }
 }

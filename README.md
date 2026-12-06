@@ -40,10 +40,10 @@ Evidence follows the DIRT standard: [`examples/VALIDATION.md`](examples/VALIDATI
 [`examples/VERIFICATION.md`](examples/VERIFICATION.md), each benchmark in `examples/<name>/` with README,
 sweep script, committed plots and PASS/FAIL.
 
-## Quick start (Rungs F1 & F2)
+## Quick start (Rungs F1–F3)
 
 ```bash
-# Serial unit & integration tests (Rung F1 + Rung F2)
+# Serial unit & integration tests (Rungs F1–F3)
 cargo test --release -p peri_cfd
 
 # Rung F1 verification benchmarks
@@ -55,6 +55,10 @@ cargo run --release --example bench_f1_porous_euler_mms
 cargo run --release --example bench_f2_darcy_forchheimer_sweep
 cargo run --release --example bench_f2_momentum_conservation
 cargo run --release --example bench_f2_static_pressure_load
+
+# Rung F3 LTNE heat exchange + peri_thermal conduction benchmarks
+cargo run --release --example bench_f3_thermal_equilibration
+cargo run --release --example bench_f3_throughflow_slab
 ```
 
 ## License

@@ -20,6 +20,7 @@ dem-closures = ["dep:dem_cfd"]
 [dependencies]
 dem_cfd = { workspace = true, optional = true }
 peri_atom.workspace = true
+peri_thermal.workspace = true
 cfd_boundary.workspace = true
 cfd_eos.workspace = true
 cfd_riemann.workspace = true

@@ -23,7 +23,7 @@ separately in [`VERIFICATION.md`](VERIFICATION.md).
 |---|---|---|
 | F1 | Conservative solid-volume deposition, adjoint gas interpolation, `grass_multi` host, well-balanced volume-averaged Euler (`p ∇ε`) | Numerical verification only — all 3 gates **PASS** in [`VERIFICATION.md`](VERIFICATION.md) |
 | F2 | Darcy–Forchheimer momentum exchange (porous-slab pressure drop vs. analytic over Re sweep; momentum conservation; static load under imposed Δp) | **PASS** — Gate 1 & Gate 3 below; Gate 2 in [`VERIFICATION.md`](VERIFICATION.md) |
-| F3 | Two-temperature heat exchange + solid conduction (equilibration ODE; steady throughflow slab) | Pending |
+| F3 | Two-temperature heat exchange + solid conduction (equilibration ODE; steady throughflow slab) | **PASS** — see Rung F3 section below & [`VERIFICATION.md`](VERIFICATION.md) |
 | F4 | Two-way deforming porous solid compacting under compressible flow (horizon / `m` / grid convergence) | Pending |
 | F5 | Mass source from solid decomposition (global mass/energy conservation) | Pending |
 | F6 | High-speed compressible flow over a porous plug (impermeable stagnation limit) | Pending |
@@ -31,9 +31,13 @@ separately in [`VERIFICATION.md`](VERIFICATION.md).
 **Honest read:** Rung F1 establishes that the coupling seam and volume-averaged
 Euler operator are conservative, well-balanced, and formally 2nd-order accurate.
 Rung F2 validates steady Darcy–Forchheimer / Ergun momentum exchange and total
-fluid-to-solid load transfer (`F_drag - V ∇p`) for stationary porous solids;
-two-temperature heat exchange, deforming porous compaction, and mass sources
-belong to Rungs F3–F6.
+fluid-to-solid load transfer (`F_drag - V ∇p`) for stationary porous solids.
+Rung F3 validates two-temperature (LTNE) interphase heat exchange (Wakao, Kaguei
+& Funazkri 1979; Gunn 1978) coupled with `peri_thermal` nonlocal solid conduction
+against closed-form analytical ODE/BVP solutions, and verifies total energy
+conservation to floating-point round-off. Deforming porous compaction (Rung F4),
+mass sources (Rung F5), and high-speed stagnation heating (Rung F6) remain
+pending.
 
 ---
 
@@ -98,3 +102,31 @@ force received by the PD points (`atoms.force = F_drag - V_p ∇p`):
 **Honest read:** validates total fluid-to-solid load transfer on a static
 (clamped) porous solid; internal solid stress and elastic/compaction
 deformation under this load belong to Rung F4.
+
+---
+
+## Rung F3 — Two-Temperature (LTNE) Heat Exchange & `peri_thermal` Solid Conduction
+
+All Rung F3 sweeps were executed in `--release` mode on
+**`Elizabeths-Mac-Mini`** (`arm64-apple-darwin`) and verified with their
+`sweep.py` scripts.
+
+| Benchmark | Evidence tier | Measured result | Pass band | Status |
+|---|---|---|---|---|
+| [`bench_f3_thermal_equilibration`](bench_f3_thermal_equilibration/README.md) | Analytical (ODE) + energy conservation | Min temporal order `1.0069` (`WakaoKaguei` & `Gunn` × `Euler` & `RK3`); finest-`Δt` max rel err `2.797e-4`; equilibration energy err `2.007e-14`; active-conduction + MUSCL RK3 energy err `5.387e-15` | order `≥ 0.95`; finest err `≤ 5.0e-3`; energy err `≤ 1.0e-13` | **PASS** |
+| [`bench_f3_throughflow_slab`](bench_f3_throughflow_slab/README.md) | Analytical (steady LTNE BVP: Amiri & Vafai 1994; Nield & Bejan 2017, §2.2) | `low_ntu` grid/horizon orders `T_g = 0.947`, `T_s = 0.997`; `N = 128` L2 `T_g = 2.641e-3`, `T_s = 7.079e-3`; `N = 64` across 3 NTU regimes (`Re_p = 412..1094`): max L2 `T_g = 8.370e-3`, `T_s = 1.446e-2`, max flux balance err `1.293e-4` | order `≥ 0.85`; `N = 64` L2 `≤ 1.5e-2`; `N = 128` L2 `≤ 8.0e-3`; flux balance `≤ 2.0e-2` | **PASS** |
+
+![Two-temperature thermal equilibration vs analytic ODE](bench_f3_thermal_equilibration/plots/thermal_equilibration.png)
+
+![Steady throughflow LTNE temperature profiles](bench_f3_throughflow_slab/plots/throughflow_profiles.png)
+
+![Grid and horizon convergence for steady LTNE porous slab](bench_f3_throughflow_slab/plots/throughflow_convergence.png)
+
+**Honest read:** Rung F3 validates low-Mach (`Ma ≈ 0.014`) 1-D steady
+advective-conductive LTNE coupling and spatially uniform equilibration using
+Wakao–Kaguei (1979) and Gunn (1978) correlations. Schumann (1929) treats the
+transient zero-conduction (`k_s = 0`) step response (whose steady state is
+trivial); the steady finite-conduction LTNE BVP used here exercises both
+interphase heat transfer and `peri_thermal` conduction simultaneously.
+Transient thermal fronts with advection, simultaneous Darcy–Forchheimer
+pressure drop, and deforming solids belong to later rungs (Rung F4+).
