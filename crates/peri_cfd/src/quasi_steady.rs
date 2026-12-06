@@ -46,7 +46,7 @@ use std::marker::PhantomData;
 use cfd_eos::{Eos, EosResource};
 use cfd_solver::{RkStage, SolverConfig, SolverState, TimeIntegratorResource};
 use cfd_state::{CfdState, ConsVar};
-use field_core::{FieldRegistry, FvMesh, MeshScheduleSet, UniformMesh};
+use field_core::{FieldRegistry, FvMesh, MeshScheduleSet, StructuredMesh, UniformMesh};
 use grass_app::prelude::*;
 use grass_multi::{tick_n_times, MultiAppExt, SubApps};
 use grass_scheduler::prelude::*;
@@ -55,7 +55,9 @@ use grass_scheduler::{Res, ResMut};
 #[cfg(feature = "mpi-routing")]
 use grass_mpi::{CommBackend, CommResource};
 
-use crate::deposit::{DepositionStats, PeriPointSet, PorosityConfig, PorosityField};
+use crate::deposit::{
+    DepositionStats, GlobalUniformGrid, PeriPointSet, PorosityConfig, PorosityField,
+};
 #[cfg(not(feature = "mpi-routing"))]
 use crate::drag::darcy_forchheimer_source_system;
 use crate::drag::{DragConfig, InterphaseForceField, PointPermeability};
@@ -67,6 +69,7 @@ use crate::heat::{
     PeriPointThermal,
 };
 use crate::interp::InterpolatedGasField;
+use crate::mpi_util::CommHandle;
 #[cfg(feature = "mpi-routing")]
 use crate::seam::{
     compute_heat_exchange_mpi_system, darcy_forchheimer_source_mpi_system, sync_mpi_thermal_system,
@@ -74,7 +77,8 @@ use crate::seam::{
 };
 use crate::seam::{
     deposit_points_system, export_peri_points, import_gas_state, import_interphase_forces,
-    interpolate_gas_system, CfdNs, CouplePhase, PeriNs, PeriSolidFraction, PorosityRateTracker,
+    inspect_subapp_resource, interpolate_gas_system, CfdNs, CouplePhase, PeriNs, PeriSolidFraction,
+    PorosityRateTracker,
 };
 
 // ─── Configuration & mode types ──────────────────────────────────────────────
@@ -2370,4 +2374,597 @@ pub fn couple_peri_cfd_thermal_quasi_steady(
     parent.prepare();
     prepare_coupled_subapps(&parent);
     parent
+}
+
+// ─── Open-channel control-volume mass & energy flux diagnostic ───────────────
+
+#[inline]
+fn neumaier_add(sum: &mut f64, comp: &mut f64, term: f64) {
+    let t = *sum + term;
+    if sum.abs() >= term.abs() {
+        *comp += (*sum - t) + term;
+    } else {
+        *comp += (term - t) + *sum;
+    }
+    *sum = t;
+}
+
+#[inline]
+fn axial_momentum(u: &ConsVar, axis: usize) -> f64 {
+    match axis {
+        0 => u.rho_u,
+        1 => u.rho_v,
+        2 => u.rho_w,
+        _ => unreachable!("OpenChannelCvSpec axis must be 0, 1, or 2"),
+    }
+}
+
+/// Specification of an axis-aligned open-channel control volume `[i_up, i_dn)`
+/// on a [`GlobalUniformGrid`].
+///
+/// The control volume contains all interior cells whose global index `g` along
+/// `axis` (`0` = x, `1` = y, `2` = z) satisfies `i_up <= g < i_dn`. Upstream
+/// and downstream axial mass and total-enthalpy fluxes are sampled on the
+/// transverse cell planes at global indices `i_up` and `i_dn` respectively.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenChannelCvSpec {
+    /// Channel flow axis (`0` = x, `1` = y, `2` = z).
+    pub axis: usize,
+    /// Inclusive global upstream cell index along `axis` (also the upstream
+    /// flux sampling plane).
+    pub i_up: usize,
+    /// Exclusive global downstream cell index along `axis` (also the
+    /// downstream flux sampling plane).
+    pub i_dn: usize,
+}
+
+impl OpenChannelCvSpec {
+    /// Construct a control volume spanning global cell indices `[i_up, i_dn)`
+    /// along `axis` (`0` = x, `1` = y, `2` = z).
+    ///
+    /// # Panics
+    /// Panics if `axis >= 3` or `i_up >= i_dn`.
+    pub fn new(axis: usize, i_up: usize, i_dn: usize) -> Self {
+        assert!(
+            axis < 3,
+            "OpenChannelCvSpec axis must be 0, 1, or 2, got {axis}"
+        );
+        assert!(
+            i_up < i_dn,
+            "OpenChannelCvSpec requires i_up < i_dn, got [{i_up}, {i_dn})"
+        );
+        Self { axis, i_up, i_dn }
+    }
+
+    /// Shorthand for an x-aligned control volume spanning `[i_up, i_dn)`.
+    pub fn x_span(i_up: usize, i_dn: usize) -> Self {
+        Self::new(0, i_up, i_dn)
+    }
+
+    /// Construct a control volume from physical coordinates `[coord_up, coord_dn]`
+    /// along `axis`, keeping at least `margin_cells` interior cells between
+    /// each sampling plane and the domain boundaries whenever the mesh permits.
+    ///
+    /// # Panics
+    /// Panics if `axis >= 3` or `grid.dims[axis] < 2`.
+    pub fn from_coords(
+        grid: &GlobalUniformGrid,
+        axis: usize,
+        coord_up: f64,
+        coord_dn: f64,
+        margin_cells: usize,
+    ) -> Self {
+        assert!(
+            axis < 3,
+            "OpenChannelCvSpec axis must be 0, 1, or 2, got {axis}"
+        );
+        let n_axis = grid.dims[axis];
+        assert!(
+            n_axis >= 2,
+            "OpenChannelCvSpec requires at least 2 cells along axis {axis}, got {n_axis}"
+        );
+        let dx = grid.spacing(axis);
+        let lo = grid.bounds_lo[axis];
+        let min_i = margin_cells.min(n_axis - 2);
+        let max_i = n_axis
+            .saturating_sub(1 + margin_cells)
+            .max(min_i + 1)
+            .min(n_axis - 1);
+
+        let raw_up = ((coord_up - lo) / dx + 1.0e-12).floor();
+        let raw_dn = ((coord_dn - lo) / dx + 1.0e-12).floor();
+
+        let i_up = if raw_up <= min_i as f64 {
+            min_i
+        } else if raw_up >= (max_i - 1) as f64 {
+            max_i - 1
+        } else {
+            raw_up as usize
+        };
+
+        let i_dn = if raw_dn <= (i_up + 1) as f64 {
+            i_up + 1
+        } else if raw_dn >= max_i as f64 {
+            max_i
+        } else {
+            raw_dn as usize
+        };
+
+        Self { axis, i_up, i_dn }
+    }
+}
+
+/// Instantaneous gas inventory and boundary fluxes for an open-channel control
+/// volume `[i_up, i_dn)`.
+///
+/// All fluxes are cross-sectionally integrated (`[kg/s]` and `[W]`), so they
+/// work uniformly across 1-D, 2-D, and 3-D uniform channel meshes and arbitrary
+/// 3-D Cartesian MPI decompositions. Per-area flux densities are available via
+/// [`Self::mass_flux_density_up`], [`Self::mass_flux_density_dn`],
+/// [`Self::energy_flux_density_up`], and [`Self::energy_flux_density_dn`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct OpenChannelCvFluxes {
+    /// Total gas mass inside `[i_up, i_dn)`: `∫_{CV} ε ρ_g dV` \[kg\].
+    pub mass_cv: f64,
+    /// Total gas energy inside `[i_up, i_dn)`: `∫_{CV} ε ρ_g E_g dV` \[J\].
+    pub energy_cv: f64,
+    /// Integrated axial gas mass flux at `i_up`: `∫_{A_up} ε ρ_g u_n dA` [kg/s].
+    pub mass_flux_up: f64,
+    /// Integrated axial gas mass flux at `i_dn`: `∫_{A_dn} ε ρ_g u_n dA` [kg/s].
+    pub mass_flux_dn: f64,
+    /// Integrated axial gas total-enthalpy flux at `i_up`:
+    /// `∫_{A_up} ε (ρ_g E_g + p) u_n dA` \[W\].
+    pub energy_flux_up: f64,
+    /// Integrated axial gas total-enthalpy flux at `i_dn`:
+    /// `∫_{A_dn} ε (ρ_g E_g + p) u_n dA` \[W\].
+    pub energy_flux_dn: f64,
+    /// Cross-sectional area sampled at `i_up` \[m²\].
+    pub area_up: f64,
+    /// Cross-sectional area sampled at `i_dn` \[m²\].
+    pub area_dn: f64,
+}
+
+impl OpenChannelCvFluxes {
+    /// Net axial gas mass outflow rate `F_{m,dn} - F_{m,up}` [kg/s].
+    #[inline]
+    pub fn net_mass_outflow_rate(&self) -> f64 {
+        self.mass_flux_dn - self.mass_flux_up
+    }
+
+    /// Net axial gas total-enthalpy outflow rate `F_{e,dn} - F_{e,up}` \[W\].
+    #[inline]
+    pub fn net_energy_outflow_rate(&self) -> f64 {
+        self.energy_flux_dn - self.energy_flux_up
+    }
+
+    /// Area-averaged axial gas mass flux density at `i_up` [kg/(m²·s)].
+    #[inline]
+    pub fn mass_flux_density_up(&self) -> f64 {
+        self.mass_flux_up / self.area_up.max(1.0e-30)
+    }
+
+    /// Area-averaged axial gas mass flux density at `i_dn` [kg/(m²·s)].
+    #[inline]
+    pub fn mass_flux_density_dn(&self) -> f64 {
+        self.mass_flux_dn / self.area_dn.max(1.0e-30)
+    }
+
+    /// Area-averaged axial gas total-enthalpy flux density at `i_up` [W/m²].
+    #[inline]
+    pub fn energy_flux_density_up(&self) -> f64 {
+        self.energy_flux_up / self.area_up.max(1.0e-30)
+    }
+
+    /// Area-averaged axial gas total-enthalpy flux density at `i_dn` [W/m²].
+    #[inline]
+    pub fn energy_flux_density_dn(&self) -> f64 {
+        self.energy_flux_dn / self.area_dn.max(1.0e-30)
+    }
+
+    /// Dimensionless steady-state mass flux imbalance
+    /// `|F_{m,dn} - F_{m,up}| / max(|F_{m,up}|, |F_{m,dn}|, 1e-30)`.
+    #[inline]
+    pub fn steady_mass_rel_imbalance(&self) -> f64 {
+        let scale = self
+            .mass_flux_up
+            .abs()
+            .max(self.mass_flux_dn.abs())
+            .max(1.0e-30);
+        self.net_mass_outflow_rate().abs() / scale
+    }
+
+    /// Dimensionless steady-state total-enthalpy flux imbalance
+    /// `|F_{e,dn} - F_{e,up}| / max(|F_{e,up}|, |F_{e,dn}|, 1e-30)`.
+    #[inline]
+    pub fn steady_energy_rel_imbalance(&self) -> f64 {
+        let scale = self
+            .energy_flux_up
+            .abs()
+            .max(self.energy_flux_dn.abs())
+            .max(1.0e-30);
+        self.net_energy_outflow_rate().abs() / scale
+    }
+}
+
+/// Rank-local allocation-free SoA scan computing gas mass & total-energy
+/// inventories inside `[spec.i_up, spec.i_dn)` and integrated axial fluxes on
+/// planes `spec.i_up` and `spec.i_dn`.
+///
+/// Uses Neumaier compensated summation over flat `state.u` and `porosity.eps`
+/// slices with zero heap allocations and no `f64` atomics (GPU-friendly
+/// reduction pattern). In multi-rank runs, call
+/// [`measure_open_channel_cv_fluxes`] to reduce across all ranks via
+/// [`CommHandle`].
+///
+/// # Panics
+/// Panics if `spec.axis >= 3` or `spec.i_dn >= global_grid.dims[spec.axis]`.
+pub fn measure_open_channel_cv_fluxes_local(
+    mesh: &UniformMesh,
+    state: &CfdState,
+    porosity: &PorosityField,
+    eos: &dyn Eos,
+    global_grid: &GlobalUniformGrid,
+    spec: &OpenChannelCvSpec,
+) -> OpenChannelCvFluxes {
+    assert!(
+        spec.axis < 3,
+        "OpenChannelCvSpec axis must be 0, 1, or 2, got {}",
+        spec.axis
+    );
+    let n_axis = global_grid.dims[spec.axis];
+    assert!(
+        spec.i_up < spec.i_dn && spec.i_dn < n_axis,
+        "OpenChannelCvSpec [{}, {}) out of bounds for global_grid.dims[{}]={n_axis}",
+        spec.i_up,
+        spec.i_dn,
+        spec.axis
+    );
+
+    let ng = mesh.n_ghost();
+    let ldims = mesh.dims();
+    let offset = global_grid.local_offset(mesh);
+    let u_col = &state.u;
+    let eps_col = &porosity.eps;
+
+    let g_lo = offset[spec.axis];
+    let g_hi = g_lo + ldims[spec.axis];
+
+    // 1. Control-volume mass and total-energy inventory over [i_up, i_dn).
+    let l_start = spec.i_up.saturating_sub(g_lo).min(ldims[spec.axis]);
+    let l_end = spec.i_dn.saturating_sub(g_lo).min(ldims[spec.axis]);
+
+    let mut m_sum = 0.0_f64;
+    let mut m_comp = 0.0_f64;
+    let mut e_sum = 0.0_f64;
+    let mut e_comp = 0.0_f64;
+
+    if l_start < l_end {
+        let mut ranges = [0..ldims[0], 0..ldims[1], 0..ldims[2]];
+        ranges[spec.axis] = l_start..l_end;
+        for lk in ranges[2].clone() {
+            for lj in ranges[1].clone() {
+                for li in ranges[0].clone() {
+                    let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
+                    let vol = mesh.cell_volume(c);
+                    let u_cell = u_col[c];
+                    neumaier_add(&mut m_sum, &mut m_comp, u_cell.rho * vol);
+                    neumaier_add(&mut e_sum, &mut e_comp, u_cell.rho_e * vol);
+                }
+            }
+        }
+    }
+
+    // Helper closure to integrate axial fluxes across one transverse plane.
+    let sample_plane = |g_plane: usize| -> (f64, f64, f64) {
+        if g_plane < g_lo || g_plane >= g_hi {
+            return (0.0, 0.0, 0.0);
+        }
+        let l_plane = g_plane - g_lo;
+        let h_axis = mesh.spacing(spec.axis, l_plane);
+        let mut ranges = [0..ldims[0], 0..ldims[1], 0..ldims[2]];
+        ranges[spec.axis] = l_plane..(l_plane + 1);
+
+        let mut fm_sum = 0.0_f64;
+        let mut fm_comp = 0.0_f64;
+        let mut fe_sum = 0.0_f64;
+        let mut fe_comp = 0.0_f64;
+        let mut a_sum = 0.0_f64;
+        let mut a_comp = 0.0_f64;
+
+        for lk in ranges[2].clone() {
+            for lj in ranges[1].clone() {
+                for li in ranges[0].clone() {
+                    let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
+                    let da = mesh.cell_volume(c) / h_axis;
+                    let eps = eps_col[c].max(1.0e-12);
+                    let u_cell = u_col[c];
+                    let u_intr = u_cell * (1.0 / eps);
+                    let p = eos.pressure(&u_intr);
+                    let mom_n = axial_momentum(&u_cell, spec.axis);
+                    let v_n = axial_momentum(&u_intr, spec.axis) / u_intr.rho.max(1.0e-30);
+                    let fe_density = (u_cell.rho_e + eps * p) * v_n;
+
+                    neumaier_add(&mut fm_sum, &mut fm_comp, mom_n * da);
+                    neumaier_add(&mut fe_sum, &mut fe_comp, fe_density * da);
+                    neumaier_add(&mut a_sum, &mut a_comp, da);
+                }
+            }
+        }
+
+        (fm_sum + fm_comp, fe_sum + fe_comp, a_sum + a_comp)
+    };
+
+    let (mass_flux_up, energy_flux_up, area_up) = sample_plane(spec.i_up);
+    let (mass_flux_dn, energy_flux_dn, area_dn) = sample_plane(spec.i_dn);
+
+    OpenChannelCvFluxes {
+        mass_cv: m_sum + m_comp,
+        energy_cv: e_sum + e_comp,
+        mass_flux_up,
+        mass_flux_dn,
+        energy_flux_up,
+        energy_flux_dn,
+        area_up,
+        area_dn,
+    }
+}
+
+/// MPI-safe open-channel control-volume mass and energy flux diagnostic.
+///
+/// Evaluates [`measure_open_channel_cv_fluxes_local`] on each rank and reduces
+/// all inventory, flux, and plane-area totals via [`CommHandle::all_reduce_sum`]
+/// so every rank receives the identical global [`OpenChannelCvFluxes`].
+pub fn measure_open_channel_cv_fluxes(
+    comm: &CommHandle,
+    mesh: &UniformMesh,
+    state: &CfdState,
+    porosity: &PorosityField,
+    eos: &dyn Eos,
+    global_grid: &GlobalUniformGrid,
+    spec: &OpenChannelCvSpec,
+) -> OpenChannelCvFluxes {
+    let loc = measure_open_channel_cv_fluxes_local(mesh, state, porosity, eos, global_grid, spec);
+    OpenChannelCvFluxes {
+        mass_cv: comm.all_reduce_sum(loc.mass_cv),
+        energy_cv: comm.all_reduce_sum(loc.energy_cv),
+        mass_flux_up: comm.all_reduce_sum(loc.mass_flux_up),
+        mass_flux_dn: comm.all_reduce_sum(loc.mass_flux_dn),
+        energy_flux_up: comm.all_reduce_sum(loc.energy_flux_up),
+        energy_flux_dn: comm.all_reduce_sum(loc.energy_flux_dn),
+        area_up: comm.all_reduce_sum(loc.area_up),
+        area_dn: comm.all_reduce_sum(loc.area_dn),
+    }
+}
+
+/// Convenience wrapper around [`measure_open_channel_cv_fluxes`] for a
+/// standalone CFD [`App`] holding [`UniformMesh`], [`FieldRegistry`] (with
+/// [`CfdState`] and [`PorosityField`]), and [`EosResource`].
+pub fn measure_app_open_channel_cv_fluxes(
+    comm: &CommHandle,
+    cfd_app: &App,
+    global_grid: &GlobalUniformGrid,
+    spec: &OpenChannelCvSpec,
+) -> OpenChannelCvFluxes {
+    let mesh = cfd_app
+        .get_resource_ref::<UniformMesh>()
+        .expect("UniformMesh resource required for open-channel CV flux diagnostic");
+    let reg = cfd_app
+        .get_resource_ref::<FieldRegistry>()
+        .expect("FieldRegistry resource required for open-channel CV flux diagnostic");
+    let eos = cfd_app
+        .get_resource_ref::<EosResource>()
+        .expect("EosResource required for open-channel CV flux diagnostic");
+    let st = reg.expect::<CfdState>("CfdState");
+    let por = reg.expect::<PorosityField>("PorosityField");
+    measure_open_channel_cv_fluxes(comm, &mesh, &st, &por, eos.0.as_ref(), global_grid, spec)
+}
+
+/// Convenience wrapper around [`measure_open_channel_cv_fluxes`] for a
+/// `grass_multi` parent [`App`] containing a named CFD sub-App (e.g. `"cfd"`).
+pub fn measure_subapp_open_channel_cv_fluxes(
+    comm: &CommHandle,
+    parent: &App,
+    cfd_ns: &str,
+    global_grid: &GlobalUniformGrid,
+    spec: &OpenChannelCvSpec,
+) -> OpenChannelCvFluxes {
+    let loc = inspect_subapp_resource::<UniformMesh, _>(parent, cfd_ns, |mesh| {
+        inspect_subapp_resource::<FieldRegistry, _>(parent, cfd_ns, |reg| {
+            inspect_subapp_resource::<EosResource, _>(parent, cfd_ns, |eos| {
+                let st = reg.expect::<CfdState>("CfdState");
+                let por = reg.expect::<PorosityField>("PorosityField");
+                measure_open_channel_cv_fluxes_local(
+                    mesh,
+                    &st,
+                    &por,
+                    eos.0.as_ref(),
+                    global_grid,
+                    spec,
+                )
+            })
+        })
+    });
+    OpenChannelCvFluxes {
+        mass_cv: comm.all_reduce_sum(loc.mass_cv),
+        energy_cv: comm.all_reduce_sum(loc.energy_cv),
+        mass_flux_up: comm.all_reduce_sum(loc.mass_flux_up),
+        mass_flux_dn: comm.all_reduce_sum(loc.mass_flux_dn),
+        energy_flux_up: comm.all_reduce_sum(loc.energy_flux_up),
+        energy_flux_dn: comm.all_reduce_sum(loc.energy_flux_dn),
+        area_up: comm.all_reduce_sum(loc.area_up),
+        area_dn: comm.all_reduce_sum(loc.area_dn),
+    }
+}
+
+/// Cumulative open-channel control-volume mass and energy conservation tracker
+/// across macroscopic time steps.
+///
+/// Tracks the discrete integral balance
+///
+/// ```text
+///   ΔM_cv + Σ_n Δt_n (F_{m,dn}^n - F_{m,up}^n) = Σ_n ΔM_{src}^n,
+///   ΔE_cv + Σ_n Δt_n (F_{e,dn}^n - F_{e,up}^n) = Σ_n ΔE_{src}^n,
+/// ```
+///
+/// with zero heap allocations and Neumaier-compensated accumulation.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct OpenChannelCvBalanceTracker {
+    /// Initial control-volume snapshot at `t = t_0`.
+    pub initial: OpenChannelCvFluxes,
+    /// Most recently recorded control-volume snapshot.
+    pub latest: OpenChannelCvFluxes,
+    /// Cumulative net mass outflow `Σ Δt (F_{m,dn} - F_{m,up})` \[kg\].
+    pub cum_mass_flux_net: f64,
+    /// Cumulative gross upstream mass inflow `Σ Δt |F_{m,up}|` \[kg\].
+    pub cum_mass_flux_in: f64,
+    /// Cumulative net total-enthalpy outflow `Σ Δt (F_{e,dn} - F_{e,up})` \[J\].
+    pub cum_energy_flux_net: f64,
+    /// Cumulative gross upstream total-enthalpy inflow `Σ Δt |F_{e,up}|` \[J\].
+    pub cum_energy_flux_in: f64,
+    /// Cumulative internal gas mass source `Σ ΔM_src` \[kg\].
+    pub cum_mass_source: f64,
+    /// Cumulative internal gas energy source `Σ ΔE_src` \[J\].
+    pub cum_energy_source: f64,
+    /// Number of recorded macroscopic steps.
+    pub steps: usize,
+    mass_net_comp: f64,
+    mass_in_comp: f64,
+    energy_net_comp: f64,
+    energy_in_comp: f64,
+    mass_src_comp: f64,
+    energy_src_comp: f64,
+}
+
+impl OpenChannelCvBalanceTracker {
+    /// Initialize a tracker from the control-volume snapshot at `t = t_0`.
+    pub fn new(initial: OpenChannelCvFluxes) -> Self {
+        Self {
+            initial,
+            latest: initial,
+            ..Self::default()
+        }
+    }
+
+    /// Record one macroscopic step of duration `dt` \[s\] with snapshot `snap`
+    /// and optional internal gas mass source `mass_source_step` \[kg\] and
+    /// internal gas energy source `energy_source_step` \[J\] integrated over
+    /// `dt` inside the control volume.
+    pub fn record_step(
+        &mut self,
+        snap: OpenChannelCvFluxes,
+        dt: f64,
+        mass_source_step: f64,
+        energy_source_step: f64,
+    ) {
+        neumaier_add(
+            &mut self.cum_mass_flux_net,
+            &mut self.mass_net_comp,
+            dt * snap.net_mass_outflow_rate(),
+        );
+        neumaier_add(
+            &mut self.cum_mass_flux_in,
+            &mut self.mass_in_comp,
+            dt * snap.mass_flux_up.abs(),
+        );
+        neumaier_add(
+            &mut self.cum_energy_flux_net,
+            &mut self.energy_net_comp,
+            dt * snap.net_energy_outflow_rate(),
+        );
+        neumaier_add(
+            &mut self.cum_energy_flux_in,
+            &mut self.energy_in_comp,
+            dt * snap.energy_flux_up.abs(),
+        );
+        neumaier_add(
+            &mut self.cum_mass_source,
+            &mut self.mass_src_comp,
+            mass_source_step,
+        );
+        neumaier_add(
+            &mut self.cum_energy_source,
+            &mut self.energy_src_comp,
+            energy_source_step,
+        );
+        self.latest = snap;
+        self.steps += 1;
+    }
+
+    /// Compensated cumulative net mass outflow \[kg\].
+    #[inline]
+    pub fn total_mass_flux_net(&self) -> f64 {
+        self.cum_mass_flux_net + self.mass_net_comp
+    }
+
+    /// Compensated cumulative gross upstream mass inflow \[kg\].
+    #[inline]
+    pub fn total_mass_flux_in(&self) -> f64 {
+        self.cum_mass_flux_in + self.mass_in_comp
+    }
+
+    /// Compensated cumulative net total-enthalpy outflow \[J\].
+    #[inline]
+    pub fn total_energy_flux_net(&self) -> f64 {
+        self.cum_energy_flux_net + self.energy_net_comp
+    }
+
+    /// Compensated cumulative gross upstream total-enthalpy inflow \[J\].
+    #[inline]
+    pub fn total_energy_flux_in(&self) -> f64 {
+        self.cum_energy_flux_in + self.energy_in_comp
+    }
+
+    /// Compensated cumulative internal gas mass source \[kg\].
+    #[inline]
+    pub fn total_mass_source(&self) -> f64 {
+        self.cum_mass_source + self.mass_src_comp
+    }
+
+    /// Compensated cumulative internal gas energy source \[J\].
+    #[inline]
+    pub fn total_energy_source(&self) -> f64 {
+        self.cum_energy_source + self.energy_src_comp
+    }
+
+    /// Signed open-channel mass conservation residual
+    /// `(M_cv - M_cv0) + cum_mass_flux_net - cum_mass_source` \[kg\].
+    #[inline]
+    pub fn mass_residual(&self) -> f64 {
+        (self.latest.mass_cv - self.initial.mass_cv) + self.total_mass_flux_net()
+            - self.total_mass_source()
+    }
+
+    /// Signed open-channel energy conservation residual
+    /// `(E_cv - E_cv0) + cum_energy_flux_net - cum_energy_source` \[J\].
+    #[inline]
+    pub fn energy_residual(&self) -> f64 {
+        (self.latest.energy_cv - self.initial.energy_cv) + self.total_energy_flux_net()
+            - self.total_energy_source()
+    }
+
+    /// Relative open-channel mass balance error normalized by
+    /// `max(|cum_mass_source|, cum_mass_flux_in, |extra_scale|, 1e-30)`.
+    #[inline]
+    pub fn mass_rel_error(&self, extra_scale: f64) -> f64 {
+        let scale = self
+            .total_mass_source()
+            .abs()
+            .max(self.total_mass_flux_in())
+            .max(extra_scale.abs())
+            .max(1.0e-30);
+        self.mass_residual().abs() / scale
+    }
+
+    /// Relative open-channel energy balance error normalized by
+    /// `max(|cum_energy_source|, cum_energy_flux_in, |extra_scale|, 1e-30)`.
+    #[inline]
+    pub fn energy_rel_error(&self, extra_scale: f64) -> f64 {
+        let scale = self
+            .total_energy_source()
+            .abs()
+            .max(self.total_energy_flux_in())
+            .max(extra_scale.abs())
+            .max(1.0e-30);
+        self.energy_residual().abs() / scale
+    }
 }
