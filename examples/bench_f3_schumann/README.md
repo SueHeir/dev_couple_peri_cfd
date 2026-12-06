@@ -38,10 +38,11 @@ the PDEs reduce to `∂Θ_g/∂y = -(Θ_g - Θ_s)` and `∂Θ_s/∂z = +(Θ_g - 
 
 with the complementary form (`1 - exp(-(y+z)) Σ (y/z)^{m/2} I_m(2 √(y z))`)
 used for `z > y` so every series term stays positive and geometrically decaying.
-In `main.rs`, the exponentially scaled modified Bessel functions `e^{-w} I_m(w)`
-are evaluated via Miller's downward recurrence and cross-checked in `sweep.py`
-against an independent Python Poisson-weight double-sum implementation to
-`< 1e-12` (measured `5.551e-15`).
+In `peri_cfd::heat` (`schumann_analytic` / `bessel_i_scaled_all`), the
+exponentially scaled modified Bessel functions `e^{-w} I_m(w)` are evaluated
+via Miller's downward recurrence and cross-checked in `sweep.py` against an
+independent Python Poisson-weight double-sum implementation to `< 1e-12`
+(measured `5.551e-15`).
 
 ## What it validates
 

@@ -1,7 +1,8 @@
 //! Rung F3 unit & integration tests: LTNE heat-transfer correlations,
 //! discrete interphase energy balance, equilibration ODE, active `peri_thermal`
-//! conduction + compressible CFD total energy conservation, and analytic
-//! steady-throughflow slab verification.
+//! conduction + compressible CFD total energy conservation, analytic
+//! steady-throughflow slab verification, and transient zero-conduction
+//! Schumann (1929) step-response integration tests.
 
 use cfd_boundary::{BoundaryRegistry, Periodic, StructuredBoundaryPlugin};
 use cfd_eos::{Eos, IdealGas};
@@ -9,7 +10,8 @@ use cfd_riemann::Hllc;
 use cfd_solver::{CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin};
 use cfd_state::{CfdState, PrimVar};
 use field_core::{
-    BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, UniformMesh, UniformMeshConfig, Vec3,
+    BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, StructuredMesh, UniformMesh,
+    UniformMeshConfig, Vec3,
 };
 use grass_app::prelude::*;
 use peri_atom::PeriAtom;
@@ -434,6 +436,273 @@ fn steady_ltne_slab_analytic_satisfies_odes_and_bcs() {
     assert!(
         (q_cond_l - q_adv_l).abs() / q_adv_l.abs() < 1e-7,
         "q_cond_l={q_cond_l} vs q_adv_l={q_adv_l}"
+    );
+}
+
+#[test]
+fn schumann_analytic_satisfies_pde_duality_and_limits() {
+    // Scaled Bessel normalization check via public prelude export.
+    let ive = bessel_i_scaled_all(12.0, 60);
+    let norm = ive[0] + 2.0 * ive[1..].iter().sum::<f64>();
+    assert!((norm - 1.0).abs() < 1e-13, "Bessel norm={norm}");
+
+    // Ahead of advective front and boundary limits.
+    assert_eq!(schumann_analytic(2.0, -0.1), (0.0, 0.0));
+    let (tg0, ts0) = schumann_analytic(2.5, 0.0);
+    assert!((tg0 - (-2.5f64).exp()).abs() < 1e-14);
+    assert!(ts0.abs() < 1e-14);
+    let (tg_in, ts_in) = schumann_analytic(0.0, 2.5);
+    assert!((tg_in - 1.0).abs() < 1e-14);
+    assert!((ts_in - (1.0 - (-2.5f64).exp())).abs() < 1e-14);
+
+    // Duality Θ_s(y, z) + Θ_g(z, y) = 1 and coupled PDE residuals.
+    let h = 1.0e-5;
+    for &(y, z) in &[(0.5, 1.5), (1.5, 1.5), (3.0, 1.2), (4.0, 6.0)] {
+        let (tg, ts) = schumann_analytic(y, z);
+        let (tg_swap, _) = schumann_analytic(z, y);
+        assert!(
+            (ts + tg_swap - 1.0).abs() < 1e-13,
+            "duality at ({y}, {z}): {} vs 1",
+            ts + tg_swap
+        );
+
+        let (tg_yp, _) = schumann_analytic(y + h, z);
+        let (tg_ym, _) = schumann_analytic(y - h, z);
+        let dtg_dy = (tg_yp - tg_ym) / (2.0 * h);
+        assert!((dtg_dy + (tg - ts)).abs() < 1e-8);
+
+        let (_, ts_zp) = schumann_analytic(y, z + h);
+        let (_, ts_zm) = schumann_analytic(y, z - h);
+        let dts_dz = (ts_zp - ts_zm) / (2.0 * h);
+        assert!((dts_dz - (tg - ts)).abs() < 1e-8);
+    }
+}
+
+/// Run a transient 1-D zero-conduction LTNE porous-slab step-response case and
+/// return `(tg_l2, ts_l2)` against [`schumann_analytic`] at `z(L, t) = z_ref`.
+fn run_transient_schumann_case(
+    nx: usize,
+    ntu_target: f64,
+    z_ref: f64,
+    use_wakao: bool,
+) -> (f64, f64) {
+    let length = 0.10;
+    let dx = length / nx as f64;
+    let phi = 0.14;
+    let eps = 1.0 - phi;
+
+    let t_0 = 300.0;
+    let delta_t = 0.1;
+    let t_in = t_0 + delta_t;
+    let p_out = 101_325.0;
+    let u_in = 10.0;
+    let gamma = 1.4;
+    let c_p = gamma * R_GAS / (gamma - 1.0);
+    let rho_0 = p_out / (R_GAS * t_0);
+    let rho_in = p_out / (R_GAS * t_in);
+    let rho_ref = 0.5 * (rho_0 + rho_in);
+    let mdot_cp = eps * rho_ref * u_in * c_p;
+    let h_v_target = ntu_target * mdot_cp / length;
+
+    let (corr, h_v_eff) = if use_wakao {
+        let mu_g = 1.85e-5;
+        let k_g = 0.026;
+        let pr = 0.71;
+        let mut lo = 1.0e-5_f64;
+        let mut hi = 1.0e-1_f64;
+        for _ in 0..80 {
+            let mid = 0.5 * (lo + hi);
+            let c = HeatTransferCorrelation::WakaoKaguei {
+                d_p: mid,
+                mu_g,
+                k_g,
+                pr,
+            };
+            if c.bulk_hv(rho_ref, u_in, eps) > h_v_target {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let d_p = 0.5 * (lo + hi);
+        let c = HeatTransferCorrelation::WakaoKaguei {
+            d_p,
+            mu_g,
+            k_g,
+            pr,
+        };
+        let hv = c.bulk_hv(rho_ref, u_in, eps);
+        (c, hv)
+    } else {
+        (
+            HeatTransferCorrelation::ConstantSurface {
+                h_sf: h_v_target / phi,
+                a_s: 1.0,
+            },
+            h_v_target,
+        )
+    };
+
+    let ntu_eff = h_v_eff * length / mdot_cp;
+    let t_transit = length / u_in;
+    let tau_s = t_transit;
+    let rho_s_cs = h_v_eff * tau_s / phi;
+
+    let c_max = (gamma * R_GAS * t_in).sqrt();
+    let dt_cfl = 0.35 * dx / (u_in + c_max);
+    let steps_per_tau = (tau_s / dt_cfl).ceil() as usize;
+    let dt = tau_s / steps_per_tau as f64;
+    let total_steps = ((t_transit + z_ref * tau_s) / dt).round() as usize;
+
+    let points = make_1d_peri_points(nx, length, phi);
+    let th_cfg = ThermalConfig {
+        dim: Dim::One,
+        conductivity: 0.0,
+        heat_capacity: Some(rho_s_cs),
+        initial_temperature: t_0,
+        surface_correction: false,
+        dt: Some(dt),
+        fixed_layers: Vec::new(),
+        ..Default::default()
+    };
+    let domain = Domain {
+        boundaries_low: [0.0, 0.0, 0.0],
+        boundaries_high: [length, 1.0, 1.0],
+        size: [length, 1.0, 1.0],
+        boundary_type: [
+            BoundaryType::Fixed,
+            BoundaryType::Periodic,
+            BoundaryType::Periodic,
+        ],
+        ..Default::default()
+    };
+    let peri = build_peri_thermal_subapp(&points, 1000.0, dt, th_cfg, 3.01 * dx, domain);
+
+    let mesh_cfg = UniformMeshConfig {
+        nx,
+        ny: 1,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [length, 1.0, 1.0],
+        ..Default::default()
+    };
+    let mut bcs = BoundaryRegistry::default();
+    bcs.set(
+        BoundarySide::XLo,
+        PorousSubsonicInflow {
+            eps,
+            vel: [u_in, 0.0, 0.0],
+            temp: t_in,
+            r_gas: R_GAS,
+        },
+    );
+    bcs.set(
+        BoundarySide::XHi,
+        PorousPressureOutlet {
+            eps,
+            p_out,
+            r_gas: R_GAS,
+        },
+    );
+    bcs.set(BoundarySide::YLo, Periodic);
+    bcs.set(BoundarySide::YHi, Periodic);
+    bcs.set(BoundarySide::ZLo, Periodic);
+    bcs.set(BoundarySide::ZHi, Periodic);
+
+    let mut cfd = App::new();
+    cfd.add_plugins(FieldDefaultPlugins { mesh: mesh_cfg })
+        .add_plugins(CfdStatePlugin::new(move |_x: Vec3| {
+            let eos = IdealGas::air();
+            eos.prim_to_cons(&PrimVar::new(rho_0, u_in, 0.0, 0.0, p_out, t_0)) * eps
+        }))
+        .add_plugins(IdealGasPlugin)
+        .add_plugins(PorosityPlugin::prescribed(move |_| eps))
+        .add_plugins(StructuredBoundaryPlugin::<UniformMesh>::new(bcs))
+        .add_plugins(IntegratorPlugin::rk3())
+        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+            cfl: 0.35,
+            fixed_dt: Some(dt),
+            viscous: false,
+        }))
+        .add_plugins(VolumeAveragedMusclPlugin::<UniformMesh>::new(
+            Hllc,
+            IntrinsicLimiter::MonotonizedCentral,
+        ));
+
+    let por_cfg = PorosityConfig {
+        kernel: DepositionKernel::Trilinear,
+        wrap: BoundaryWrap {
+            periodic: [false, true, true],
+        },
+        eps_min: 1e-6,
+    };
+    let mut parent = couple_peri_cfd_thermal(peri, cfd, por_cfg, corr, 3, 1);
+
+    for _ in 0..total_steps {
+        parent.run();
+    }
+
+    let t_now = total_steps as f64 * dt;
+    let eos = IdealGas::air();
+    let tg_vec = inspect_subapp_resource::<UniformMesh, Vec<f64>>(&parent, "cfd", |mesh| {
+        inspect_subapp_resource::<FieldRegistry, Vec<f64>>(&parent, "cfd", |reg| {
+            let st = reg.expect::<CfdState>("CfdState");
+            let ng = mesh.n_ghost();
+            (0..nx)
+                .map(|i| {
+                    let c = mesh.idx_raw(i + ng, ng, ng);
+                    eos.cons_to_prim(&(st.u[c] * (1.0 / eps))).t
+                })
+                .collect()
+        })
+    });
+    let ts_vec = inspect_subapp_resource::<AtomDataRegistry, Vec<f64>>(&parent, "peri", |reg| {
+        let th = reg.expect::<PeriThermalAtom>("PeriThermalAtom");
+        th.temperature[..nx].to_vec()
+    });
+
+    let mut tg_sq = 0.0f64;
+    let mut ts_sq = 0.0f64;
+    for i in 0..nx {
+        let x = (i as f64 + 0.5) * dx;
+        let y = ntu_eff * (x / length);
+        let z = (t_now - x / u_in) / tau_s;
+        let th_g_num = (tg_vec[i] - t_0) / delta_t;
+        let th_s_num = (ts_vec[i] - t_0) / delta_t;
+        let (th_g_ex, th_s_ex) = schumann_analytic(y, z);
+        tg_sq += (th_g_num - th_g_ex).powi(2);
+        ts_sq += (th_s_num - th_s_ex).powi(2);
+    }
+
+    ((tg_sq / nx as f64).sqrt(), (ts_sq / nx as f64).sqrt())
+}
+
+#[test]
+fn transient_ltne_schumann_constant_hv_matches_analytic() {
+    // At z_ref = 1.0 with NTU = 2.0, the slab spans z > y (inlet), z == y (x = 2L/3),
+    // and z < y (outlet), exercising both Schumann series branches simultaneously.
+    let (tg_l2, ts_l2) = run_transient_schumann_case(24, 2.0, 1.0, false);
+    assert!(
+        tg_l2 < 5.0e-3,
+        "transient Schumann ConstantSurface gas L2 = {tg_l2:.3e} >= 5e-3"
+    );
+    assert!(
+        ts_l2 < 5.0e-3,
+        "transient Schumann ConstantSurface solid L2 = {ts_l2:.3e} >= 5e-3"
+    );
+}
+
+#[test]
+fn transient_ltne_schumann_wakao_kaguei_matches_analytic() {
+    let (tg_l2, ts_l2) = run_transient_schumann_case(24, 2.0, 1.0, true);
+    assert!(
+        tg_l2 < 5.0e-3,
+        "transient Schumann WakaoKaguei gas L2 = {tg_l2:.3e} >= 5e-3"
+    );
+    assert!(
+        ts_l2 < 5.0e-3,
+        "transient Schumann WakaoKaguei solid L2 = {ts_l2:.3e} >= 5e-3"
     );
 }
 
