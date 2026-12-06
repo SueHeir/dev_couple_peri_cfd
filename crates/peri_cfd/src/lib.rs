@@ -27,6 +27,7 @@ pub mod drag;
 pub mod euler_porous;
 pub mod heat;
 pub mod interp;
+pub mod point_source;
 pub mod seam;
 
 /// Common imports for coupled PD ↔ CFD drivers and verification benchmarks.
@@ -67,6 +68,12 @@ pub mod prelude {
     pub use crate::interp::{
         cell_intrinsic_pressure, cell_pressure_gradient, interpolate_gas_to_points,
         interpolate_gas_to_points_global, GasStateAtPoint, InterpolatedGasField,
+    };
+    pub use crate::point_source::{
+        deposit_point_mass_energy_rates, deposit_point_mass_energy_rates_global,
+        deposit_point_mass_energy_sources, deposit_point_mass_energy_sources_global,
+        point_mass_energy_source_system, total_gas_mass, PointMassEnergySourceField,
+        PointMassEnergySourcePlugin,
     };
     pub use crate::seam::{
         apply_interphase_forces_system, apply_interphase_velocity_kick_system, build_peri_subapp,
