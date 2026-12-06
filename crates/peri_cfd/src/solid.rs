@@ -138,6 +138,15 @@ impl ClampCollar {
     }
 }
 
+/// `PostInitialIntegration` system: zero `atoms.force` between Velocity-Verlet
+/// initial drift and the force evaluation phase (matching `soil_core`).
+#[allow(clippy::unnecessary_cast)]
+pub fn zero_forces_system(mut atoms: ResMut<Atom>) {
+    for f in atoms.force.iter_mut() {
+        *f = [0.0 as Real; 3];
+    }
+}
+
 /// System key label for [`apply_body_and_fluid_forces_system`].
 pub const SOLID_EXT_FORCE_LABEL: &str = "peri_cfd_solid_ext_force";
 /// System key label for [`clamp_and_damp_post_force_system`].
@@ -617,6 +626,10 @@ pub fn build_state_peri_subapp(
     app.add_resource(clamp);
 
     app.add_plugins(VelocityVerletPlugin::new());
+    app.add_update_system(
+        zero_forces_system,
+        ParticleSimScheduleSet::PostInitialIntegration,
+    );
     app.add_update_system(state_dilatation, ParticleSimScheduleSet::PreForce);
     app.add_update_system(state_based_force, ParticleSimScheduleSet::Force);
     app.add_update_system(

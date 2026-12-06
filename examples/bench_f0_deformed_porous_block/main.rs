@@ -56,13 +56,13 @@ use soil_core::{Atom, AtomDataRegistry, ParticleSimScheduleSet};
 
 const PHI0: f64 = 0.14;
 const EPS0: f64 = 1.0 - PHI0;
-const FIBER_DIAMETER: f64 = 2.0e-4; // 200 µm fibrous medium
-const FORCHHEIMER_CF: f64 = 0.05; // Ward (1964) inertial factor for fibrous mat
+const FIBER_DIAMETER: f64 = 5.0e-5; // 50 µm fibrous medium (Davies 1952/1953)
+const FORCHHEIMER_CF: f64 = 0.01; // Ward (1964) inertial factor for fibrous mat
 const MU_AIR: f64 = 1.85e-5; // Pa·s
 const P_OUT: f64 = 101_325.0; // Pa
 const T0: f64 = 300.0; // K
 const GAMMA_AIR: f64 = 1.4;
-const YOUNGS_MOD: f64 = 1.0e5; // 100 kPa effective skeleton modulus
+const YOUNGS_MOD: f64 = 1.2e5; // 120 kPa effective skeleton modulus
 const POISSON_RATIO: f64 = 0.20; // well below 0.5 -> compressible skeleton
 const SOLID_FIBER_RHO: f64 = 1500.0; // kg/m³
 const BULK_DENSITY: f64 = PHI0 * SOLID_FIBER_RHO; // 210 kg/m³
@@ -314,7 +314,7 @@ fn run_rigid_slab(nx: usize, u_in: f64, min_steps: usize, max_steps: usize) -> R
 }
 
 fn run_gate1() {
-    let u_list = [2.0, 5.0, 12.0, 25.0, 35.0, 50.0, 65.0, 80.0];
+    let u_list = [2.0, 5.0, 12.0, 20.0, 30.0, 45.0, 60.0, 75.0];
     for &u_in in &u_list {
         let r = run_rigid_slab(120, u_in, 4000, 20000);
         println!(
@@ -335,7 +335,7 @@ fn run_gate1() {
         );
     }
     for &(nx, min_s, max_s) in &[(60usize, 2500usize, 10000usize), (120, 4000, 18000), (240, 8000, 32000)] {
-        let r = run_rigid_slab(nx, 50.0, min_s, max_s);
+        let r = run_rigid_slab(nx, 45.0, min_s, max_s);
         println!(
             "GATE1_GRID,{nx},{:.6e},{:.6e},{:.6e},{:.6e}",
             r.dp_sim, r.dp_analytic, r.rel_err, r.drho_frac
@@ -407,7 +407,10 @@ fn run_oneway_column(nx: usize, m: usize, capture_profile: bool) -> ColumnGateRe
     };
 
     let m_oed = spec.oedometric_modulus();
-    let b_x = 1.5e6; // 1.5e6 N/m³ -> Δp = 15 kPa across L_b = 0.01 m
+    // Small-strain body force (peak axial strain ~0.11% at the clamp) so the
+    // linear-elasticity quadratic profile u_x(x) = b_x (L_b² - x²) / (2 M_oed)
+    // is the exact continuum limit without finite-strain bond-rotation bias.
+    let b_x = 1.5e4; // 1.5e4 N/m³ -> Δp = 150 Pa across L_b = 0.01 m
 
     let mut clamp = ClampCollar::new(clamped);
     clamp.body_force_density = [b_x, 0.0, 0.0];
@@ -631,7 +634,9 @@ fn run_coupled_1d(
 
     let mut clamp = ClampCollar::new(clamped.clone());
     clamp.fluid_force_scale = if two_way { 1.0 } else { 0.0 };
-    clamp.damping = 2500.0;
+    // Near-critical damping for fundamental axial mode ω_1 = π c_p / (2 L_b) ≈ 3950 rad/s
+    // (vanishes identically at steady state v = 0).
+    clamp.damping = 4500.0;
     clamp.quickmin = false;
     clamp.uniaxial_x_only = true;
 
@@ -802,13 +807,13 @@ fn run_coupled_1d(
     } else {
         // Two-way coupled run: advance both CFD and PD together until coupled steady state.
         let max_steps = if tight_steady {
-            36000usize
+            55000usize
         } else if nx_cfd >= 192 {
-            28000
+            42000
         } else {
-            18000
+            22000
         };
-        let min_steps = if tight_steady { 8000usize } else { 4000 };
+        let min_steps = if tight_steady { 15000usize } else { 6000 };
         let mut prev_dp = f64::NAN;
         let mut prev_umax = f64::NAN;
         let mut conv = 0usize;
@@ -853,9 +858,9 @@ fn run_coupled_1d(
                             },
                         )
                     });
-                let dp_tol = if tight_steady { 1e-8 } else { 2e-5 };
-                let u_tol = if tight_steady { 1e-8 } else { 2e-5 };
-                let f_tol = if tight_steady { 1e-10 } else { 1e-5 };
+                let dp_tol = if tight_steady { 1e-13 } else { 2e-5 };
+                let u_tol = if tight_steady { 1e-13 } else { 2e-5 };
+                let f_tol = if tight_steady { 1e-13 } else { 1e-5 };
                 if prev_dp.is_finite()
                     && (dp_now - prev_dp).abs() <= dp_tol * dp_now.abs().max(1.0)
                     && (umax_now - prev_umax).abs() <= u_tol * umax_now.abs().max(1e-9)
@@ -1009,7 +1014,7 @@ fn run_coupled_1d(
 }
 
 fn run_gate3() {
-    let r = run_coupled_1d(96, 24, 3, 50.0, true, true, false);
+    let r = run_coupled_1d(96, 24, 3, 30.0, true, true, false);
     let err_drag_pair = (r.f_drag_pd - r.f_drag_cfd).abs() / r.f_drag_pd.abs().max(1e-30);
     let err_clamp_vs_fluid = (r.r_clamp - r.f_fluid).abs() / r.f_fluid.abs().max(1e-30);
     let err_gas_vs_fluid = (r.dp_gas_mom - r.f_fluid).abs() / r.f_fluid.abs().max(1e-30);
@@ -1033,14 +1038,14 @@ fn run_gate3() {
 }
 
 fn run_gate4() {
-    // 1. Baseline low-Mach (M ~ 0.10, drho ~ 7%) and high-compressibility (M ~ 0.16, drho > 13%)
+    // 1. Baseline low-Mach (M ~ 0.086, drho ~ 11%) and high-compressibility (M ~ 0.13, drho ~ 19%)
     let cases = [
-        ("baseline_m010", 96usize, 24usize, 35.0f64, true),
-        ("highcomp_m016", 96usize, 24usize, 55.0f64, true),
-        // 2. Grid / delta convergence ladder at u_in = 50 m/s (drho > 10%)
-        ("conv_coarse", 48usize, 12usize, 50.0f64, false),
-        ("conv_medium", 96usize, 24usize, 50.0f64, true),
-        ("conv_fine", 192usize, 48usize, 50.0f64, false),
+        ("baseline_m009", 96usize, 24usize, 30.0f64, true),
+        ("highcomp_m013", 96usize, 24usize, 45.0f64, true),
+        // 2. Grid / delta convergence ladder at u_in = 40 m/s (drho > 15%)
+        ("conv_coarse", 48usize, 12usize, 40.0f64, false),
+        ("conv_medium", 96usize, 24usize, 40.0f64, true),
+        ("conv_fine", 192usize, 48usize, 40.0f64, false),
     ];
 
     for &(label, nx_cfd, nx_pd, u_in, capture) in &cases {
@@ -1129,9 +1134,9 @@ fn run_video_2d(frames_dir: &str) {
         }
     }
 
-    let u_in = 65.0; // M_in ~ 0.187 -> strong compressible flow through & around block
+    let u_in = 50.0; // M_in ~ 0.144 -> strong compressible flow through & around block
     let rho_in = P_OUT / (R_GAS * T0);
-    let dt_fixed = 2.5e-7; // CFL ~ 0.28 for dx = 4e-4 m, c + u ~ 450 m/s
+    let dt_fixed = 2.8e-7; // CFL ~ 0.30 for dx = 4e-4 m, c + u ~ 450 m/s
     let law = davies_law();
 
     let spec = StateSolidSpec {
@@ -1228,9 +1233,9 @@ fn run_video_2d(frames_dir: &str) {
         3,
     );
 
-    let total_steps = 12000usize;
-    let n_frames = 180usize;
-    let stride = total_steps / n_frames; // every 66 steps
+    let total_steps = 9000usize;
+    let n_frames = 150usize;
+    let stride = total_steps / n_frames; // every 60 steps
     let kz_mid = nz_pd / 2;
 
     // Write metadata JSON.
