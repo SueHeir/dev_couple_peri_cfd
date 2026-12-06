@@ -115,7 +115,7 @@ All Rung F3 sweeps were executed in `--release` mode on
 | Benchmark | Evidence tier | Measured result | Pass band | Status |
 |---|---|---|---|---|
 | [`bench_f3_thermal_equilibration`](bench_f3_thermal_equilibration/README.md) | Analytical (ODE) + energy conservation | Min temporal order `1.0069` (`WakaoKaguei` & `Gunn` × `Euler` & `RK3`); finest-`Δt` max rel err `2.797e-4`; equilibration energy err `2.007e-14`; active-conduction + MUSCL RK3 energy err `5.387e-15` | order `≥ 0.95`; finest err `≤ 5.0e-3`; energy err `≤ 1.0e-13` | **PASS** |
-| [`bench_f3_throughflow_slab`](bench_f3_throughflow_slab/README.md) | Analytical (steady LTNE BVP: Amiri & Vafai 1994; Nield & Bejan 2017, §2.2) | `low_ntu` grid/horizon orders `T_g = 0.947`, `T_s = 0.997`; `N = 128` L2 `T_g = 2.641e-3`, `T_s = 7.079e-3`; `N = 64` across 3 NTU regimes (`Re_p = 412..1094`): max L2 `T_g = 8.370e-3`, `T_s = 1.446e-2`, max flux balance err `1.293e-4` | order `≥ 0.85`; `N = 64` L2 `≤ 1.5e-2`; `N = 128` L2 `≤ 8.0e-3`; flux balance `≤ 2.0e-2` | **PASS** |
+| [`bench_f3_throughflow_slab`](bench_f3_throughflow_slab/README.md) | Analytical (steady LTNE BVP: Amiri & Vafai 1994; Nield & Bejan 2017, §2.2; `FixedLayerMode::Mirror` collar) | `low_ntu` grid/horizon orders `T_g = 1.379`, `T_s = 2.081` (`O(δ²)` confirmed); `N = 128` L2 `T_g = 3.674e-4`, `T_s = 8.291e-5` (85× lower than constant collar); `N = 64` across 3 NTU regimes (`Re_p = 412..1094`): max L2 `T_g = 1.231e-3`, `T_s = 3.409e-4`, max flux balance err `1.522e-4` | order `T_g ≥ 0.85`, `T_s ≥ 1.80`; `N = 64` L2 `≤ 1.5e-2`; `N = 128` L2 `≤ 8.0e-3`; flux balance `≤ 2.0e-2` | **PASS** |
 
 ![Two-temperature thermal equilibration vs analytic ODE](bench_f3_thermal_equilibration/plots/thermal_equilibration.png)
 

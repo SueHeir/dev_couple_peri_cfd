@@ -4,7 +4,7 @@
 //! - Volume-averaged compressible Euler (`VolumeAveragedMusclPlugin` + HLLC)
 //! - Cited volumetric heat-transfer correlation (`WakaoKaguei`, Wakao et al. 1979)
 //! - Nonlocal peridynamic solid conduction (`peri_thermal` with surface
-//!   correction and fictitious `FixedLayer` hot back face).
+//!   correction and odd-reflected `FixedLayerMode::Mirror` hot back face).
 
 use cfd_boundary::{BoundaryRegistry, Periodic, StructuredBoundaryPlugin};
 use cfd_eos::{Eos, IdealGas};
@@ -92,10 +92,12 @@ fn run_slab_case(case: &SlabCase) {
     let rc_exch = 15.0 * h_solid_est * dt;
     let rho_s_cs = rc_cond.max(rc_exch);
 
-    // Physical PD points in [0, L] plus `m_ratio` fictitious FixedLayer points in [L, L + delta]
-    // to enforce T_s(L) = T_hot without nonlocal boundary truncation.
+    // Physical PD points in [0, L] plus `2 * m_ratio` fictitious mirror-collar points
+    // in [L, L + 2*delta] to enforce T_s(L) = T_hot via odd reflection
+    // (`FixedLayerMode::Mirror`) while giving every collar point bonded to a
+    // physical point a complete symmetric 2*m_ratio family for surface correction.
     let n_phys = nx;
-    let n_fict = m_ratio + 1;
+    let n_fict = 2 * m_ratio;
     let mut points = Vec::with_capacity(n_phys + n_fict);
     for i in 0..(n_phys + n_fict) {
         points.push(PeriPoint {
@@ -106,7 +108,7 @@ fn run_slab_case(case: &SlabCase) {
         });
     }
 
-    let fixed_back = FixedLayer::constant(0, Side::High, length, horizon + dx, t_hot);
+    let fixed_back = FixedLayer::mirror(0, Side::High, length, 2.0 * horizon, t_hot);
     let th_cfg = ThermalConfig {
         dim: Dim::One,
         conductivity: k_s,
@@ -133,6 +135,7 @@ fn run_slab_case(case: &SlabCase) {
             let frac = (pd.ref_pos[i][0] / length).clamp(0.0, 1.0);
             th.temperature[i] = t_in + (t_hot - t_in) * frac;
         }
+        fixed_back.apply(&pd.ref_pos[..n_phys + n_fict], &mut th.temperature[..n_phys + n_fict]);
     }
 
     // Sanity check PD thermal stability bound.
@@ -240,7 +243,11 @@ fn run_slab_case(case: &SlabCase) {
     let mut parent = couple_peri_cfd_thermal(peri, cfd, por_cfg, corr, 3, 1);
 
     // March to steady state from linear-ramp initial condition.
-    let max_steps = (80 * nx * nx).clamp(30_000, 250_000);
+    // Pseudo-transient diffusion scales as O(nx^2) steps; scale the per-interval
+    // residual tolerance inversely with nx^2 so the remaining transient stays
+    // well below the O(delta^2) spatial error at fine grids (N = 128).
+    let max_steps = (100 * nx * nx).clamp(30_000, 1_800_000);
+    let steady_tol = (1e-6 * (32.0 / nx as f64).powi(2)).min(1e-6);
     let check_interval = 500usize;
     let mut prev_tg = vec![t_in; nx];
     let mut prev_ts = vec![t_in; n_phys];
@@ -259,7 +266,7 @@ fn run_slab_case(case: &SlabCase) {
             prev_tg = cur_tg;
             prev_ts = cur_ts;
             final_res = max_chg;
-            if max_chg < 1e-6 && step >= 2000 {
+            if max_chg < steady_tol && step >= 2000 {
                 converged_step = step;
                 break;
             }

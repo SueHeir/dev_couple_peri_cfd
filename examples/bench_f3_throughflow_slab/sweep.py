@@ -23,6 +23,7 @@ L2_REL_GATE_N64 = 1.5e-2
 L2_REL_GATE_N128 = 8.0e-3
 FLUX_BALANCE_GATE = 2.0e-2
 CONVERGENCE_ORDER_GATE = 0.85
+TS_CONVERGENCE_ORDER_GATE = 1.80
 
 
 def run_binary():
@@ -95,9 +96,10 @@ def main():
     order_tg = -np.polyfit(np.log(nxs), np.log(tg_l2s), 1)[0]
     order_ts = -np.polyfit(np.log(nxs), np.log(ts_l2s), 1)[0]
 
-    if not (np.isfinite(order_tg) and np.isfinite(order_ts)) or order_tg < CONVERGENCE_ORDER_GATE or order_ts < CONVERGENCE_ORDER_GATE:
+    if not (np.isfinite(order_tg) and np.isfinite(order_ts)) or order_tg < CONVERGENCE_ORDER_GATE or order_ts < TS_CONVERGENCE_ORDER_GATE:
         failures.append(
-            f"Grid/horizon convergence order: tg={order_tg:.3f}, ts={order_ts:.3f} < {CONVERGENCE_ORDER_GATE}"
+            f"Grid/horizon convergence order: tg={order_tg:.3f} (gate >= {CONVERGENCE_ORDER_GATE}), "
+            f"ts={order_ts:.3f} (gate >= {TS_CONVERGENCE_ORDER_GATE})"
         )
 
     finest = ref[-1]
@@ -148,10 +150,11 @@ def main():
     h = 0.1 / nxs
     ax.loglog(h * 1e3, tg_l2s, "bo-", lw=1.6, label=rf"$T_g$ L2 rel err (order {order_tg:.2f})")
     ax.loglog(h * 1e3, ts_l2s, "rs-", lw=1.6, label=rf"$T_s$ L2 rel err (order {order_ts:.2f})")
-    ax.loglog(h * 1e3, 0.5 * (h / h[0]) * tg_l2s[0] * 1.6, "k--", lw=1.0, label="O(h) reference")
+    ax.loglog(h * 1e3, (h / h[0]) * tg_l2s[0] * 1.4, "k--", lw=1.0, label="O(h) reference")
+    ax.loglog(h * 1e3, ((h / h[0]) ** 2) * ts_l2s[0] * 0.6, "k:", lw=1.2, label=r"$O(h^2)$ reference")
     ax.set_xlabel(r"Grid spacing $\Delta x$ [mm] ($\delta = 3 \Delta x$)")
     ax.set_ylabel(r"Relative L2 error $\|T - T_{\mathrm{exact}}\|_2 / (T_{\mathrm{hot}} - T_{\mathrm{in}})$")
-    ax.set_title("Steady LTNE porous slab: grid & horizon convergence (low_ntu)")
+    ax.set_title("Steady LTNE porous slab: convergence (low_ntu, Mirror collar)", fontsize=10.5)
     ax.grid(True, which="both", alpha=0.3)
     ax.legend(fontsize=8.5)
     fig.tight_layout()
@@ -159,7 +162,7 @@ def main():
     plt.close(fig)
 
     print(f"Host: {host} ({arch})")
-    print(f"Grid/horizon order (low_ntu): T_g={order_tg:.3f}, T_s={order_ts:.3f} (gate >= {CONVERGENCE_ORDER_GATE})")
+    print(f"Grid/horizon order (low_ntu): T_g={order_tg:.3f} (gate >= {CONVERGENCE_ORDER_GATE}), T_s={order_ts:.3f} (gate >= {TS_CONVERGENCE_ORDER_GATE})")
     print(f"Finest (N={finest['nx']}): T_g L2={finest['tg_l2']:.4e}, T_s L2={finest['ts_l2']:.4e} (gate <= {L2_REL_GATE_N128:.1e})")
     for r in [row for row in slab_rows if row["nx"] == 64]:
         print(
