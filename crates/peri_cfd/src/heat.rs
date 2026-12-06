@@ -43,16 +43,17 @@ use grass_app::prelude::*;
 use grass_multi::{tick_n_times, MultiAppExt, MultiRes, MultiResMut};
 use grass_scheduler::prelude::*;
 use grass_scheduler::{Res, ResMut};
-use peri_atom::{PeriAtom, PeriMaterialTable};
+use peri_atom::{PeriAtom, PeriAtomPlugin, PeriLatticePlugin, PeriMaterialTable};
 use peri_thermal::boundary::{correction_factors, FixedLayer};
 use peri_thermal::kernel::micro_conductivity;
 use peri_thermal::{
-    thermal_heat_rate, thermal_integrate, PeriThermalAtom, PeriThermalState, ThermalConfig,
-    BOND_INTACT,
+    plane_crossing_heat_flux, thermal_heat_rate, thermal_integrate, PeriThermalAtom,
+    PeriThermalPlugin, PeriThermalState, ThermalConfig, ThermalTagIndex, BOND_INTACT,
 };
 use soil_core::{
     Atom, AtomDataRegistry, BondEntry, BondStore, CommBuffers, CommConfig, CommResource,
-    CommTopology, Domain, ParticleSimScheduleSet, Real, RunConfig, SingleProcessComm,
+    CommTopology, CommunicationPlugin, Config, Domain, DomainPlugin, GroupPlugin, NeighborPlugin,
+    ParticleSimScheduleSet, Real, RunConfig, RunPlugin, ScheduleSetupSet, SingleProcessComm,
 };
 
 use crate::deposit::{
@@ -829,6 +830,108 @@ pub fn build_peri_thermal_subapp(
     app
 }
 
+/// Resource storing the rank-local back-plane conductive heat flow rate
+/// evaluated in `ParticleSimScheduleSet::PostForce` while ghost temperatures
+/// are guaranteed fresh.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BackPlaneFlux {
+    /// Axial coordinate `x` \[m\] of the sampling plane perpendicular to axis 0.
+    pub cut_x: f64,
+    /// Rank-local inward conductive heat flow rate `-q_pd` \[W\] crossing `cut_x`
+    /// in the `-x` direction (positive when heat enters the domain from `x > cut_x`).
+    pub local_inward_watts: f64,
+}
+
+/// PD sub-App `PostForce` system: evaluate the rank-local conductive heat flow
+/// crossing `BackPlaneFlux::cut_x` (axis 0, positive in `-x`) via
+/// `peri_thermal::plane_crossing_heat_flux` while ghost temperatures are fresh.
+pub fn record_back_plane_flux(
+    atoms: Res<Atom>,
+    reg: Res<AtomDataRegistry>,
+    table: Res<PeriMaterialTable>,
+    cfg: Res<ThermalConfig>,
+    mut out: ResMut<BackPlaneFlux>,
+) {
+    let pd = reg.expect::<PeriAtom>("record_back_plane_flux");
+    let th = reg.expect::<PeriThermalAtom>("record_back_plane_flux");
+    let bs = reg.expect::<BondStore>("record_back_plane_flux");
+    let map = ThermalTagIndex::build(&atoms);
+    // Heat flows in -x from the hot mirror collar into the slab; inward flow is -q_pd.
+    out.local_inward_watts =
+        -plane_crossing_heat_flux(0, out.cut_x, &atoms, &pd, &th, &bs, &table, &cfg, &map);
+}
+
+/// Build a SOIL + `PeriThermalPlugin` sub-App from a TOML configuration string,
+/// scaling per-point volumes by `phi` and applying an optional linear initial
+/// temperature ramp in `ScheduleSetupSet::PostSetup`.
+///
+/// Wires the standard SOIL plugin stack (`CommunicationPlugin`, `DomainPlugin`,
+/// `NeighborPlugin`, `GroupPlugin`, `RunPlugin`, `PeriAtomPlugin`,
+/// `PeriLatticePlugin`, `PeriThermalPlugin`), schedules
+/// [`apply_interphase_heat_source_system`] before `"peri_thermal_ghost_sync"`
+/// in `ParticleSimScheduleSet::PreForce`, and optionally registers
+/// [`BackPlaneFlux`] + [`record_back_plane_flux`] in
+/// `ParticleSimScheduleSet::PostForce` when `back_flux_cut_x` is `Some(cut_x)`.
+///
+/// The returned `App` is left unprepared so [`couple_peri_cfd_thermal`] can
+/// prepare it exactly once through `grass_multi::SubApps::prepare`.
+pub fn build_peri_thermal_plugin_subapp(
+    toml_cfg: &str,
+    phi: f64,
+    init_ramp: Option<(f64, f64, f64)>,
+    back_flux_cut_x: Option<f64>,
+) -> App {
+    let mut app = App::new();
+    app.add_resource(Config::from_str(toml_cfg));
+    app.add_plugins(CommunicationPlugin)
+        .add_plugins(DomainPlugin)
+        .add_plugins(NeighborPlugin)
+        .add_plugins(GroupPlugin)
+        .add_plugins(RunPlugin)
+        .add_plugins(PeriAtomPlugin)
+        .add_plugins(PeriLatticePlugin)
+        .add_plugins(PeriThermalPlugin);
+
+    // Scale lattice volumes by solid volume fraction `phi` so `V_p = phi * V_cell`
+    // before step-0 borders/families build, and optionally initialize a generic
+    // linear temperature ramp on physical points.
+    app.add_setup_system(
+        move |atoms: Res<Atom>, reg: Res<AtomDataRegistry>, cfg: Res<ThermalConfig>| {
+            let nlocal = atoms.nlocal() as usize;
+            let mut pd = reg.expect_mut::<PeriAtom>("init_peri_ltne");
+            let mut th = reg.expect_mut::<PeriThermalAtom>("init_peri_ltne");
+            for i in 0..nlocal {
+                pd.volume[i] *= phi;
+                if let Some((length, t_in, t_hot)) = init_ramp {
+                    let in_fixed = cfg.fixed_layers.iter().any(|l| l.contains(pd.ref_pos[i]));
+                    if !in_fixed {
+                        let frac = (pd.ref_pos[i][0] / length).clamp(0.0, 1.0);
+                        th.temperature[i] = t_in + (t_hot - t_in) * frac;
+                    }
+                }
+            }
+        },
+        ScheduleSetupSet::PostSetup,
+    );
+
+    // Inject imported interphase heat source before `PeriThermalPlugin`'s
+    // ghost sync and heat-rate evaluation.
+    app.add_update_system(
+        apply_interphase_heat_source_system.before("peri_thermal_ghost_sync"),
+        ParticleSimScheduleSet::PreForce,
+    );
+
+    if let Some(cut_x) = back_flux_cut_x {
+        app.add_resource(BackPlaneFlux {
+            cut_x,
+            local_inward_watts: 0.0,
+        });
+        app.add_update_system(record_back_plane_flux, ParticleSimScheduleSet::PostForce);
+    }
+
+    app
+}
+
 /// Returns `true` if `pos` lies inside any configured [`FixedLayer`].
 #[inline]
 fn in_any_fixed_layer(pos: [f64; 3], layers: &[FixedLayer]) -> bool {
@@ -1082,7 +1185,13 @@ pub fn couple_peri_cfd_thermal(
 
 #[cfg(test)]
 mod tests {
-    use super::{bessel_i_scaled_all, schumann_analytic};
+    use super::{
+        bessel_i_scaled_all, build_peri_thermal_plugin_subapp, schumann_analytic, BackPlaneFlux,
+        InterphaseHeatTransfer,
+    };
+    use peri_atom::PeriAtom;
+    use peri_thermal::{PeriThermalAtom, ThermalConfig};
+    use soil_core::{Atom, AtomDataRegistry};
 
     /// Direct power-series reference for `exp(-w) * I_m(w)` at moderate `w`.
     fn bessel_i_scaled_series(w: f64, m: usize) -> f64 {
@@ -1232,6 +1341,235 @@ mod tests {
                     "solid PDE residual at ({y}, {z})"
                 );
             }
+        }
+    }
+
+    fn make_test_thermal_toml(
+        nx: usize,
+        ny: usize,
+        dx: f64,
+        k_s: f64,
+        rho_s_cs: f64,
+        t_in: f64,
+        t_hot: f64,
+        dt: f64,
+        with_mirror: bool,
+    ) -> String {
+        let length = nx as f64 * dx;
+        let ly = ny as f64 * dx;
+        let m_ratio = 3usize;
+        let horizon = (m_ratio as f64 + 0.01) * dx;
+        let bin_size = horizon * 1.15;
+        let n_fict = if with_mirror { 2 * m_ratio } else { 0 };
+        let x_lat_hi = length + n_fict as f64 * dx;
+        let x_dom_hi = length + (n_fict as f64 + 1.0) * dx;
+        let mirror_depth = 2.0 * horizon;
+        let fixed_block = if with_mirror {
+            format!(
+                r#"
+[[peri_thermal.fixed_layers]]
+axis = 0
+side = "high"
+face = {length:.16e}
+depth = {mirror_depth:.16e}
+value = {t_hot:.16e}
+mode = "mirror"
+"#
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            r#"
+[comm]
+processors_x = 1
+processors_y = 1
+processors_z = 1
+
+[domain]
+x_low = 0.0
+x_high = {x_dom_hi:.16e}
+y_low = 0.0
+y_high = {ly:.16e}
+z_low = 0.0
+z_high = {dx:.16e}
+boundary_x = "fixed"
+boundary_y = "periodic"
+boundary_z = "fixed"
+
+[neighbor]
+skin_fraction = 1.1
+bin_size = {bin_size:.16e}
+every = 1
+sort_every = 0
+
+[dev_soil_peri]
+horizon = {horizon:.16e}
+
+[[dev_soil_peri.materials]]
+name = "solid"
+youngs_mod = 1.0e9
+density = 1000.0
+
+[[dev_soil_peri.lattice]]
+material = "solid"
+min = [0.0, 0.0, 0.0]
+max = [{x_lat_hi:.16e}, {ly:.16e}, {dx:.16e}]
+spacing = {dx:.16e}
+dim = 2
+
+[peri_thermal]
+dim = 2
+conductivity = {k_s:.16e}
+heat_capacity = {rho_s_cs:.16e}
+initial_temperature = {t_in:.16e}
+surface_correction = true
+dt = {dt:.16e}
+{fixed_block}
+[run]
+steps = 100
+dt = {dt:.16e}
+thermo = 100
+"#
+        )
+    }
+
+    #[test]
+    fn build_peri_thermal_plugin_subapp_scales_volume_applies_ramp_and_records_back_plane_flux() {
+        let nx = 10usize;
+        let ny = 8usize;
+        let dx = 0.01;
+        let length = nx as f64 * dx;
+        let ly = ny as f64 * dx;
+        let phi = 0.25;
+        let k_eff = 20.0;
+        let k_s = k_eff / phi;
+        let t_in = 300.0;
+        let t_hot = 400.0;
+        let dt = 1.0e-5;
+        let rho_s_cs = 1.0e6;
+
+        let toml = make_test_thermal_toml(nx, ny, dx, k_s, rho_s_cs, t_in, t_hot, dt, true);
+
+        // Reference sub-App with phi = 1.0 to verify exact volume scaling.
+        let mut ref_app = build_peri_thermal_plugin_subapp(&toml, 1.0, None, None);
+        ref_app.add_resource(InterphaseHeatTransfer::default());
+        ref_app.prepare();
+        let ref_vol = {
+            let reg = ref_app.get_resource_ref::<AtomDataRegistry>().unwrap();
+            let pd = reg.expect::<PeriAtom>("ref_vol");
+            pd.volume[0]
+        };
+
+        let mut app = build_peri_thermal_plugin_subapp(
+            &toml,
+            phi,
+            Some((length, t_in, t_hot)),
+            Some(length),
+        );
+        app.add_resource(InterphaseHeatTransfer::default());
+        app.prepare();
+
+        // Check volume scaling and linear temperature ramp before first step.
+        {
+            let atoms = app.get_resource_ref::<Atom>().unwrap();
+            let reg = app.get_resource_ref::<AtomDataRegistry>().unwrap();
+            let cfg = app.get_resource_ref::<ThermalConfig>().unwrap();
+            let pd = reg.expect::<PeriAtom>("check_setup");
+            let th = reg.expect::<PeriThermalAtom>("check_setup");
+            let nlocal = atoms.nlocal() as usize;
+            assert_eq!(nlocal, (nx + 6) * ny);
+            for i in 0..nlocal {
+                assert!(
+                    (pd.volume[i] - phi * ref_vol).abs() < 1e-15 * ref_vol,
+                    "point {i}: volume {} != phi * ref_vol {}",
+                    pd.volume[i],
+                    phi * ref_vol
+                );
+                let in_fixed = cfg.fixed_layers.iter().any(|l| l.contains(pd.ref_pos[i]));
+                if !in_fixed {
+                    let frac = (pd.ref_pos[i][0] / length).clamp(0.0, 1.0);
+                    let expected_t = t_in + (t_hot - t_in) * frac;
+                    assert!(
+                        (th.temperature[i] - expected_t).abs() < 1e-12,
+                        "point {i}: T={} != expected {}",
+                        th.temperature[i],
+                        expected_t
+                    );
+                }
+            }
+        }
+
+        // Run one step so PostForce evaluates BackPlaneFlux with fresh mirror ghosts.
+        app.run();
+        let bf = app
+            .get_resource_ref::<BackPlaneFlux>()
+            .expect("BackPlaneFlux should be registered when back_flux_cut_x is Some");
+        assert!((bf.cut_x - length).abs() < 1e-15);
+
+        // Analytical Fourier inward conductive heat rate for a linear ramp
+        // T(x) = t_in + (t_hot - t_in) * (x / L): Q_in = k_eff * (dT/dx) * A_y.
+        // With dim = 2, PeriLatticePlugin volumes have thickness 1.0 per unit z
+        // (matching `q_cond_in = local_inward_watts / ly`).
+        let expected_flux = k_eff * (t_hot - t_in) / length;
+        let measured_flux = bf.local_inward_watts / ly;
+        assert!(
+            measured_flux > 0.0,
+            "expected positive inward back-plane heat flux, got {measured_flux}"
+        );
+        let rel_err = (measured_flux - expected_flux).abs() / expected_flux;
+        assert!(
+            rel_err < 0.05,
+            "back-plane conductive flux {measured_flux:.3e} W/m^2 differs from Fourier {expected_flux:.3e} W/m^2 (rel_err={rel_err:.3e})"
+        );
+    }
+
+    #[test]
+    fn build_peri_thermal_plugin_subapp_without_optional_ramp_or_back_flux() {
+        let nx = 6usize;
+        let ny = 4usize;
+        let dx = 0.01;
+        let t_in = 320.0;
+        let dt = 1.0e-4;
+        let rho_s_cs = 1.0e5;
+
+        let toml = make_test_thermal_toml(nx, ny, dx, 0.0, rho_s_cs, t_in, 400.0, dt, false);
+        let mut app = build_peri_thermal_plugin_subapp(&toml, 1.0, None, None);
+        assert!(
+            app.get_resource_ref::<BackPlaneFlux>().is_none(),
+            "BackPlaneFlux should not be registered when back_flux_cut_x is None"
+        );
+
+        let q_dot_solid = 2.0e6;
+        let n_pts = nx * ny;
+        app.add_resource(InterphaseHeatTransfer {
+            point_indices: (0..n_pts).collect(),
+            q_dot_solid: vec![q_dot_solid; n_pts],
+            q_watts: vec![0.0; n_pts],
+            total_q_watts: 0.0,
+        });
+        app.prepare();
+
+        {
+            let atoms = app.get_resource_ref::<Atom>().unwrap();
+            let reg = app.get_resource_ref::<AtomDataRegistry>().unwrap();
+            let th = reg.expect::<PeriThermalAtom>("check_uniform_init");
+            assert_eq!(atoms.nlocal() as usize, n_pts);
+            for &temp in th.temperature.iter().take(n_pts) {
+                assert!((temp - t_in).abs() < 1e-12);
+            }
+        }
+
+        // One step with k = 0 and constant q_dot_solid should raise T by q_dot_solid * dt / (rho_s * c_s).
+        app.run();
+        let expected_t = t_in + q_dot_solid * dt / rho_s_cs;
+        let reg = app.get_resource_ref::<AtomDataRegistry>().unwrap();
+        let th = reg.expect::<PeriThermalAtom>("check_source_step");
+        for (i, &temp) in th.temperature.iter().enumerate().take(n_pts) {
+            assert!(
+                (temp - expected_t).abs() < 1e-10,
+                "point {i}: T={temp} != expected {expected_t}",
+            );
         }
     }
 }

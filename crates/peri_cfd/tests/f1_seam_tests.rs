@@ -13,8 +13,12 @@ use field_core::{
 };
 use grass_app::prelude::*;
 use grass_scheduler::ResMut;
+use peri_atom::{PeriAtomPlugin, PeriLatticePlugin};
 use peri_cfd::prelude::*;
-use soil_core::{Atom, ParticleSimScheduleSet};
+use soil_core::{
+    Atom, CommunicationPlugin, Config, DomainPlugin, GroupPlugin, NeighborPlugin,
+    ParticleSimScheduleSet, RunPlugin, ScheduleSetupSet,
+};
 use soil_verlet::VelocityVerletPlugin;
 
 fn rank_pos(rank: i32, d: [i32; 3]) -> [i32; 3] {
@@ -456,4 +460,207 @@ fn freestream_preservation_and_negative_control() {
         dp_bad > 1e-2 && du_bad > 1.0 && drho_bad > 1e-2,
         "negative control should fail loudly: drho={drho_bad:.3e}, du={du_bad:.3e}, dp={dp_bad:.3e}"
     );
+}
+
+#[derive(Default, Clone, Copy)]
+struct SetupRunCounter {
+    setup_runs: usize,
+    post_setup_runs: usize,
+}
+
+fn count_setup_run(mut c: ResMut<SetupRunCounter>) {
+    c.setup_runs += 1;
+}
+
+fn count_post_setup_run(mut c: ResMut<SetupRunCounter>) {
+    c.post_setup_runs += 1;
+}
+
+fn build_plugin_soil_subapp_4x4() -> App {
+    let toml_cfg = r#"
+[comm]
+processors_x = 1
+processors_y = 1
+processors_z = 1
+
+[domain]
+x_low = 0.0
+x_high = 1.0
+y_low = 0.0
+y_high = 1.0
+z_low = 0.0
+z_high = 0.25
+boundary_x = "fixed"
+boundary_y = "fixed"
+boundary_z = "fixed"
+
+[neighbor]
+skin_fraction = 1.1
+bin_size = 0.4
+every = 1
+sort_every = 0
+
+[dev_soil_peri]
+horizon = 0.3
+
+[[dev_soil_peri.materials]]
+name = "solid"
+youngs_mod = 1.0e9
+density = 1000.0
+
+[[dev_soil_peri.lattice]]
+material = "solid"
+min = [0.0, 0.0, 0.0]
+max = [1.0, 1.0, 0.25]
+spacing = 0.25
+dim = 2
+
+[run]
+steps = 10
+dt = 1.0e-5
+thermo = 10
+"#;
+    let mut peri = App::new();
+    peri.add_resource(Config::from_str(toml_cfg));
+    peri.add_resource(SetupRunCounter::default());
+    peri.add_plugins(CommunicationPlugin)
+        .add_plugins(DomainPlugin)
+        .add_plugins(NeighborPlugin)
+        .add_plugins(GroupPlugin)
+        .add_plugins(RunPlugin)
+        .add_plugins(PeriAtomPlugin)
+        .add_plugins(PeriLatticePlugin);
+    peri.add_setup_system(count_setup_run, ScheduleSetupSet::Setup);
+    peri.add_setup_system(count_post_setup_run, ScheduleSetupSet::PostSetup);
+    peri
+}
+
+fn build_minimal_cfd_subapp_with_setup_counter() -> App {
+    let cfg_mesh = make_mesh_cfg(4, 4, 1, [1.0, 1.0, 0.25]);
+    let mut bcs = BoundaryRegistry::default();
+    bcs.set(BoundarySide::XLo, Periodic);
+    bcs.set(BoundarySide::XHi, Periodic);
+    bcs.set(BoundarySide::YLo, Periodic);
+    bcs.set(BoundarySide::YHi, Periodic);
+    bcs.set(BoundarySide::ZLo, SlipWall);
+    bcs.set(BoundarySide::ZHi, SlipWall);
+
+    let mut cfd = App::new();
+    cfd.add_resource(SetupRunCounter::default());
+    cfd.add_plugins(FieldDefaultPlugins { mesh: cfg_mesh })
+        .add_plugins(CfdStatePlugin::new(|_x: Vec3| {
+            let eos = IdealGas::air();
+            eos.prim_to_cons(&PrimVar::new(1.2, 0.0, 0.0, 0.0, 101_325.0, 300.0))
+        }))
+        .add_plugins(IdealGasPlugin)
+        .add_plugins(PorosityPlugin::prescribed(|_| 0.9))
+        .add_plugins(StructuredBoundaryPlugin::<UniformMesh>::new(bcs))
+        .add_plugins(IntegratorPlugin::euler())
+        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+            cfl: 0.3,
+            fixed_dt: Some(1.0e-5),
+            viscous: false,
+        }))
+        .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Rusanov));
+    cfd.add_setup_system(count_setup_run, ScheduleSetupSet::Setup);
+    cfd.add_setup_system(count_post_setup_run, ScheduleSetupSet::PostSetup);
+    cfd
+}
+
+#[test]
+fn couple_peri_cfd_prepares_plugin_backed_subapps_exactly_once() {
+    let peri = build_plugin_soil_subapp_4x4();
+    let cfd = build_minimal_cfd_subapp_with_setup_counter();
+    let mut parent = couple_peri_cfd(peri, cfd, PorosityConfig::default());
+
+    let peri_counts = read_subapp_resource::<SetupRunCounter>(&parent, "peri");
+    let cfd_counts = read_subapp_resource::<SetupRunCounter>(&parent, "cfd");
+    assert_eq!(peri_counts.setup_runs, 1, "peri Setup ran more than once");
+    assert_eq!(
+        peri_counts.post_setup_runs, 1,
+        "peri PostSetup ran more than once"
+    );
+    assert_eq!(cfd_counts.setup_runs, 1, "cfd Setup ran more than once");
+    assert_eq!(
+        cfd_counts.post_setup_runs, 1,
+        "cfd PostSetup ran more than once"
+    );
+
+    let nlocal_before = inspect_subapp_resource::<Atom, u32>(&parent, "peri", |a| a.nlocal());
+    assert_eq!(
+        nlocal_before, 16,
+        "PeriLatticePlugin should insert 4x4=16 points once, not 32"
+    );
+
+    // Ticking the parent must not re-run sub-App Setup schedules.
+    parent.run();
+    parent.run();
+
+    let peri_counts_after = read_subapp_resource::<SetupRunCounter>(&parent, "peri");
+    let cfd_counts_after = read_subapp_resource::<SetupRunCounter>(&parent, "cfd");
+    assert_eq!(peri_counts_after.setup_runs, 1);
+    assert_eq!(peri_counts_after.post_setup_runs, 1);
+    assert_eq!(cfd_counts_after.setup_runs, 1);
+    assert_eq!(cfd_counts_after.post_setup_runs, 1);
+
+    let nlocal_after = inspect_subapp_resource::<Atom, u32>(&parent, "peri", |a| a.nlocal());
+    assert_eq!(nlocal_after, 16);
+    let exported = inspect_subapp_resource::<PeriPointSet, usize>(&parent, "cfd", |s| {
+        s.points.len()
+    });
+    assert_eq!(exported, 16);
+}
+
+#[test]
+fn couple_peri_cfd_momentum_prepares_plugin_backed_subapps_exactly_once() {
+    let peri = build_plugin_soil_subapp_4x4();
+    let cfd = build_minimal_cfd_subapp_with_setup_counter();
+    let mut parent = couple_peri_cfd_momentum(
+        peri,
+        cfd,
+        PorosityConfig::default(),
+        DragConfig::default(),
+        PointPermeability::uniform(PermeabilityLaw::Constant {
+            permeability: 1.0e-8,
+            forchheimer: 0.0,
+        }),
+        1,
+    );
+
+    let peri_counts = read_subapp_resource::<SetupRunCounter>(&parent, "peri");
+    let cfd_counts = read_subapp_resource::<SetupRunCounter>(&parent, "cfd");
+    assert_eq!(peri_counts.setup_runs, 1, "peri Setup ran more than once");
+    assert_eq!(
+        peri_counts.post_setup_runs, 1,
+        "peri PostSetup ran more than once"
+    );
+    assert_eq!(cfd_counts.setup_runs, 1, "cfd Setup ran more than once");
+    assert_eq!(
+        cfd_counts.post_setup_runs, 1,
+        "cfd PostSetup ran more than once"
+    );
+
+    let nlocal_before = inspect_subapp_resource::<Atom, u32>(&parent, "peri", |a| a.nlocal());
+    assert_eq!(
+        nlocal_before, 16,
+        "PeriLatticePlugin should insert 4x4=16 points once, not 32"
+    );
+
+    // Ticking the parent must not re-run sub-App Setup schedules.
+    parent.run();
+    parent.run();
+
+    let peri_counts_after = read_subapp_resource::<SetupRunCounter>(&parent, "peri");
+    let cfd_counts_after = read_subapp_resource::<SetupRunCounter>(&parent, "cfd");
+    assert_eq!(peri_counts_after.setup_runs, 1);
+    assert_eq!(peri_counts_after.post_setup_runs, 1);
+    assert_eq!(cfd_counts_after.setup_runs, 1);
+    assert_eq!(cfd_counts_after.post_setup_runs, 1);
+
+    let nlocal_after = inspect_subapp_resource::<Atom, u32>(&parent, "peri", |a| a.nlocal());
+    assert_eq!(nlocal_after, 16);
+    let exported = inspect_subapp_resource::<PeriPointSet, usize>(&parent, "cfd", |s| {
+        s.points.len()
+    });
+    assert_eq!(exported, 16);
 }

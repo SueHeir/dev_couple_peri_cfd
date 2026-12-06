@@ -507,13 +507,28 @@ pub fn push_peri_points(
     }
 }
 
+/// Prepare both coupled sub-Apps (`"peri"` and `"cfd"`) through
+/// `grass_multi::SubApps::prepare` so their `Setup` schedules run exactly once
+/// before the first `CouplePhase::Export`, and `tick_n_times` sees
+/// `ParticipantState::Prepared` without re-running setup.
+fn prepare_coupled_subapps(parent: &App) {
+    if let Some(cell) = parent.resource_cell(TypeId::of::<SubApps>()) {
+        let mut br = cell.borrow_mut();
+        if let Some(subs) = br.downcast_mut::<SubApps>() {
+            subs.prepare("peri");
+            subs.prepare("cfd");
+        }
+    }
+}
+
 /// Assemble a `grass_multi` parent [`App`] joining a PD (`peri`) sub-App and a
 /// CFD (`cfd`) sub-App with the four-phase [`CouplePhase`] schedule:
 /// `Export -> TickCfd -> Import -> TickPeri`.
 ///
 /// Both sub-Apps are configured with the seam resources (`PeriPointSet`,
 /// `InterpolatedGasField`, `DepositionStats`, `PorosityConfig`) and the CFD
-/// deposition + interpolation systems before `parent.prepare()`.
+/// deposition + interpolation systems, then prepared once via
+/// `grass_multi::SubApps::prepare` after `parent.prepare()`.
 pub fn couple_peri_cfd(mut peri: App, mut cfd: App, cfg: PorosityConfig) -> App {
     peri.add_resource(InterpolatedGasField::default());
     if peri.get_resource_ref::<PeriSolidFraction>().is_none() {
@@ -534,9 +549,9 @@ pub fn couple_peri_cfd(mut peri: App, mut cfd: App, cfg: PorosityConfig) -> App 
     cfd.add_update_system(deposit_points_system, MeshScheduleSet::PreHalo);
     cfd.add_update_system(interpolate_gas_system, MeshScheduleSet::Output);
 
-    peri.prepare();
-    cfd.prepare();
-
+    // Note: do not call `peri.prepare()` / `cfd.prepare()` before
+    // `parent.add_subapp_typed` — preparing beforehand causes sub-App `Setup`
+    // systems (such as `PeriLatticePlugin::peri_lattice_insert`) to execute twice.
     let mut parent = App::new();
     parent.add_subapp_typed::<PeriNs>(peri);
     parent.add_subapp_typed::<CfdNs>(cfd);
@@ -545,6 +560,7 @@ pub fn couple_peri_cfd(mut peri: App, mut cfd: App, cfg: PorosityConfig) -> App 
     parent.add_update_system(import_gas_state, CouplePhase::Import);
     parent.add_update_system(tick_n_times::<PeriNs>(1), CouplePhase::TickPeri);
     parent.prepare();
+    prepare_coupled_subapps(&parent);
     parent
 }
 
@@ -591,9 +607,9 @@ pub fn couple_peri_cfd_momentum(
     cfd.add_update_system(darcy_forchheimer_source_system, MeshScheduleSet::PostFlux);
     cfd.add_update_system(interpolate_gas_system, MeshScheduleSet::Output);
 
-    peri.prepare();
-    cfd.prepare();
-
+    // Note: do not call `peri.prepare()` / `cfd.prepare()` before
+    // `parent.add_subapp_typed` — preparing beforehand causes sub-App `Setup`
+    // systems (such as `PeriLatticePlugin::peri_lattice_insert`) to execute twice.
     let mut parent = App::new();
     parent.add_subapp_typed::<PeriNs>(peri);
     parent.add_subapp_typed::<CfdNs>(cfd);
@@ -603,6 +619,7 @@ pub fn couple_peri_cfd_momentum(
     parent.add_update_system(import_interphase_forces, CouplePhase::Import);
     parent.add_update_system(tick_n_times::<PeriNs>(1), CouplePhase::TickPeri);
     parent.prepare();
+    prepare_coupled_subapps(&parent);
     parent
 }
 

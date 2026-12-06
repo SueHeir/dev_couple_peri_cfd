@@ -46,17 +46,10 @@ use field_core::{
     UniformMeshConfig, Vec3,
 };
 use grass_app::prelude::*;
-use grass_scheduler::prelude::*;
-use peri_atom::{PeriAtom, PeriAtomPlugin, PeriLatticePlugin, PeriMaterialTable};
+use peri_atom::{PeriAtom, PeriMaterialTable};
 use peri_cfd::prelude::*;
-use peri_thermal::{
-    compute_min_stable_dt, plane_crossing_heat_flux, PeriThermalAtom, PeriThermalPlugin,
-    ThermalConfig, ThermalTagIndex,
-};
-use soil_core::{
-    Atom, AtomDataRegistry, BondStore, CommunicationPlugin, Config, Domain, DomainPlugin,
-    GroupPlugin, NeighborPlugin, ParticleSimScheduleSet, RunPlugin, ScheduleSetupSet,
-};
+use peri_thermal::{compute_min_stable_dt, PeriThermalAtom, ThermalConfig, ThermalTagIndex};
+use soil_core::{Atom, AtomDataRegistry, BondStore, Domain};
 
 #[cfg(feature = "mpi-routing")]
 use grass_mpi::{get_mpi_world, CommBackend, MpiCommBackend};
@@ -117,90 +110,6 @@ fn expected_decomp(size: i32) -> [i32; 3] {
         4 => [2, 2, 1],
         other => panic!("bench_f3_mpi_ltne supports 1, 2, or 4 ranks; got {other}"),
     }
-}
-
-/// Resource storing the rank-local back-plane conductive heat flow rate
-/// evaluated in `PostForce` while ghost temperatures are guaranteed fresh.
-#[derive(Default)]
-struct BackPlaneFlux {
-    cut_x: f64,
-    local_inward_watts: f64,
-}
-
-fn record_back_plane_flux(
-    atoms: Res<Atom>,
-    reg: Res<AtomDataRegistry>,
-    table: Res<PeriMaterialTable>,
-    cfg: Res<ThermalConfig>,
-    mut out: ResMut<BackPlaneFlux>,
-) {
-    let pd = reg.expect::<PeriAtom>("record_back_plane_flux");
-    let th = reg.expect::<PeriThermalAtom>("record_back_plane_flux");
-    let bs = reg.expect::<BondStore>("record_back_plane_flux");
-    let map = ThermalTagIndex::build(&atoms);
-    // Heat flows in -x from the hot mirror collar into the slab; inward flow is -q_pd.
-    out.local_inward_watts =
-        -plane_crossing_heat_flux(0, out.cut_x, &atoms, &pd, &th, &bs, &table, &cfg, &map);
-}
-
-/// Build a SOIL + `PeriThermalPlugin` sub-App from a TOML configuration string,
-/// scaling per-point volumes by `phi` and applying an optional linear initial
-/// temperature ramp in `PostSetup`.
-fn build_peri_thermal_plugin_subapp(
-    toml_cfg: &str,
-    phi: f64,
-    init_ramp: Option<(f64, f64, f64)>,
-    back_flux_cut_x: Option<f64>,
-) -> App {
-    let mut app = App::new();
-    app.add_resource(Config::from_str(toml_cfg));
-    app.add_plugins(CommunicationPlugin)
-        .add_plugins(DomainPlugin)
-        .add_plugins(NeighborPlugin)
-        .add_plugins(GroupPlugin)
-        .add_plugins(RunPlugin)
-        .add_plugins(PeriAtomPlugin)
-        .add_plugins(PeriLatticePlugin)
-        .add_plugins(PeriThermalPlugin);
-
-    // Scale lattice volumes by solid volume fraction `phi` so `V_p = phi * V_cell`
-    // before step-0 borders/families build, and optionally initialize a generic
-    // linear temperature ramp on physical points.
-    app.add_setup_system(
-        move |atoms: Res<Atom>, reg: Res<AtomDataRegistry>, cfg: Res<ThermalConfig>| {
-            let nlocal = atoms.nlocal() as usize;
-            let mut pd = reg.expect_mut::<PeriAtom>("init_peri_ltne");
-            let mut th = reg.expect_mut::<PeriThermalAtom>("init_peri_ltne");
-            for i in 0..nlocal {
-                pd.volume[i] *= phi;
-                if let Some((length, t_in, t_hot)) = init_ramp {
-                    let in_fixed = cfg.fixed_layers.iter().any(|l| l.contains(pd.ref_pos[i]));
-                    if !in_fixed {
-                        let frac = (pd.ref_pos[i][0] / length).clamp(0.0, 1.0);
-                        th.temperature[i] = t_in + (t_hot - t_in) * frac;
-                    }
-                }
-            }
-        },
-        ScheduleSetupSet::PostSetup,
-    );
-
-    // Inject imported interphase heat source before `PeriThermalPlugin`'s
-    // ghost sync and heat-rate evaluation.
-    app.add_update_system(
-        apply_interphase_heat_source_system.before("peri_thermal_ghost_sync"),
-        ParticleSimScheduleSet::PreForce,
-    );
-
-    if let Some(cut_x) = back_flux_cut_x {
-        app.add_resource(BackPlaneFlux {
-            cut_x,
-            local_inward_watts: 0.0,
-        });
-        app.add_update_system(record_back_plane_flux, ParticleSimScheduleSet::PostForce);
-    }
-
-    app
 }
 
 /// Gather global `y`-averaged axial gas temperature, solid temperature,
