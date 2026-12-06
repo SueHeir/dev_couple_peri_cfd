@@ -37,8 +37,11 @@ pub mod prelude {
     };
     pub use crate::drag::{
         assemble_darcy_forchheimer_exchange, assemble_darcy_forchheimer_exchange_global,
-        compressible_darcy_forchheimer_dp, darcy_forchheimer_source_system, DarcyForchheimerPlugin,
-        DragConfig, DragExchangeTotals, InterphaseForceField, PermeabilityLaw, PointForce,
+        assemble_darcy_forchheimer_exchange_global_with_dt,
+        assemble_darcy_forchheimer_exchange_with_dt, compressible_darcy_forchheimer_dp,
+        darcy_forchheimer_relaxation_analytic, darcy_forchheimer_source_system,
+        point_implicit_darcy_forchheimer, DarcyForchheimerPlugin, DragConfig, DragExchangeTotals,
+        DragIntegration, InterphaseForceField, PermeabilityLaw, PointForce, PointImplicitDrag,
         PointPermeability, PressureInlet, StageWeightScheme,
     };
     pub use crate::euler_porous::{

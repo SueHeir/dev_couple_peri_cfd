@@ -137,6 +137,7 @@ fn run_slab_case(
         include_drag_work: true,
         stage_weights: StageWeightScheme::TvdRk3,
         phi_min: 1e-12,
+        ..DragConfig::default()
     };
 
     let mut parent = couple_peri_cfd_momentum(
