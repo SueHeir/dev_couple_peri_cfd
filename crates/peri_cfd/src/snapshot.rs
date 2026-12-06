@@ -129,7 +129,7 @@ pub struct CfdCell2DSample {
     pub v: f64,
     /// Planar gas speed `sqrt(u^2 + v^2)` [m/s].
     pub speed: f64,
-    /// Intrinsic gas pressure [Pa].
+    /// Intrinsic gas pressure \[Pa\].
     pub p: f64,
     /// Intrinsic gas density [kg/m^3].
     pub rho: f64,
@@ -283,17 +283,17 @@ impl CfdSlice2D {
 /// (`[xr, yr, xd, yd, ux, uy, theta, is_clamped]`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PdPoint2DSample {
-    /// Reference x-coordinate [m].
+    /// Reference x-coordinate \[m\].
     pub xr: f64,
-    /// Reference y-coordinate [m].
+    /// Reference y-coordinate \[m\].
     pub yr: f64,
-    /// Deformed x-coordinate [m].
+    /// Deformed x-coordinate \[m\].
     pub xd: f64,
-    /// Deformed y-coordinate [m].
+    /// Deformed y-coordinate \[m\].
     pub yd: f64,
-    /// Axial displacement `xd - xr` [m].
+    /// Axial displacement `xd - xr` \[m\].
     pub ux: f64,
-    /// Transverse displacement `yd - yr` [m].
+    /// Transverse displacement `yd - yr` \[m\].
     pub uy: f64,
     /// Volumetric dilatation `theta`.
     pub theta: f64,

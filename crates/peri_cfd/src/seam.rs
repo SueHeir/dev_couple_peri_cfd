@@ -37,7 +37,7 @@ pub struct InitialPeriPoints {
     pub points: Vec<PeriPoint>,
     /// Solid mass density [kg/m³] used to set `mass = density * volume`.
     pub density: f64,
-    /// PD integration timestep `dt` [s].
+    /// PD integration timestep `dt` \[s\].
     pub dt: f64,
 }
 
@@ -288,11 +288,11 @@ pub struct PorosityRateTracker {
     pub eps_prev: Vec<f64>,
     /// Current-step void-fraction snapshot `ε^n` (flat SoA column).
     pub eps_curr: Vec<f64>,
-    /// Simulation time [s] at which `eps_curr` was recorded.
+    /// Simulation time \[s\] at which `eps_curr` was recorded.
     pub last_time: f64,
-    /// Effective timestep `Δt` [s] used for the current step's backward-difference rate.
+    /// Effective timestep `Δt` \[s\] used for the current step's backward-difference rate.
     pub step_dt: f64,
-    /// Optional fallback timestep [s] used when `SolverState` is not registered
+    /// Optional fallback timestep \[s\] used when `SolverState` is not registered
     /// or its clock has not advanced (e.g., standalone unit tests).
     pub fallback_dt: Option<f64>,
     /// Whether an initial snapshot has been recorded.
@@ -300,7 +300,7 @@ pub struct PorosityRateTracker {
 }
 
 impl PorosityRateTracker {
-    /// Construct a tracker with a fallback timestep `dt` [s] for setups without
+    /// Construct a tracker with a fallback timestep `dt` \[s\] for setups without
     /// `SolverState`.
     pub fn with_fallback_dt(dt: f64) -> Self {
         Self {
@@ -363,7 +363,7 @@ impl PorosityRateTracker {
 /// from the previous-step void-fraction snapshot.
 ///
 /// Under `feature = "mpi-routing"`, synchronizes exported local PD points
-/// across MPI ranks into [`MpiCouplingBuffers`] once per coupling step and
+/// across MPI ranks into `MpiCouplingBuffers` once per coupling step and
 /// deposits onto each rank's owned cells using [`GlobalUniformGrid`].
 #[allow(clippy::too_many_arguments)]
 pub fn deposit_points_system(
@@ -551,7 +551,7 @@ pub fn couple_peri_cfd(mut peri: App, mut cfd: App, cfg: PorosityConfig) -> App 
 /// Assemble a `grass_multi` parent [`App`] for two-way Rung F2 momentum
 /// coupling (`Export -> TickCfd (cfd_substeps) -> Import -> TickPeri`).
 ///
-/// Wires [`darcy_forchheimer_source_system`] in `MeshScheduleSet::PostFlux` on
+/// Wires [`crate::drag::darcy_forchheimer_source_system`] in `MeshScheduleSet::PostFlux` on
 /// the CFD sub-App and imports both [`InterpolatedGasField`] and
 /// [`InterphaseForceField`] into `PeriNs`. Pass `cfd_substeps = 3` for TVD-RK3
 /// (matching `StageWeightScheme::TvdRk3`) or `1` for Forward Euler (matching
@@ -781,14 +781,14 @@ mod mpi_routing {
         pub global_laws: Vec<PermeabilityLaw>,
         /// Whether `global_laws` has been synced for the current step.
         pub(crate) laws_synced: bool,
-        /// Per-point solid temperatures [K] for this rank's owned PD points.
+        /// Per-point solid temperatures \[K\] for this rank's owned PD points.
         pub global_solid_temps: Vec<f64>,
         /// Local `PeriNs` atom indices corresponding to this rank's thermal points.
         pub local_point_indices: Vec<usize>,
         /// Routed per-point mass injection rates [kg/s] overlapping this rank's
         /// CFD subdomain.
         pub global_mdot: Vec<f64>,
-        /// Routed per-point energy injection rates [W] overlapping this rank's
+        /// Routed per-point energy injection rates \[W\] overlapping this rank's
         /// CFD subdomain.
         pub global_edot: Vec<f64>,
 
@@ -2506,7 +2506,7 @@ mod mpi_routing {
     }
 
     /// Conservatively deposit each rank's local per-point mass injection rates
-    /// `mdot_local` [kg/s] and energy injection rates `edot_local` [W] onto an
+    /// `mdot_local` [kg/s] and energy injection rates `edot_local` \[W\] onto an
     /// MPI-decomposed [`UniformMesh`] using bounding-box-filtered neighborhood
     /// halo routing.
     ///

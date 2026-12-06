@@ -12,7 +12,7 @@
 //! ```
 //!
 //! Each Lagrangian material point `p` injects mass at rate `ṁ_p` [kg/s] and
-//! total energy at rate `Ė_p` [W] (for example `Ė_p = ṁ_p · e_{inj,p}` with
+//! total energy at rate `Ė_p` \[W\] (for example `Ė_p = ṁ_p · e_{inj,p}` with
 //! specific injected total energy `e_{inj,p}` [J/kg]). Using the exact same
 //! conservative stencil weights `w_{p,c} >= 0` (`Σ_c w_{p,c} = 1` identically,
 //! including at periodic and non-periodic domain boundaries and across MPI
@@ -82,7 +82,7 @@ pub struct PointMassEnergySourceField {
     pub s_e: Vec<f64>,
     /// Compensated total local mass injection rate `Σ_{c local} V_c S_{ρ,c}` [kg/s].
     pub total_mdot_kg_s: f64,
-    /// Compensated total local energy injection rate `Σ_{c local} V_c S_{E,c}` [W].
+    /// Compensated total local energy injection rate `Σ_{c local} V_c S_{E,c}` \[W\].
     pub total_e_watts: f64,
 }
 
@@ -225,7 +225,7 @@ fn deposit_impl(
 
 /// Deposit per-point mass injection rates `mdot_pts` [kg/s] and specific
 /// injected total energies `e_inj_pts` [J/kg] (energy rate `mdot_p * e_inj_p`
-/// [W]) conservatively onto a serial [`UniformMesh`].
+/// \[W\]) conservatively onto a serial [`UniformMesh`].
 ///
 /// Uses the exact same [`axis_stencil`] weights `w_{p,c}` (`Σ_c w_{p,c} = 1`)
 /// as [`crate::deposit::deposit_solid_fraction`]. Performs zero heap
@@ -249,7 +249,7 @@ pub fn deposit_point_mass_energy_sources(
 
 /// Deposit per-point mass injection rates `mdot_pts` [kg/s] and specific
 /// injected total energies `e_inj_pts` [J/kg] (energy rate `mdot_p * e_inj_p`
-/// [W]) conservatively onto a (possibly MPI-decomposed) [`UniformMesh`] using
+/// \[W\]) conservatively onto a (possibly MPI-decomposed) [`UniformMesh`] using
 /// global grid coordinates.
 ///
 /// Each rank accumulates only stencil entries falling inside its owned global
@@ -287,7 +287,7 @@ pub fn deposit_point_mass_energy_sources_global(
 }
 
 /// Deposit independent per-point mass injection rates `mdot_pts` [kg/s] and
-/// energy injection rates `edot_pts` [W] conservatively onto a serial
+/// energy injection rates `edot_pts` \[W\] conservatively onto a serial
 /// [`UniformMesh`].
 ///
 /// Unlike [`deposit_point_mass_energy_sources`], `edot_pts[k]` is treated
@@ -311,7 +311,7 @@ pub fn deposit_point_mass_energy_rates(
 }
 
 /// Deposit independent per-point mass injection rates `mdot_pts` [kg/s] and
-/// energy injection rates `edot_pts` [W] conservatively onto a (possibly
+/// energy injection rates `edot_pts` \[W\] conservatively onto a (possibly
 /// MPI-decomposed) [`UniformMesh`] using global grid coordinates.
 ///
 /// # Panics
@@ -344,7 +344,7 @@ pub fn deposit_point_mass_energy_rates_global(
 
 // ─── Conservation diagnostic ─────────────────────────────────────────────────
 
-/// Total gas mass `Σ_{c local} V_c (ε ρ)_c` [kg] using Neumaier compensated
+/// Total gas mass `Σ_{c local} V_c (ε ρ)_c` \[kg\] using Neumaier compensated
 /// summation.
 pub fn total_gas_mass<M: FvMesh>(mesh: &M, state: &CfdState) -> f64 {
     let mut sum = 0.0f64;

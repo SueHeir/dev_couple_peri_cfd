@@ -88,7 +88,7 @@ pub enum HeatTransferCorrelation {
     /// Validated over `15 <= Re_p <= 8500` and smoothly recovers the stagnant
     /// spherical conduction limit `Nu = 2` as `Re_p -> 0`.
     WakaoKaguei {
-        /// Characteristic solid length scale (equivalent sphere diameter) `d_p` [m].
+        /// Characteristic solid length scale (equivalent sphere diameter) `d_p` \[m\].
         d_p: f64,
         /// Gas dynamic viscosity `μ_g` [Pa·s].
         mu_g: f64,
@@ -109,7 +109,7 @@ pub enum HeatTransferCorrelation {
     ///
     /// Validated over `0.35 <= ε <= 1.0` and `Re_p <= 1e5`.
     Gunn {
-        /// Characteristic solid length scale `d_p` [m].
+        /// Characteristic solid length scale `d_p` \[m\].
         d_p: f64,
         /// Gas dynamic viscosity `μ_g` [Pa·s].
         mu_g: f64,
@@ -213,7 +213,7 @@ pub struct HeatExchangeConfig {
 pub struct PeriPointThermal {
     /// Local `PeriNs` atom index for each coupled point.
     pub point_indices: Vec<usize>,
-    /// Solid temperature `T_s` [K] for each coupled point.
+    /// Solid temperature `T_s` \[K\] for each coupled point.
     pub temps: Vec<f64>,
 }
 
@@ -225,9 +225,9 @@ pub struct InterphaseHeatTransfer {
     /// Per-point volumetric heat source `q_ext,p = Q̇_{gs,p} / V_p` [W/m³_solid]
     /// written into `PeriThermalAtom.heat_source`.
     pub q_dot_solid: Vec<f64>,
-    /// Per-point heat transfer rate `Q̇_{gs,p}` [W] (positive = gas → solid).
+    /// Per-point heat transfer rate `Q̇_{gs,p}` \[W\] (positive = gas → solid).
     pub q_watts: Vec<f64>,
-    /// Compensated sum `Σ_p Q̇_{gs,p}` [W] over all coupled points.
+    /// Compensated sum `Σ_p Q̇_{gs,p}` \[W\] over all coupled points.
     pub total_q_watts: f64,
 }
 
@@ -237,7 +237,7 @@ pub struct InterphaseHeatTransfer {
 pub struct CfdEnergySourceField {
     /// Volumetric gas energy source `S_{E,c} = -(1/V_c) Σ_p w_{p,c} Q̇_{gs,p}` [W/m³].
     pub s_e: Vec<f64>,
-    /// Compensated sum `Σ_c V_c S_{E,c}` [W] over all local cells (equals
+    /// Compensated sum `Σ_c V_c S_{E,c}` \[W\] over all local cells (equals
     /// `-total_q_watts` to floating-point round-off).
     pub total_s_e_watts: f64,
 }
@@ -458,7 +458,7 @@ pub fn compute_interphase_heat_exchange_global(
 
 // ─── Energy conservation diagnostics ─────────────────────────────────────────
 
-/// Total gas energy `Σ_{c local} V_c (ε ρ E)_c` [J] using Neumaier compensated
+/// Total gas energy `Σ_{c local} V_c (ε ρ E)_c` \[J\] using Neumaier compensated
 /// summation.
 pub fn total_gas_energy<M: FvMesh>(mesh: &M, state: &CfdState) -> f64 {
     let mut sum = 0.0f64;
@@ -471,7 +471,7 @@ pub fn total_gas_energy<M: FvMesh>(mesh: &M, state: &CfdState) -> f64 {
     sum + comp
 }
 
-/// Total solid thermal energy `Σ_{p=0..nlocal} (ρ_s c_s)_p V_p T_{s,p}` [J]
+/// Total solid thermal energy `Σ_{p=0..nlocal} (ρ_s c_s)_p V_p T_{s,p}` \[J\]
 /// using Neumaier compensated summation.
 pub fn total_solid_energy(pd: &PeriAtom, th: &PeriThermalAtom, nlocal: usize) -> f64 {
     let mut sum = 0.0f64;

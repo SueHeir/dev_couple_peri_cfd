@@ -3,7 +3,7 @@
 //!
 //! ## Formulation
 //!
-//! In a porous medium with void fraction `ε = 1 - φ`, permeability `K` [m²],
+//! In a porous medium with void fraction `ε = 1 - φ`, permeability `K` \[m²\],
 //! and Forchheimer inertial coefficient `β_F` [m⁻¹], the steady pressure drop
 //! per unit length is
 //!
@@ -67,9 +67,9 @@ pub enum PermeabilityLaw {
     /// Zero drag (`1/K = 0`, `β_F = 0`).
     #[default]
     Zero,
-    /// Constant permeability `K` [m²] and Forchheimer coefficient `β_F` [m⁻¹].
+    /// Constant permeability `K` \[m²\] and Forchheimer coefficient `β_F` [m⁻¹].
     Constant {
-        /// Intrinsic permeability `K` [m²] (must be `> 0`).
+        /// Intrinsic permeability `K` \[m²\] (must be `> 0`).
         permeability: f64,
         /// Forchheimer inertial resistance coefficient `β_F` [m⁻¹] (`>= 0`).
         forchheimer: f64,
@@ -77,22 +77,22 @@ pub enum PermeabilityLaw {
     /// Kozeny–Carman porosity-scaled Darcy–Forchheimer law around a reference
     /// state `(K_ref, β_F,ref)` at void fraction `ε_ref`.
     KozenyCarman {
-        /// Reference permeability `K_ref` [m²] at `ε = ε_ref`.
+        /// Reference permeability `K_ref` \[m²\] at `ε = ε_ref`.
         k_ref: f64,
         /// Reference void fraction `ε_ref ∈ (0, 1)`.
         eps_ref: f64,
         /// Reference Forchheimer coefficient `β_F,ref` [m⁻¹] at `ε = ε_ref`.
         forchheimer_ref: f64,
     },
-    /// Ergun (1952) packed-bed closure (150 / 1.75) for spheres of diameter `d` [m].
+    /// Ergun (1952) packed-bed closure (150 / 1.75) for spheres of diameter `d` \[m\].
     Ergun {
-        /// Characteristic particle/grain diameter `d` [m].
+        /// Characteristic particle/grain diameter `d` \[m\].
         diameter: f64,
     },
     /// MacDonald et al. (1979) packed-bed closure (180 / 1.8) for spheres of
-    /// diameter `d` [m].
+    /// diameter `d` \[m\].
     MacDonald {
-        /// Characteristic particle/grain diameter `d` [m].
+        /// Characteristic particle/grain diameter `d` \[m\].
         diameter: f64,
     },
     /// Davies (1952/1953) empirical permeability correlation for random fibrous
@@ -110,7 +110,7 @@ pub enum PermeabilityLaw {
     /// - J. C. Ward, *Turbulent Flow in Porous Media*,
     ///   J. Hydraulics Div. ASCE, Vol. 90, No. HY5 (1964), pp. 1–12.
     DaviesFibrous {
-        /// Mean fiber diameter `d_f` [m].
+        /// Mean fiber diameter `d_f` \[m\].
         fiber_diameter: f64,
         /// Dimensionless Ward Forchheimer coefficient `c_F` (`>= 0`, e.g. `0.05–0.55`).
         forchheimer_cf: f64,
@@ -217,7 +217,7 @@ impl PermeabilityLaw {
         }
     }
 
-    /// Drag relaxation timescale `τ_drag = ε ρ / β_DF` [s] (returns `f64::INFINITY`
+    /// Drag relaxation timescale `τ_drag = ε ρ / β_DF` \[s\] (returns `f64::INFINITY`
     /// when `β_DF == 0`).
     #[inline]
     pub fn relaxation_timescale(&self, eps: f64, rho: f64, mu: f64, rel_speed: f64) -> f64 {
@@ -351,7 +351,7 @@ pub struct PointImplicitDrag {
 }
 
 /// Solve the exact point-implicit Darcy–Forchheimer momentum update for one
-/// substage of size `dt` [s]:
+/// substage of size `dt` \[s\]:
 ///
 /// ```text
 ///   (m_g_pred + dt β_DF(|w*|)) w* = m_g_pred w_pred,
@@ -419,17 +419,17 @@ pub fn point_implicit_darcy_forchheimer(
     }
 }
 
-/// Interphase fluid forces acting on one PD material point [N].
+/// Interphase fluid forces acting on one PD material point \[N\].
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PointForce {
-    /// Darcy–Forchheimer drag force exerted by gas on this PD point [N].
+    /// Darcy–Forchheimer drag force exerted by gas on this PD point \[N\].
     pub drag: Vec3,
-    /// Pressure-gradient (buoyancy) force `-V_p ∇p` on this PD point [N].
+    /// Pressure-gradient (buoyancy) force `-V_p ∇p` on this PD point \[N\].
     pub pressure_grad: Vec3,
 }
 
 impl PointForce {
-    /// Total fluid force `F_drag + F_pgrad` acting on this PD point [N].
+    /// Total fluid force `F_drag + F_pgrad` acting on this PD point \[N\].
     #[inline]
     pub fn total(&self) -> Vec3 {
         [
@@ -449,16 +449,16 @@ pub struct InterphaseForceField {
     /// matching the CFD integrator's stage weights so `ΔP_gas + ΔP_solid = 0`
     /// to machine round-off for both Forward Euler and TVD-RK3.
     pub step_forces: Vec<PointForce>,
-    /// Diagnostic: total CFD drag momentum sink `Σ_c V_c S_mom,c` from latest eval [N].
+    /// Diagnostic: total CFD drag momentum sink `Σ_c V_c S_mom,c` from latest eval \[N\].
     pub total_cfd_drag_sink: Vec3,
-    /// Diagnostic: total PD drag force `Σ_p F_drag,p` from latest eval [N].
+    /// Diagnostic: total PD drag force `Σ_p F_drag,p` from latest eval \[N\].
     pub total_pd_drag_force: Vec3,
-    /// Diagnostic: total PD pressure-gradient force `Σ_p (-V_p ∇p_p)` from latest eval [N].
+    /// Diagnostic: total PD pressure-gradient force `Σ_p (-V_p ∇p_p)` from latest eval \[N\].
     pub total_pd_pgrad_force: Vec3,
 }
 
 impl InterphaseForceField {
-    /// Sum of `step_forces[i].drag` over all points [N].
+    /// Sum of `step_forces[i].drag` over all points \[N\].
     pub fn total_step_drag(&self) -> Vec3 {
         let mut s = [0.0; 3];
         for f in &self.step_forces {
@@ -469,7 +469,7 @@ impl InterphaseForceField {
         s
     }
 
-    /// Sum of `step_forces[i].pressure_grad` over all points [N].
+    /// Sum of `step_forces[i].pressure_grad` over all points \[N\].
     pub fn total_step_pgrad(&self) -> Vec3 {
         let mut s = [0.0; 3];
         for f in &self.step_forces {
@@ -480,7 +480,7 @@ impl InterphaseForceField {
         s
     }
 
-    /// Sum of `step_forces[i].total()` over all points [N].
+    /// Sum of `step_forces[i].total()` over all points \[N\].
     pub fn total_step_force(&self) -> Vec3 {
         let d = self.total_step_drag();
         let p = self.total_step_pgrad();
@@ -491,11 +491,11 @@ impl InterphaseForceField {
 /// Summary returned by [`assemble_darcy_forchheimer_exchange`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DragExchangeTotals {
-    /// Total CFD drag momentum sink `Σ_c V_c S_mom,c` [N].
+    /// Total CFD drag momentum sink `Σ_c V_c S_mom,c` \[N\].
     pub cfd_drag_sink: Vec3,
-    /// Total PD drag force `Σ_p F_drag,p` [N].
+    /// Total PD drag force `Σ_p F_drag,p` \[N\].
     pub pd_drag_force: Vec3,
-    /// Total PD pressure-gradient force `Σ_p (-V_p ∇p_p)` [N].
+    /// Total PD pressure-gradient force `Σ_p (-V_p ∇p_p)` \[N\].
     pub pd_pgrad_force: Vec3,
 }
 
@@ -533,7 +533,7 @@ pub fn assemble_darcy_forchheimer_exchange(
 }
 
 /// Evaluate Darcy–Forchheimer drag + `-V_p ∇p` on a serial [`UniformMesh`] with
-/// substage timestep `dt` [s] (used by [`DragIntegration::PointImplicit`]).
+/// substage timestep `dt` \[s\] (used by [`DragIntegration::PointImplicit`]).
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_darcy_forchheimer_exchange_with_dt(
     mesh: &UniformMesh,
@@ -594,7 +594,7 @@ pub fn assemble_darcy_forchheimer_exchange_global(
 }
 
 /// Evaluate Darcy–Forchheimer drag + `-V_p ∇p` on a (possibly MPI-decomposed)
-/// [`UniformMesh`] with substage timestep `dt` [s], depositing the
+/// [`UniformMesh`] with substage timestep `dt` \[s\], depositing the
 /// equal-and-opposite drag sink into `state.rhs` using the exact same
 /// conservative stencil weights `w_{p,c}` as deposition and interpolation.
 #[allow(clippy::too_many_arguments)]
@@ -917,12 +917,12 @@ impl Plugin for DarcyForchheimerPlugin {
 }
 
 /// Subsonic pressure inlet boundary condition: prescribed static pressure `p`
-/// [Pa] and temperature `t` [K], with velocity extrapolated from the interior
+/// \[Pa\] and temperature `t` \[K\], with velocity extrapolated from the interior
 /// cell (assuming pure gas `ε = 1` at the physical boundary).
 pub struct PressureInlet {
-    /// Prescribed static pressure `p` [Pa].
+    /// Prescribed static pressure `p` \[Pa\].
     pub p: f64,
-    /// Prescribed static temperature `T` [K].
+    /// Prescribed static temperature `T` \[K\].
     pub t: f64,
 }
 
@@ -939,9 +939,9 @@ impl BoundaryCondition for PressureInlet {
 }
 
 /// Exact analytic steady compressible isothermal Darcy–Forchheimer pressure
-/// drop `Δp = p_in - p_out` [Pa] for a uniform porous slab of length `L` [m],
+/// drop `Δp = p_in - p_out` \[Pa\] for a uniform porous slab of length `L` \[m\],
 /// void fraction `ε`, mass flux `G = ρ u_sup` [kg/(m²·s)], temperature `T_0`
-/// [K], and downstream pressure `p_out` [Pa].
+/// \[K\], and downstream pressure `p_out` \[Pa\].
 ///
 /// Solves the exact 1-D steady momentum integral
 /// ```text

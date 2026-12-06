@@ -37,7 +37,7 @@ use crate::seam::{add_interphase_forces_system, push_peri_points, PeriSolidFract
 /// state-based LPS porous solid on `PeriNs`.
 #[derive(Clone, Debug)]
 pub struct StateSolidSpec {
-    /// Effective bulk Young's modulus `E` of the porous skeleton [Pa].
+    /// Effective bulk Young's modulus `E` of the porous skeleton \[Pa\].
     pub youngs_mod: f64,
     /// Effective Poisson's ratio `ν ∈ (-1, 0.5)` of the porous skeleton
     /// (well below 0.5 so the skeleton compacts under flow).
@@ -46,34 +46,34 @@ pub struct StateSolidSpec {
     pub bulk_density: f64,
     /// Reference solid volume fraction `φ_0 ∈ (0, 1]` of the undeformed solid.
     pub phi0: f64,
-    /// Peridynamic horizon `δ` [m].
+    /// Peridynamic horizon `δ` \[m\].
     pub horizon: f64,
     /// State-based LPS quadrature and surface-correction options.
     pub state_cfg: StateConfig,
-    /// Simulation box lower corner `[x_lo, y_lo, z_lo]` [m].
+    /// Simulation box lower corner `[x_lo, y_lo, z_lo]` \[m\].
     pub box_lo: Vec3,
-    /// Simulation box upper corner `[x_hi, y_hi, z_hi]` [m].
+    /// Simulation box upper corner `[x_hi, y_hi, z_hi]` \[m\].
     pub box_hi: Vec3,
     /// Per-axis periodicity flags `[px, py, pz]` for bond family and minimum-image.
     pub periodic: [bool; 3],
-    /// PD integration timestep `dt` [s].
+    /// PD integration timestep `dt` \[s\].
     pub dt: f64,
 }
 
 impl StateSolidSpec {
-    /// Bulk modulus `K = E / (3 (1 - 2 ν))` [Pa].
+    /// Bulk modulus `K = E / (3 (1 - 2 ν))` \[Pa\].
     #[inline]
     pub fn bulk_modulus(&self) -> f64 {
         self.youngs_mod / (3.0 * (1.0 - 2.0 * self.poisson_ratio))
     }
 
-    /// Shear modulus `μ = E / (2 (1 + ν))` [Pa].
+    /// Shear modulus `μ = E / (2 (1 + ν))` \[Pa\].
     #[inline]
     pub fn shear_modulus(&self) -> f64 {
         self.youngs_mod / (2.0 * (1.0 + self.poisson_ratio))
     }
 
-    /// Oedometric (uniaxial-strain) modulus `M = K + 4μ/3 = E(1-ν)/((1+ν)(1-2ν))` [Pa].
+    /// Oedometric (uniaxial-strain) modulus `M = K + 4μ/3 = E(1-ν)/((1+ν)(1-2ν))` \[Pa\].
     #[inline]
     pub fn oedometric_modulus(&self) -> f64 {
         self.bulk_modulus() + (4.0 / 3.0) * self.shear_modulus()
@@ -109,14 +109,14 @@ pub struct ClampCollar {
     /// When `true`, constrain `u_y = u_z = 0` on all points (pure 1-D uniaxial
     /// strain when lateral faces are periodic).
     pub uniaxial_x_only: bool,
-    /// Diagnostic: exact clamp reaction force `R_clamp = -Σ_{i ∈ C} (F_int + F_ext)` [N]
+    /// Diagnostic: exact clamp reaction force `R_clamp = -Σ_{i ∈ C} (F_int + F_ext)` \[N\]
     /// exerted by the clamp on the solid.
     pub clamp_reaction: Vec3,
-    /// Diagnostic: total external fluid + body force summed over all points [N].
+    /// Diagnostic: total external fluid + body force summed over all points \[N\].
     pub total_external_force: Vec3,
-    /// Diagnostic: maximum residual force magnitude on free points [N].
+    /// Diagnostic: maximum residual force magnitude on free points \[N\].
     pub max_free_force: f64,
-    /// Diagnostic: total kinetic energy of free points [J].
+    /// Diagnostic: total kinetic energy of free points \[J\].
     pub kinetic_energy: f64,
 }
 
@@ -528,8 +528,8 @@ pub fn init_state_families_serial(
 /// Build an in-process `PeriNs` sub-App running compressible state-based LPS
 /// peridynamics (`peri_state`) + [`VelocityVerletPlugin`] + [`ClampCollar`].
 ///
-/// `points[i].volume` MUST be the **bulk** peridynamic cell volume `Δx³` [m³];
-/// [`PeriSolidFraction`] is registered with `spec.phi0` so [`export_peri_points`]
+/// `points[i].volume` MUST be the **bulk** peridynamic cell volume `Δx³` \[m³\];
+/// [`PeriSolidFraction`] is registered with `spec.phi0` so [`crate::seam::export_peri_points`]
 /// exports the physical solid material volume `V_solid = φ_0 Δx³` to the CFD
 /// sub-App.
 pub fn build_state_peri_subapp(
