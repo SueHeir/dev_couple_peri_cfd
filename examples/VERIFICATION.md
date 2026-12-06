@@ -311,3 +311,40 @@ pseudo-steps per macroscopic step with `O(10⁻⁶–10⁻⁴)` fidelity against
 RK3. Limitations: quantitative gates are 1-D stationary-solid or uniform
 transient; cold-start low-Mach relaxation still uses explicit RK3 pseudo-time
 marching (without low-Mach preconditioning or multigrid acceleration).
+
+---
+
+## Rung F3 Addendum — 1/2/4-Rank MPI LTNE Heat-Exchange Invariance (`PeriThermalPlugin` + `peri_cfd`)
+
+[`bench_f3_mpi_ltne`](bench_f3_mpi_ltne/README.md) (run in `--release` mode on
+**`Elizabeths-Mac-Mini-2`**, `arm64-apple-darwin`, OpenMPI 5.0.11) verifies
+1/2/4-rank (`1×1×1`, `2×1×1`, `2×2×1`) MPI decomposition invariance for two-way
+coupled LTNE heat exchange combining live SOIL MPI ghost exchange in
+`PeriThermalPlugin` (including odd-reflected `FixedLayerMode::Mirror`) and
+MPI-routed `peri_cfd` thermal coupling (`feature = "mpi-routing"`) across both
+`Trilinear` (B1) and `QuadraticBSpline` (B2) kernels with intentionally
+misaligned SOIL and CFD `x`-rank cuts:
+
+| Benchmark | Evidence tier | Measured result | Pass band | Status |
+|---|---|---|---|---|
+| [`bench_f3_mpi_ltne`](bench_f3_mpi_ltne/README.md) (Gate 1: Steady 2-D LTNE slab, `PeriThermalPlugin` + `FixedLayerMode::Mirror`, `Elizabeths-Mac-Mini-2`) | 1/2/4-rank MPI invariance (`1×1×1`, `2×1×1`, `2×2×1`) + analytical steady LTNE slab + heat-pair conservation | `T_g / T_s` L2 `0.381% / 0.185%` (`B1`), `0.383% / 0.182%` (`B2`); flux balance `0.030%`; heat-pair sym `2.20e-16 – 3.38e-16`; `y`-spread `≤ 7.59e-13`; 1/2/4-rank invariance vs. serial `T_g ≤ 4.60e-14`, `T_s ≤ 2.64e-13`, `q_cond ≤ 1.45e-12`, `Q_int ≤ 5.08e-12` | `T_g, T_s, flux ≤ 2.0%`; heat pair `≤ 1e-13`; `y`-spread & rank invariance `≤ 1e-11` (unrelaxed) | **PASS** |
+| [`bench_f3_mpi_ltne`](bench_f3_mpi_ltne/README.md) (Gate 2: Transient 2-D Schumann 1929, `NTU = 2`, `WakaoKaguei`, `Elizabeths-Mac-Mini-2`) | 1/2/4-rank MPI invariance (`1×1×1`, `2×1×1`, `2×2×1`) + analytical Bessel-series Schumann (1929) + heat-pair conservation | Snap `Θ_g / Θ_s` L2 `0.329% / 0.307%` (`B1`), `0.321% / 0.252%` (`B2`); breakthrough `Θ_g / Θ_s` L2 `1.445% / 1.011%` (`B1`), `1.427% / 0.634%` (`B2`); heat-pair sym `2.20e-16 – 4.42e-16`; `y`-spread `≤ 1.97e-13`; 1/2/4-rank invariance vs. serial `snap ≤ 5.43e-12`, `bt ≤ 1.25e-12` | snap & bt L2 `≤ 2.0%`; heat pair `≤ 1e-13`; `y`-spread & rank invariance `≤ 1e-11` (unrelaxed) | **PASS** |
+
+![Steady 2-D LTNE slab profiles and 1/2/4-rank invariance vs serial](bench_f3_mpi_ltne/plots/mpi_ltne_slab_invariance.png)
+
+![Transient Schumann (1929) breakthrough and 1/2/4-rank invariance vs serial](bench_f3_mpi_ltne/plots/mpi_schumann_invariance.png)
+
+**Honest read:** proves exact 1/2/4-rank (`1×1×1`, `2×1×1`, `2×2×1`) MPI
+decomposition invariance and machine-precision interphase heat-pair
+conservation across both `Trilinear` and `QuadraticBSpline` kernels for live
+`PeriThermalPlugin` + `peri_cfd` LTNE coupling (including odd-reflected
+`FixedLayerMode::Mirror` collars and misaligned SOIL/CFD rank boundaries).
+Also caught and fixed a sub-App double-`prepare()` bug in
+`couple_peri_cfd_thermal` (`crates/peri_cfd/src/heat.rs`) that previously ran
+`PeriLatticePlugin` twice; `couple_peri_cfd` and `couple_peri_cfd_momentum`
+should receive the same `SubApps::prepare` cleanup in a follow-up. Stationary
+uniform Cartesian meshes with `∂ε/∂t = 0` are tested here; periodic CFD
+boundary wrapping across MPI ranks remains deferred in `cfd_boundary` (CFD uses
+`SlipWall` in `y`/`z`, while SOIL thermal bonds and coupling stencils wrap
+periodically in `y`), and deforming thermo-mechanical MPI invariance belongs to
+Rung F4+.

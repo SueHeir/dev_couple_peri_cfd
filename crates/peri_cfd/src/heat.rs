@@ -1047,9 +1047,10 @@ pub fn couple_peri_cfd_thermal(
     );
     cfd.add_update_system(interpolate_gas_system, MeshScheduleSet::Output);
 
-    peri.prepare();
-    cfd.prepare();
-
+    // Note: do not call `peri.prepare()` / `cfd.prepare()` before
+    // `parent.add_subapp_typed` — `parent.prepare()` prepares each sub-App
+    // once; preparing beforehand causes sub-App `Setup` systems (such as
+    // `PeriLatticePlugin::peri_lattice_insert`) to execute twice.
     let mut parent = App::new();
     parent.add_subapp_typed::<PeriNs>(peri);
     parent.add_subapp_typed::<CfdNs>(cfd);
@@ -1065,6 +1066,17 @@ pub fn couple_peri_cfd_thermal(
         CouplePhase::TickPeri,
     );
     parent.prepare();
+    // Prepare both sub-Apps through `SubApps::prepare` so their `Setup`
+    // schedules (e.g. `PeriLatticePlugin`, `UniformMesh::decompose_mesh`) run
+    // exactly once before the first `CouplePhase::Export`, and `tick_n_times`
+    // sees `ParticipantState::Prepared` without re-running setup.
+    if let Some(cell) = parent.resource_cell(TypeId::of::<grass_multi::SubApps>()) {
+        let mut br = cell.borrow_mut();
+        if let Some(subs) = br.downcast_mut::<grass_multi::SubApps>() {
+            subs.prepare("peri");
+            subs.prepare("cfd");
+        }
+    }
     parent
 }
 
