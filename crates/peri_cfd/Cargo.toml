@@ -20,6 +20,7 @@ dem-closures = ["dep:dem_cfd"]
 [dependencies]
 dem_cfd = { workspace = true, optional = true }
 peri_atom.workspace = true
+peri_state.workspace = true
 peri_thermal.workspace = true
 cfd_boundary.workspace = true
 cfd_eos.workspace = true
@@ -27,6 +28,7 @@ cfd_riemann.workspace = true
 cfd_solver.workspace = true
 cfd_state.workspace = true
 soil_core.workspace = true
+soil_verlet.workspace = true
 field_core.workspace = true
 grass_app.workspace = true
 grass_io.workspace = true
@@ -34,6 +36,3 @@ grass_multi.workspace = true
 grass_mpi = { workspace = true, optional = true }
 grass_scheduler.workspace = true
 serde.workspace = true
-
-[dev-dependencies]
-soil_verlet.workspace = true

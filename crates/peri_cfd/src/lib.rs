@@ -28,6 +28,7 @@ pub mod euler_porous;
 pub mod heat;
 pub mod interp;
 pub mod seam;
+pub mod solid;
 
 /// Common imports for coupled PD ↔ CFD drivers and verification benchmarks.
 pub mod prelude {
@@ -69,10 +70,17 @@ pub mod prelude {
         interpolate_gas_to_points_global, GasStateAtPoint, InterpolatedGasField,
     };
     pub use crate::seam::{
-        apply_interphase_forces_system, apply_interphase_velocity_kick_system, build_peri_subapp,
-        couple_peri_cfd, couple_peri_cfd_momentum, deposit_points_system, export_peri_points,
-        import_gas_state, import_interphase_forces, init_peri_points_system,
-        inspect_subapp_resource, interpolate_gas_system, push_peri_points, read_subapp_resource,
-        with_subapp_resource, CfdNs, CouplePhase, InitialPeriPoints, PeriNs, R_GAS,
+        add_interphase_forces_system, apply_interphase_forces_system,
+        apply_interphase_velocity_kick_system, build_peri_subapp, couple_peri_cfd,
+        couple_peri_cfd_momentum, deposit_points_system, export_peri_points, import_gas_state,
+        import_interphase_forces, init_peri_points_system, inspect_subapp_resource,
+        interpolate_gas_system, push_peri_points, read_subapp_resource, with_subapp_resource,
+        CfdNs, CouplePhase, InitialPeriPoints, PeriNs, PeriSolidFraction, R_GAS,
+    };
+    pub use crate::solid::{
+        apply_body_and_fluid_forces_system, build_state_peri_subapp,
+        clamp_and_damp_post_force_system, clamp_and_quench_post_integration_system,
+        init_state_families_serial, ClampCollar, StateSolidSpec, SOLID_CLAMP_FORCE_LABEL,
+        SOLID_EXT_FORCE_LABEL,
     };
 }

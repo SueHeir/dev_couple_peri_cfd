@@ -95,6 +95,26 @@ pub enum PermeabilityLaw {
         /// Characteristic particle/grain diameter `d` [m].
         diameter: f64,
     },
+    /// Davies (1952/1953) empirical permeability correlation for random fibrous
+    /// porous media (`φ ∈ [0.006, 0.30]`), paired with Ward (1964) Forchheimer
+    /// inertial resistance `β_F = c_F / √K`:
+    ///
+    /// ```text
+    ///   1 / K(φ) = 64 φ^(3/2) (1 + 56 φ³) / d_f²
+    ///   β_F(φ)   = c_F / √K(φ)
+    /// ```
+    ///
+    /// References:
+    /// - C. N. Davies, *The Separation of Airborne Dust and Particles*,
+    ///   Proc. Inst. Mech. Eng., Section B, Vol. 1B, No. 5 (1952–1953), pp. 185–213.
+    /// - J. C. Ward, *Turbulent Flow in Porous Media*,
+    ///   J. Hydraulics Div. ASCE, Vol. 90, No. HY5 (1964), pp. 1–12.
+    DaviesFibrous {
+        /// Mean fiber diameter `d_f` [m].
+        fiber_diameter: f64,
+        /// Dimensionless Ward Forchheimer coefficient `c_F` (`>= 0`, e.g. `0.05–0.55`).
+        forchheimer_cf: f64,
+    },
 }
 
 impl PermeabilityLaw {
@@ -131,6 +151,16 @@ impl PermeabilityLaw {
                 let eps3 = eps * eps * eps;
                 let inv_k = 180.0 * phi * phi / (eps3 * diameter * diameter);
                 let beta_f = 1.8 * phi / (eps3 * diameter);
+                (inv_k, beta_f)
+            }
+            Self::DaviesFibrous {
+                fiber_diameter,
+                forchheimer_cf,
+            } => {
+                let phi15 = phi * phi.sqrt();
+                let phi3 = phi * phi * phi;
+                let inv_k = 64.0 * phi15 * (1.0 + 56.0 * phi3) / (fiber_diameter * fiber_diameter);
+                let beta_f = forchheimer_cf * inv_k.sqrt();
                 (inv_k, beta_f)
             }
         }
