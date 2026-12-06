@@ -51,7 +51,8 @@ use peri_thermal::{
     BOND_INTACT,
 };
 use soil_core::{
-    Atom, AtomDataRegistry, BondEntry, BondStore, Domain, ParticleSimScheduleSet, Real, RunConfig,
+    Atom, AtomDataRegistry, BondEntry, BondStore, CommBuffers, CommConfig, CommResource,
+    CommTopology, Domain, ParticleSimScheduleSet, Real, RunConfig, SingleProcessComm,
 };
 
 use crate::deposit::{
@@ -611,6 +612,15 @@ pub fn build_peri_thermal_subapp(
     app.add_resource(table);
     app.add_resource(domain);
     app.add_resource(RunConfig::default());
+    app.add_resource(CommResource(Box::new(SingleProcessComm::new())));
+    app.add_resource(CommConfig::default());
+    app.add_resource(CommTopology {
+        swap_directions: [[-1, -1, -1], [-1, -1, -1]],
+        periodic_swap: [[0.0; 3], [0.0; 3]],
+        swap_data: Vec::new(),
+        maxneed: [0, 0, 0],
+    });
+    app.add_resource(CommBuffers::default());
     let th_state = PeriThermalState {
         families_initialized: true,
         ..Default::default()
