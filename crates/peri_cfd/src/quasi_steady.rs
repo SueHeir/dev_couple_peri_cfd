@@ -1357,10 +1357,13 @@ fn solve_small_linear(m: usize, a_in: &[[f64; 8]; 8], b_in: &[f64; 8]) -> Option
             b.swap(k, piv);
         }
         let inv_diag = 1.0 / a[k][k];
-        for i in (k + 1)..m {
-            let factor = a[i][k] * inv_diag;
-            for j in k..m {
-                a[i][j] -= factor * a[k][j];
+        let (head, tail) = a.split_at_mut(k + 1);
+        let pivot_row = &head[k];
+        for (i_off, row) in tail.iter_mut().enumerate().take(m - (k + 1)) {
+            let i = k + 1 + i_off;
+            let factor = row[k] * inv_diag;
+            for (aij, &akj) in row[k..m].iter_mut().zip(&pivot_row[k..m]) {
+                *aij -= factor * akj;
             }
             b[i] -= factor * b[k];
         }
@@ -1458,8 +1461,8 @@ fn apply_anderson_step<H: CfdAdvanceHost>(host: &mut H, reg_rel: f64) -> bool {
                             for i in 0..m_cur {
                                 let off_i = i * vec_len + base;
                                 let mut bi = 0.0;
-                                for k in 0..5 {
-                                    bi += w2[k] * bufs.aa_df[off_i + k] * bufs.aa_f_curr[base + k];
+                                for (k, &w2_k) in w2.iter().enumerate() {
+                                    bi += w2_k * bufs.aa_df[off_i + k] * bufs.aa_f_curr[base + k];
                                 }
                                 b_vec[i] += bi;
                                 for (j, hij_slot) in
@@ -1467,8 +1470,8 @@ fn apply_anderson_step<H: CfdAdvanceHost>(host: &mut H, reg_rel: f64) -> bool {
                                 {
                                     let off_j = j * vec_len + base;
                                     let mut hij = 0.0;
-                                    for k in 0..5 {
-                                        hij += w2[k]
+                                    for (k, &w2_k) in w2.iter().enumerate() {
+                                        hij += w2_k
                                             * bufs.aa_df[off_i + k]
                                             * bufs.aa_df[off_j + k];
                                     }
@@ -1477,8 +1480,9 @@ fn apply_anderson_step<H: CfdAdvanceHost>(host: &mut H, reg_rel: f64) -> bool {
                             }
                         }
                         for i in 0..m_cur {
-                            for j in 0..i {
-                                h_mat[i][j] = h_mat[j][i];
+                            let (upper, lower) = h_mat.split_at_mut(i);
+                            for (j, row_j) in upper.iter().enumerate() {
+                                lower[0][j] = row_j[i];
                             }
                         }
                         (m_cur, h_mat, b_vec)
@@ -1505,10 +1509,15 @@ fn apply_anderson_step<H: CfdAdvanceHost>(host: &mut H, reg_rel: f64) -> bool {
             if comm_res.size() > 1 {
                 for i in 0..m_cur {
                     b_vec[i] = comm_res.0.all_reduce_sum_f64(b_vec[i]);
-                    for j in i..m_cur {
-                        let g = comm_res.0.all_reduce_sum_f64(h_mat[i][j]);
-                        h_mat[i][j] = g;
-                        h_mat[j][i] = g;
+                    let g_ii = comm_res.0.all_reduce_sum_f64(h_mat[i][i]);
+                    h_mat[i][i] = g_ii;
+                    let (top, bot) = h_mat.split_at_mut(i + 1);
+                    let row_i = &mut top[i];
+                    for (j_off, row_j) in bot.iter_mut().enumerate().take(m_cur - (i + 1)) {
+                        let j = i + 1 + j_off;
+                        let g = comm_res.0.all_reduce_sum_f64(row_i[j]);
+                        row_i[j] = g;
+                        row_j[i] = g;
                     }
                 }
             }

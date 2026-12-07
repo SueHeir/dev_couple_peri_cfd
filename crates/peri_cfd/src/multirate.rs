@@ -589,26 +589,23 @@ impl MultirateSolidSnapshot {
         let inv_dt = 1.0 / dt_exch.max(1.0e-30);
         let mut max_dt = 0.0_f64;
         let mut max_rel_dt = 0.0_f64;
-        let n_t = temps.len().min(self.prev_temp.len());
-        for i in 0..n_t {
-            let d = (temps[i] - self.prev_temp[i]).abs();
+        for (&t_cur, &t_prev) in temps.iter().zip(self.prev_temp.iter()) {
+            let d = (t_cur - t_prev).abs();
             max_dt = max_dt.max(d);
-            let scale = temps[i].abs().max(self.prev_temp[i].abs()).max(1.0);
+            let scale = t_cur.abs().max(t_prev.abs()).max(1.0);
             max_rel_dt = max_rel_dt.max(d / scale);
         }
 
         let mut max_dphi = 0.0_f64;
-        let n_p = phi.len().min(self.prev_phi.len());
-        for i in 0..n_p {
-            max_dphi = max_dphi.max((phi[i] - self.prev_phi[i]).abs());
+        for (&p_cur, &p_prev) in phi.iter().zip(self.prev_phi.iter()) {
+            max_dphi = max_dphi.max((p_cur - p_prev).abs());
         }
 
         let mut max_rel_dmdot = 0.0_f64;
         let floor = mass_source_floor.max(1.0e-30);
-        let n_m = mdot.len().min(self.prev_mdot.len());
-        for i in 0..n_m {
-            let d = (mdot[i] - self.prev_mdot[i]).abs();
-            let scale = mdot[i].abs().max(self.prev_mdot[i].abs()).max(floor);
+        for (&m_cur, &m_prev) in mdot.iter().zip(self.prev_mdot.iter()) {
+            let d = (m_cur - m_prev).abs();
+            let scale = m_cur.abs().max(m_prev.abs()).max(floor);
             if d > 0.0 {
                 max_rel_dmdot = max_rel_dmdot.max(d / scale);
             }

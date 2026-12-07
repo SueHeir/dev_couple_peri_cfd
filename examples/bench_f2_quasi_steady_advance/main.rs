@@ -580,9 +580,9 @@ fn run_ltne_slab(nx: usize, ratio_target: Option<f64>) -> LtneSlabOut {
         let max_dts = inspect_subapp_resource::<AtomDataRegistry, f64>(&parent, "peri", |reg| {
             let th = reg.expect::<PeriThermalAtom>("check");
             let mut m = 0.0f64;
-            for i in 0..n_phys {
-                m = m.max((th.temperature[i] - prev_ts[i]).abs());
-                prev_ts[i] = th.temperature[i];
+            for (&t_cur, t_prev) in th.temperature.iter().zip(prev_ts.iter_mut()).take(n_phys) {
+                m = m.max((t_cur - *t_prev).abs());
+                *t_prev = t_cur;
             }
             m
         });

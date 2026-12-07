@@ -480,8 +480,8 @@ fn point_implicit_quadratic_algebra_limits_and_steady_state() {
         // 1. dt = 0 reduces identically to explicit drag.
         let exp_beta = law.beta_df(eps, rho, mu, w0);
         let r0 = point_implicit_darcy_forchheimer(law, eps, rho, mu, m_g, u_rel, 0.0);
-        for d in 0..3 {
-            let exp_f = exp_beta * u_rel[d];
+        for (d, &u_d) in u_rel.iter().enumerate() {
+            let exp_f = exp_beta * u_d;
             assert!(
                 (r0.force_density[d] - exp_f).abs() <= 1e-14 * exp_f.abs().max(1.0),
                 "dt=0 mismatch on axis {d}"
@@ -493,9 +493,9 @@ fn point_implicit_quadratic_algebra_limits_and_steady_state() {
         for &ratio in &[1e-6, 1e-2, 1.0, 1e2, 1e6] {
             let dt = ratio * tau;
             let r = point_implicit_darcy_forchheimer(law, eps, rho, mu, m_g, u_rel, dt);
-            for d in 0..3 {
+            for (d, &u_d) in u_rel.iter().enumerate() {
                 let lhs = m_g * r.rel_vel[d] + dt * r.force_density[d];
-                let rhs = m_g * u_rel[d];
+                let rhs = m_g * u_d;
                 assert!(
                     (lhs - rhs).abs() <= 1e-13 * rhs.abs().max(1.0),
                     "implicit residual failed for ratio={ratio}: lhs={lhs}, rhs={rhs}"
@@ -511,14 +511,14 @@ fn point_implicit_quadratic_algebra_limits_and_steady_state() {
             let factor = 1.0 + dt * exp_beta / m_g;
             let u_pred_ss = [factor * u_rel[0], factor * u_rel[1], factor * u_rel[2]];
             let r_ss = point_implicit_darcy_forchheimer(law, eps, rho, mu, m_g, u_pred_ss, dt);
-            for d in 0..3 {
+            for (d, &u_d) in u_rel.iter().enumerate() {
                 assert!(
-                    (r_ss.rel_vel[d] - u_rel[d]).abs() <= 1e-12 * w0,
+                    (r_ss.rel_vel[d] - u_d).abs() <= 1e-12 * w0,
                     "steady-state velocity drift for ratio={ratio}: got {}, expected {}",
                     r_ss.rel_vel[d],
-                    u_rel[d]
+                    u_d
                 );
-                let exp_f = exp_beta * u_rel[d];
+                let exp_f = exp_beta * u_d;
                 assert!(
                     (r_ss.force_density[d] - exp_f).abs() <= 1e-12 * exp_f.abs().max(1.0),
                     "steady-state force drift for ratio={ratio}"

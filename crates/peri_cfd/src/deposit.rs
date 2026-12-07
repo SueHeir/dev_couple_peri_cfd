@@ -194,8 +194,13 @@ impl PorosityField {
             return;
         }
         let inv_dt = 1.0 / dt;
-        for c in 0..n {
-            self.deps_dt[c] = (self.eps[c] - eps_prev[c]) * inv_dt;
+        for (dst, (&eps_cur, &eps_p)) in self
+            .deps_dt
+            .iter_mut()
+            .zip(self.eps.iter().zip(eps_prev.iter()))
+            .take(n)
+        {
+            *dst = (eps_cur - eps_p) * inv_dt;
         }
     }
 }
