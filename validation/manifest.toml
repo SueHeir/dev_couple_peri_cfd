@@ -58,3 +58,10 @@ mode = "full"
 kind = "cargo-example"
 command = "cargo run --release --example bench_multirate_long_duration"
 reference = "Generic multirate long-duration porous-slab heating (t_end = 50 s >= 40 s) with characteristic BCs, Darcy-Forchheimer drag, Wakao-Kaguei LTNE + PointImplicitLtnePlugin + peri_thermal conduction, point gas mass/energy sources, and adaptive exchange intervals: short-window equivalence vs explicit RK3 (<= 2.0% dT_s, <= 0.5% T_g, <= 1.0% dp), monotone exchange-interval halving convergence (order >= 0.85), global mass/coupled-energy conservation (<= 1e-4; solid energy <= 1e-12), and wall-clock speed-up."
+
+[[validation]]
+id = "f6_fraction_interface_heatflux"
+mode = "full"
+kind = "cargo-example"
+command = "./examples/bench_f6_fraction_interface_heatflux/run_all.sh"
+reference = "Convective wall heat flux into an impermeable volume-fraction body vs sharp IsothermalWall / IsothermalGhostCellIbmPlugin and analytic Couette, Blasius-Pohlhausen flat plate, and 2-D Fay-Riddell Mach 5 cylinder; global energy conservation <= 1e-13; heat flux <= 10%."

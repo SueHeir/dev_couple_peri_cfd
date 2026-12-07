@@ -584,6 +584,7 @@ pub fn solid_cell_diffusive_precond_system<M: StructuredMesh>(
                 let kappa = thermal_conductivity_pr(mu, gas.gamma, gas.r_gas, pr);
 
                 let mut geom_sum = 0.0f64;
+                let mut max_face_weight = 1.0f64;
                 for axis in 0..3 {
                     let mut lo_raw = raw;
                     let mut hi_raw = raw;
@@ -609,19 +610,51 @@ pub fn solid_cell_diffusive_precond_system<M: StructuredMesh>(
                         adj_solid[c_hi],
                         cfg.closure,
                     );
+                    let eps_f_lo = 0.5 * (por.eps[c_lo] + eps);
+                    let eps_f_hi = 0.5 * (eps + por.eps[c_hi]);
+                    max_face_weight = max_face_weight
+                        .max(chi_lo)
+                        .max(chi_hi)
+                        .max(eps_f_lo)
+                        .max(eps_f_hi);
                     geom_sum += (chi_lo / h_lo + chi_hi / h_hi) / w;
                 }
 
-                let alpha_mom = dt * (4.0 / 3.0) * mu * geom_sum / (eps * p.rho);
-                let alpha_th = dt * kappa * geom_sum / (eps * p.rho * cv);
+                // Local capacitance scaling for inviscid + diffusive stability in
+                // low-void-fraction solid cells: face fluxes carry O(max_face_weight)
+                // while cell capacitance scales with `eps`, so scaling the full
+                // residual vector by `s_cap` preserves the exact steady state
+                // (`rhs == 0`) while keeping the local CFL <= global CFL.
+                let s_cap = (eps / max_face_weight).clamp(1.0e-6, 1.0);
+                let alpha_mom = dt * s_cap * (4.0 / 3.0) * mu * geom_sum / (eps * p.rho);
+                let alpha_th = dt * s_cap * kappa * geom_sum / (eps * p.rho * cv);
 
-                let s_mom = 1.0 / (1.0 + alpha_mom);
-                let s_th = 1.0 / (1.0 + alpha_th);
+                let s_rho = s_cap;
+                let s_mom = s_cap / (1.0 + alpha_mom);
+                let s_th = s_cap / (1.0 + alpha_th);
 
-                state.rhs[c].rho_u *= s_mom;
-                state.rhs[c].rho_v *= s_mom;
-                state.rhs[c].rho_w *= s_mom;
-                state.rhs[c].rho_e *= s_th;
+                let mut rhs_new = ConsVar {
+                    rho: state.rhs[c].rho * s_rho,
+                    rho_u: state.rhs[c].rho_u * s_mom,
+                    rho_v: state.rhs[c].rho_v * s_mom,
+                    rho_w: state.rhs[c].rho_w * s_mom,
+                    rho_e: state.rhs[c].rho_e * s_th,
+                };
+
+                // Positivity-preserving under-relaxation on density and internal energy
+                // inside low-void-fraction solid cells (preserves `rhs == 0` fixed point).
+                let rho_bulk = state.u[c].rho;
+                if dt * rhs_new.rho < -0.5 * rho_bulk {
+                    let relax = (0.5 * rho_bulk) / (-dt * rhs_new.rho);
+                    rhs_new = rhs_new * relax;
+                }
+                let e_bulk = state.u[c].rho_e;
+                if dt * rhs_new.rho_e < -0.5 * e_bulk {
+                    let relax = (0.5 * e_bulk) / (-dt * rhs_new.rho_e);
+                    rhs_new = rhs_new * relax;
+                }
+
+                state.rhs[c] = rhs_new;
             }
         }
     }

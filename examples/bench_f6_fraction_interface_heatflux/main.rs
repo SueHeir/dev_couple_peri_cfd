@@ -142,6 +142,9 @@ fn max_gas_temp_diff(
                 let eps = por.map_or(1.0, |p| p.eps[c]);
                 let u_intr = state.u[c] * (1.0 / eps);
                 let t = gas.cons_to_prim(&u_intr).t;
+                if !t.is_finite() {
+                    return f64::NAN;
+                }
                 if 1.0 - eps < 0.5 {
                     let diff = (t - prev_t[idx]).abs();
                     if diff > max_dt {
@@ -229,7 +232,7 @@ fn run_couette_sharp_ref(ny: usize) {
     app.prepare();
 
     let mut prev_t = Vec::new();
-    let max_steps = 200_000usize;
+    let max_steps = 900_000usize;
     let mut steps = 0usize;
     for s in 1..=max_steps {
         app.run();
@@ -239,7 +242,7 @@ fn run_couette_sharp_ref(ny: usize) {
             let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
             let state = reg.expect::<CfdState>("CfdState");
             let dt_max = max_gas_temp_diff(&mesh, &state, None, &gas, &mut prev_t);
-            if dt_max < 1.0e-5 && s >= 2000 {
+            if dt_max < 1.0e-6 && s >= 2000 {
                 break;
             }
         }
@@ -442,7 +445,7 @@ fn run_couette_fraction(
     }
 
     let mut prev_t = Vec::new();
-    let max_steps = 200_000usize;
+    let max_steps = 900_000usize;
     let mut steps = 0usize;
     for s in 1..=max_steps {
         app.run();
@@ -453,7 +456,7 @@ fn run_couette_fraction(
             let state = reg.expect::<CfdState>("CfdState");
             let por = reg.expect::<PorosityField>("PorosityField");
             let dt_max = max_gas_temp_diff(&mesh, &state, Some(&por), &gas, &mut prev_t);
-            if dt_max < 1.0e-5 && s >= 2000 {
+            if !dt_max.is_finite() || (dt_max < 1.0e-6 && s >= 2000) {
                 break;
             }
         }
@@ -495,15 +498,18 @@ fn run_couette_fraction(
     );
 }
 
-fn run_couette_all() {
-    let k_g = thermal_conductivity_pr(COUETTE_MU, GAMMA, R_GAS_AIR, Prandtl(PR));
+fn run_couette_ref_all() {
     for &ny in &[16usize, 32, 64] {
         run_couette_sharp_ref(ny);
     }
+}
 
+fn run_couette_diag() {
+    let k_g = thermal_conductivity_pr(COUETTE_MU, GAMMA, R_GAS_AIR, Prandtl(PR));
     let dy32 = COUETTE_H / 32.0;
     let h_stiff = 1.0e4 * k_g / (dy32 * dy32);
     let k_imperm = 1.0e-10;
+    let eps_min = 5.0e-3;
     for &kernel in &[
         DepositionKernel::NearestCell,
         DepositionKernel::Trilinear,
@@ -518,7 +524,7 @@ fn run_couette_all() {
             "baseline_arith",
             h_stiff,
             k_imperm,
-            1e-3,
+            eps_min,
         );
         run_couette_fraction(
             "COUETTE_KERNEL",
@@ -529,7 +535,7 @@ fn run_couette_all() {
             "remedy_subcell",
             h_stiff,
             k_imperm,
-            1e-3,
+            eps_min,
         );
     }
     run_couette_fraction(
@@ -541,37 +547,8 @@ fn run_couette_all() {
         "diag_harmonic",
         h_stiff,
         k_imperm,
-        1e-3,
+        eps_min,
     );
-
-    for &ny in &[16usize, 32, 64] {
-        let dy = COUETTE_H / ny as f64;
-        let h_s = 1.0e4 * k_g / (dy * dy);
-        for &kernel in &[DepositionKernel::NearestCell, DepositionKernel::Trilinear] {
-            run_couette_fraction(
-                "COUETTE_GRID",
-                ny,
-                kernel,
-                InterfaceDiffusiveClosure::Arithmetic,
-                InterfaceSharpeningConfig::DISABLED,
-                "baseline_arith",
-                h_s,
-                k_imperm,
-                1e-3,
-            );
-            run_couette_fraction(
-                "COUETTE_GRID",
-                ny,
-                kernel,
-                InterfaceDiffusiveClosure::SUBCELL_DEFAULT,
-                InterfaceSharpeningConfig::IMPERMEABLE_DEFAULT,
-                "remedy_subcell",
-                h_s,
-                k_imperm,
-                1e-3,
-            );
-        }
-    }
 
     for &bi in &[0.1_f64, 1.0, 10.0, 100.0, 1.0e4] {
         let h_val = bi * k_g / (dy32 * dy32);
@@ -584,7 +561,7 @@ fn run_couette_all() {
             "remedy_subcell",
             h_val,
             k_imperm,
-            1e-3,
+            eps_min,
         );
     }
 
@@ -599,8 +576,48 @@ fn run_couette_all() {
             "remedy_subcell",
             h_stiff,
             k_val,
-            1e-3,
+            eps_min,
         );
+    }
+}
+
+fn run_couette_grid_one(ny: usize) {
+    let k_g = thermal_conductivity_pr(COUETTE_MU, GAMMA, R_GAS_AIR, Prandtl(PR));
+    let dy = COUETTE_H / ny as f64;
+    let h_s = 1.0e4 * k_g / (dy * dy);
+    let k_imperm = 1.0e-10;
+    let eps_min = 5.0e-3;
+    for &kernel in &[DepositionKernel::NearestCell, DepositionKernel::Trilinear] {
+        run_couette_fraction(
+            "COUETTE_GRID",
+            ny,
+            kernel,
+            InterfaceDiffusiveClosure::Arithmetic,
+            InterfaceSharpeningConfig::DISABLED,
+            "baseline_arith",
+            h_s,
+            k_imperm,
+            eps_min,
+        );
+        run_couette_fraction(
+            "COUETTE_GRID",
+            ny,
+            kernel,
+            InterfaceDiffusiveClosure::SUBCELL_DEFAULT,
+            InterfaceSharpeningConfig::IMPERMEABLE_DEFAULT,
+            "remedy_subcell",
+            h_s,
+            k_imperm,
+            eps_min,
+        );
+    }
+}
+
+fn run_couette_all() {
+    run_couette_ref_all();
+    run_couette_diag();
+    for &ny in &[16usize, 32, 64] {
+        run_couette_grid_one(ny);
     }
 }
 
@@ -755,7 +772,7 @@ fn run_flat_plate_fraction(
     let (rho_inf, u_inf, mu, k_g) = fp_freestream();
     let visc = Viscosity::Constant(mu);
     let pr = Prandtl(PR);
-    let eps_min = 1.0e-3;
+    let eps_min = 5.0e-3;
 
     let dx = FP_L / nx as f64;
     let dy = FP_H_Y / ny_gas as f64;
@@ -1165,7 +1182,7 @@ fn run_cylinder_fraction(
     let visc = Viscosity::Constant(mu);
     let pr = Prandtl(PR);
     let k_g = thermal_conductivity_pr(mu, GAMMA, R_GAS_AIR, pr);
-    let eps_min = 1.0e-3;
+    let eps_min = 5.0e-3;
 
     let x_lo = -0.15;
     let x_hi = 0.10;
@@ -1628,6 +1645,9 @@ fn main() {
 
     match case.as_str() {
         "couette_all" => run_couette_all(),
+        "couette_ref" => run_couette_ref_all(),
+        "couette_diag" => run_couette_diag(),
+        "couette_grid" => run_couette_grid_one(ny),
         "energy_conservation" => run_energy_conservation(),
         "flat_plate_ref" => run_flat_plate_sharp_ref(nx, ny),
         "flat_plate_frac" => run_flat_plate_fraction(nx, ny, kernel, closure, sharpening, label),
