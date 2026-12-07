@@ -471,10 +471,10 @@ impl TabulatedPermeability {
     #[inline]
     pub fn inv_k_and_beta_f_at_phi(&self, phi: f64) -> (f64, f64) {
         let n = self.phi.len();
-        if n == 1 || !(phi > self.phi[0]) {
+        if n == 1 || phi.is_nan() || phi <= self.phi[0] {
             return (self.inv_k[0], self.forchheimer[0]);
         }
-        if !(phi < self.phi[n - 1]) {
+        if phi >= self.phi[n - 1] {
             return (self.inv_k[n - 1], self.forchheimer[n - 1]);
         }
 
