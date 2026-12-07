@@ -513,20 +513,25 @@ pub fn init_state_families_serial(
             if count > 0.0 {
                 let dil_ref = dil_sum / count;
                 let dev_ref = dev_sum / count;
-                for i in 0..n {
-                    if probes[i].dilatational > 0.0 && dil_ref > 0.0 {
-                        st.surface_dilatation[i] = dil_ref / probes[i].dilatational;
+                for (i, probe) in probes.iter().enumerate().take(n) {
+                    if probe.dilatational > 0.0 && dil_ref > 0.0 {
+                        st.surface_dilatation[i] = dil_ref / probe.dilatational;
                     }
-                    if probes[i].deviatoric > 0.0 && dev_ref > 0.0 {
-                        st.surface_deviatoric[i] = dev_ref / probes[i].deviatoric;
+                    if probe.deviatoric > 0.0 && dev_ref > 0.0 {
+                        st.surface_deviatoric[i] = dev_ref / probe.deviatoric;
                     }
                 }
             }
         }
         SurfaceCorrection::Directional => {
-            for i in 0..n {
+            for (dst, &dm) in st
+                .surface_directional
+                .iter_mut()
+                .zip(dir_matrices.iter())
+                .take(n)
+            {
                 if m_max > 0.0 {
-                    st.surface_directional[i] = solve_directional_weights(dir_matrices[i], m_max);
+                    *dst = solve_directional_weights(dm, m_max);
                 }
             }
         }

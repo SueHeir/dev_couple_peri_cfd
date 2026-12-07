@@ -302,16 +302,16 @@ pub fn volume_averaged_flux_system<M: FvMesh>(
 
     if cfg.enable_nozzle_term || cfg.enable_compaction_work {
         let has_deps_dt = cfg.enable_compaction_work && por.deps_dt.len() >= n_total;
-        for c in 0..n_total {
+        for (c, &g_eps) in grad_eps.iter().enumerate().take(n_total) {
             if !mesh.is_local_cell(c) {
                 continue;
             }
             let u_intr = state.u[c] * (1.0 / por.eps[c]);
             let p = eos.pressure(&u_intr);
             if cfg.enable_nozzle_term {
-                state.rhs[c].rho_u += p * grad_eps[c][0];
-                state.rhs[c].rho_v += p * grad_eps[c][1];
-                state.rhs[c].rho_w += p * grad_eps[c][2];
+                state.rhs[c].rho_u += p * g_eps[0];
+                state.rhs[c].rho_v += p * g_eps[1];
+                state.rhs[c].rho_w += p * g_eps[2];
             }
             if has_deps_dt {
                 state.rhs[c].rho_e -= p * por.deps_dt[c];
@@ -683,16 +683,16 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
 
     if cfg.enable_nozzle_term || cfg.enable_compaction_work {
         let has_deps_dt = cfg.enable_compaction_work && por.deps_dt.len() >= n_total;
-        for c in 0..n_total {
+        for (c, &g_eps) in grad_eps.iter().enumerate().take(n_total) {
             if !mesh.is_local_cell(c) {
                 continue;
             }
             let u_intr = state.u[c] * (1.0 / por.eps[c]);
             let p = eos.pressure(&u_intr);
             if cfg.enable_nozzle_term {
-                state.rhs[c].rho_u += p * grad_eps[c][0];
-                state.rhs[c].rho_v += p * grad_eps[c][1];
-                state.rhs[c].rho_w += p * grad_eps[c][2];
+                state.rhs[c].rho_u += p * g_eps[0];
+                state.rhs[c].rho_v += p * g_eps[1];
+                state.rhs[c].rho_w += p * g_eps[2];
             }
             if has_deps_dt {
                 state.rhs[c].rho_e -= p * por.deps_dt[c];

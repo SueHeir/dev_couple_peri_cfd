@@ -235,12 +235,12 @@ fn adjoint_interpolation_exact_constants_linear_and_duality() {
     for (p, g) in pts.iter().zip(gas_lin.iter()) {
         let p_exact = 101_325.0 + a[0] * p.pos[0] + a[1] * p.pos[1] + a[2] * p.pos[2];
         assert!((g.p - p_exact).abs() < 1e-8, "linear p mismatch: {} vs {}", g.p, p_exact);
-        for d in 0..3 {
+        for (d, &a_d) in a.iter().enumerate() {
             assert!(
-                (g.grad_p[d] - a[d]).abs() < 1e-7,
+                (g.grad_p[d] - a_d).abs() < 1e-7,
                 "grad_p[{d}] mismatch: {} vs {}",
                 g.grad_p[d],
-                a[d]
+                a_d
             );
         }
     }
