@@ -218,3 +218,38 @@ compaction-work closure on 2-D and 3-D `peri_state` + `peri_thermal` skeletons,
 and proves 1/2/4-rank MPI adaptive multirate invariance to `O(10⁻⁸ K)`. See
 [`VERIFICATION.md`](VERIFICATION.md) for the full convergence, deforming, and
 MPI ledger.
+
+---
+
+## Rung F6 — Volume-Fraction Interface Convective Wall Heat-Flux Verification
+
+[`bench_f6_fraction_interface_heatflux`](bench_f6_fraction_interface_heatflux/README.md)
+verifies convective wall heat flux into an impermeable rigid isothermal body
+represented **only** by deposited solid volume fraction (`φ -> 1, K -> 0`)
+against analytical solutions (White Couette, Blasius–Pohlhausen flat plate,
+2-D planar Fay–Riddell) and sharp-wall `dev_field_efvm` references
+(`IsothermalWall` and `IsothermalGhostCellIbmPlugin`), diagnosing smeared-interface
+thermal resistance, LTNE `h_sv`, Darcy drag leakage, and kernel width, and
+gating the conservative `InterfaceAwareSubcell` + `InterfaceSharpeningConfig` +
+`VolumeAveragedConfig::impermeable_phi_threshold` remedy. Updated sweeps executed
+in `--release` mode on **`mini-1` / `mini-2`** (`aarch64-apple-darwin`).
+
+| Benchmark | Evidence tier | Measured result | Pass band | Status |
+|---|---|---|---|---|
+| [`bench_f6_fraction_interface_heatflux`](bench_f6_fraction_interface_heatflux/README.md) (Couette, Flat Plate, Mach 5 Cylinder, Global Energy) | Analytical + cross-code (`dev_field_efvm` `IsothermalWall` / `IsothermalGhostCellIbmPlugin`) | **Global energy conservation:** `5.98e-16 – 9.96e-16` across all 3 kernels × baseline & remedy (**PASS**). **Couette (`Br = 2.261`):** remedy achieves monotonic convergence (`Ny = 16→32→64`: `-0.0256% → -0.0125% → -0.0086%` `NearestCell`, `-0.0333% → -0.0160% → -0.0087%` `Trilinear`, **PASS**). **Flat plate (`Re_L = 2000, Pr = 0.71`):** `L1` `+0.27%` vs BP / `+1.71%` vs sharp, `L2` `-0.40%` / `+1.51%` (`Nu_x` L2 `0.60%`), `L3` (`144×72`) **`-0.42%` vs BP / `+1.36%` vs sharp** (`Nu_x` L2 `2.23%`, `cons_err = 0.000e0`, **PASS**). **Mach 5 cylinder (`Re_D = 200`):** all `remedy_subcell` `NaN`s eliminated (`cons_err = 0.000e0`, `p_stag` within `0.02%–1.2%` of IBM), `C1` `q_stag = 2.98e6` (`-6.2%` vs `q_FR = 3.18e6`), but `C3` (`120×72`) remains `+68.2%` (`q_stag`) / `+87.6%` (`Q_span`) vs IBM (`4.60e6` / `3.21e5` vs `2.73e6` / `1.71e5`) (**FAIL**) | Energy `≤ 1e-13`; Couette `≤ 5%` (`≤ 2%` fine); flat plate & cylinder `≤ 10%` | **PARTIAL FAIL** (Energy, Couette `16–64`, Flat-Plate `L1–L3` **PASS**; Mach 5 cylinder `C3` vs IBM **FAIL**) |
+
+![Couette volume-fraction interface diagnostics](bench_f6_fraction_interface_heatflux/plots/couette_diagnostics.png)
+
+![Flat-plate boundary-layer heat flux](bench_f6_fraction_interface_heatflux/plots/flat_plate_heatflux.png)
+
+![Mach 5 cylinder stagnation heat flux](bench_f6_fraction_interface_heatflux/plots/cylinder_stagnation_heatflux.png)
+
+**Honest read:** `InterfaceAwareSubcell` (with geometric normal projection) +
+`InterfaceSharpeningConfig` (with overlap-safe point-implicit drag) +
+`impermeable_phi_threshold` inviscid reflection closes Couette (`< 0.01%` at
+`Ny = 64`, monotonic), flat-plate `L1–L3` (`+1.36%` vs sharp wall, `-0.42%` vs
+Pohlhausen at `144×72`), and global energy conservation (`≤ 9.96e-16`), and
+eliminates all Mach 5 cylinder `remedy_subcell` `NaN`s with `0.000e0`
+interphase conservation. Closing the remaining Mach 5 cylinder `C3` `+68% / +88%`
+offset vs sharp IBM requires completing the pure-gas-CFL bow-shock relaxation
+and addressing tangential staircase reflection along the `45°–90°` cylinder shoulder.
