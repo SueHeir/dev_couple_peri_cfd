@@ -646,6 +646,7 @@ fn mpi_all_five_coupling_operations_match_serial_oracle() {
 
     // ── 6. Localized porous slab with empty-sender and empty-receiver ranks ──
     verify_localized_slab_and_empty_ranks(&comm);
+    verify_cell_exact_per_point_laws_and_empty_rank(&comm);
 
     grass_mpi::finalize_mpi();
 }
@@ -842,6 +843,210 @@ fn verify_localized_slab_and_empty_ranks(comm: &MpiCommBackend) {
                             .abs()
                             / serial_state_drag.rhs[c_ser].rho_u.abs().max(1.0)
                             < 1e-12
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Regression test for MPI collective agreement and invariance in
+/// `DragIntegration::CellExactPointImplicit` when `PointPermeability::laws` is
+/// heterogeneous and non-empty on some ranks while empty on zero-point ranks.
+fn verify_cell_exact_per_point_laws_and_empty_rank(comm: &MpiCommBackend) {
+    let rank = comm.rank();
+    let size = comm.size();
+
+    let ng = 2usize;
+    let global_cfg = UniformMeshConfig {
+        nx: 8,
+        ny: 4,
+        nz: 4,
+        ng,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [0.8, 0.4, 0.4],
+        x_edges: None,
+        y_edges: None,
+        z_edges: None,
+    };
+    let global = GlobalUniformGrid::from_mesh_config(&global_cfg);
+    let serial_mesh = UniformMesh::from_config(&global_cfg);
+    let decomp = decomp_for_size(size);
+    let sub_mesh = UniformMesh::from_config_decomposed(&global_cfg, decomp, rank_pos(rank, decomp));
+    let offset = global.local_offset(&sub_mesh);
+    let [lni, lnj, lnk] = sub_mesh.dims();
+
+    let pcfg = PorosityConfig {
+        kernel: DepositionKernel::Trilinear,
+        wrap: BoundaryWrap::ALL,
+        eps_min: 0.05,
+    };
+    let eos = IdealGas::air();
+
+    // Build points spanning the whole domain, all owned by rank 0 so ranks > 0
+    // have 0 local points AND empty `permeability.laws`.
+    let mut all_pts = Vec::new();
+    let mut all_laws = Vec::new();
+    let law_palette = [
+        PermeabilityLaw::Constant {
+            permeability: 1.2e-7,
+            forchheimer: 120.0,
+        },
+        PermeabilityLaw::KozenyCarman {
+            k_ref: 2.0e-7,
+            eps_ref: 0.75,
+            forchheimer_ref: 90.0,
+        },
+        PermeabilityLaw::Ergun { diameter: 2.0e-3 },
+        PermeabilityLaw::MacDonald { diameter: 2.5e-3 },
+        PermeabilityLaw::DaviesFibrous {
+            fiber_diameter: 1.5e-4,
+            forchheimer_cf: 0.35,
+        },
+        PermeabilityLaw::Zero,
+    ];
+    let mut id = 1u64;
+    for ix in 0..8 {
+        for iy in 0..2 {
+            all_pts.push(PeriPoint {
+                id,
+                pos: [0.05 + 0.1 * ix as f64, 0.12 + 0.16 * iy as f64, 0.21],
+                vel: [0.6 * (id as f64 % 3.0), -0.3, 0.2],
+                volume: 2.2e-4,
+            });
+            all_laws.push(law_palette[(id as usize) % law_palette.len()].clone());
+            id += 1;
+        }
+    }
+
+    let local_pts: Vec<PeriPoint> = if rank == 0 {
+        all_pts.clone()
+    } else {
+        Vec::new()
+    };
+    let serial_perm = PointPermeability::per_point(all_laws.clone());
+    let local_perm = if rank == 0 {
+        PointPermeability::per_point(all_laws.clone())
+    } else {
+        // Deliberately empty `laws` on zero-point ranks: must not deadlock or
+        // diverge from rank 0's `CellExactPointImplicit` path.
+        PointPermeability::uniform(PermeabilityLaw::Zero)
+    };
+
+    let mut serial_por = PorosityField::default();
+    deposit_solid_fraction(&serial_mesh, &all_pts, &mut serial_por, pcfg);
+    wrap_serial_porosity_ghosts(&serial_mesh, &global, &mut serial_por);
+
+    let mut sub_por = PorosityField::default();
+    let mut bufs = MpiCouplingBuffers::default();
+    deposit_solid_fraction_mpi(
+        &sub_mesh,
+        &global,
+        &local_pts,
+        &mut sub_por,
+        pcfg,
+        comm,
+        &mut bufs,
+    );
+    copy_porosity_with_ghosts(&serial_mesh, &serial_por, &sub_mesh, &global, &mut sub_por);
+    bufs.sync_permeability(comm, &local_perm);
+
+    let dcfg = DragConfig {
+        viscosity: 1.85e-5,
+        include_pressure_grad: true,
+        include_drag_work: true,
+        stage_weights: StageWeightScheme::TvdRk3,
+        phi_min: 1e-12,
+        integration: DragIntegration::CellExactPointImplicit,
+    };
+
+    let mut serial_state = populate_analytic_state(&serial_mesh, &global, &serial_por, &eos);
+    let mut sub_state = populate_analytic_state(&sub_mesh, &global, &sub_por, &eos);
+    let mut serial_forces = Vec::new();
+    let serial_totals = assemble_darcy_forchheimer_exchange_with_dt(
+        &serial_mesh,
+        &mut serial_state,
+        &serial_por,
+        &eos,
+        &all_pts,
+        &serial_perm,
+        pcfg,
+        dcfg,
+        2e-5,
+        &mut serial_forces,
+    );
+
+    let mut mpi_forces = Vec::new();
+    let mpi_totals = assemble_darcy_forchheimer_exchange_mpi_with_dt(
+        &sub_mesh,
+        &global,
+        &mut sub_state,
+        &sub_por,
+        &eos,
+        &local_perm,
+        pcfg,
+        dcfg,
+        2e-5,
+        comm,
+        &mut bufs,
+        &mut mpi_forces,
+    );
+
+    assert_eq!(mpi_forces.len(), local_pts.len());
+    let pair_res = norm3([
+        mpi_totals.cfd_drag_sink[0] + mpi_totals.pd_drag_force[0],
+        mpi_totals.cfd_drag_sink[1] + mpi_totals.pd_drag_force[1],
+        mpi_totals.cfd_drag_sink[2] + mpi_totals.pd_drag_force[2],
+    ]) / norm3(mpi_totals.pd_drag_force).max(1e-30);
+    assert!(
+        pair_res < 1e-13,
+        "rank {rank}/{size}: pair momentum residual {pair_res:.3e}"
+    );
+    let tot_err = norm3([
+        mpi_totals.pd_drag_force[0] - serial_totals.pd_drag_force[0],
+        mpi_totals.pd_drag_force[1] - serial_totals.pd_drag_force[1],
+        mpi_totals.pd_drag_force[2] - serial_totals.pd_drag_force[2],
+    ]) / norm3(serial_totals.pd_drag_force).max(1e-30);
+    assert!(
+        tot_err < 1e-13,
+        "rank {rank}/{size}: CellExactPointImplicit heterogeneous per-point law MPI mismatch {tot_err:.3e}"
+    );
+
+    if rank == 0 {
+        for (k, (fm, fs)) in mpi_forces.iter().zip(serial_forces.iter()).enumerate() {
+            let ferr = norm3([
+                fm.drag[0] - fs.drag[0],
+                fm.drag[1] - fs.drag[1],
+                fm.drag[2] - fs.drag[2],
+            ]) / norm3(fs.drag).max(1e-12);
+            assert!(
+                ferr < 1e-12,
+                "point {k}: MPI drag force {:?} != serial {:?} (err={ferr:.3e})",
+                fm.drag,
+                fs.drag
+            );
+        }
+    }
+
+    for k in 0..lnk {
+        for j in 0..lnj {
+            for i in 0..lni {
+                let c_sub = sub_mesh.idx_raw(i + ng, j + ng, k + ng);
+                let c_ser = serial_mesh.idx_raw(
+                    offset[0] + i + ng,
+                    offset[1] + j + ng,
+                    offset[2] + k + ng,
+                );
+                for (name, a, b) in [
+                    ("rho_u", sub_state.rhs[c_sub].rho_u, serial_state.rhs[c_ser].rho_u),
+                    ("rho_v", sub_state.rhs[c_sub].rho_v, serial_state.rhs[c_ser].rho_v),
+                    ("rho_w", sub_state.rhs[c_sub].rho_w, serial_state.rhs[c_ser].rho_w),
+                    ("rho_e", sub_state.rhs[c_sub].rho_e, serial_state.rhs[c_ser].rho_e),
+                ] {
+                    let err = (a - b).abs() / b.abs().max(1.0);
+                    assert!(
+                        err < 1e-12,
+                        "rank {rank}/{size} cell ({i},{j},{k}) rhs.{name} mismatch: mpi={a:.12e} ser={b:.12e}"
                     );
                 }
             }

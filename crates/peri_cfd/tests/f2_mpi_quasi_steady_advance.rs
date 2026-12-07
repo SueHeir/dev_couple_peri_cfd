@@ -478,6 +478,7 @@ fn mpi_advance_subapp_quasi_steady_identical_exit_and_state() {
     // Case 4: Direct verification of `QuasiSteadySoaBuffers::update_ref_scales`
     // MPI reduction across a non-uniform spatial state gradient.
     verify_update_ref_scales_mpi(&comm, &cfg_mesh);
+    verify_asymmetric_deposition_redeposit_mpi(&comm);
 
     grass_mpi::finalize_mpi();
 }
@@ -605,4 +606,180 @@ fn verify_update_ref_scales_mpi(comm: &MpiCommBackend, cfg_mesh: &UniformMeshCon
             "negative control failed: expected distinct local rho_ref across ranks, got lo={loc_lo:.6e}, hi={loc_hi:.6e}"
         );
     }
+}
+
+/// Regression test for MPI collective agreement in `redeposit_host_saving_old_eps`:
+/// when initial deposition populates only a subset of ranks (`deposited_volume_local > 0`
+/// on rank 0, `0.0` on other ranks) while `has_deposited_eps == false` and
+/// `PorosityRateTracker::initialized == false`, calling `advance_subapp_quasi_steady`
+/// after a porosity change must NOT deadlock and must preserve intrinsic gas state
+/// identically to a 1-rank serial oracle.
+fn verify_asymmetric_deposition_redeposit_mpi(comm: &MpiCommBackend) {
+    let rank = comm.rank();
+    let size = comm.size();
+
+    let cfg_mesh = UniformMeshConfig {
+        nx: 16,
+        ny: 2,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [0.16, 0.02, 0.01],
+        x_edges: None,
+        y_edges: None,
+        z_edges: None,
+    };
+    let dx = 0.01;
+    let cell_vol = dx * dx * dx;
+    let phi_init = 0.25;
+    let u_in = 1.0;
+    let p_out = 101_325.0;
+    let t0 = 300.0;
+    let law = PermeabilityLaw::Constant {
+        permeability: 1e-7,
+        forchheimer: 0.0,
+    };
+
+    // Place all points inside x ∈ [0.01, 0.04], strictly inside rank 0's
+    // x-subdomain on 2-rank and 4-rank decompositions so rank > 0 has
+    // `deposited_volume_local == 0.0`.
+    let make_pts = |phi_val: f64| -> Vec<PeriPoint> {
+        let mut pts = Vec::new();
+        let mut id = 1u64;
+        for ix in 1..4 {
+            for iy in 0..2 {
+                pts.push(PeriPoint {
+                    id,
+                    pos: [(ix as f64 + 0.5) * dx, (iy as f64 + 0.5) * dx, 0.5 * dx],
+                    vel: [0.0, 0.0, 0.0],
+                    volume: phi_val * cell_vol,
+                });
+                id += 1;
+            }
+        }
+        pts
+    };
+
+    let init_pts_all = make_pts(phi_init);
+    let local_init_pts = if rank == 0 {
+        init_pts_all.clone()
+    } else {
+        Vec::new()
+    };
+
+    let mut mpi_parent = build_porous_slab_subapps(
+        cfg_mesh.clone(),
+        local_init_pts,
+        law.clone(),
+        u_in,
+        p_out,
+        t0,
+        phi_init,
+        true,
+    );
+    let mut ser_parent = build_porous_slab_subapps(
+        cfg_mesh.clone(),
+        init_pts_all,
+        law,
+        u_in,
+        p_out,
+        t0,
+        phi_init,
+        false,
+    );
+
+    // Manually deposit once WITHOUT running `advance_subapp_quasi_steady` and
+    // WITHOUT initializing `PorosityRateTracker`, so rank 0 has
+    // `DepositionStats::deposited_volume_local > 0` while ranks > 0 have `0.0`.
+    let seed_deposit = |parent: &mut App, is_mpi: bool| {
+        let subs_cell = parent.resource_cell(TypeId::of::<SubApps>()).unwrap();
+        let mut subs_b = subs_cell.borrow_mut();
+        let subs = subs_b.downcast_mut::<SubApps>().unwrap();
+        subs.prepare("cfd");
+        let p = subs.find("cfd").unwrap();
+        let mesh_c = p.resource_cell(TypeId::of::<UniformMesh>()).unwrap();
+        let reg_c = p.resource_cell(TypeId::of::<FieldRegistry>()).unwrap();
+        let pts_c = p.resource_cell(TypeId::of::<PeriPointSet>()).unwrap();
+        let cfg_c = p.resource_cell(TypeId::of::<PorosityConfig>()).unwrap();
+        let st_c = p.resource_cell(TypeId::of::<DepositionStats>()).unwrap();
+        let mesh = mesh_c.borrow();
+        let mesh = mesh.downcast_ref::<UniformMesh>().unwrap();
+        let reg = reg_c.borrow();
+        let reg = reg.downcast_ref::<FieldRegistry>().unwrap();
+        let mut por = reg.expect_mut::<PorosityField>("PorosityField");
+        let pts = pts_c.borrow();
+        let pts = pts.downcast_ref::<PeriPointSet>().unwrap();
+        let pcfg = *cfg_c.borrow().downcast_ref::<PorosityConfig>().unwrap();
+        let global = GlobalUniformGrid::from_mesh_config(&cfg_mesh);
+        let stats = if is_mpi {
+            let bufs_c = p.resource_cell(TypeId::of::<MpiCouplingBuffers>()).unwrap();
+            let mut bufs_b = bufs_c.borrow_mut();
+            let bufs = bufs_b.downcast_mut::<MpiCouplingBuffers>().unwrap();
+            bufs.configure_subdomain(mesh, global, pcfg);
+            bufs.sync_points(comm, &pts.points);
+            deposit_solid_fraction_global(mesh, &global, bufs.global_points(), &mut por, pcfg)
+        } else {
+            deposit_solid_fraction_global(mesh, &global, &pts.points, &mut por, pcfg)
+        };
+        *st_c.borrow_mut().downcast_mut::<DepositionStats>().unwrap() = stats;
+    };
+    seed_deposit(&mut mpi_parent, true);
+    seed_deposit(&mut ser_parent, false);
+
+    // Compact points (`phi_init -> 0.40`) before the first `advance_subapp_quasi_steady`.
+    let compacted_all = make_pts(0.40);
+    let compacted_local = if rank == 0 {
+        compacted_all.clone()
+    } else {
+        Vec::new()
+    };
+    with_subapp_resource::<PeriPointSet>(&mpi_parent, "cfd", |ps| {
+        ps.points = compacted_local;
+    });
+    with_subapp_resource::<PeriPointSet>(&ser_parent, "cfd", |ps| {
+        ps.points = compacted_all;
+    });
+
+    let qs_cfg = QuasiSteadyConfig {
+        mode: PorousFlowAdvanceMode::QuasiSteady,
+        preconditioning: LowMachPrecond::None,
+        max_substeps: 40,
+        min_substeps: 4,
+        check_interval: 10,
+        consecutive_checks: 1,
+        rel_residual_tol: 1e-8,
+        abs_residual_tol: 1e-10,
+        state_change_tol: 1e-10,
+        sync_physical_clock: true,
+        zero_porosity_rate: true,
+    };
+
+    let mpi_rep = {
+        let subs_cell = mpi_parent.resource_cell(TypeId::of::<SubApps>()).unwrap();
+        let mut subs_b = subs_cell.borrow_mut();
+        let subs = subs_b.downcast_mut::<SubApps>().unwrap();
+        advance_subapp_quasi_steady(subs, "cfd", 1e-2, &qs_cfg)
+    };
+    let ser_rep = {
+        let subs_cell = ser_parent.resource_cell(TypeId::of::<SubApps>()).unwrap();
+        let mut subs_b = subs_cell.borrow_mut();
+        let subs = subs_b.downcast_mut::<SubApps>().unwrap();
+        advance_subapp_quasi_steady(subs, "cfd", 1e-2, &qs_cfg)
+    };
+
+    assert!(
+        mpi_rep.max_eps_change_rescaled > 0.1,
+        "rank {rank}/{size}: expected intrinsic rescale across compaction, got {:.3e}",
+        mpi_rep.max_eps_change_rescaled
+    );
+    assert!(
+        (mpi_rep.max_eps_change_rescaled - ser_rep.max_eps_change_rescaled).abs() < 1e-12,
+        "rank {rank}/{size}: max_eps_change_rescaled mismatch: mpi={} ser={}",
+        mpi_rep.max_eps_change_rescaled,
+        ser_rep.max_eps_change_rescaled
+    );
+    assert_eq!(mpi_rep.substeps, ser_rep.substeps);
+    let min_sub = comm.all_reduce_min_f64(mpi_rep.substeps as f64);
+    let max_sub = -comm.all_reduce_min_f64(-(mpi_rep.substeps as f64));
+    assert_eq!(min_sub, max_sub);
 }

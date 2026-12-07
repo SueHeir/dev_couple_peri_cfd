@@ -1733,7 +1733,23 @@ fn redeposit_host_saving_old_eps<H: CfdAdvanceHost>(
     let tracker_initialized = host
         .with_res::<PorosityRateTracker, bool>(|tr| tr.initialized)
         .unwrap_or(false);
-    if !has_deposited_eps && !tracker_initialized && !stats_deposited {
+    let local_should = has_deposited_eps || tracker_initialized || stats_deposited;
+    #[cfg(feature = "mpi-routing")]
+    let should_redeposit = host
+        .with_res::<CommResource, bool>(|comm_res| {
+            if comm_res.size() > 1 {
+                comm_res
+                    .0
+                    .all_reduce_sum_f64(if local_should { 1.0 } else { 0.0 })
+                    > 0.0
+            } else {
+                local_should
+            }
+        })
+        .unwrap_or(local_should);
+    #[cfg(not(feature = "mpi-routing"))]
+    let should_redeposit = local_should;
+    if !should_redeposit {
         return None;
     }
 

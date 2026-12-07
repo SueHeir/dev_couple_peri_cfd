@@ -743,6 +743,93 @@ mod mpi_routing {
     /// `[f_drag_x, f_drag_y, f_drag_z, drag_work]`.
     const DRAG_SCATTER_STRIDE: usize = 4;
 
+    /// Stride (number of `f64`s) for forward scatter of cell-exact point-implicit
+    /// per-point parameters: `[v_bulk, law_tag, p0, p1, p2]`.
+    const CELL_EXACT_SCATTER_STRIDE: usize = 5;
+
+    /// Pack a [`PermeabilityLaw`] into 4 `f64`s (`[tag, p0, p1, p2]`) for
+    /// allocation-free MPI forward scatter to overlapping CFD ranks.
+    #[inline]
+    fn pack_cell_exact_law(
+        law: &PermeabilityLaw,
+        default_law: &PermeabilityLaw,
+        eps_p: f64,
+    ) -> [f64; 4] {
+        match law {
+            PermeabilityLaw::Zero => [0.0, 0.0, 0.0, 0.0],
+            PermeabilityLaw::Constant {
+                permeability,
+                forchheimer,
+            } => [1.0, *permeability, *forchheimer, 0.0],
+            PermeabilityLaw::KozenyCarman {
+                k_ref,
+                eps_ref,
+                forchheimer_ref,
+            } => [2.0, *k_ref, *eps_ref, *forchheimer_ref],
+            PermeabilityLaw::Ergun { diameter } => [3.0, *diameter, 0.0, 0.0],
+            PermeabilityLaw::MacDonald { diameter } => [4.0, *diameter, 0.0, 0.0],
+            PermeabilityLaw::DaviesFibrous {
+                fiber_diameter,
+                forchheimer_cf,
+            } => [5.0, *fiber_diameter, *forchheimer_cf, 0.0],
+            PermeabilityLaw::Tabulated(table) => {
+                if let PermeabilityLaw::Tabulated(def) = default_law {
+                    if std::sync::Arc::ptr_eq(table, def) || table == def {
+                        return [6.0, 0.0, 0.0, 0.0];
+                    }
+                }
+                let (inv_k, beta_f) = law.inv_k_and_beta_f(eps_p);
+                [7.0, inv_k, beta_f, 0.0]
+            }
+        }
+    }
+
+    /// Evaluate `beta_df(ec, rho_c, mu, speed)` from a packed `[tag, p0, p1, p2]`
+    /// descriptor with zero heap allocations.
+    #[inline]
+    fn eval_packed_beta_df(
+        packed: &[f64],
+        default_law: &PermeabilityLaw,
+        ec: f64,
+        rho_c: f64,
+        mu: f64,
+        speed: f64,
+    ) -> f64 {
+        match packed[0] as u8 {
+            0 => 0.0,
+            1 => PermeabilityLaw::Constant {
+                permeability: packed[1],
+                forchheimer: packed[2],
+            }
+            .beta_df(ec, rho_c, mu, speed),
+            2 => PermeabilityLaw::KozenyCarman {
+                k_ref: packed[1],
+                eps_ref: packed[2],
+                forchheimer_ref: packed[3],
+            }
+            .beta_df(ec, rho_c, mu, speed),
+            3 => PermeabilityLaw::Ergun {
+                diameter: packed[1],
+            }
+            .beta_df(ec, rho_c, mu, speed),
+            4 => PermeabilityLaw::MacDonald {
+                diameter: packed[1],
+            }
+            .beta_df(ec, rho_c, mu, speed),
+            5 => PermeabilityLaw::DaviesFibrous {
+                fiber_diameter: packed[1],
+                forchheimer_cf: packed[2],
+            }
+            .beta_df(ec, rho_c, mu, speed),
+            6 => default_law.beta_df(ec, rho_c, mu, speed),
+            _ => {
+                let e = ec.clamp(1e-6, 1.0);
+                let e2 = e * e;
+                e2 * mu * packed[1] + e2 * e * rho_c * packed[2] * speed
+            }
+        }
+    }
+
     /// Stride (number of `f64`s) for flat SoA reduction of LTNE heat gather state:
     /// `[rho_g, u_g, v_g, w_g, t_g, eps_g]`.
     const HEAT_GATHER_STRIDE: usize = 6;
@@ -2175,14 +2262,10 @@ mod mpi_routing {
         let local_dims = mesh.dims();
         let ng = mesh.n_ghost();
         let offset = global.local_offset(mesh);
-        let use_cell_exact = dt > 0.0
-            && drag_cfg.integration == DragIntegration::CellExactPointImplicit
-            && (permeability.laws.is_empty() || comm.size() == 1);
-        let use_point_implicit = dt > 0.0
-            && matches!(
-                drag_cfg.integration,
-                DragIntegration::PointImplicit | DragIntegration::CellExactPointImplicit
-            );
+        let use_cell_exact =
+            dt > 0.0 && drag_cfg.integration == DragIntegration::CellExactPointImplicit;
+        let use_point_implicit =
+            dt > 0.0 && drag_cfg.integration == DragIntegration::PointImplicit;
         let n_routed = bufs.global_points.len();
 
         // Pass 1: local weighted stencil gather over routed points only.
@@ -2268,10 +2351,12 @@ mod mpi_routing {
 
         if use_cell_exact {
             // Cell-exact point-implicit MPI path:
-            // 3. Owner computes `v_bulk` and `f_pgrad` from globally reduced `eps` and `grad_p`.
+            // 3. Owner computes `v_bulk`, packs its per-point `PermeabilityLaw`,
+            //    and computes `f_pgrad` from globally reduced `eps` and `grad_p`.
             out_forces.clear();
             out_forces.reserve(bufs.local_count);
-            bufs.owned_closure_flat.resize(bufs.local_count, 0.0);
+            bufs.owned_closure_flat
+                .resize(bufs.local_count * CELL_EXACT_SCATTER_STRIDE, 0.0);
 
             let mut local_pd_pgrad_force = [0.0f64; 3];
             for k in 0..bufs.local_count {
@@ -2281,7 +2366,14 @@ mod mpi_routing {
                 let eps = s[4];
                 let grad_p = [s[5], s[6], s[7]];
                 let phi_p = (1.0 - eps).max(drag_cfg.phi_min);
-                bufs.owned_closure_flat[k] = p.volume / phi_p;
+                let law = bufs.law_ref_for_local(k, permeability);
+                let packed = pack_cell_exact_law(law, &permeability.default_law, eps);
+                let ob = k * CELL_EXACT_SCATTER_STRIDE;
+                bufs.owned_closure_flat[ob] = p.volume / phi_p;
+                bufs.owned_closure_flat[ob + 1] = packed[0];
+                bufs.owned_closure_flat[ob + 2] = packed[1];
+                bufs.owned_closure_flat[ob + 3] = packed[2];
+                bufs.owned_closure_flat[ob + 4] = packed[3];
                 let f_pgrad = if drag_cfg.include_pressure_grad {
                     [
                         -p.volume * grad_p[0],
@@ -2300,27 +2392,22 @@ mod mpi_routing {
                 });
             }
 
-            // 4. Forward-scatter `v_bulk` (stride 1) to overlapping CFD ranks.
-            bufs.forward_exchange_closure_internal(comm, 1);
+            // 4. Forward-scatter `[v_bulk, law_tag, p0, p1, p2]` to overlapping CFD ranks.
+            bufs.forward_exchange_closure_internal(comm, CELL_EXACT_SCATTER_STRIDE);
 
             // 5a. Accumulate exact cell-local drag conductance `gamma_cell[c]`.
             bufs.gamma_cell_scratch.resize(state.rhs.len(), 0.0);
             bufs.gamma_cell_scratch.fill(0.0);
             bufs.drag_rhs_scratch.resize(state.rhs.len(), [0.0; 4]);
             bufs.drag_rhs_scratch.fill([0.0; 4]);
+            let single_rank = comm.size() <= 1;
 
             for idx in 0..n_routed {
                 let p = bufs.global_points[idx];
-                let v_bulk = bufs.routed_closure_flat[idx];
-                let law = if permeability.laws.is_empty() {
-                    &permeability.default_law
-                } else if !bufs.global_laws.is_empty() {
-                    bufs.global_laws
-                        .get(idx)
-                        .unwrap_or(&permeability.default_law)
-                } else {
-                    permeability.law_ref(idx)
-                };
+                let cb = idx * CELL_EXACT_SCATTER_STRIDE;
+                let v_bulk = bufs.routed_closure_flat[cb];
+                let packed = &bufs.routed_closure_flat[cb + 1..cb + CELL_EXACT_SCATTER_STRIDE];
+                let use_local_tabulated = single_rank && (packed[0] as u8) == 7;
                 let sx = axis_stencil(
                     p.pos[0],
                     global.bounds_lo[0],
@@ -2377,7 +2464,23 @@ mod mpi_routing {
                             let uz =
                                 (state.u[c].rho_w + dt * state.rhs[c].rho_w) * inv_m - p.vel[2];
                             let speed = (ux * ux + uy * uy + uz * uz).sqrt();
-                            let beta = law.beta_df(ec, rho_c, drag_cfg.viscosity, speed);
+                            let beta = if use_local_tabulated {
+                                bufs.law_ref_for_local(idx, permeability).beta_df(
+                                    ec,
+                                    rho_c,
+                                    drag_cfg.viscosity,
+                                    speed,
+                                )
+                            } else {
+                                eval_packed_beta_df(
+                                    packed,
+                                    &permeability.default_law,
+                                    ec,
+                                    rho_c,
+                                    drag_cfg.viscosity,
+                                    speed,
+                                )
+                            };
                             bufs.gamma_cell_scratch[c] +=
                                 w * (v_bulk / mesh.cell_volume(c)) * beta;
                         }
@@ -2391,16 +2494,10 @@ mod mpi_routing {
             let mut local_cfd_sink = [0.0f64; 3];
             for idx in 0..n_routed {
                 let p = bufs.global_points[idx];
-                let v_bulk = bufs.routed_closure_flat[idx];
-                let law = if permeability.laws.is_empty() {
-                    &permeability.default_law
-                } else if !bufs.global_laws.is_empty() {
-                    bufs.global_laws
-                        .get(idx)
-                        .unwrap_or(&permeability.default_law)
-                } else {
-                    permeability.law_ref(idx)
-                };
+                let cb = idx * CELL_EXACT_SCATTER_STRIDE;
+                let v_bulk = bufs.routed_closure_flat[cb];
+                let packed = &bufs.routed_closure_flat[cb + 1..cb + CELL_EXACT_SCATTER_STRIDE];
+                let use_local_tabulated = single_rank && (packed[0] as u8) == 7;
                 let sx = axis_stencil(
                     p.pos[0],
                     global.bounds_lo[0],
@@ -2459,7 +2556,23 @@ mod mpi_routing {
                             let uz =
                                 (state.u[c].rho_w + dt * state.rhs[c].rho_w) * inv_m - p.vel[2];
                             let speed = (ux * ux + uy * uy + uz * uz).sqrt();
-                            let beta = law.beta_df(ec, rho_c, drag_cfg.viscosity, speed);
+                            let beta = if use_local_tabulated {
+                                bufs.law_ref_for_local(idx, permeability).beta_df(
+                                    ec,
+                                    rho_c,
+                                    drag_cfg.viscosity,
+                                    speed,
+                                )
+                            } else {
+                                eval_packed_beta_df(
+                                    packed,
+                                    &permeability.default_law,
+                                    ec,
+                                    rho_c,
+                                    drag_cfg.viscosity,
+                                    speed,
+                                )
+                            };
                             let coeff = (w * v_bulk * beta)
                                 / (1.0 + dt * bufs.gamma_cell_scratch[c] * inv_m);
                             let fx = coeff * ux;
