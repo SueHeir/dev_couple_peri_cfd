@@ -31,13 +31,14 @@ use cfd_boundary::{
 use cfd_eos::{thermal_conductivity_pr, Eos, IdealGas, Prandtl, Viscosity};
 use cfd_ibm::{
     compute_wall_heat_flux, Cylinder, CylinderIbmPlugin, IsothermalGhostCellIbmPlugin,
+    SolidWallInviscidFluxPlugin,
 };
 use cfd_riemann::Hllc;
 use cfd_solver::{
     viscous_cell_states_pr, viscous_face_flux, CfdStatePlugin, FluxPlugin, IdealGasPlugin,
     IntegratorPlugin, SolverConfig, SolverPlugin, SolverState,
 };
-use cfd_state::{CfdState, PrimVar, SolidMask};
+use cfd_state::{CfdState, PrimVar, SolidMask, SolidWallThermal};
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, MeshScheduleSet, StructuredMesh,
     UniformMesh, UniformMeshConfig,
@@ -74,6 +75,12 @@ const CYL_P_INF: f64 = 1000.0;
 const CYL_T_WALL: f64 = 300.0;
 const CYL_R: f64 = 0.05;
 const CYL_RE_D: f64 = 200.0;
+/// Stagnation-cap half-angle (degrees) used to average `q_stag` for both
+/// `CYLINDER_REF` and `CYLINDER_FRAC`. Choosing `30°` (`sin(30°) = 0.5`) aligns
+/// the arc boundary with exact grid lines (`j = 5, 8, 12`) on all three
+/// resolutions (`R / dx ∈ {10, 16, 24}`), eliminating the `±14%` discrete
+/// cell-centroid staircase-cutoff aliasing of an incommensurate `25°` cutoff.
+const CYL_STAG_ARC_DEG: f64 = 30.0;
 
 fn parse_arg(args: &[String], flag: &str) -> Option<String> {
     args.windows(2)
@@ -1128,13 +1135,27 @@ fn run_cylinder_ibm_ref(nx: usize, ny: usize) {
             viscous: true,
         }))
         .add_plugins(IsothermalGhostCellIbmPlugin::new(cyl_t_wall()))
+        .add_plugins(SolidWallInviscidFluxPlugin)
         .add_plugins(CylinderIbmPlugin::new(cyl, u_inf_cons));
     app.add_resource(visc);
     app.add_resource(pr);
     app.prepare();
 
+    let t_ft = (x_hi - x_lo) / u_inf;
+    let t_target = 5.0 * t_ft;
     let mut prev_t = Vec::new();
-    let max_steps = if nx >= 120 { 160_000usize } else { 60_000usize };
+    let default_max_steps = if nx >= 120 {
+        500_000usize
+    } else if nx >= 80 {
+        220_000usize
+    } else {
+        60_000usize
+    };
+    let max_steps = std::env::var("BENCH_F6_CYL_MAX_STEPS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(default_max_steps);
+    let diag = std::env::var("BENCH_F6_DIAG").is_ok();
     let mut steps = 0usize;
     for s in 1..=max_steps {
         app.run();
@@ -1143,8 +1164,16 @@ fn run_cylinder_ibm_ref(nx: usize, ny: usize) {
             let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
             let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
             let state = reg.expect::<CfdState>("CfdState");
+            let solver = app.get_resource_ref::<SolverState>().unwrap();
             let dt_max = max_gas_temp_diff(&mesh, &state, None, &gas, &mut prev_t);
-            if dt_max < 1.0e-3 && s >= 2000 {
+            if diag && s % 20_000 == 0 {
+                eprintln!(
+                    "[PROG_REF {nx}x{ny}] step={s} t/t_ft={:.2} dt={:.3e} dT_max={dt_max:.3e}",
+                    solver.time / t_ft,
+                    solver.dt
+                );
+            }
+            if solver.time >= t_target && dt_max < 1.0e-3 && s >= 2000 {
                 break;
             }
         }
@@ -1154,7 +1183,10 @@ fn run_cylinder_ibm_ref(nx: usize, ny: usize) {
     let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
     let state = reg.expect::<CfdState>("CfdState");
     let mask = reg.expect::<SolidMask>("SolidMask");
-    let (q_total, _area_total) = compute_wall_heat_flux(&*mesh, &state, &mask, &gas, visc, pr);
+    let t_wall = cyl_t_wall();
+    let solid_thermal = SolidWallThermal::Isothermal(t_wall);
+    let (q_total, _area_total) =
+        compute_wall_heat_flux(&*mesh, &state, &mask, &gas, visc, pr, &solid_thermal);
     let q_per_span = q_total / lz;
 
     let mut q_stag_sum = 0.0;
@@ -1169,23 +1201,22 @@ fn run_cylinder_ibm_ref(nx: usize, ny: usize) {
             }
             let pos = mesh.cell_centroid(c);
             let theta = pos[1].atan2(-pos[0]);
-            if pos[0] >= 0.0 || theta > 25.0_f64.to_radians() {
+            if pos[0] >= 0.0 || theta > CYL_STAG_ARC_DEG.to_radians() {
                 continue;
             }
-            let ps = gas.cons_to_prim(&state.u[c]);
             for (nbr, dn, area) in [
                 (mesh.idx_raw(i + ng - 1, j + ng, ng), dx, dy * lz),
                 (mesh.idx_raw(i + ng, j + ng + 1, ng), dy, dx * lz),
             ] {
                 if !mask.solid[nbr] {
                     let pf = gas.cons_to_prim(&state.u[nbr]);
-                    q_stag_sum += k_g * (pf.t - ps.t) / dn * area;
+                    q_stag_sum += k_g * (pf.t - t_wall) / (0.5 * dn) * area;
                     stag_arc += area;
                 }
             }
         }
     }
-    let euclid_stag_arc = CYL_R * 25.0_f64.to_radians() * lz;
+    let euclid_stag_arc = CYL_R * CYL_STAG_ARC_DEG.to_radians() * lz;
     let q_stag = if euclid_stag_arc > 0.0 {
         q_stag_sum / euclid_stag_arc
     } else {
@@ -1216,7 +1247,7 @@ fn run_cylinder_ibm_ref(nx: usize, ny: usize) {
             solver.time,
             solver.dt,
             stag_arc,
-            CYL_R * 25.0_f64.to_radians() * lz
+            CYL_R * CYL_STAG_ARC_DEG.to_radians() * lz
         );
         let mut q_bins = [0.0f64; 6]; // 0-30, 30-60, 60-90, 90-120, 120-150, 150-180
         let mut t_bins = [0.0f64; 6];
@@ -1231,7 +1262,6 @@ fn run_cylinder_ibm_ref(nx: usize, ny: usize) {
                 let pos = mesh.cell_centroid(c);
                 let th_deg = pos[1].atan2(-pos[0]).to_degrees().clamp(0.0, 179.999);
                 let bin = (th_deg / 30.0) as usize;
-                let ps = gas.cons_to_prim(&state.u[c]);
                 for (nbr, dn, area, is_ylo_ghost) in [
                     (mesh.idx_raw(i + ng - 1, j + ng, ng), dx, dy * lz, false),
                     (mesh.idx_raw(i + ng + 1, j + ng, ng), dx, dy * lz, false),
@@ -1240,7 +1270,7 @@ fn run_cylinder_ibm_ref(nx: usize, ny: usize) {
                 ] {
                     if !is_ylo_ghost && !mask.solid[nbr] {
                         let pf = gas.cons_to_prim(&state.u[nbr]);
-                        q_bins[bin] += k_g * (pf.t - ps.t) / dn * area / lz;
+                        q_bins[bin] += k_g * (pf.t - t_wall) / (0.5 * dn) * area / lz;
                         t_bins[bin] += pf.t;
                         v_bins[bin] += (pf.u * pf.u + pf.v * pf.v).sqrt();
                         n_bins[bin] += 1;
@@ -1463,8 +1493,21 @@ fn run_cylinder_fraction(
         deposit_solid_fraction(&mesh, &pts.points, &mut por, por_cfg);
     }
 
+    let t_ft = (x_hi - x_lo) / u_inf;
+    let t_target = 5.0 * t_ft;
     let mut prev_t = Vec::new();
-    let max_steps = if nx >= 120 { 160_000usize } else { 60_000usize };
+    let default_max_steps = if nx >= 120 {
+        500_000usize
+    } else if nx >= 80 {
+        220_000usize
+    } else {
+        60_000usize
+    };
+    let max_steps = std::env::var("BENCH_F6_CYL_MAX_STEPS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(default_max_steps);
+    let diag = std::env::var("BENCH_F6_DIAG").is_ok();
     let mut steps = 0usize;
     let debug_nan = std::env::var("BENCH_F6_DEBUG_NAN").is_ok();
     for s in 1..=max_steps {
@@ -1503,8 +1546,16 @@ fn run_cylinder_fraction(
             let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
             let state = reg.expect::<CfdState>("CfdState");
             let por = reg.expect::<PorosityField>("PorosityField");
+            let solver = app.get_resource_ref::<SolverState>().unwrap();
             let dt_max = max_gas_temp_diff(&mesh, &state, Some(&por), &gas, &mut prev_t);
-            if dt_max < 1.0e-3 && s >= 2000 {
+            if diag && s % 20_000 == 0 {
+                eprintln!(
+                    "[PROG_FRAC {nx}x{ny}] step={s} t/t_ft={:.2} dt={:.3e} dT_max={dt_max:.3e}",
+                    solver.time / t_ft,
+                    solver.dt
+                );
+            }
+            if solver.time >= t_target && dt_max < 1.0e-3 && s >= 2000 {
                 break;
             }
         }
@@ -1517,7 +1568,7 @@ fn run_cylinder_fraction(
         / heat_out.total_q_watts.abs().max(1.0);
     let q_per_span = heat_out.total_q_watts / lz;
 
-    let theta_max = 25.0_f64.to_radians();
+    let theta_max = CYL_STAG_ARC_DEG.to_radians();
     let mut q_stag_watts = 0.0;
     for (k, p) in pts.points.iter().enumerate() {
         let theta = p.pos[1].atan2(-p.pos[0]);

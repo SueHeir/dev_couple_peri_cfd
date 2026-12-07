@@ -73,7 +73,7 @@ dependencies = [
 [[package]]
 name = "cfd_boundary"
 version = "0.1.0"
-source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#7d4ad5286f5da97fa1d708f80a999ced11a6c6a6"
+source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#36238c4a8bafe048d90e0c313f34b8900cb9d97b"
 dependencies = [
  "cfd_eos",
  "cfd_state",
@@ -85,7 +85,7 @@ dependencies = [
 [[package]]
 name = "cfd_eos"
 version = "0.1.0"
-source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#7d4ad5286f5da97fa1d708f80a999ced11a6c6a6"
+source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#36238c4a8bafe048d90e0c313f34b8900cb9d97b"
 dependencies = [
  "cfd_state",
 ]
@@ -93,19 +93,22 @@ dependencies = [
 [[package]]
 name = "cfd_ibm"
 version = "0.1.0"
-source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#7d4ad5286f5da97fa1d708f80a999ced11a6c6a6"
+source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#36238c4a8bafe048d90e0c313f34b8900cb9d97b"
 dependencies = [
  "cfd_eos",
+ "cfd_riemann",
+ "cfd_solver",
  "cfd_state",
  "field_core",
  "grass_app",
+ "grass_mpi",
  "grass_scheduler",
 ]
 
 [[package]]
 name = "cfd_riemann"
 version = "0.1.0"
-source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#7d4ad5286f5da97fa1d708f80a999ced11a6c6a6"
+source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#36238c4a8bafe048d90e0c313f34b8900cb9d97b"
 dependencies = [
  "cfd_eos",
  "cfd_state",
@@ -114,7 +117,7 @@ dependencies = [
 [[package]]
 name = "cfd_solver"
 version = "0.1.0"
-source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#7d4ad5286f5da97fa1d708f80a999ced11a6c6a6"
+source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#36238c4a8bafe048d90e0c313f34b8900cb9d97b"
 dependencies = [
  "cfd_eos",
  "cfd_riemann",
@@ -129,7 +132,7 @@ dependencies = [
 [[package]]
 name = "cfd_state"
 version = "0.1.0"
-source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#7d4ad5286f5da97fa1d708f80a999ced11a6c6a6"
+source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#36238c4a8bafe048d90e0c313f34b8900cb9d97b"
 dependencies = [
  "field_core",
 ]
