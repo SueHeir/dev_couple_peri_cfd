@@ -87,6 +87,7 @@ pub mod prelude {
     pub use crate::multirate::{
         compute_next_exchange_interval, couple_peri_cfd_multirate,
         deposit_point_mass_sources_system, export_peri_point_mass_sources,
+        relax_initial_gas_equilibrium, seed_cfd_state, snapshot_cfd_state,
         tick_cfd_multirate_system, tick_peri_multirate_system, AdaptiveExchangeConfig,
         ExchangeIntervalPolicy, MultirateConfig, MultirateConservationTracker, MultirateDriver,
         MultirateExchangeSpec, MultirateSolidSnapshot, MultirateStepControl, MultirateStepReport,
