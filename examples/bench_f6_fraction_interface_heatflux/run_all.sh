@@ -20,10 +20,14 @@ run_case() {
     echo "[run_all] finished $name"
 }
 
-# Wave 1: Energy conservation + Couette (full diagnostic matrix) + Flat plate L1/L2 + Cylinder C1/C2
+# Wave 1: Energy conservation + Couette (split in parallel!) + Flat plate L1 + Cylinder C1
 pids=()
 run_case 01_energy --case energy_conservation & pids+=($!)
-run_case 02_couette --case couette_all & pids+=($!)
+run_case 02a_couette_ref --case couette_ref & pids+=($!)
+run_case 02b_couette_diag --case couette_diag & pids+=($!)
+run_case 02c_couette_g16 --case couette_grid --ny 16 & pids+=($!)
+run_case 02d_couette_g32 --case couette_grid --ny 32 & pids+=($!)
+run_case 02e_couette_g64 --case couette_grid --ny 64 & pids+=($!)
 run_case 03_fp_ref_L1 --case flat_plate_ref --nx 48 --ny 24 & pids+=($!)
 run_case 04_fp_base_L1 --case flat_plate_frac --nx 48 --ny 24 --kernel trilinear --closure baseline & pids+=($!)
 run_case 05_fp_rem_L1 --case flat_plate_frac --nx 48 --ny 24 --kernel trilinear --closure remedy & pids+=($!)
