@@ -34,10 +34,11 @@
 //! `S_{E,c}` is held constant across the three RK3 stages of a coupling step).
 
 use std::any::TypeId;
+use std::marker::PhantomData;
 
 use cfd_eos::{Eos, EosResource};
 use cfd_solver::{RkStage, SolverState};
-use cfd_state::CfdState;
+use cfd_state::{CfdState, ConsVar};
 use field_core::{FieldRegistry, FvMesh, MeshScheduleSet, StructuredMesh, UniformMesh};
 use grass_app::prelude::*;
 use grass_multi::{tick_n_times, MultiAppExt, MultiRes, MultiResMut};
@@ -60,6 +61,7 @@ use crate::deposit::{
     axis_stencil, GlobalUniformGrid, PeriPoint, PeriPointSet, PorosityConfig, PorosityField,
 };
 use crate::interp::InterpolatedGasField;
+use crate::quasi_steady::{LowMachPrecond, QuasiSteadySoaBuffers, DUAL_TIME_PRE_UPDATE_LABEL};
 use crate::seam::{
     deposit_points_system, import_gas_state, interpolate_gas_system, push_peri_points, CfdNs,
     CouplePhase, PeriNs,
@@ -1033,6 +1035,352 @@ pub fn compute_heat_exchange_system(
         &mut out_heat,
         &mut out_cfd_source,
     );
+}
+
+/// CFD sub-App `PreFlux` system: evaluate conservative interphase heat
+/// exchange on **every** RK stage (without freezing [`CfdEnergySourceField`]
+/// on stages 2 and 3).
+///
+/// Re-evaluating the gas-side interphase heat source on every RK stage
+/// eliminates frozen-source pseudo-time limit cycles in stiff high-`h_v`
+/// porous media when paired with [`point_implicit_ltne_pre_update_system`].
+/// Operates in allocation-free SoA layout with no `f64` atomics.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_heat_exchange_all_stages_system(
+    mesh: Res<UniformMesh>,
+    reg: Res<FieldRegistry>,
+    eos: Res<EosResource>,
+    points: Res<PeriPointSet>,
+    point_th: Res<PeriPointThermal>,
+    por_cfg: Res<PorosityConfig>,
+    heat_cfg: Res<HeatExchangeConfig>,
+    mut out_heat: ResMut<InterphaseHeatTransfer>,
+    mut out_cfd_source: ResMut<CfdEnergySourceField>,
+) {
+    let state = reg.expect::<CfdState>("CfdState not registered");
+    let por = reg.expect::<PorosityField>("PorosityField not registered");
+    compute_interphase_heat_exchange(
+        &mesh,
+        &state,
+        &por,
+        &*eos.0,
+        &points.points,
+        &point_th.temps,
+        &point_th.point_indices,
+        *por_cfg,
+        &heat_cfg.correlation,
+        &mut out_heat,
+        &mut out_cfd_source,
+    );
+}
+
+/// CFD sub-App `PreFlux` system (`feature = "mpi-routing"`): evaluate
+/// MPI-routed conservative interphase heat exchange on **every** RK stage
+/// (without freezing [`CfdEnergySourceField`] on stages 2 and 3).
+///
+/// Schedule in `MeshScheduleSet::PreFlux` with `.label("peri_cfd_heat_exchange")`
+/// after `sync_mpi_thermal_system.before("peri_cfd_heat_exchange")`. Solid
+/// temperatures are held constant across the RK stages of a single CFD step,
+/// so the `RkStage::First` thermal sync keeps `MpiCouplingBuffers` current for
+/// all stages while reusing all SoA scratch buffers without per-stage heap
+/// allocations or `f64` atomics.
+#[cfg(feature = "mpi-routing")]
+#[allow(clippy::too_many_arguments)]
+pub fn compute_heat_exchange_all_stages_mpi_system(
+    mesh: Res<UniformMesh>,
+    reg: Res<FieldRegistry>,
+    eos: Res<EosResource>,
+    por_cfg: Res<PorosityConfig>,
+    heat_cfg: Res<HeatExchangeConfig>,
+    comm: Res<grass_mpi::CommResource>,
+    mut mpi_bufs: ResMut<crate::seam::MpiCouplingBuffers>,
+    mut out_heat: ResMut<InterphaseHeatTransfer>,
+    mut out_cfd_source: ResMut<CfdEnergySourceField>,
+) {
+    let state = reg.expect::<CfdState>("CfdState not registered");
+    let por = reg.expect::<PorosityField>("PorosityField not registered");
+    let global = mpi_bufs
+        .global_grid
+        .unwrap_or_else(|| GlobalUniformGrid::from_serial_mesh(&mesh));
+    crate::seam::compute_interphase_heat_exchange_mpi(
+        &mesh,
+        &global,
+        &state,
+        &por,
+        &*eos.0,
+        *por_cfg,
+        &heat_cfg.correlation,
+        comm.0.as_ref(),
+        &mut mpi_bufs,
+        &mut out_heat,
+        &mut out_cfd_source,
+    );
+}
+
+/// Schedule label for [`point_implicit_ltne_pre_update_system`] in
+/// `MeshScheduleSet::PreUpdate`.
+pub const POINT_IMPLICIT_LTNE_PRE_UPDATE_LABEL: &str = "peri_cfd_point_implicit_ltne_pre_update";
+
+/// Apply the exact Sherman–Morrison rank-1 point-implicit LTNE operator fused
+/// with Weiss–Smith low-Mach preconditioning and dual-time BDF diagonal
+/// scaling to a cell's preconditioned conserved residual `rhs_in`.
+///
+/// Given `rhs_in = lts * A_0^{-1} R` where
+/// `A_0 = P(β²) + σ I = (1 + σ) P(β_eff²)` with
+/// `β_eff² = β² (1 + σ) / (1 + σ β²)`, this returns
+///
+/// ```text
+///   rhs_out = lts * (A_0 + α e_5 w_T^T)^{-1} R
+///           = rhs_in - [α (w_T^T rhs_in) / (1 + α (w_T^T A_0^{-1} e_5))] (A_0^{-1} e_5)
+/// ```
+///
+/// where `α = Δτ_c h_v / (ε ρ c_v) >= 0` is the dimensionless LTNE stiffness
+/// number, `e_5 = [0, 0, 0, 0, 1]^T`, and
+/// `w_T^T = ε ρ c_v (∂T_g / ∂U)^T = [½|u|² - e_int, -u, -v, -w, 1]`.
+///
+/// Key properties:
+/// - **Exact fixed point**: `rhs_out == 0 ⟺ rhs_in == 0 ⟺ R == 0` for all
+///   `α >= 0`, `β_eff² ∈ (0, 1]`, and `σ >= 0` (zero splitting error).
+/// - **Unconditional L-stability under Weiss–Smith**: the denominator
+///   `D = 1 + α [1 + (γ - 1) β_eff²] / [γ (1 + σ)] >= 1` smoothly bridges the
+///   constant-volume rate `h_v / (ε ρ c_v)` at `β_eff² = 1` to the isobaric
+///   constant-pressure rate `h_v / (ε ρ c_p)` as `β_eff² -> 0`, damping both
+///   the energy and Weiss–Smith isobaric density modes together.
+/// - **Identity limit**: returns `rhs_in` unchanged when `α <= 0`.
+#[inline]
+pub fn apply_point_implicit_ltne_precond(
+    rhs_in: ConsVar,
+    u_intr: &ConsVar,
+    eos: &dyn Eos,
+    alpha_ltne: f64,
+    beta_eff_sq: f64,
+    sigma_bdf: f64,
+) -> ConsVar {
+    if alpha_ltne <= 0.0 || !alpha_ltne.is_finite() {
+        return rhs_in;
+    }
+    let inv_rho = 1.0 / u_intr.rho.max(1e-30);
+    let ux = u_intr.rho_u * inv_rho;
+    let uy = u_intr.rho_v * inv_rho;
+    let uz = u_intr.rho_w * inv_rho;
+    let q2 = ux * ux + uy * uy + uz * uz;
+    let p = eos.pressure(u_intr).max(1e-30);
+    let c = eos.sound_speed(u_intr).max(1e-12);
+    let c2 = c * c;
+    let gamma = (c2 * u_intr.rho / p).clamp(1.01, 3.0);
+    let e_int = (u_intr.rho_e * inv_rho - 0.5 * q2).max(1e-30);
+    let h_total = (u_intr.rho_e + p) * inv_rho;
+
+    let inv_one_plus_sigma = 1.0 / (1.0 + sigma_bdf.max(0.0));
+    let beta_eff = beta_eff_sq.clamp(1e-8, 1.0);
+
+    // w_T^T rhs_in where w_T^T = [0.5 |u|^2 - e_int, -ux, -uy, -uz, 1].
+    let wt_dot_rhs = rhs_in.rho_e
+        - (ux * rhs_in.rho_u + uy * rhs_in.rho_v + uz * rhs_in.rho_w)
+        + (0.5 * q2 - e_int) * rhs_in.rho;
+
+    // w_T^T A_0^{-1} e_5 = [1 + (gamma - 1) * beta_eff] / [gamma * (1 + sigma)].
+    let wt_dot_q = (1.0 + (gamma - 1.0) * beta_eff) * inv_one_plus_sigma / gamma;
+    let denom = 1.0 + alpha_ltne * wt_dot_q;
+    let scale = (alpha_ltne * wt_dot_rhs / denom) * inv_one_plus_sigma;
+
+    if beta_eff >= 1.0 - 1e-12 {
+        ConsVar {
+            rho: rhs_in.rho,
+            rho_u: rhs_in.rho_u,
+            rho_v: rhs_in.rho_v,
+            rho_w: rhs_in.rho_w,
+            rho_e: rhs_in.rho_e - scale,
+        }
+    } else {
+        let k = (1.0 - beta_eff) * (gamma - 1.0) / c2;
+        let q_rho = -k;
+        let q_e = 1.0 - k * h_total;
+        ConsVar {
+            rho: rhs_in.rho - scale * q_rho,
+            rho_u: rhs_in.rho_u - scale * (q_rho * ux),
+            rho_v: rhs_in.rho_v - scale * (q_rho * uy),
+            rho_w: rhs_in.rho_w - scale * (q_rho * uz),
+            rho_e: rhs_in.rho_e - scale * q_e,
+        }
+    }
+}
+
+/// CFD sub-App `MeshScheduleSet::PreUpdate` system: gas-side point-implicit
+/// LTNE preconditioning fused with [`LowMachPrecond::WeissSmith`], dual-time
+/// BDF diagonal scaling, and local pseudo-time stepping.
+///
+/// Schedule strictly **after** [`crate::quasi_steady::dual_time_pre_update_system`]
+/// (using `.after(DUAL_TIME_PRE_UPDATE_LABEL)` or [`PointImplicitLtnePlugin`])
+/// so that:
+/// 1. `dual_time_pre_update_system` records the unscaled discrete PDE residual
+///    norm before any preconditioning;
+/// 2. `dual_time_pre_update_system` applies `lts * A_0^{-1}` where
+///    `A_0 = P(β²) + σ I`; and
+/// 3. this system post-multiplies by the exact Sherman–Morrison rank-1
+///    operator via [`apply_point_implicit_ltne_precond`], yielding
+///    `lts * (P(β²) + σ I - Δτ_c J_LTNE)^{-1} R` to machine precision.
+///
+/// Also operates standalone when [`QuasiSteadySoaBuffers`] is absent or
+/// [`LowMachPrecond::None`] is active (`β_eff² = 1`, `σ = 0`, `lts = 1`).
+/// Operates purely cell-locally in allocation-free SoA layout with no `f64`
+/// atomics, preserving exact MPI decomposition invariance and the exact
+/// steady / dual-time fixed point (`rhs == 0`).
+pub fn point_implicit_ltne_pre_update_system<M: FvMesh>(
+    mesh: Res<M>,
+    reg: Res<FieldRegistry>,
+    eos: Res<EosResource>,
+    solver: Res<SolverState>,
+    heat_cfg: Res<HeatExchangeConfig>,
+    qs_bufs: Option<Res<QuasiSteadySoaBuffers>>,
+) {
+    let mut state = reg.expect_mut::<CfdState>("CfdState not registered");
+    let por = reg.expect::<PorosityField>("PorosityField not registered");
+    let eos_ref: &dyn Eos = &*eos.0;
+    let n_total = mesh.n_cells_total();
+    let dt = solver.dt;
+    if dt <= 0.0 || !dt.is_finite() {
+        return;
+    }
+
+    let (use_ws, use_lts, use_pi, dt_solid, a0) = if let Some(bufs) = qs_bufs.as_deref() {
+        let use_dual =
+            bufs.active_dt_solid > 0.0 && bufs.has_u_n && bufs.u_n_rho.len() >= n_total;
+        let use_ws = matches!(bufs.active_precond, LowMachPrecond::WeissSmith(_));
+        let use_lts = match bufs.active_precond {
+            LowMachPrecond::WeissSmith(ws) => ws.local_time_stepping,
+            LowMachPrecond::None => false,
+        };
+        let use_pi = use_dual && bufs.active_point_implicit_scale;
+        (
+            use_ws,
+            use_lts,
+            use_pi,
+            bufs.active_dt_solid,
+            bufs.active_alpha[0],
+        )
+    } else {
+        (false, false, false, 0.0, 0.0)
+    };
+
+    let has_beta = use_ws
+        && qs_bufs
+            .as_deref()
+            .is_some_and(|b| b.cell_beta_sq.len() >= n_total);
+    let has_lts = use_lts
+        && qs_bufs
+            .as_deref()
+            .is_some_and(|b| b.local_dt_scale.len() >= n_total);
+
+    for c in 0..n_total {
+        if !mesh.is_local_cell(c) {
+            continue;
+        }
+        let eps = por.eps[c];
+        let phi = 1.0 - eps;
+        if phi <= 1.0e-12 || eps <= 1.0e-12 {
+            continue;
+        }
+        let u_intr = state.u[c] * (1.0 / eps);
+        if u_intr.rho <= 0.0 || !u_intr.rho.is_finite() {
+            continue;
+        }
+        let prim = eos_ref.cons_to_prim(&u_intr);
+        if prim.t <= 0.0 || !prim.t.is_finite() {
+            continue;
+        }
+        let q2 = prim.u * prim.u + prim.v * prim.v + prim.w * prim.w;
+        let speed = q2.sqrt();
+        let h_v = heat_cfg.correlation.bulk_hv(prim.rho, speed, eps);
+        if h_v <= 0.0 || !h_v.is_finite() {
+            continue;
+        }
+        // Intrinsic volumetric heat capacity rho * c_v = rho * e_int / T_g.
+        let rho_e_int = (u_intr.rho_e - 0.5 * u_intr.rho * q2).max(1.0e-30);
+        let rho_cv = rho_e_int / prim.t;
+        let denom_cap = (eps * rho_cv).max(1.0e-30);
+
+        let lts = if has_lts {
+            qs_bufs.as_deref().unwrap().local_dt_scale[c]
+        } else {
+            1.0
+        };
+        let beta_sq = if has_beta {
+            qs_bufs.as_deref().unwrap().cell_beta_sq[c]
+        } else {
+            1.0
+        };
+        let dt_c = dt * lts;
+        let sigma = if use_pi { a0 * dt_c / dt_solid } else { 0.0 };
+        let beta_eff_sq = if use_ws {
+            if use_pi {
+                (beta_sq * (1.0 + sigma) / (1.0 + sigma * beta_sq)).clamp(1e-8, 1.0)
+            } else {
+                beta_sq
+            }
+        } else {
+            1.0
+        };
+        let alpha_ltne = dt_c * h_v / denom_cap;
+        let mut rhs_new = apply_point_implicit_ltne_precond(
+            state.rhs[c],
+            &u_intr,
+            eos_ref,
+            alpha_ltne,
+            beta_eff_sq,
+            sigma,
+        );
+        // Positivity-preserving under-relaxation for extreme cold-to-hot
+        // isobaric Weiss-Smith jumps (where linearized `d(rho)/rho = -dT/T`
+        // would drop bulk density below 0.5 * rho in a single pseudo-step).
+        // Multiplying by a strictly positive scalar preserves the exact
+        // fixed point (`rhs == 0`) and MPI decomposition invariance.
+        let drho_step = dt * rhs_new.rho;
+        let rho_bulk = state.u[c].rho;
+        if drho_step < -0.5 * rho_bulk {
+            let relax = (0.5 * rho_bulk) / (-drho_step);
+            rhs_new = rhs_new * relax;
+        }
+        state.rhs[c] = rhs_new;
+    }
+}
+
+/// Plugin registering [`point_implicit_ltne_pre_update_system`] in
+/// `MeshScheduleSet::PreUpdate` strictly after [`DUAL_TIME_PRE_UPDATE_LABEL`].
+///
+/// Pair with [`compute_heat_exchange_all_stages_system`] (or
+/// `compute_heat_exchange_all_stages_mpi_system` under `feature = "mpi-routing"`)
+/// in `MeshScheduleSet::PreFlux` for unconditionally stable pseudo-time
+/// convergence in stiff high-`h_v` porous LTNE flows with or without
+/// [`LowMachPrecond::WeissSmith`].
+pub struct PointImplicitLtnePlugin<M: FvMesh> {
+    _marker: PhantomData<M>,
+}
+
+impl<M: FvMesh> Default for PointImplicitLtnePlugin<M> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<M: FvMesh> PointImplicitLtnePlugin<M> {
+    /// Create a new [`PointImplicitLtnePlugin`].
+    pub fn new() -> Self {
+        Self {
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<M: FvMesh> Plugin for PointImplicitLtnePlugin<M> {
+    fn build(&self, app: &mut App) {
+        app.add_update_system(
+            point_implicit_ltne_pre_update_system::<M>
+                .after(DUAL_TIME_PRE_UPDATE_LABEL)
+                .label(POINT_IMPLICIT_LTNE_PRE_UPDATE_LABEL),
+            MeshScheduleSet::PreUpdate,
+        );
+    }
 }
 
 /// CFD sub-App `PostFlux` system: add the deposited volumetric energy source
