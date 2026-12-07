@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "$HERE/../.." && pwd)"
+BIN="$ROOT/target/release/examples/bench_f6_fraction_interface_heatflux"
+OUT_CSV="$HERE/results.csv"
+TMP_DIR="$HERE/.run_out"
+mkdir -p "$TMP_DIR"
+rm -f "$TMP_DIR"/*.csv
+
+HOST="${MAC_RUN_HOST:-$(hostname)}"
+ARCH="$(uname -m)"
+
+run_case() {
+    local name="$1"
+    shift
+    echo "[run_all] starting $name"
+    "$BIN" "$@" > "$TMP_DIR/${name}.csv"
+    echo "[run_all] finished $name"
+}
+
+# Wave 1: Energy conservation + Couette (full diagnostic matrix) + Flat plate L1/L2 + Cylinder C1/C2
+pids=()
+run_case 01_energy --case energy_conservation & pids+=($!)
+run_case 02_couette --case couette_all & pids+=($!)
+run_case 03_fp_ref_L1 --case flat_plate_ref --nx 48 --ny 24 & pids+=($!)
+run_case 04_fp_base_L1 --case flat_plate_frac --nx 48 --ny 24 --kernel trilinear --closure baseline & pids+=($!)
+run_case 05_fp_rem_L1 --case flat_plate_frac --nx 48 --ny 24 --kernel trilinear --closure remedy & pids+=($!)
+run_case 06_cyl_ref_C1 --case cylinder_ref --nx 50 --ny 30 & pids+=($!)
+run_case 07_cyl_base_C1 --case cylinder_frac --nx 50 --ny 30 --kernel trilinear --closure baseline & pids+=($!)
+run_case 08_cyl_rem_C1 --case cylinder_frac --nx 50 --ny 30 --kernel trilinear --closure remedy & pids+=($!)
+
+for pid in "${pids[@]}"; do wait "$pid"; done
+
+# Wave 2: Flat plate L2 (all 3 kernels) + Cylinder C2 (all 3 kernels)
+pids=()
+run_case 09_fp_ref_L2 --case flat_plate_ref --nx 96 --ny 48 & pids+=($!)
+run_case 10_fp_base_L2_tri --case flat_plate_frac --nx 96 --ny 48 --kernel trilinear --closure baseline & pids+=($!)
+run_case 11_fp_rem_L2_tri --case flat_plate_frac --nx 96 --ny 48 --kernel trilinear --closure remedy & pids+=($!)
+run_case 12_fp_base_L2_near --case flat_plate_frac --nx 96 --ny 48 --kernel nearest --closure baseline & pids+=($!)
+run_case 13_fp_rem_L2_near --case flat_plate_frac --nx 96 --ny 48 --kernel nearest --closure remedy & pids+=($!)
+run_case 14_fp_base_L2_b2 --case flat_plate_frac --nx 96 --ny 48 --kernel b2 --closure baseline & pids+=($!)
+run_case 15_fp_rem_L2_b2 --case flat_plate_frac --nx 96 --ny 48 --kernel b2 --closure remedy & pids+=($!)
+for pid in "${pids[@]}"; do wait "$pid"; done
+
+# Wave 3: Cylinder C2 (all 3 kernels)
+pids=()
+run_case 16_cyl_ref_C2 --case cylinder_ref --nx 80 --ny 48 & pids+=($!)
+run_case 17_cyl_base_C2_tri --case cylinder_frac --nx 80 --ny 48 --kernel trilinear --closure baseline & pids+=($!)
+run_case 18_cyl_rem_C2_tri --case cylinder_frac --nx 80 --ny 48 --kernel trilinear --closure remedy & pids+=($!)
+run_case 19_cyl_base_C2_near --case cylinder_frac --nx 80 --ny 48 --kernel nearest --closure baseline & pids+=($!)
+run_case 20_cyl_rem_C2_near --case cylinder_frac --nx 80 --ny 48 --kernel nearest --closure remedy & pids+=($!)
+run_case 21_cyl_base_C2_b2 --case cylinder_frac --nx 80 --ny 48 --kernel b2 --closure baseline & pids+=($!)
+run_case 22_cyl_rem_C2_b2 --case cylinder_frac --nx 80 --ny 48 --kernel b2 --closure remedy & pids+=($!)
+for pid in "${pids[@]}"; do wait "$pid"; done
+
+# Wave 4: Finest resolution L3 (flat plate) + C3 (cylinder)
+pids=()
+run_case 23_fp_ref_L3 --case flat_plate_ref --nx 144 --ny 72 & pids+=($!)
+run_case 24_fp_base_L3_tri --case flat_plate_frac --nx 144 --ny 72 --kernel trilinear --closure baseline & pids+=($!)
+run_case 25_fp_rem_L3_tri --case flat_plate_frac --nx 144 --ny 72 --kernel trilinear --closure remedy & pids+=($!)
+run_case 26_cyl_ref_C3 --case cylinder_ref --nx 120 --ny 72 & pids+=($!)
+run_case 27_cyl_base_C3_tri --case cylinder_frac --nx 120 --ny 72 --kernel trilinear --closure baseline & pids+=($!)
+run_case 28_cyl_rem_C3_tri --case cylinder_frac --nx 120 --ny 72 --kernel trilinear --closure remedy & pids+=($!)
+for pid in "${pids[@]}"; do wait "$pid"; done
+
+{
+    echo "# host=$HOST arch=$ARCH"
+    cat "$TMP_DIR"/*.csv
+} > "$OUT_CSV"
+
+rm -rf "$TMP_DIR"
+echo "[run_all] wrote $OUT_CSV"
