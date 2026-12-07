@@ -92,6 +92,23 @@ pub struct VolumeAveragedConfig {
     /// negative-control tests to verify that omitting `-p ∂ε/∂t` breaks
     /// transient adiabatic gas thermodynamics during porous compaction.
     pub enable_compaction_work: bool,
+    /// Optional solid-fraction threshold `φ_imp` (`0 < φ_imp <= 1`) enabling
+    /// conservative impermeable-face inviscid reflection on interior faces
+    /// straddling the `φ = φ_imp` isosurface (`(φ_L >= φ_imp) != (φ_R >= φ_imp)`).
+    ///
+    /// When `Some(phi_th)`, a face separating a gas-dominated cell (`φ < phi_th`)
+    /// from an impermeable solid-dominated cell (`φ >= phi_th`) reflects the
+    /// gas-side normal velocity (`u_refl = u_gas - 2 (u_gas · n̂) n̂`) inside the
+    /// Riemann solver and uses `ε_f = ε_gas` in both the flux and `∇_h ε`:
+    /// - Zero normal mass flux (`F_ρ = 0`) and zero inviscid enthalpy/energy flux
+    ///   (`F_ρE = 0`) across the impermeable interface (machine-exact conservation).
+    /// - Exact wall-reflection pressure `p_* n̂` on the gas cell (eliminating
+    ///   high-Mach HLLC enthalpy leakage and positivity failures).
+    /// - Exact free-stream / quiescent pressure preservation (`p ∇_h ε` cancels
+    ///   `p_0 n̂` term-by-term to round-off).
+    ///
+    /// Defaults to `None` (bit-identical to standard porous Euler).
+    pub impermeable_phi_threshold: Option<f64>,
 }
 
 impl Default for VolumeAveragedConfig {
@@ -99,7 +116,62 @@ impl Default for VolumeAveragedConfig {
         Self {
             enable_nozzle_term: true,
             enable_compaction_work: true,
+            impermeable_phi_threshold: None,
         }
+    }
+}
+
+/// Reflect the normal momentum component of an intrinsic conserved state across
+/// a face with unit normal `nhat`, preserving density, tangential momentum,
+/// kinetic energy, and pressure identically.
+#[inline]
+pub fn reflect_normal_velocity(u: ConsVar, nhat: [f64; 3]) -> ConsVar {
+    let mom_n = u.rho_u * nhat[0] + u.rho_v * nhat[1] + u.rho_w * nhat[2];
+    ConsVar::new(
+        u.rho,
+        u.rho_u - 2.0 * mom_n * nhat[0],
+        u.rho_v - 2.0 * mom_n * nhat[1],
+        u.rho_w - 2.0 * mom_n * nhat[2],
+        u.rho_e,
+    )
+}
+
+/// Evaluate the impermeable-face reflected inviscid flux and consistent face
+/// void fraction `ε_f` when an interior face straddles `φ = phi_th`.
+///
+/// Returns `Some((fn_, eps_f))` if the face straddles `phi_th` (one side gas,
+/// one side impermeable solid), or `None` otherwise.
+#[inline]
+pub fn impermeable_straddling_flux(
+    eps_l: f64,
+    eps_r: f64,
+    u_l_intr: ConsVar,
+    u_r_intr: ConsVar,
+    eos: &dyn Eos,
+    flux: &dyn RiemannFlux,
+    nhat: [f64; 3],
+    phi_th: f64,
+) -> Option<(ConsVar, f64)> {
+    let lo_solid = 1.0 - eps_l >= phi_th;
+    let hi_solid = 1.0 - eps_r >= phi_th;
+    match (lo_solid, hi_solid) {
+        (false, true) => {
+            // owner is gas, other is impermeable solid
+            let u_refl = reflect_normal_velocity(u_l_intr, nhat);
+            let mut fn_ = flux.flux_normal(&u_l_intr, &u_refl, eos, nhat) * eps_l;
+            fn_.rho = 0.0;
+            fn_.rho_e = 0.0;
+            Some((fn_, eps_l))
+        }
+        (true, false) => {
+            // owner is impermeable solid, other is gas
+            let u_refl = reflect_normal_velocity(u_r_intr, nhat);
+            let mut fn_ = flux.flux_normal(&u_refl, &u_r_intr, eos, nhat) * eps_r;
+            fn_.rho = 0.0;
+            fn_.rho_e = 0.0;
+            Some((fn_, eps_r))
+        }
+        _ => None,
     }
 }
 
@@ -259,11 +331,13 @@ pub fn volume_averaged_flux_system<M: FvMesh>(
     eos: Res<EosResource>,
     flux: Res<RiemannFluxResource>,
     cfg: Res<VolumeAveragedConfig>,
+    bcs: Option<Res<BoundaryRegistry>>,
 ) {
     let mut state = reg.expect_mut::<CfdState>("CfdState not registered");
     let por = reg.expect::<PorosityField>("PorosityField not registered");
     let eos: &dyn Eos = &*eos.0;
     let flux: &dyn RiemannFlux = &*flux.0;
+    let bcs_ref = bcs.as_deref();
 
     let n_total = mesh.n_cells_total();
     let mut grad_eps = vec![[0.0f64; 3]; n_total];
@@ -278,14 +352,99 @@ pub fn volume_averaged_flux_system<M: FvMesh>(
 
         let eps_l = por.eps[f.owner];
         let eps_r = por.eps[f.other];
-        let eps_f = 0.5 * (eps_l + eps_r);
 
         let u_l = state.u[f.owner] * (1.0 / eps_l);
         let u_r = state.u[f.other] * (1.0 / eps_r);
 
+        let inv_vo = area / mesh.cell_volume(f.owner);
+        if f.patch.is_none() {
+            if let Some(phi_th) = cfg.impermeable_phi_threshold {
+                let lo_solid = 1.0 - eps_l >= phi_th;
+                let hi_solid = 1.0 - eps_r >= phi_th;
+                if lo_solid != hi_solid {
+                    if !lo_solid {
+                        // owner is gas, other is impermeable solid
+                        let u_refl = reflect_normal_velocity(u_l, nhat);
+                        let mut fn_gas = flux.flux_normal(&u_l, &u_refl, eos, nhat) * eps_l;
+                        fn_gas.rho = 0.0;
+                        fn_gas.rho_e = 0.0;
+                        state.rhs[f.owner] -= fn_gas * inv_vo;
+                        grad_eps[f.owner][0] += eps_l * inv_vo * nhat[0];
+                        grad_eps[f.owner][1] += eps_l * inv_vo * nhat[1];
+                        grad_eps[f.owner][2] += eps_l * inv_vo * nhat[2];
+                        if mesh.is_local_cell(f.other) {
+                            let inv_vr = area / mesh.cell_volume(f.other);
+                            let p_sol = eos.pressure(&u_r);
+                            let fn_sol = ConsVar::new(
+                                0.0,
+                                eps_r * p_sol * nhat[0],
+                                eps_r * p_sol * nhat[1],
+                                eps_r * p_sol * nhat[2],
+                                0.0,
+                            );
+                            state.rhs[f.other] += fn_sol * inv_vr;
+                            grad_eps[f.other][0] -= eps_r * inv_vr * nhat[0];
+                            grad_eps[f.other][1] -= eps_r * inv_vr * nhat[1];
+                            grad_eps[f.other][2] -= eps_r * inv_vr * nhat[2];
+                        }
+                    } else {
+                        // owner is impermeable solid, other is gas
+                        let p_sol = eos.pressure(&u_l);
+                        let fn_sol = ConsVar::new(
+                            0.0,
+                            eps_l * p_sol * nhat[0],
+                            eps_l * p_sol * nhat[1],
+                            eps_l * p_sol * nhat[2],
+                            0.0,
+                        );
+                        state.rhs[f.owner] -= fn_sol * inv_vo;
+                        grad_eps[f.owner][0] += eps_l * inv_vo * nhat[0];
+                        grad_eps[f.owner][1] += eps_l * inv_vo * nhat[1];
+                        grad_eps[f.owner][2] += eps_l * inv_vo * nhat[2];
+                        if mesh.is_local_cell(f.other) {
+                            let inv_vr = area / mesh.cell_volume(f.other);
+                            let u_refl = reflect_normal_velocity(u_r, nhat);
+                            let mut fn_gas = flux.flux_normal(&u_refl, &u_r, eos, nhat) * eps_r;
+                            fn_gas.rho = 0.0;
+                            fn_gas.rho_e = 0.0;
+                            state.rhs[f.other] += fn_gas * inv_vr;
+                            grad_eps[f.other][0] -= eps_r * inv_vr * nhat[0];
+                            grad_eps[f.other][1] -= eps_r * inv_vr * nhat[1];
+                            grad_eps[f.other][2] -= eps_r * inv_vr * nhat[2];
+                        }
+                    }
+                    return;
+                }
+            }
+        } else if let Some(phi_th) = cfg.impermeable_phi_threshold {
+            let is_periodic_face = f
+                .patch
+                .and_then(BoundarySide::from_index)
+                .and_then(|s| bcs_ref.map(|b| b.is_periodic(s)))
+                .unwrap_or(false);
+            if !is_periodic_face && 1.0 - eps_l >= phi_th {
+                // Impermeable solid cell touching a non-periodic domain boundary
+                // (e.g., the end-cap of a fraction-defined slab at an inflow/outflow
+                // patch): seal mass and energy flux and preserve uniform pressure.
+                let p_sol = eos.pressure(&u_l);
+                let fn_sol = ConsVar::new(
+                    0.0,
+                    eps_l * p_sol * nhat[0],
+                    eps_l * p_sol * nhat[1],
+                    eps_l * p_sol * nhat[2],
+                    0.0,
+                );
+                state.rhs[f.owner] -= fn_sol * inv_vo;
+                grad_eps[f.owner][0] += eps_l * inv_vo * nhat[0];
+                grad_eps[f.owner][1] += eps_l * inv_vo * nhat[1];
+                grad_eps[f.owner][2] += eps_l * inv_vo * nhat[2];
+                return;
+            }
+        }
+
+        let eps_f = 0.5 * (eps_l + eps_r);
         let fn_ = flux.flux_normal(&u_l, &u_r, eos, nhat) * eps_f;
 
-        let inv_vo = area / mesh.cell_volume(f.owner);
         state.rhs[f.owner] -= fn_ * inv_vo;
         grad_eps[f.owner][0] += eps_f * inv_vo * nhat[0];
         grad_eps[f.owner][1] += eps_f * inv_vo * nhat[1];
@@ -630,19 +789,104 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
 
         let eps_l = por.eps[f.owner];
         let eps_r = por.eps[f.other];
-        let eps_f = 0.5 * (eps_l + eps_r);
 
         let u_owner_intr = state.u[f.owner] * (1.0 / eps_l);
         let u_other_intr = state.u[f.other] * (1.0 / eps_r);
 
         let interior = f.patch.is_none();
+        let inv_vo = area / mesh.cell_volume(f.owner);
+        if interior {
+            if let Some(phi_th) = cfg.impermeable_phi_threshold {
+                let lo_solid = 1.0 - eps_l >= phi_th;
+                let hi_solid = 1.0 - eps_r >= phi_th;
+                if lo_solid != hi_solid {
+                    if !lo_solid {
+                        let u_refl = reflect_normal_velocity(u_owner_intr, nhat);
+                        let mut fn_gas =
+                            flux.flux_normal(&u_owner_intr, &u_refl, eos, nhat) * eps_l;
+                        fn_gas.rho = 0.0;
+                        fn_gas.rho_e = 0.0;
+                        state.rhs[f.owner] -= fn_gas * inv_vo;
+                        grad_eps[f.owner][0] += eps_l * inv_vo * nhat[0];
+                        grad_eps[f.owner][1] += eps_l * inv_vo * nhat[1];
+                        grad_eps[f.owner][2] += eps_l * inv_vo * nhat[2];
+                        if mesh.is_local_cell(f.other) {
+                            let inv_vr = area / mesh.cell_volume(f.other);
+                            let p_sol = eos.pressure(&u_other_intr);
+                            let fn_sol = ConsVar::new(
+                                0.0,
+                                eps_r * p_sol * nhat[0],
+                                eps_r * p_sol * nhat[1],
+                                eps_r * p_sol * nhat[2],
+                                0.0,
+                            );
+                            state.rhs[f.other] += fn_sol * inv_vr;
+                            grad_eps[f.other][0] -= eps_r * inv_vr * nhat[0];
+                            grad_eps[f.other][1] -= eps_r * inv_vr * nhat[1];
+                            grad_eps[f.other][2] -= eps_r * inv_vr * nhat[2];
+                        }
+                    } else {
+                        let p_sol = eos.pressure(&u_owner_intr);
+                        let fn_sol = ConsVar::new(
+                            0.0,
+                            eps_l * p_sol * nhat[0],
+                            eps_l * p_sol * nhat[1],
+                            eps_l * p_sol * nhat[2],
+                            0.0,
+                        );
+                        state.rhs[f.owner] -= fn_sol * inv_vo;
+                        grad_eps[f.owner][0] += eps_l * inv_vo * nhat[0];
+                        grad_eps[f.owner][1] += eps_l * inv_vo * nhat[1];
+                        grad_eps[f.owner][2] += eps_l * inv_vo * nhat[2];
+                        if mesh.is_local_cell(f.other) {
+                            let inv_vr = area / mesh.cell_volume(f.other);
+                            let u_refl = reflect_normal_velocity(u_other_intr, nhat);
+                            let mut fn_gas =
+                                flux.flux_normal(&u_refl, &u_other_intr, eos, nhat) * eps_r;
+                            fn_gas.rho = 0.0;
+                            fn_gas.rho_e = 0.0;
+                            state.rhs[f.other] += fn_gas * inv_vr;
+                            grad_eps[f.other][0] -= eps_r * inv_vr * nhat[0];
+                            grad_eps[f.other][1] -= eps_r * inv_vr * nhat[1];
+                            grad_eps[f.other][2] -= eps_r * inv_vr * nhat[2];
+                        }
+                    }
+                    return;
+                }
+            }
+        } else if let Some(phi_th) = cfg.impermeable_phi_threshold {
+            let is_periodic_face = f
+                .patch
+                .and_then(BoundarySide::from_index)
+                .and_then(|s| bcs_ref.map(|b| b.is_periodic(s)))
+                .unwrap_or(false);
+            if !is_periodic_face && 1.0 - eps_l >= phi_th {
+                // Impermeable solid cell touching a non-periodic domain boundary
+                // (e.g., the end-cap of a fraction-defined slab at an inflow/outflow
+                // patch): seal mass and energy flux and preserve uniform pressure.
+                let p_sol = eos.pressure(&u_owner_intr);
+                let fn_sol = ConsVar::new(
+                    0.0,
+                    eps_l * p_sol * nhat[0],
+                    eps_l * p_sol * nhat[1],
+                    eps_l * p_sol * nhat[2],
+                    0.0,
+                );
+                state.rhs[f.owner] -= fn_sol * inv_vo;
+                grad_eps[f.owner][0] += eps_l * inv_vo * nhat[0];
+                grad_eps[f.owner][1] += eps_l * inv_vo * nhat[1];
+                grad_eps[f.owner][2] += eps_l * inv_vo * nhat[2];
+                return;
+            }
+        }
+
+        let eps_f = 0.5 * (eps_l + eps_r);
         let is_periodic_face = f
             .patch
             .and_then(BoundarySide::from_index)
             .and_then(|s| bcs_ref.map(|b| b.is_periodic(s)))
             .unwrap_or(false);
         let reconstruct = interior || is_periodic_face;
-
         let u_l = if reconstruct {
             reconstruct_intrinsic(
                 u_owner_intr,
@@ -663,10 +907,8 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
         } else {
             u_other_intr
         };
-
         let fn_ = flux.flux_normal(&u_l, &u_r, eos, nhat) * eps_f;
 
-        let inv_vo = area / mesh.cell_volume(f.owner);
         state.rhs[f.owner] -= fn_ * inv_vo;
         grad_eps[f.owner][0] += eps_f * inv_vo * nhat[0];
         grad_eps[f.owner][1] += eps_f * inv_vo * nhat[1];
