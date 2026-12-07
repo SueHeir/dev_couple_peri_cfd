@@ -51,3 +51,10 @@ mode = "full"
 kind = "cargo-example"
 command = "cargo run --release --example bench_f2_quasi_steady_advance"
 reference = "Quasi-steady and Jameson (1991) dual-time BDF1/BDF2 porous-flow advance driver across a 10^4x timestep-ratio sweep (dt_solid / dt_acoustic in [1, 10^4]) vs exact 1-D compressible Darcy-Forchheimer (<= 2.0%), steady LTNE BVP (Amiri & Vafai 1994, <= 1.5%), explicit RK3 reference (<= 1e-3 / 2e-3), and BDF1/BDF2 temporal orders (>= 0.90 / 1.80)."
+
+[[validation]]
+id = "multirate_long_duration"
+mode = "full"
+kind = "cargo-example"
+command = "cargo run --release --example bench_multirate_long_duration"
+reference = "Generic multirate long-duration porous-slab heating (t_end = 50 s >= 40 s) with characteristic BCs, Darcy-Forchheimer drag, Wakao-Kaguei LTNE + PointImplicitLtnePlugin + peri_thermal conduction, point gas mass/energy sources, and adaptive exchange intervals: short-window equivalence vs explicit RK3 (<= 2.0% dT_s, <= 0.5% T_g, <= 1.0% dp), monotone exchange-interval halving convergence (order >= 0.85), global mass/coupled-energy conservation (<= 1e-4; solid energy <= 1e-12), and wall-clock speed-up."

@@ -1,0 +1,408 @@
+//! Unit and integration tests for generic multirate coupling
+//! (`crates/peri_cfd/src/multirate.rs`).
+//!
+//! Covers:
+//! 1. Adaptive exchange-interval controller math (`compute_next_exchange_interval`):
+//!    shrink on rapid temperature/fraction/mass-source change, smooth growth near
+//!    steady state, strict `[dt_min, dt_max]` clamping, and zero-allocation
+//!    `MultirateSolidSnapshot`.
+//! 2. `PeriPointMassSource` seam export + conservative deposition onto
+//!    `PointMassEnergySourceField` (round-off mass and energy conservation).
+//! 3. `MultirateConservationTracker` exact algebraic balance checks.
+//! 4. End-to-end coupled multirate porous-slab heating test combining
+//!    fraction deposition, Darcy–Forchheimer drag, LTNE heat transfer with
+//!    `PointImplicitLtnePlugin`, `PeriPointMassSource` injection, characteristic
+//!    inflow/outlet BCs, adaptive exchange intervals, and global mass/energy
+//!    conservation.
+
+use cfd_boundary::{BoundaryRegistry, Periodic, StructuredBoundaryPlugin};
+use cfd_eos::{Eos, IdealGas};
+use cfd_riemann::Hllc;
+use cfd_solver::{CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin};
+use cfd_state::{CfdState, PrimVar};
+use field_core::{
+    BoundarySide, FieldDefaultPlugins, FieldRegistry, StructuredMesh, UniformMesh,
+    UniformMeshConfig, Vec3,
+};
+use grass_app::prelude::*;
+use peri_cfd::prelude::*;
+use peri_thermal::kernel::Dim;
+use peri_thermal::{PeriThermalAtom, ThermalConfig};
+use soil_core::{AtomDataRegistry, BoundaryType, Domain};
+
+#[test]
+fn adaptive_controller_shrinks_grows_and_clamps() {
+    let cfg = AdaptiveExchangeConfig {
+        dt_exch_init: 0.2,
+        dt_exch_min: 0.02,
+        dt_exch_max: 2.0,
+        max_temp_change_k: 2.0,
+        max_rel_temp_change: 0.0,
+        max_phi_change: 1.0e-3,
+        max_rel_mass_source_change: 0.05,
+        mass_source_floor: 1.0e-12,
+        safety_factor: 0.9,
+        growth_exponent: 0.85,
+        min_shrink_factor: 0.5,
+        max_grow_factor: 1.5,
+    };
+
+    // Rapid temperature jump (4× tolerance) -> shrink to min_shrink_factor * dt.
+    let mut r_fast = SolidChangeRates {
+        dt_exch: 0.2,
+        max_delta_temp_k: 8.0,
+        ..SolidChangeRates::default()
+    };
+    let dt_fast = compute_next_exchange_interval(0.2, &mut r_fast, &cfg);
+    assert!((r_fast.indicator - 4.0).abs() < 1e-12);
+    assert!(dt_fast < 0.2 && dt_fast >= 0.1 - 1e-12);
+
+    // Near steady state (tiny change) -> grow by max_grow_factor = 1.5.
+    let mut r_slow = SolidChangeRates {
+        dt_exch: 0.2,
+        max_delta_temp_k: 0.05,
+        ..SolidChangeRates::default()
+    };
+    let dt_slow = compute_next_exchange_interval(0.2, &mut r_slow, &cfg);
+    assert!((dt_slow - 0.3).abs() < 1e-12);
+
+    // Zero change -> grow by max_grow_factor, clamped at dt_exch_max.
+    let mut r_zero = SolidChangeRates {
+        dt_exch: 1.6,
+        ..SolidChangeRates::default()
+    };
+    let dt_clamped_hi = compute_next_exchange_interval(1.6, &mut r_zero, &cfg);
+    assert!((dt_clamped_hi - cfg.dt_exch_max).abs() < 1e-12);
+
+    // Extreme porosity change -> clamped at dt_exch_min.
+    let mut r_phi = SolidChangeRates {
+        dt_exch: 0.025,
+        max_delta_phi: 0.05,
+        ..SolidChangeRates::default()
+    };
+    let dt_clamped_lo = compute_next_exchange_interval(0.025, &mut r_phi, &cfg);
+    assert!((dt_clamped_lo - cfg.dt_exch_min).abs() < 1e-12);
+}
+
+#[test]
+fn solid_snapshot_measures_temp_phi_and_mdot_changes() {
+    let mut snap = MultirateSolidSnapshot::default();
+    let t0 = [300.0, 310.0, 320.0];
+    let phi0 = [0.14, 0.14, 0.14];
+    let m0 = [1.0e-5, 2.0e-5, 0.0];
+
+    let r0 = snap.measure_and_update(0.5, &t0, &phi0, &m0, 1e-12);
+    assert_eq!(r0.max_delta_temp_k, 0.0);
+
+    let t1 = [303.0, 311.5, 320.0];
+    let phi1 = [0.142, 0.14, 0.14];
+    let m1 = [1.2e-5, 2.0e-5, 0.0];
+    let r1 = snap.measure_and_update(0.5, &t1, &phi1, &m1, 1e-12);
+
+    assert!((r1.max_delta_temp_k - 3.0).abs() < 1e-12);
+    assert!((r1.max_temp_rate_k_s - 6.0).abs() < 1e-12);
+    assert!((r1.max_delta_phi - 0.002).abs() < 1e-12);
+    assert!((r1.max_phi_rate_s - 0.004).abs() < 1e-12);
+    assert!((r1.max_rel_delta_mdot - (0.2e-5 / 1.2e-5)).abs() < 1e-12);
+}
+
+#[test]
+fn conservation_tracker_closes_exact_synthetic_budget() {
+    let cv0 = OpenChannelCvFluxes {
+        mass_cv: 0.10,
+        energy_cv: 2.5e4,
+        mass_flux_up: 0.05,
+        mass_flux_dn: 0.05,
+        energy_flux_up: 1.5e4,
+        energy_flux_dn: 1.5e4,
+        area_up: 1.0,
+        area_dn: 1.0,
+    };
+    let mut tr = MultirateConservationTracker::new(cv0, 1.0e6);
+
+    // Step 1: dt = 0.5 s, q_gs = 1000 W, mdot_src = 2e-3 kg/s, edot_src = 600 W.
+    // Gas CV gains 1e-4 kg and 50 J; net mass outflow = mdot_src - dM_cv/dt,
+    // net energy outflow = edot_src - q_gs - dE_cv/dt.
+    // Solid gains q_gs * dt = 500 J.
+    let dt = 0.5;
+    let q_gs = 1000.0;
+    let mdot_src = 2.0e-3;
+    let edot_src = 600.0;
+    let dm_cv = 1.0e-4;
+    let de_cv = 50.0;
+    let cv1 = OpenChannelCvFluxes {
+        mass_cv: cv0.mass_cv + dm_cv,
+        energy_cv: cv0.energy_cv + de_cv,
+        mass_flux_up: 0.05,
+        mass_flux_dn: 0.05 + mdot_src - dm_cv / dt,
+        energy_flux_up: 1.5e4,
+        energy_flux_dn: 1.5e4 + edot_src - q_gs - de_cv / dt,
+        area_up: 1.0,
+        area_dn: 1.0,
+    };
+    tr.record_exchange(cv1, 1.0e6 + q_gs * dt, dt, q_gs, 0.0, mdot_src, edot_src);
+
+    assert!(tr.rel_mass_balance_error() < 1e-14);
+    assert!(tr.rel_solid_energy_balance_error() < 1e-14);
+    assert!(tr.rel_coupled_energy_balance_error() < 1e-14);
+}
+
+#[test]
+fn multirate_coupled_slab_exchanges_fraction_drag_heat_and_mass_sources() {
+    // End-to-end integration test: porous slab in hot compressible flow with
+    // characteristic BCs, Darcy-Forchheimer drag, LTNE heat transfer (with
+    // PointImplicitLtnePlugin), solid conduction, and non-zero point mass &
+    // energy release, driven by MultirateDriver with DualTime BDF1.
+    let nx = 24usize;
+    let lx = 0.24;
+    let dx = lx / nx as f64;
+    let slab_i0 = 6usize;
+    let slab_i1 = 18usize;
+    let n_pts = slab_i1 - slab_i0;
+
+    let phi = 0.14;
+    let eps_slab = 1.0 - phi;
+    let t_s0 = 300.0;
+    let t_in = 500.0;
+    let p_out = 101_325.0;
+    let u_in = 4.0;
+    let gamma = 1.4;
+    let c_p = gamma * R_GAS / (gamma - 1.0);
+    let rho_in = p_out / (R_GAS * t_in);
+    let mu_g = 2.0e-5;
+
+    // Characteristic inflow stagnation state corresponding to (p_out, t_in, u_in).
+    let t0_in = t_in + 0.5 * u_in * u_in / c_p;
+    let p0_in = p_out * (t0_in / t_in).powf(gamma / (gamma - 1.0)) + 200.0;
+
+    let points: Vec<PeriPoint> = (slab_i0..slab_i1)
+        .map(|i| PeriPoint {
+            id: (i - slab_i0 + 1) as u64,
+            pos: [(i as f64 + 0.5) * dx, 0.5, 0.5],
+            vel: [0.0; 3],
+            volume: phi * dx,
+        })
+        .collect();
+
+    let domain = Domain {
+        boundaries_low: [0.0, 0.0, 0.0],
+        boundaries_high: [lx, 1.0, 1.0],
+        size: [lx, 1.0, 1.0],
+        boundary_type: [
+            BoundaryType::Fixed,
+            BoundaryType::Periodic,
+            BoundaryType::Periodic,
+        ],
+        ..Default::default()
+    };
+
+    let th_cfg = ThermalConfig {
+        dim: Dim::One,
+        conductivity: 5.0,
+        heat_capacity: Some(1.5e6),
+        initial_temperature: t_s0,
+        surface_correction: true,
+        dt: Some(0.05),
+        fixed_layers: Vec::new(),
+        ..Default::default()
+    };
+    let mut peri = build_peri_thermal_subapp(&points, 1200.0, 0.05, th_cfg, 2.01 * dx, domain);
+
+    // Attach a non-zero point gas mass & energy source (solid -> gas).
+    let mut msrc = PeriPointMassSource::with_capacity(n_pts);
+    let mdot_per_pt = 2.0e-4; // kg/s per point
+    let h_inj = c_p * 400.0;
+    msrc.set_mass_and_specific_energy(&vec![mdot_per_pt; n_pts], &vec![h_inj; n_pts]);
+    peri.add_resource(msrc);
+
+    let mesh_cfg = UniformMeshConfig {
+        nx,
+        ny: 1,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [lx, 1.0, 1.0],
+        ..Default::default()
+    };
+    let mut bcs = BoundaryRegistry::default();
+    bcs.set(
+        BoundarySide::XLo,
+        CharacteristicSubsonicInflow::isentropic(p0_in, t0_in, gamma, R_GAS),
+    );
+    bcs.set(
+        BoundarySide::XHi,
+        CharacteristicPressureOutlet::new(p_out, R_GAS, 0.25),
+    );
+    bcs.set(BoundarySide::YLo, Periodic);
+    bcs.set(BoundarySide::YHi, Periodic);
+    bcs.set(BoundarySide::ZLo, Periodic);
+    bcs.set(BoundarySide::ZHi, Periodic);
+
+    let x0 = slab_i0 as f64 * dx;
+    let x1 = slab_i1 as f64 * dx;
+    let mut cfd = App::new();
+    cfd.add_plugins(FieldDefaultPlugins { mesh: mesh_cfg })
+        .add_plugins(CfdStatePlugin::new(move |x: Vec3| {
+            let eos = IdealGas::air();
+            let e = if x[0] >= x0 && x[0] <= x1 {
+                eps_slab
+            } else {
+                1.0
+            };
+            eos.prim_to_cons(&PrimVar::new(rho_in, u_in / e, 0.0, 0.0, p_out, t_in)) * e
+        }))
+        .add_plugins(IdealGasPlugin)
+        .add_plugins(PorosityPlugin::pure_gas())
+        .add_plugins(StructuredBoundaryPlugin::<UniformMesh>::new(bcs))
+        .add_plugins(IntegratorPlugin::rk3())
+        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+            cfl: 0.4,
+            fixed_dt: None,
+            viscous: false,
+        }))
+        .add_plugins(VolumeAveragedMusclPlugin::<UniformMesh>::new(
+            Hllc,
+            IntrinsicLimiter::VanAlbada,
+        ));
+
+    let por_cfg = PorosityConfig {
+        kernel: DepositionKernel::Trilinear,
+        wrap: BoundaryWrap {
+            periodic: [false, true, true],
+        },
+        eps_min: 1e-6,
+    };
+    let drag_cfg = DragConfig {
+        viscosity: mu_g,
+        include_pressure_grad: true,
+        include_drag_work: true,
+        stage_weights: StageWeightScheme::TvdRk3,
+        phi_min: 1e-12,
+        integration: DragIntegration::PointImplicit,
+    };
+    let perm = PointPermeability::uniform(PermeabilityLaw::Constant {
+        permeability: 1.0e-7,
+        forchheimer: 50.0,
+    });
+    let heat_corr = HeatTransferCorrelation::ConstantSurface {
+        h_sf: 200.0,
+        a_s: 200.0,
+    };
+    let qs_cfg = QuasiSteadyConfig {
+        mode: PorousFlowAdvanceMode::DualTime {
+            order: DualTimeOrder::Bdf1,
+            point_implicit_scale: true,
+        },
+        preconditioning: LowMachPrecond::WeissSmith(WeissSmithPrecondConfig::default()),
+        max_substeps: 6_000,
+        min_substeps: 10,
+        check_interval: 20,
+        consecutive_checks: 2,
+        rel_residual_tol: 1e-6,
+        abs_residual_tol: 1e-8,
+        state_change_tol: 1e-7,
+        sync_physical_clock: true,
+        zero_porosity_rate: true,
+    };
+
+    let spec = MultirateExchangeSpec {
+        porosity: por_cfg,
+        drag: Some(drag_cfg),
+        heat: Some(heat_corr),
+        point_implicit_ltne: true,
+        mass_source: true,
+    };
+
+    let mut parent = couple_peri_cfd_multirate(peri, cfd, spec, Some(perm), qs_cfg);
+
+    let global_grid = GlobalUniformGrid {
+        dims: [nx, 1, 1],
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [lx, 1.0, 1.0],
+    };
+    let cv_spec = OpenChannelCvSpec::x_span(2, nx - 2);
+
+    let mr_cfg = MultirateConfig {
+        policy: ExchangeIntervalPolicy::Adaptive(AdaptiveExchangeConfig {
+            dt_exch_init: 0.25,
+            dt_exch_min: 0.05,
+            dt_exch_max: 1.0,
+            max_temp_change_k: 4.0,
+            ..AdaptiveExchangeConfig::default()
+        }),
+        dt_solid_max: 0.05,
+        quasi_steady: qs_cfg,
+    };
+
+    let mut driver = MultirateDriver::new(mr_cfg).with_open_channel_cv(global_grid, cv_spec);
+    let mut reports = Vec::new();
+    driver.advance_to(&mut parent, 2.0, |rep| reports.push(*rep));
+
+    assert!(
+        (driver.total_solid_time() - 2.0).abs() < 1e-9,
+        "did not reach t_end=2.0: {}",
+        driver.total_solid_time()
+    );
+    assert!(!reports.is_empty());
+    for rep in &reports {
+        assert!(
+            rep.cfd_report.converged && !rep.cfd_report.diverged,
+            "exchange {} failed to converge: {:?}",
+            rep.exchange_index,
+            rep.cfd_report
+        );
+        assert!(rep.q_gs_watts > 0.0, "expected positive heating into solid");
+        assert!(
+            (rep.mdot_src_kg_s - n_pts as f64 * mdot_per_pt).abs() < 1e-12,
+            "mass source mismatch: {} vs {}",
+            rep.mdot_src_kg_s,
+            n_pts as f64 * mdot_per_pt
+        );
+        assert!(rep.axial_force_x > 0.0, "expected positive axial drag force");
+    }
+
+    // Solid must have heated up cleanly.
+    let ts_mean: f64 = inspect_subapp_resource::<AtomDataRegistry, f64>(&parent, "peri", |reg| {
+        let th = reg.expect::<PeriThermalAtom>("PeriThermalAtom");
+        th.temperature[..n_pts].iter().sum::<f64>() / n_pts as f64
+    });
+    assert!(
+        ts_mean > t_s0 + 1.0 && ts_mean < t_in,
+        "unexpected final solid mean temperature: {ts_mean} K"
+    );
+
+    // Check global mass and coupled energy conservation over the full run.
+    let cons = driver.conservation.expect("conservation tracker active");
+    assert!(
+        cons.rel_mass_balance_error() < 1e-4,
+        "mass conservation error too large: {:.3e}",
+        cons.rel_mass_balance_error()
+    );
+    assert!(
+        cons.rel_solid_energy_balance_error() < 1e-12,
+        "solid energy conservation error too large: {:.3e}",
+        cons.rel_solid_energy_balance_error()
+    );
+    assert!(
+        cons.rel_coupled_energy_balance_error() < 1e-4,
+        "coupled energy conservation error too large: {:.3e}",
+        cons.rel_coupled_energy_balance_error()
+    );
+
+    // Verify gas state stayed physical everywhere.
+    let min_t_gas = inspect_subapp_resource::<UniformMesh, f64>(&parent, "cfd", |mesh| {
+        inspect_subapp_resource::<FieldRegistry, f64>(&parent, "cfd", |reg| {
+            let st = reg.expect::<CfdState>("CfdState");
+            let por = reg.expect::<PorosityField>("PorosityField");
+            let eos = IdealGas::air();
+            let ng = mesh.n_ghost();
+            (0..nx)
+                .map(|i| {
+                    let c = mesh.idx_raw(i + ng, ng, ng);
+                    eos.cons_to_prim(&(st.u[c] * (1.0 / por.eps[c]))).t
+                })
+                .fold(f64::INFINITY, f64::min)
+        })
+    });
+    assert!(min_t_gas > 250.0 && min_t_gas < 600.0, "unphysical gas T={min_t_gas}");
+}

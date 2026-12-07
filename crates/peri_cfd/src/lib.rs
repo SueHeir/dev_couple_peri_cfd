@@ -28,6 +28,7 @@ pub mod euler_porous;
 pub mod heat;
 pub mod interp;
 pub mod mpi_util;
+pub mod multirate;
 pub mod point_source;
 pub mod quasi_steady;
 pub mod seam;
@@ -83,6 +84,14 @@ pub mod prelude {
         interpolate_gas_to_points_into, GasStateAtPoint, InterpolatedGasField,
     };
     pub use crate::mpi_util::CommHandle;
+    pub use crate::multirate::{
+        compute_next_exchange_interval, couple_peri_cfd_multirate,
+        deposit_point_mass_sources_system, export_peri_point_mass_sources,
+        tick_cfd_multirate_system, tick_peri_multirate_system, AdaptiveExchangeConfig,
+        ExchangeIntervalPolicy, MultirateConfig, MultirateConservationTracker, MultirateDriver,
+        MultirateExchangeSpec, MultirateSolidSnapshot, MultirateStepControl, MultirateStepReport,
+        PeriPointMassSource, SolidChangeRates,
+    };
     pub use crate::point_source::{
         deposit_point_mass_energy_rates, deposit_point_mass_energy_rates_global,
         deposit_point_mass_energy_sources, deposit_point_mass_energy_sources_global,
