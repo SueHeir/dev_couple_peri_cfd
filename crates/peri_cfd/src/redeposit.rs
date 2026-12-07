@@ -403,7 +403,7 @@ fn min_cell_spacing(global: &GlobalUniformGrid) -> f64 {
     let mut dx_min = f64::INFINITY;
     for d in 0..3 {
         if global.dims[d] > 1 {
-            let h = global.spacing(d);
+            let h = global.min_spacing(d);
             if h > 0.0 && h < dx_min {
                 dx_min = h;
             }
@@ -412,7 +412,7 @@ fn min_cell_spacing(global: &GlobalUniformGrid) -> f64 {
     if dx_min.is_finite() {
         dx_min
     } else {
-        global.spacing(0).max(1e-30)
+        global.min_spacing(0).max(1e-30)
     }
 }
 
@@ -498,7 +498,7 @@ fn redeposit_single_substep(
                 let comm_res = app
                     .get_resource_ref::<CommResource>()
                     .expect("CommResource checked above");
-                mpi_bufs.configure_subdomain(&mesh, global, por_cfg);
+                mpi_bufs.configure_subdomain(&mesh, &global, por_cfg);
                 mpi_bufs.sync_points(comm_res.0.as_ref(), &points.points);
                 if let Some(th) = app.get_resource_ref::<PeriPointThermal>() {
                     mpi_bufs.sync_thermal(comm_res.0.as_ref(), &th);

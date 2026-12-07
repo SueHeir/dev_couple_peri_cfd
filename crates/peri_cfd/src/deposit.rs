@@ -205,8 +205,11 @@ impl PorosityField {
     }
 }
 
-/// Global uniform-grid metadata used for MPI-consistent stencil indexing.
-#[derive(Clone, Copy, Debug)]
+/// Global grid metadata used for MPI-consistent stencil indexing on both
+/// uniform and axis-stretched ([`UniformMeshConfig::x_edges`] /
+/// [`UniformMeshConfig::y_edges`] / [`UniformMeshConfig::z_edges`]) Cartesian
+/// meshes.
+#[derive(Clone, Debug, PartialEq)]
 pub struct GlobalUniformGrid {
     /// Global interior cell counts `[nx, ny, nz]`.
     pub dims: [usize; 3],
@@ -214,20 +217,70 @@ pub struct GlobalUniformGrid {
     pub bounds_lo: Vec3,
     /// Global domain upper corner \[m\].
     pub bounds_hi: Vec3,
+    /// Optional explicit per-axis cell-edge coordinates (`len == dims[d] + 1`)
+    /// for stretched/graded axes. `None` uses the uniform fast path over
+    /// `[bounds_lo[d], bounds_hi[d]]`.
+    pub edges: [Option<Vec<f64>>; 3],
 }
 
 impl GlobalUniformGrid {
-    /// Construct from a [`UniformMeshConfig`], preserving the full global
-    /// domain bounds and cell counts even when `UniformMesh` is MPI-decomposed.
-    pub fn from_mesh_config(cfg: &UniformMeshConfig) -> Self {
+    /// Construct a uniform (unstretched) global grid descriptor.
+    pub fn uniform(dims: [usize; 3], bounds_lo: Vec3, bounds_hi: Vec3) -> Self {
         Self {
-            dims: [cfg.nx, cfg.ny, cfg.nz],
-            bounds_lo: cfg.bounds_lo,
-            bounds_hi: cfg.bounds_hi,
+            dims,
+            bounds_lo,
+            bounds_hi,
+            edges: [None, None, None],
         }
     }
 
-    /// Construct from a serial (undecomposed) [`UniformMesh`].
+    /// Construct from a [`UniformMeshConfig`], preserving the full global
+    /// domain bounds, cell counts, and any explicit `x_edges` / `y_edges` /
+    /// `z_edges` arrays even when `UniformMesh` is MPI-decomposed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if any explicit edge array has length `!= dims[d] + 1` or is not
+    /// finite and strictly increasing.
+    pub fn from_mesh_config(cfg: &UniformMeshConfig) -> Self {
+        let dims = [cfg.nx, cfg.ny, cfg.nz];
+        let edges = [
+            cfg.x_edges.clone(),
+            cfg.y_edges.clone(),
+            cfg.z_edges.clone(),
+        ];
+        let mut lo = cfg.bounds_lo;
+        let mut hi = cfg.bounds_hi;
+        for d in 0..3 {
+            if let Some(ref e) = edges[d] {
+                assert_eq!(
+                    e.len(),
+                    dims[d] + 1,
+                    "GlobalUniformGrid: axis {d} edges length ({}) must equal dims[{d}] + 1 ({})",
+                    e.len(),
+                    dims[d] + 1
+                );
+                for w in e.windows(2) {
+                    assert!(
+                        w[0].is_finite() && w[1].is_finite() && w[1] > w[0],
+                        "GlobalUniformGrid: axis {d} edges must be finite and strictly increasing"
+                    );
+                }
+                lo[d] = e[0];
+                hi[d] = e[dims[d]];
+            }
+        }
+        Self {
+            dims,
+            bounds_lo: lo,
+            bounds_hi: hi,
+            edges,
+        }
+    }
+
+    /// Construct from a serial (undecomposed) [`UniformMesh`], automatically
+    /// detecting any stretched axis and reconstructing its exact global edge
+    /// array so serial convenience helpers work on graded meshes as well.
     pub fn from_serial_mesh(mesh: &UniformMesh) -> Self {
         let dims = mesh.dims();
         let ng = mesh.n_ghost();
@@ -239,23 +292,96 @@ impl GlobalUniformGrid {
             dims[1] - 1 + ng,
             dims[2] - 1 + ng,
         ));
+        let mut edges: [Option<Vec<f64>>; 3] = [None, None, None];
         for d in 0..3 {
             let h0 = mesh.spacing(d, 0);
             let h1 = mesh.spacing(d, dims[d] - 1);
             lo[d] = c_first[d] - 0.5 * h0;
             hi[d] = c_last[d] + 0.5 * h1;
+            let tol = 1e-12 * h0.abs().max(1.0);
+            let is_stretched = (1..dims[d]).any(|i| (mesh.spacing(d, i) - h0).abs() > tol);
+            if is_stretched {
+                let mut e = Vec::with_capacity(dims[d] + 1);
+                e.push(lo[d]);
+                for i in 0..dims[d] {
+                    let idx = match d {
+                        0 => mesh.idx_raw(i + ng, ng, ng),
+                        1 => mesh.idx_raw(ng, i + ng, ng),
+                        _ => mesh.idx_raw(ng, ng, i + ng),
+                    };
+                    let ci = mesh.cell_centroid(idx)[d];
+                    let hi_cell = mesh.spacing(d, i);
+                    e.push(ci + 0.5 * hi_cell);
+                }
+                hi[d] = e[dims[d]];
+                edges[d] = Some(e);
+            }
         }
         Self {
             dims,
             bounds_lo: lo,
             bounds_hi: hi,
+            edges,
         }
     }
 
-    /// Uniform cell spacing along axis `d`.
+    /// Whether any axis carries an explicit stretched edge array.
+    #[inline]
+    pub fn is_stretched(&self) -> bool {
+        self.edges.iter().any(Option::is_some)
+    }
+
+    /// Mean cell spacing along axis `d` (`(bounds_hi[d] - bounds_lo[d]) / dims[d]`).
+    /// On a uniform axis this is the exact cell width.
     #[inline]
     pub fn spacing(&self, d: usize) -> f64 {
         (self.bounds_hi[d] - self.bounds_lo[d]) / self.dims[d] as f64
+    }
+
+    /// Exact width of global cell `i` along axis `d` (handles both uniform and
+    /// stretched axes).
+    #[inline]
+    pub fn cell_spacing(&self, d: usize, i: usize) -> f64 {
+        match &self.edges[d] {
+            Some(e) => e[i + 1] - e[i],
+            None => self.spacing(d),
+        }
+    }
+
+    /// Minimum cell spacing along axis `d` (handles both uniform and stretched
+    /// axes).
+    pub fn min_spacing(&self, d: usize) -> f64 {
+        match &self.edges[d] {
+            Some(e) => e
+                .windows(2)
+                .map(|w| w[1] - w[0])
+                .fold(f64::INFINITY, f64::min),
+            None => self.spacing(d),
+        }
+    }
+
+    /// Compute the conservative 1-D stencil for coordinate `x` along axis `d`,
+    /// dispatching to [`axis_stencil_stretched`] when explicit edges are
+    /// present and to [`axis_stencil`] on uniform axes.
+    #[inline]
+    pub fn axis_stencil(
+        &self,
+        axis: usize,
+        x: f64,
+        periodic: bool,
+        kernel: DepositionKernel,
+    ) -> AxisStencil {
+        match &self.edges[axis] {
+            Some(edges) => axis_stencil_stretched(x, edges, periodic, kernel),
+            None => axis_stencil(
+                x,
+                self.bounds_lo[axis],
+                self.bounds_hi[axis],
+                self.dims[axis],
+                periodic,
+                kernel,
+            ),
+        }
     }
 
     /// This rank's global index offset `[i0, j0, k0]` from the mesh's process grid.
@@ -432,6 +558,200 @@ pub fn axis_stencil(
     }
 }
 
+/// Compute the conservative 1-D stencil for coordinate `x` on a stretched
+/// (non-uniform) axis defined by strictly increasing cell edges `edges`
+/// (`len == n + 1`, with cell `i` spanning `[edges[i], edges[i + 1]]` and
+/// cell centroid `c_i = 0.5 * (edges[i] + edges[i + 1])`).
+///
+/// Guarantees for all finite `x` and any strictly increasing `edges`:
+/// - Every returned index lies in `0..n` and all returned indices are distinct.
+/// - Every weight lies in `[0.0, 1.0]`.
+/// - Partition of unity: `Σ w_k = 1.0` to floating-point round-off, whether
+///   `periodic` is true or false.
+/// - Linear reproduction (`Σ w_k c_{i_k} = x` identically in the interior) for
+///   both [`DepositionKernel::Trilinear`] and
+///   [`DepositionKernel::QuadraticBSpline`] (non-uniform Cox–de Boor degree-2
+///   B-spline on cell-edge knots, whose Greville abscissae are the exact cell
+///   centroids `c_i` and which is `C¹` continuous across every cell edge).
+/// - Allocation-free `O(log n)` binary search with zero `f64` atomics.
+#[inline]
+pub fn axis_stencil_stretched(
+    x: f64,
+    edges: &[f64],
+    periodic: bool,
+    kernel: DepositionKernel,
+) -> AxisStencil {
+    debug_assert!(edges.len() >= 2, "stretched axis must have at least one cell");
+    let n = edges.len() - 1;
+    if n == 1 {
+        return AxisStencil {
+            entries: [(0, 1.0), (0, 0.0), (0, 0.0)],
+            len: 1,
+        };
+    }
+
+    let lo = edges[0];
+    let hi = edges[n];
+    let length = hi - lo;
+
+    let wrap_coord = |pos: f64| -> f64 {
+        let r = (pos - lo).rem_euclid(length);
+        let w = lo + r;
+        if w >= hi {
+            lo
+        } else {
+            w
+        }
+    };
+
+    let locate_cell = |pos: f64| -> usize {
+        edges
+            .partition_point(|&e| e <= pos)
+            .saturating_sub(1)
+            .min(n - 1)
+    };
+
+    match kernel {
+        DepositionKernel::NearestCell => {
+            let pos = if periodic { wrap_coord(x) } else { x };
+            let idx = locate_cell(pos);
+            AxisStencil {
+                entries: [(idx, 1.0), (0, 0.0), (0, 0.0)],
+                len: 1,
+            }
+        }
+        DepositionKernel::Trilinear => {
+            let c0 = 0.5 * (edges[0] + edges[1]);
+            let cn = 0.5 * (edges[n - 1] + edges[n]);
+            if periodic {
+                let xw = wrap_coord(x);
+                if xw < c0 {
+                    let h_wrap = (c0 - lo) + (hi - cn);
+                    let frac = (((xw - lo) + (hi - cn)) / h_wrap).clamp(0.0, 1.0);
+                    AxisStencil {
+                        entries: [(n - 1, 1.0 - frac), (0, frac), (0, 0.0)],
+                        len: 2,
+                    }
+                } else if xw >= cn {
+                    let h_wrap = (c0 - lo) + (hi - cn);
+                    let frac = ((xw - cn) / h_wrap).clamp(0.0, 1.0);
+                    AxisStencil {
+                        entries: [(n - 1, 1.0 - frac), (0, frac), (0, 0.0)],
+                        len: 2,
+                    }
+                } else {
+                    let i = locate_cell(xw);
+                    let ci = 0.5 * (edges[i] + edges[i + 1]);
+                    let i0 = if xw < ci { i - 1 } else { i };
+                    let c_lo = 0.5 * (edges[i0] + edges[i0 + 1]);
+                    let c_hi = 0.5 * (edges[i0 + 1] + edges[i0 + 2]);
+                    let frac = ((xw - c_lo) / (c_hi - c_lo)).clamp(0.0, 1.0);
+                    AxisStencil {
+                        entries: [(i0, 1.0 - frac), (i0 + 1, frac), (0, 0.0)],
+                        len: 2,
+                    }
+                }
+            } else if x <= c0 {
+                AxisStencil {
+                    entries: [(0, 1.0), (0, 0.0), (0, 0.0)],
+                    len: 1,
+                }
+            } else if x >= cn {
+                AxisStencil {
+                    entries: [(n - 1, 1.0), (0, 0.0), (0, 0.0)],
+                    len: 1,
+                }
+            } else {
+                let i = locate_cell(x);
+                let ci = 0.5 * (edges[i] + edges[i + 1]);
+                let i0 = if x < ci { i - 1 } else { i };
+                let c_lo = 0.5 * (edges[i0] + edges[i0 + 1]);
+                let c_hi = 0.5 * (edges[i0 + 1] + edges[i0 + 2]);
+                let frac = ((x - c_lo) / (c_hi - c_lo)).clamp(0.0, 1.0);
+                AxisStencil {
+                    entries: [(i0, 1.0 - frac), (i0 + 1, frac), (0, 0.0)],
+                    len: 2,
+                }
+            }
+        }
+        DepositionKernel::QuadraticBSpline => {
+            if periodic {
+                let xw = wrap_coord(x);
+                let i = locate_cell(xw);
+                let im = if i == 0 { n - 1 } else { i - 1 };
+                let ip = if i + 1 == n { 0 } else { i + 1 };
+                let h_m = edges[im + 1] - edges[im];
+                let h_i = edges[i + 1] - edges[i];
+                let h_p = edges[ip + 1] - edges[ip];
+                let u = (xw - edges[i]).clamp(0.0, h_i);
+                let v = h_i - u;
+                let w_m = (v * v) / (h_i * (h_m + h_i));
+                let w_p = (u * u) / (h_i * (h_i + h_p));
+                let w_0 = ((h_m + u) * v) / (h_i * (h_m + h_i))
+                    + ((h_p + v) * u) / (h_i * (h_i + h_p));
+                if n == 2 {
+                    AxisStencil {
+                        entries: [(i, w_0), (im, w_m + w_p), (0, 0.0)],
+                        len: 2,
+                    }
+                } else {
+                    AxisStencil {
+                        entries: [(im, w_m), (i, w_0), (ip, w_p)],
+                        len: 3,
+                    }
+                }
+            } else if x <= lo {
+                AxisStencil {
+                    entries: [(0, 1.0), (0, 0.0), (0, 0.0)],
+                    len: 1,
+                }
+            } else if x >= hi {
+                AxisStencil {
+                    entries: [(n - 1, 1.0), (0, 0.0), (0, 0.0)],
+                    len: 1,
+                }
+            } else {
+                let i = locate_cell(x);
+                let h_i = edges[i + 1] - edges[i];
+                let h_m = if i == 0 {
+                    h_i
+                } else {
+                    edges[i] - edges[i - 1]
+                };
+                let h_p = if i + 1 == n {
+                    h_i
+                } else {
+                    edges[i + 2] - edges[i + 1]
+                };
+                let u = (x - edges[i]).clamp(0.0, h_i);
+                let v = h_i - u;
+                let w_m = (v * v) / (h_i * (h_m + h_i));
+                let w_p = (u * u) / (h_i * (h_i + h_p));
+                let w_0 = ((h_m + u) * v) / (h_i * (h_m + h_i))
+                    + ((h_p + v) * u) / (h_i * (h_i + h_p));
+                if i == 0 {
+                    // Fold out-of-domain index -1 onto cell 0 (C¹ at x = lo).
+                    AxisStencil {
+                        entries: [(0, w_m + w_0), (1, w_p), (0, 0.0)],
+                        len: 2,
+                    }
+                } else if i == n - 1 {
+                    // Fold out-of-domain index n onto cell n - 1 (C¹ at x = hi).
+                    AxisStencil {
+                        entries: [(n - 2, w_m), (n - 1, w_0 + w_p), (0, 0.0)],
+                        len: 2,
+                    }
+                } else {
+                    AxisStencil {
+                        entries: [(i - 1, w_m), (i, w_0), (i + 1, w_p)],
+                        len: 3,
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Summary returned by a deposition pass.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DepositionStats {
@@ -480,30 +800,9 @@ pub fn deposit_solid_fraction_global(
     let offset = global.local_offset(mesh);
 
     for p in points {
-        let sx = axis_stencil(
-            p.pos[0],
-            global.bounds_lo[0],
-            global.bounds_hi[0],
-            global.dims[0],
-            cfg.wrap.periodic[0],
-            cfg.kernel,
-        );
-        let sy = axis_stencil(
-            p.pos[1],
-            global.bounds_lo[1],
-            global.bounds_hi[1],
-            global.dims[1],
-            cfg.wrap.periodic[1],
-            cfg.kernel,
-        );
-        let sz = axis_stencil(
-            p.pos[2],
-            global.bounds_lo[2],
-            global.bounds_hi[2],
-            global.dims[2],
-            cfg.wrap.periodic[2],
-            cfg.kernel,
-        );
+        let sx = global.axis_stencil(0, p.pos[0], cfg.wrap.periodic[0], cfg.kernel);
+        let sy = global.axis_stencil(1, p.pos[1], cfg.wrap.periodic[1], cfg.kernel);
+        let sz = global.axis_stencil(2, p.pos[2], cfg.wrap.periodic[2], cfg.kernel);
 
         for &(gi, wx) in sx.as_slice() {
             if gi < offset[0] || gi >= offset[0] + local_dims[0] {
@@ -536,6 +835,126 @@ pub fn deposit_solid_fraction_global(
     };
 
     // Neumaier compensated sum so large point clouds conserve volume to ~1 ULP.
+    let mut vol_sum = 0.0f64;
+    let mut vol_comp = 0.0f64;
+
+    for k in 0..local_dims[2] {
+        for j in 0..local_dims[1] {
+            for i in 0..local_dims[0] {
+                let c = mesh.idx_raw(i + ng, j + ng, k + ng);
+                let vc = mesh.cell_volume(c);
+                let phi = porosity.solid_vol[c] / vc;
+                let raw_eps = 1.0 - phi;
+                if raw_eps < cfg.eps_min {
+                    stats.clamped_cells += 1;
+                }
+                let eps = raw_eps.clamp(cfg.eps_min, 1.0);
+                porosity.phi[c] = phi;
+                porosity.eps[c] = eps;
+                let term = phi * vc;
+                let t = vol_sum + term;
+                if vol_sum.abs() >= term.abs() {
+                    vol_comp += (vol_sum - t) + term;
+                } else {
+                    vol_comp += (term - t) + vol_sum;
+                }
+                vol_sum = t;
+                if phi > stats.max_phi {
+                    stats.max_phi = phi;
+                }
+                if eps < stats.min_eps {
+                    stats.min_eps = eps;
+                }
+            }
+        }
+    }
+    stats.deposited_volume_local = vol_sum + vol_comp;
+
+    stats
+}
+
+/// Allocation-free Structure-of-Arrays (SoA) solid-volume deposition onto a
+/// serial (undecomposed) [`UniformMesh`] (uniform or stretched), with zero
+/// `f64` atomics.
+#[allow(clippy::too_many_arguments)]
+pub fn deposit_solid_fraction_soa(
+    mesh: &UniformMesh,
+    px: &[f64],
+    py: &[f64],
+    pz: &[f64],
+    volumes: &[f64],
+    porosity: &mut PorosityField,
+    cfg: PorosityConfig,
+) -> DepositionStats {
+    let global = GlobalUniformGrid::from_serial_mesh(mesh);
+    deposit_solid_fraction_soa_global(mesh, &global, px, py, pz, volumes, porosity, cfg)
+}
+
+/// Allocation-free Structure-of-Arrays (SoA) solid-volume deposition onto a
+/// (possibly MPI-decomposed, uniform or stretched) [`UniformMesh`], with zero
+/// per-step heap allocations once `porosity` is sized and zero `f64` atomics.
+///
+/// Produces bit-identical results to [`deposit_solid_fraction_global`] when
+/// given the same point coordinates and volumes in the same order.
+#[allow(clippy::too_many_arguments)]
+pub fn deposit_solid_fraction_soa_global(
+    mesh: &UniformMesh,
+    global: &GlobalUniformGrid,
+    px: &[f64],
+    py: &[f64],
+    pz: &[f64],
+    volumes: &[f64],
+    porosity: &mut PorosityField,
+    cfg: PorosityConfig,
+) -> DepositionStats {
+    let n_pts = volumes.len();
+    assert_eq!(px.len(), n_pts, "px length must match volumes length");
+    assert_eq!(py.len(), n_pts, "py length must match volumes length");
+    assert_eq!(pz.len(), n_pts, "pz length must match volumes length");
+
+    let n_total = mesh.n_cells_total();
+    porosity.reset_pure_gas(n_total);
+
+    let local_dims = mesh.dims();
+    let ng = mesh.n_ghost();
+    let offset = global.local_offset(mesh);
+
+    for p in 0..n_pts {
+        let sx = global.axis_stencil(0, px[p], cfg.wrap.periodic[0], cfg.kernel);
+        let sy = global.axis_stencil(1, py[p], cfg.wrap.periodic[1], cfg.kernel);
+        let sz = global.axis_stencil(2, pz[p], cfg.wrap.periodic[2], cfg.kernel);
+        let vp = volumes[p];
+
+        for &(gi, wx) in sx.as_slice() {
+            if gi < offset[0] || gi >= offset[0] + local_dims[0] {
+                continue;
+            }
+            let li = gi - offset[0];
+            for &(gj, wy) in sy.as_slice() {
+                if gj < offset[1] || gj >= offset[1] + local_dims[1] {
+                    continue;
+                }
+                let lj = gj - offset[1];
+                let wxy = wx * wy;
+                for &(gk, wz) in sz.as_slice() {
+                    if gk < offset[2] || gk >= offset[2] + local_dims[2] {
+                        continue;
+                    }
+                    let lk = gk - offset[2];
+                    let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
+                    porosity.solid_vol[c] += vp * (wxy * wz);
+                }
+            }
+        }
+    }
+
+    let mut stats = DepositionStats {
+        deposited_volume_local: 0.0,
+        clamped_cells: 0,
+        max_phi: 0.0,
+        min_eps: 1.0,
+    };
+
     let mut vol_sum = 0.0f64;
     let mut vol_comp = 0.0f64;
 

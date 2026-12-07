@@ -371,7 +371,7 @@ thermo = 1000000
         },
         comm,
     )
-    .with_open_channel_cv(global_grid, OpenChannelCvSpec::x_span(2, nx - 2));
+    .with_open_channel_cv(global_grid.clone(), OpenChannelCvSpec::x_span(2, nx - 2));
 
     let mut dt_history = Vec::new();
     driver.advance_to(&mut parent, 3.0, |rep| {

@@ -187,11 +187,7 @@ fn make_perm() -> PointPermeability {
 }
 
 fn make_global_grid() -> GlobalUniformGrid {
-    GlobalUniformGrid {
-        dims: [NX, 1, 1],
-        bounds_lo: [0.0, 0.0, 0.0],
-        bounds_hi: [LX, 1.0, 1.0],
-    }
+    GlobalUniformGrid::uniform([NX, 1, 1], [0.0, 0.0, 0.0], [LX, 1.0, 1.0])
 }
 
 fn make_cv_spec() -> OpenChannelCvSpec {
@@ -796,17 +792,13 @@ fn run_deforming_thermo_mechanical_sweep(
         init_rep
     );
 
-    let global_grid = GlobalUniformGrid {
-        dims: [nx, ny, nz],
-        bounds_lo: [0.0, 0.0, 0.0],
-        bounds_hi: [lx, ly, lz],
-    };
+    let global_grid = GlobalUniformGrid::uniform([nx, ny, nz], [0.0, 0.0, 0.0], [lx, ly, lz]);
     let mut driver = MultirateDriver::new_serial(MultirateConfig {
         policy,
         dt_solid_max,
         quasi_steady: qs_cfg,
     })
-    .with_open_channel_cv(global_grid, OpenChannelCvSpec::x_span(2, nx - 2));
+    .with_open_channel_cv(global_grid.clone(), OpenChannelCvSpec::x_span(2, nx - 2));
 
     let mut peak_deps_dt = 0.0_f64;
     let mut peak_w_comp = 0.0_f64;
@@ -1288,7 +1280,7 @@ thermo = 1000000
         },
         comm,
     )
-    .with_open_channel_cv(global_grid, OpenChannelCvSpec::x_span(2, nx - 2));
+    .with_open_channel_cv(global_grid.clone(), OpenChannelCvSpec::x_span(2, nx - 2));
 
     let t_end = 5.0;
     let mut dt_min_seen = f64::INFINITY;

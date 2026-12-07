@@ -20,11 +20,7 @@ use soil_core::ParticleSimScheduleSet;
 
 #[test]
 fn cv_spec_from_coords_maps_and_clamps_safely() {
-    let grid = GlobalUniformGrid {
-        dims: [40, 10, 6],
-        bounds_lo: [0.0, -1.0, 2.0],
-        bounds_hi: [0.20, 1.0, 5.0],
-    };
+    let grid = GlobalUniformGrid::uniform([40, 10, 6], [0.0, -1.0, 2.0], [0.20, 1.0, 5.0]);
 
     // Axis 0: dx = 0.005, x_up = 0.03 -> 6, x_dn = 0.17 -> 34.
     let spec_x = OpenChannelCvSpec::from_coords(&grid, 0, 0.03, 0.17, 2);
@@ -43,11 +39,7 @@ fn cv_spec_from_coords_maps_and_clamps_safely() {
     assert_eq!(spec_z, OpenChannelCvSpec::new(2, 1, 4));
 
     // Tiny grid still yields valid i_up < i_dn < n_axis without panicking.
-    let tiny = GlobalUniformGrid {
-        dims: [2, 3, 4],
-        bounds_lo: [0.0; 3],
-        bounds_hi: [1.0; 3],
-    };
+    let tiny = GlobalUniformGrid::uniform([2, 3, 4], [0.0; 3], [1.0; 3]);
     let s0 = OpenChannelCvSpec::from_coords(&tiny, 0, 0.0, 1.0, 2);
     assert!(s0.i_up < s0.i_dn && s0.i_dn < tiny.dims[0]);
     let s1 = OpenChannelCvSpec::from_coords(&tiny, 1, 0.5, 0.5, 2);

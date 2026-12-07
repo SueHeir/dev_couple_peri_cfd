@@ -324,11 +324,7 @@ fn multirate_coupled_slab_exchanges_fraction_drag_heat_and_mass_sources() {
 
     let mut parent = couple_peri_cfd_multirate(peri, cfd, spec, Some(perm), qs_cfg);
 
-    let global_grid = GlobalUniformGrid {
-        dims: [nx, 1, 1],
-        bounds_lo: [0.0, 0.0, 0.0],
-        bounds_hi: [lx, 1.0, 1.0],
-    };
+    let global_grid = GlobalUniformGrid::uniform([nx, 1, 1], [0.0, 0.0, 0.0], [lx, 1.0, 1.0]);
     let cv_spec = OpenChannelCvSpec::x_span(2, nx - 2);
 
     let mr_cfg = MultirateConfig {
@@ -887,11 +883,7 @@ fn run_deforming_thermo_mechanical_case(
     let init_rep = relax_initial_gas_equilibrium(&mut parent, &qs_cfg);
     assert!(init_rep.converged && !init_rep.diverged);
 
-    let global_grid = GlobalUniformGrid {
-        dims: [nx, ny, nz],
-        bounds_lo: [0.0, 0.0, 0.0],
-        bounds_hi: [lx, ly, lz],
-    };
+    let global_grid = GlobalUniformGrid::uniform([nx, ny, nz], [0.0, 0.0, 0.0], [lx, ly, lz]);
     let mut driver = MultirateDriver::new_serial(MultirateConfig {
         policy: ExchangeIntervalPolicy::Fixed { dt_exch },
         dt_solid_max: spec_solid.dt,

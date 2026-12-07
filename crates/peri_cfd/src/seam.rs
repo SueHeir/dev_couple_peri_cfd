@@ -430,7 +430,7 @@ pub fn deposit_points_system(
     #[cfg(feature = "mpi-routing")]
     {
         if let (Some(comm_res), Some(bufs)) = (comm.as_deref(), mpi_bufs.as_deref_mut()) {
-            bufs.configure_subdomain(&mesh, global, *cfg);
+            bufs.configure_subdomain(&mesh, &global, *cfg);
             if is_new_step || !bufs.points_synced {
                 bufs.sync_points(comm_res.0.as_ref(), &points.points);
             }
@@ -479,7 +479,7 @@ pub fn interpolate_gas_system(
     {
         if let (Some(comm_res), Some(bufs)) = (comm.as_deref(), mpi_bufs.as_deref_mut()) {
             if comm_res.size() > 1 {
-                bufs.configure_subdomain(&mesh, global, *cfg);
+                bufs.configure_subdomain(&mesh, &global, *cfg);
                 if !bufs.points_synced {
                     bufs.sync_points(comm_res.0.as_ref(), &points.points);
                 }
@@ -713,7 +713,7 @@ mod mpi_routing {
     use grass_scheduler::{Res, ResMut};
 
     use crate::deposit::{
-        axis_stencil, deposit_solid_fraction_global, DepositionStats, GlobalUniformGrid, PeriPoint,
+        deposit_solid_fraction_global, DepositionStats, GlobalUniformGrid, PeriPoint,
         PorosityConfig, PorosityField,
     };
     use crate::drag::{
@@ -1093,10 +1093,12 @@ mod mpi_routing {
         pub fn configure_subdomain(
             &mut self,
             mesh: &UniformMesh,
-            global: GlobalUniformGrid,
+            global: &GlobalUniformGrid,
             cfg: PorosityConfig,
         ) {
-            self.global_grid = Some(global);
+            if self.global_grid.as_ref() != Some(global) {
+                self.global_grid = Some(global.clone());
+            }
             self.local_cfd_offset = global.local_offset(mesh);
             self.local_cfd_dims = mesh.dims();
             self.process_grid_dims = mesh.process_grid().0;
@@ -1246,13 +1248,13 @@ mod mpi_routing {
         fn ensure_rank_boxes(&mut self, comm: &dyn CommBackend) {
             let size = comm.size().max(1) as usize;
             let rank = comm.rank().max(0) as usize;
-            let global = match self.global_grid {
-                Some(g) => g,
+            let global_dims = match self.global_grid.as_ref() {
+                Some(g) => g.dims,
                 None => return,
             };
             let key = (
                 size,
-                global.dims,
+                global_dims,
                 self.process_grid_dims,
                 self.local_cfd_offset,
                 self.local_cfd_dims,
@@ -1316,7 +1318,7 @@ mod mpi_routing {
                 }
             }
 
-            self.build_cartesian_lookup(global.dims);
+            self.build_cartesian_lookup(global_dims);
             self.boxes_cache_key = Some(key);
         }
 
@@ -1442,30 +1444,9 @@ mod mpi_routing {
             cfg: PorosityConfig,
             out: &mut [usize; 27],
         ) -> usize {
-            let sx = axis_stencil(
-                pos[0],
-                global.bounds_lo[0],
-                global.bounds_hi[0],
-                global.dims[0],
-                cfg.wrap.periodic[0],
-                cfg.kernel,
-            );
-            let sy = axis_stencil(
-                pos[1],
-                global.bounds_lo[1],
-                global.bounds_hi[1],
-                global.dims[1],
-                cfg.wrap.periodic[1],
-                cfg.kernel,
-            );
-            let sz = axis_stencil(
-                pos[2],
-                global.bounds_lo[2],
-                global.bounds_hi[2],
-                global.dims[2],
-                cfg.wrap.periodic[2],
-                cfg.kernel,
-            );
+            let sx = global.axis_stencil(0, pos[0], cfg.wrap.periodic[0], cfg.kernel);
+            let sy = global.axis_stencil(1, pos[1], cfg.wrap.periodic[1], cfg.kernel);
+            let sz = global.axis_stencil(2, pos[2], cfg.wrap.periodic[2], cfg.kernel);
 
             if self.cartesian_lookup_valid {
                 let mut rx = [0usize; 3];
@@ -1515,7 +1496,7 @@ mod mpi_routing {
         pub fn ensure_routing_matches(
             &mut self,
             mesh: &UniformMesh,
-            global: GlobalUniformGrid,
+            global: &GlobalUniformGrid,
             cfg: PorosityConfig,
             comm: &dyn CommBackend,
         ) {
@@ -1532,7 +1513,7 @@ mod mpi_routing {
                 && self.local_cfd_offset == offset
                 && self.local_cfd_dims == dims
                 && self.process_grid_dims == pgrid
-                && self.global_grid.map(|g| g.dims == global.dims).unwrap_or(false);
+                && self.global_grid.as_ref() == Some(global);
             if !matches {
                 self.configure_subdomain(mesh, global, cfg);
                 let local_copy = std::mem::take(&mut self.local_points);
@@ -1748,7 +1729,7 @@ mod mpi_routing {
 
             if use_bbox_routing {
                 self.ensure_rank_boxes(comm);
-                let global = self.global_grid.unwrap();
+                let global = self.global_grid.take().unwrap();
                 let cfg = self.routed_cfg.unwrap();
                 let mut targets = [0usize; 27];
 
@@ -1778,6 +1759,7 @@ mod mpi_routing {
                         self.send_write_cursor[tr] = slot + 1;
                     }
                 }
+                self.global_grid = Some(global);
             } else {
                 // Fallback when `sync_points` is called directly without a
                 // configured CFD subdomain: route all local points to all ranks.
@@ -2011,7 +1993,7 @@ mod mpi_routing {
         comm: &dyn CommBackend,
         bufs: &mut MpiCouplingBuffers,
     ) -> (DepositionStats, f64) {
-        bufs.configure_subdomain(mesh, *global, cfg);
+        bufs.configure_subdomain(mesh, global, cfg);
         bufs.sync_points(comm, local_points);
         let stats =
             deposit_solid_fraction_global(mesh, global, bufs.global_points(), porosity, cfg);
@@ -2040,7 +2022,7 @@ mod mpi_routing {
         bufs: &mut MpiCouplingBuffers,
         out: &mut Vec<GasStateAtPoint>,
     ) {
-        bufs.ensure_routing_matches(mesh, *global, cfg, comm);
+        bufs.ensure_routing_matches(mesh, global, cfg, comm);
 
         let n_routed = bufs.global_points.len();
         bufs.partial_soa.resize(n_routed * GAS_STATE_STRIDE, 0.0);
@@ -2051,30 +2033,9 @@ mod mpi_routing {
         let offset = global.local_offset(mesh);
 
         for (idx, p) in bufs.global_points.iter().enumerate() {
-            let sx = axis_stencil(
-                p.pos[0],
-                global.bounds_lo[0],
-                global.bounds_hi[0],
-                global.dims[0],
-                cfg.wrap.periodic[0],
-                cfg.kernel,
-            );
-            let sy = axis_stencil(
-                p.pos[1],
-                global.bounds_lo[1],
-                global.bounds_hi[1],
-                global.dims[1],
-                cfg.wrap.periodic[1],
-                cfg.kernel,
-            );
-            let sz = axis_stencil(
-                p.pos[2],
-                global.bounds_lo[2],
-                global.bounds_hi[2],
-                global.dims[2],
-                cfg.wrap.periodic[2],
-                cfg.kernel,
-            );
+            let sx = global.axis_stencil(0, p.pos[0], cfg.wrap.periodic[0], cfg.kernel);
+            let sy = global.axis_stencil(1, p.pos[1], cfg.wrap.periodic[1], cfg.kernel);
+            let sz = global.axis_stencil(2, p.pos[2], cfg.wrap.periodic[2], cfg.kernel);
 
             let mut acc = [0.0f64; GAS_STATE_STRIDE];
             for &(gi, wx) in sx.as_slice() {
@@ -2169,7 +2130,7 @@ mod mpi_routing {
         bufs: &mut MpiCouplingBuffers,
         out_forces: &mut Vec<PointForce>,
     ) -> DragExchangeTotals {
-        bufs.ensure_routing_matches(mesh, *global, porosity_cfg, comm);
+        bufs.ensure_routing_matches(mesh, global, porosity_cfg, comm);
 
         let local_dims = mesh.dims();
         let ng = mesh.n_ghost();
@@ -2183,30 +2144,9 @@ mod mpi_routing {
         bufs.partial_soa.fill(0.0);
 
         for (idx, p) in bufs.global_points.iter().enumerate() {
-            let sx = axis_stencil(
-                p.pos[0],
-                global.bounds_lo[0],
-                global.bounds_hi[0],
-                global.dims[0],
-                porosity_cfg.wrap.periodic[0],
-                porosity_cfg.kernel,
-            );
-            let sy = axis_stencil(
-                p.pos[1],
-                global.bounds_lo[1],
-                global.bounds_hi[1],
-                global.dims[1],
-                porosity_cfg.wrap.periodic[1],
-                porosity_cfg.kernel,
-            );
-            let sz = axis_stencil(
-                p.pos[2],
-                global.bounds_lo[2],
-                global.bounds_hi[2],
-                global.dims[2],
-                porosity_cfg.wrap.periodic[2],
-                porosity_cfg.kernel,
-            );
+            let sx = global.axis_stencil(0, p.pos[0], porosity_cfg.wrap.periodic[0], porosity_cfg.kernel);
+            let sy = global.axis_stencil(1, p.pos[1], porosity_cfg.wrap.periodic[1], porosity_cfg.kernel);
+            let sz = global.axis_stencil(2, p.pos[2], porosity_cfg.wrap.periodic[2], porosity_cfg.kernel);
 
             let mut acc = [0.0f64; DRAG_GATHER_STRIDE];
             for &(gi, wx) in sx.as_slice() {
@@ -2360,30 +2300,9 @@ mod mpi_routing {
             ];
             let drag_work = bufs.routed_closure_flat[rb + 3];
 
-            let sx = axis_stencil(
-                p.pos[0],
-                global.bounds_lo[0],
-                global.bounds_hi[0],
-                global.dims[0],
-                porosity_cfg.wrap.periodic[0],
-                porosity_cfg.kernel,
-            );
-            let sy = axis_stencil(
-                p.pos[1],
-                global.bounds_lo[1],
-                global.bounds_hi[1],
-                global.dims[1],
-                porosity_cfg.wrap.periodic[1],
-                porosity_cfg.kernel,
-            );
-            let sz = axis_stencil(
-                p.pos[2],
-                global.bounds_lo[2],
-                global.bounds_hi[2],
-                global.dims[2],
-                porosity_cfg.wrap.periodic[2],
-                porosity_cfg.kernel,
-            );
+            let sx = global.axis_stencil(0, p.pos[0], porosity_cfg.wrap.periodic[0], porosity_cfg.kernel);
+            let sy = global.axis_stencil(1, p.pos[1], porosity_cfg.wrap.periodic[1], porosity_cfg.kernel);
+            let sz = global.axis_stencil(2, p.pos[2], porosity_cfg.wrap.periodic[2], porosity_cfg.kernel);
 
             for &(gi, wx) in sx.as_slice() {
                 if gi < offset[0] || gi >= offset[0] + local_dims[0] {
@@ -2486,6 +2405,7 @@ mod mpi_routing {
         let por = reg.expect::<PorosityField>("PorosityField not registered");
         let global = mpi_bufs
             .global_grid
+            .clone()
             .unwrap_or_else(|| GlobalUniformGrid::from_serial_mesh(&mesh));
 
         if solver.rk_stage == RkStage::First || !mpi_bufs.laws_synced {
@@ -2556,7 +2476,7 @@ mod mpi_routing {
         out_heat: &mut InterphaseHeatTransfer,
         out_cfd_source: &mut CfdEnergySourceField,
     ) {
-        bufs.ensure_routing_matches(mesh, *global, cfg, comm);
+        bufs.ensure_routing_matches(mesh, global, cfg, comm);
 
         assert_eq!(
             bufs.global_solid_temps.len(),
@@ -2579,30 +2499,9 @@ mod mpi_routing {
         bufs.partial_soa.fill(0.0);
 
         for (idx, p) in bufs.global_points.iter().enumerate() {
-            let sx = axis_stencil(
-                p.pos[0],
-                global.bounds_lo[0],
-                global.bounds_hi[0],
-                global.dims[0],
-                cfg.wrap.periodic[0],
-                cfg.kernel,
-            );
-            let sy = axis_stencil(
-                p.pos[1],
-                global.bounds_lo[1],
-                global.bounds_hi[1],
-                global.dims[1],
-                cfg.wrap.periodic[1],
-                cfg.kernel,
-            );
-            let sz = axis_stencil(
-                p.pos[2],
-                global.bounds_lo[2],
-                global.bounds_hi[2],
-                global.dims[2],
-                cfg.wrap.periodic[2],
-                cfg.kernel,
-            );
+            let sx = global.axis_stencil(0, p.pos[0], cfg.wrap.periodic[0], cfg.kernel);
+            let sy = global.axis_stencil(1, p.pos[1], cfg.wrap.periodic[1], cfg.kernel);
+            let sz = global.axis_stencil(2, p.pos[2], cfg.wrap.periodic[2], cfg.kernel);
 
             let mut acc = [0.0f64; HEAT_GATHER_STRIDE];
             for &(gi, wx) in sx.as_slice() {
@@ -2688,30 +2587,9 @@ mod mpi_routing {
             let p = bufs.global_points[idx];
             let q_w = bufs.routed_closure_flat[idx];
 
-            let sx = axis_stencil(
-                p.pos[0],
-                global.bounds_lo[0],
-                global.bounds_hi[0],
-                global.dims[0],
-                cfg.wrap.periodic[0],
-                cfg.kernel,
-            );
-            let sy = axis_stencil(
-                p.pos[1],
-                global.bounds_lo[1],
-                global.bounds_hi[1],
-                global.dims[1],
-                cfg.wrap.periodic[1],
-                cfg.kernel,
-            );
-            let sz = axis_stencil(
-                p.pos[2],
-                global.bounds_lo[2],
-                global.bounds_hi[2],
-                global.dims[2],
-                cfg.wrap.periodic[2],
-                cfg.kernel,
-            );
+            let sx = global.axis_stencil(0, p.pos[0], cfg.wrap.periodic[0], cfg.kernel);
+            let sy = global.axis_stencil(1, p.pos[1], cfg.wrap.periodic[1], cfg.kernel);
+            let sz = global.axis_stencil(2, p.pos[2], cfg.wrap.periodic[2], cfg.kernel);
 
             for &(gi, wx) in sx.as_slice() {
                 if gi < offset[0] || gi >= offset[0] + local_dims[0] {
@@ -2803,6 +2681,7 @@ mod mpi_routing {
         let por = reg.expect::<PorosityField>("PorosityField not registered");
         let global = mpi_bufs
             .global_grid
+            .clone()
             .unwrap_or_else(|| GlobalUniformGrid::from_serial_mesh(&mesh));
         compute_interphase_heat_exchange_mpi(
             &mesh,
@@ -2894,7 +2773,7 @@ mod mpi_routing {
         bufs: &mut MpiCouplingBuffers,
         out: &mut PointMassEnergySourceField,
     ) -> (f64, f64) {
-        bufs.configure_subdomain(mesh, *global, cfg);
+        bufs.configure_subdomain(mesh, global, cfg);
         bufs.sync_points(comm, local_points);
         bufs.sync_point_sources(comm, mdot_local, edot_local);
         deposit_point_mass_energy_rates_global(
@@ -2973,11 +2852,7 @@ mod mpi_routing_unit_tests {
             ..Default::default()
         };
         let mesh = UniformMesh::from_config(&cfg_mesh);
-        let global = GlobalUniformGrid {
-            dims: [cfg_mesh.nx, cfg_mesh.ny, cfg_mesh.nz],
-            bounds_lo: cfg_mesh.bounds_lo,
-            bounds_hi: cfg_mesh.bounds_hi,
-        };
+        let global = GlobalUniformGrid::from_mesh_config(&cfg_mesh);
         let pcfg = PorosityConfig {
             kernel: DepositionKernel::Trilinear,
             wrap: BoundaryWrap::NONE,
@@ -2995,7 +2870,7 @@ mod mpi_routing_unit_tests {
         assert!(bufs.routed_points_from_rank(0).is_empty());
 
         let pts = sample_points();
-        bufs.configure_subdomain(&mesh, global, pcfg);
+        bufs.configure_subdomain(&mesh, &global, pcfg);
         assert!(bufs.is_subdomain_configured());
         let cfg_got = bufs.routed_porosity_config().expect("routed config set");
         assert_eq!(cfg_got.kernel, pcfg.kernel);

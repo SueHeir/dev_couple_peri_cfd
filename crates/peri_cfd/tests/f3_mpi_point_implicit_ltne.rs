@@ -476,11 +476,11 @@ fn run_open_channel_stiff_mpi(comm: &CommHandle) {
     let ser_reg = ser_app.get_resource_ref::<FieldRegistry>().unwrap();
     let ser_st = ser_reg.expect::<CfdState>("CfdState");
 
-    let global = GlobalUniformGrid {
-        dims: [nx, ny, 1],
-        bounds_lo: [0.0, 0.0, 0.0],
-        bounds_hi: [nx as f64 * dx, ny as f64 * dx, dx],
-    };
+    let global = GlobalUniformGrid::uniform(
+        [nx, ny, 1],
+        [0.0, 0.0, 0.0],
+        [nx as f64 * dx, ny as f64 * dx, dx],
+    );
     let offset = global.local_offset(&mpi_mesh);
     let ldims = mpi_mesh.dims();
     let ng = mpi_mesh.n_ghost();
@@ -639,11 +639,11 @@ fn run_periodic_dual_time_stiff_mpi(comm: &CommHandle) {
     let ser_reg = ser_app.get_resource_ref::<FieldRegistry>().unwrap();
     let ser_st = ser_reg.expect::<CfdState>("CfdState");
 
-    let global = GlobalUniformGrid {
-        dims: [nx, ny, 1],
-        bounds_lo: [0.0, 0.0, 0.0],
-        bounds_hi: [nx as f64 * dx, ny as f64 * dx, dx],
-    };
+    let global = GlobalUniformGrid::uniform(
+        [nx, ny, 1],
+        [0.0, 0.0, 0.0],
+        [nx as f64 * dx, ny as f64 * dx, dx],
+    );
     let offset = global.local_offset(&mpi_mesh);
     let ldims = mpi_mesh.dims();
     let ng = mpi_mesh.n_ghost();

@@ -46,9 +46,11 @@ pub mod prelude {
         VolumeAveragedBoundaryPlugin,
     };
     pub use crate::deposit::{
-        axis_stencil, deposit_solid_fraction, deposit_solid_fraction_global, relative_volume_error,
-        total_solid_volume, AxisStencil, BoundaryWrap, DepositionKernel, DepositionStats,
-        GlobalUniformGrid, PeriPoint, PeriPointSet, PorosityConfig, PorosityField,
+        axis_stencil, axis_stencil_stretched, deposit_solid_fraction,
+        deposit_solid_fraction_global, deposit_solid_fraction_soa,
+        deposit_solid_fraction_soa_global, relative_volume_error, total_solid_volume, AxisStencil,
+        BoundaryWrap, DepositionKernel, DepositionStats, GlobalUniformGrid, PeriPoint,
+        PeriPointSet, PorosityConfig, PorosityField,
     };
     pub use crate::drag::{
         assemble_darcy_forchheimer_exchange, assemble_darcy_forchheimer_exchange_global,
@@ -84,7 +86,9 @@ pub mod prelude {
     pub use crate::interp::{
         cell_intrinsic_pressure, cell_pressure_gradient, interpolate_gas_to_points,
         interpolate_gas_to_points_global, interpolate_gas_to_points_global_into,
-        interpolate_gas_to_points_into, GasStateAtPoint, InterpolatedGasField,
+        interpolate_gas_to_points_into, interpolate_gas_to_points_soa_global_into,
+        interpolate_gas_to_points_soa_into, GasStateAtPoint, InterpolatedGasField,
+        InterpolatedGasSoa,
     };
     pub use crate::mpi_util::CommHandle;
     pub use crate::multirate::{
