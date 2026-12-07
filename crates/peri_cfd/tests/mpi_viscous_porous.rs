@@ -1,8 +1,8 @@
 #![cfg(feature = "mpi-routing")]
 
 //! Live 1/2/4-rank MPI invariance tests for [`peri_cfd::viscous_porous`]
-//! (`VolumeAveragedViscousPlugin`, `volume_averaged_viscous_system`, and
-//! `volume_averaged_cfl_system`).
+//! (`VolumeAveragedViscousPlugin`, `volume_averaged_viscous_system`,
+//! `volume_averaged_cfl_system`, and `volume_averaged_viscous_cfl_system`).
 //!
 //! Verifies across `1×1×1`, `2×1×1`, and `2×2×1` decompositions against a
 //! 1-rank serial oracle that:
@@ -23,6 +23,13 @@
 //!    confined to rank 0's subdomain with `InterfaceAware` scaling and optional
 //!    drag/LTNE damping yields the exact same global minimum `SolverState::dt`
 //!    on every rank matching the serial oracle to `< 1e-13`.
+//! 5. **Asymmetric subcell-closure (`InterfaceDiffusiveClosure::SUBCELL_DEFAULT`)
+//!    MPI CFL reduction**: verifies `volume_averaged_viscous_cfl_system` produces
+//!    rank-invariant global `SolverState::dt` matching the serial oracle to
+//!    `< 1e-13` (and multi-step state matching to `< 1e-11`) for both
+//!    `enable_solid_cell_precond = false` (dense solid block confined to rank 0)
+//!    and `enable_solid_cell_precond = true` (asymmetric hot/fast gas pocket
+//!    confined to rank 0).
 //!
 //! Run with:
 //! `mpirun --oversubscribe -np 4 cargo test --release -p peri_cfd --features mpi-routing --test mpi_viscous_porous`
@@ -461,6 +468,124 @@ fn run_asymmetric_porous_cfl_reduction_mpi(comm: &CommHandle) {
     );
 }
 
+fn run_asymmetric_subcell_closure_cfl_reduction_mpi(
+    comm: &CommHandle,
+    enable_solid_cell_precond: bool,
+) {
+    let gas = IdealGas::air();
+    let p_inf = 101_325.0;
+
+    let mesh_cfg = UniformMeshConfig {
+        nx: 16,
+        ny: 16,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [0.0016, 0.0016, 0.001],
+        ..Default::default()
+    };
+
+    // X-slab confined strictly to the low-X subdomain's interior (cells
+    // i in 2..5, >= 2 cells from XLo and the X rank cut at i = 8 under
+    // 1x1x1, 2x1x1, and 2x2x1 decompositions) and uniform in Y so all
+    // tangential gradients vanish identically across Y rank cuts while
+    // high-X ranks remain pure ambient gas.
+    let in_low_x_slab = |x: Vec3| -> bool { x[0] >= 0.0002 && x[0] < 0.0005 };
+    let eps_fn = move |x: Vec3| -> f64 {
+        if in_low_x_slab(x) {
+            0.05
+        } else {
+            1.0
+        }
+    };
+
+    // For precond = false: uniform gas state; the dense solid slab (eps = 0.05)
+    // on low-X ranks drives a much smaller local dt than pure-gas ranks.
+    // For precond = true: also place a hotter/faster gas slab on low-X ranks
+    // so their inviscid + pure-gas diffusive rate strictly dominates high-X ranks.
+    let init_fn = move |x: Vec3| -> ConsVar {
+        let (t, ux) = if enable_solid_cell_precond && in_low_x_slab(x) {
+            (900.0, 120.0)
+        } else {
+            (300.0, 10.0)
+        };
+        let rho = p_inf / (gas.r_gas * t);
+        gas.prim_to_cons(&PrimVar::new(rho, ux, 0.0, 0.0, p_inf, t)) * eps_fn(x)
+    };
+
+    let build_app = |use_mpi: bool| -> App {
+        let mut bcs = BoundaryRegistry::default();
+        bcs.set(BoundarySide::XLo, Periodic);
+        bcs.set(BoundarySide::XHi, Periodic);
+        bcs.set(BoundarySide::YLo, Periodic);
+        bcs.set(BoundarySide::YHi, Periodic);
+        bcs.set(BoundarySide::ZLo, SlipWall);
+        bcs.set(BoundarySide::ZHi, SlipWall);
+
+        let mesh_plugin = UniformMeshPlugin::new(mesh_cfg.clone())
+            .with_halo_periodicity(HaloPeriodicity::on([true, true, false]));
+        let mut app = App::new();
+        if use_mpi {
+            app.add_plugins(CommPlugin)
+                .add_plugins(FieldRegistryPlugin)
+                .add_plugins(mesh_plugin);
+        } else {
+            app.add_plugins(SerialCommPlugin)
+                .add_plugins(FieldRegistryPlugin)
+                .add_plugins(mesh_plugin);
+        }
+
+        let vcfg = VolumeAveragedViscousConfig::with_subcell_closure(
+            InterfaceDiffusiveClosure::SUBCELL_DEFAULT,
+            enable_solid_cell_precond,
+        );
+
+        app.add_plugins(IdealGasPlugin)
+            .add_plugins(CfdStatePlugin::new(init_fn))
+            .add_plugins(PorosityPlugin::prescribed(eps_fn))
+            .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
+            .add_plugins(IntegratorPlugin::rk3())
+            .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+                cfl: 0.35,
+                fixed_dt: None,
+                viscous: false,
+            }))
+            .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
+            .add_plugins(VolumeAveragedViscousPlugin::<UniformMesh>::new(vcfg));
+        app.add_resource(Viscosity::Constant(4.0e-3));
+        app.prepare();
+        app
+    };
+
+    let mut mpi_app = build_app(true);
+    let mut ser_app = build_app(false);
+    for _ in 0..4 {
+        mpi_app.run();
+        ser_app.run();
+    }
+
+    let mpi_dt = mpi_app.get_resource_ref::<SolverState>().unwrap().dt;
+    let dt_min = comm.all_reduce_min(mpi_dt);
+    let dt_max = comm.all_reduce_max(mpi_dt);
+    let rank_spread = (dt_max - dt_min).abs() / dt_min.abs().max(1e-30);
+    assert!(
+        rank_spread <= 1e-15,
+        "rank {}/{}: subcell_closure (precond={enable_solid_cell_precond}) dt diverged across ranks: min={dt_min:.12e} max={dt_max:.12e} spread={rank_spread:.3e}",
+        comm.rank(),
+        comm.size()
+    );
+
+    compare_mpi_vs_serial(
+        comm,
+        &format!("asymmetric_subcell_closure_cfl_precond_{enable_solid_cell_precond}"),
+        &mesh_cfg,
+        &mpi_app,
+        &ser_app,
+        1e-11,
+        1e-13,
+    );
+}
+
 #[test]
 fn mpi_viscous_porous_invariance() {
     let comm = CommHandle::new();
@@ -469,6 +594,8 @@ fn mpi_viscous_porous_invariance() {
     run_2d_viscous_diffusion_mpi(&comm, ViscousPorosityScaling::InterfaceAware);
     run_3d_viscous_diffusion_mpi(&comm);
     run_asymmetric_porous_cfl_reduction_mpi(&comm);
+    run_asymmetric_subcell_closure_cfl_reduction_mpi(&comm, false);
+    run_asymmetric_subcell_closure_cfl_reduction_mpi(&comm, true);
     comm.barrier();
     comm.finalize();
 }

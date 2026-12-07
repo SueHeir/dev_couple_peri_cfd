@@ -1005,14 +1005,20 @@ pub fn assemble_volume_averaged_viscous_pr<M: StructuredMesh>(
 }
 
 
-/// `MeshScheduleSet::Cfl` system for volume-averaged Navier–Stokes: computes
-/// `dt = cfl / max_c (λ_inv + λ_diff)` using intrinsic gas states.
+/// `MeshScheduleSet::PreHalo` CFL system for volume-averaged Navier–Stokes with
+/// [`InterfaceDiffusiveClosure`]: computes `dt = cfl / max_c (λ_inv + λ_diff)`
+/// using intrinsic gas states.
 ///
-/// When `cfg.enable_solid_cell_precond` is `true`, solid-dominated cells
-/// (`φ >= 0.5`) are stabilized by [`solid_cell_diffusive_precond_system`] and
-/// do not restrict the global diffusive CFL via `1 / ε_min`. When `false`
-/// (time-accurate explicit integration), every cell's true `1 / ε_c` diffusive
-/// rate is included in the CFL bound.
+/// When `visc_cfg.enable_solid_cell_precond` is `true`, solid-dominated cells
+/// (`φ >= phi_threshold`) and interface-adjacent gas cells are stabilized by
+/// [`solid_cell_diffusive_precond_system`] and do not restrict the global
+/// diffusive CFL via `1 / ε_min`. When `false` (time-accurate explicit
+/// integration), every cell's true `1 / ε_c` diffusive rate is included in the
+/// CFL bound.
+///
+/// Under `--features mpi-routing`, performs an `all_reduce_min_f64` across all
+/// ranks via `grass_mpi::CommResource` so every rank steps with the identical
+/// global time step.
 #[allow(clippy::too_many_arguments)]
 pub fn volume_averaged_viscous_cfl_system<M: StructuredMesh>(
     mesh: Res<M>,
@@ -1022,6 +1028,7 @@ pub fn volume_averaged_viscous_cfl_system<M: StructuredMesh>(
     prandtl: Option<Res<Prandtl>>,
     solver_cfg: Res<SolverConfig>,
     visc_cfg: Res<VolumeAveragedViscousConfig>,
+    #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
     mut solver: ResMut<SolverState>,
 ) {
     if solver.rk_stage != RkStage::First || solver_cfg.fixed_dt.is_some() {
@@ -1107,8 +1114,22 @@ pub fn volume_averaged_viscous_cfl_system<M: StructuredMesh>(
         }
     }
 
-    if max_rate > 0.0 && max_rate.is_finite() {
-        solver.dt = solver_cfg.cfl / max_rate;
+    #[allow(unused_mut)]
+    let mut dt_new = if max_rate > 0.0 && max_rate.is_finite() {
+        solver_cfg.cfl / max_rate
+    } else {
+        f64::INFINITY
+    };
+
+    #[cfg(feature = "mpi-routing")]
+    if let Some(comm_res) = comm.as_deref() {
+        if comm_res.size() > 1 {
+            dt_new = comm_res.0.all_reduce_min_f64(dt_new);
+        }
+    }
+
+    if dt_new.is_finite() && dt_new > 0.0 {
+        solver.dt = dt_new;
     }
 }
 
