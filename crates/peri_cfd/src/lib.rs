@@ -21,6 +21,7 @@
 #[cfg(feature = "dem-closures")]
 pub use dem_cfd;
 
+pub mod axisym;
 pub mod boundary;
 pub mod deposit;
 pub mod drag;
@@ -39,6 +40,11 @@ pub mod viscous_porous;
 
 /// Common imports for coupled PD ↔ CFD drivers and verification benchmarks.
 pub mod prelude {
+    pub use crate::axisym::{
+        assemble_axisym_inviscid_source, assemble_axisym_porous_viscous,
+        axisym_inviscid_source_system, axisym_porous_viscous_system, AxisymPorousPlugin,
+        AxisymPorousSoaBuffers, AxisymPorousViscousConfig,
+    };
     pub use crate::boundary::{
         volume_averaged_boundary_system, BackPressureOutlet, CharacteristicFarField,
         CharacteristicInflowSpec, CharacteristicPressureOutlet, CharacteristicSubsonicInflow,
