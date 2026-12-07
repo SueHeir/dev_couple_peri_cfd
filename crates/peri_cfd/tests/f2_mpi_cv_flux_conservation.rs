@@ -244,7 +244,11 @@ fn mpi_cv_flux_conservation_all_checks() {
         })
         .add_plugins(IdealGasPlugin)
         .add_plugins(CfdStatePlugin::new(init_3d))
-        .add_plugins(PorosityPlugin::prescribed(por_3d));
+        .add_plugins(PorosityPlugin::prescribed(por_3d))
+        .add_plugins(VolumeAveragedMusclPlugin::<UniformMesh>::new(
+            Hllc,
+            IntrinsicLimiter::VanAlbada,
+        ));
     mpi_app.prepare();
     {
         let mesh = mpi_app.get_resource_ref::<UniformMesh>().unwrap();
@@ -260,7 +264,11 @@ fn mpi_cv_flux_conservation_all_checks() {
         .add_plugins(UniformMeshPlugin::new(cfg_3d))
         .add_plugins(IdealGasPlugin)
         .add_plugins(CfdStatePlugin::new(init_3d))
-        .add_plugins(PorosityPlugin::prescribed(por_3d));
+        .add_plugins(PorosityPlugin::prescribed(por_3d))
+        .add_plugins(VolumeAveragedMusclPlugin::<UniformMesh>::new(
+            Hllc,
+            IntrinsicLimiter::VanAlbada,
+        ));
     serial_app.prepare();
     {
         let mesh = serial_app.get_resource_ref::<UniformMesh>().unwrap();
@@ -271,6 +279,7 @@ fn mpi_cv_flux_conservation_all_checks() {
 
     let specs_3d = [
         OpenChannelCvSpec::new(0, 2, 13),
+        OpenChannelCvSpec::new(0, 4, 12), // faces sit directly on 2/4-rank x boundaries
         OpenChannelCvSpec::new(1, 1, 3),
         OpenChannelCvSpec::new(2, 0, 3),
     ];
@@ -286,12 +295,31 @@ fn mpi_cv_flux_conservation_all_checks() {
             1e-12,
         );
 
+        let got_muscl = measure_app_open_channel_cv_fluxes_muscl(&comm, &mpi_app, &grid_3d, spec);
+        let oracle_muscl =
+            measure_app_open_channel_cv_fluxes_muscl(&serial_comm, &serial_app, &grid_3d, spec);
+        assert_fluxes_close(
+            &format!("3d_muscl_axis_{}_[{},{})", spec.axis, spec.i_up, spec.i_dn),
+            rank,
+            size,
+            &got_muscl,
+            &oracle_muscl,
+            1e-12,
+        );
+
         // Cross-rank bitwise/roundoff consensus check.
         let min_m = comm.all_reduce_min(got.mass_cv);
         let max_m = comm.all_reduce_max(got.mass_cv);
         assert!(
             (max_m - min_m).abs() <= 1e-13 * oracle.mass_cv.abs().max(1.0),
             "rank {rank}/{size} axis={} mass_cv rank disagreement: min={min_m}, max={max_m}",
+            spec.axis
+        );
+        let min_fm = comm.all_reduce_min(got_muscl.mass_flux_up);
+        let max_fm = comm.all_reduce_max(got_muscl.mass_flux_up);
+        assert!(
+            (max_fm - min_fm).abs() <= 1e-13 * oracle_muscl.mass_flux_up.abs().max(1.0),
+            "rank {rank}/{size} axis={} muscl mass_flux_up rank disagreement: min={min_fm}, max={max_fm}",
             spec.axis
         );
     }
@@ -421,13 +449,63 @@ fn mpi_cv_flux_conservation_all_checks() {
         f0_mpi.steady_energy_rel_imbalance()
     );
 
+    // Discrete MUSCL + Riemann face-flux sampling on the same converged
+    // adiabatic porous-slab flow: must match serial oracle and telescope to
+    // solver residual precision (~O(N_cv * (c/u) * abs_residual_tol)),
+    // including when faces sit directly on 4-rank MPI boundaries
+    // (i_up = 10, i_dn = 30 on nx = 40).
+    for (label, cv_spec) in [
+        ("adiabatic_slab_muscl", spec_1d),
+        (
+            "adiabatic_slab_muscl_rank_seam",
+            OpenChannelCvSpec::x_span(slab_i0, slab_i1),
+        ),
+    ] {
+        let fm_mpi = measure_subapp_open_channel_cv_fluxes_muscl(
+            &comm,
+            &parent_mpi,
+            "cfd",
+            &grid_1d,
+            &cv_spec,
+        );
+        let fm_ser = measure_subapp_open_channel_cv_fluxes_muscl(
+            &serial_comm,
+            &parent_ser,
+            "cfd",
+            &grid_1d,
+            &cv_spec,
+        );
+        assert_fluxes_close(label, rank, size, &fm_mpi, &fm_ser, 1e-10);
+        assert!(
+            fm_mpi.steady_mass_rel_imbalance() < 1e-7,
+            "rank {rank}/{size}: {label} steady mass imbalance {}",
+            fm_mpi.steady_mass_rel_imbalance()
+        );
+        assert!(
+            fm_mpi.steady_energy_rel_imbalance() < 1e-7,
+            "rank {rank}/{size}: {label} steady energy imbalance {}",
+            fm_mpi.steady_energy_rel_imbalance()
+        );
+    }
+
+    let f0_muscl_mpi =
+        measure_subapp_open_channel_cv_fluxes_muscl(&comm, &parent_mpi, "cfd", &grid_1d, &spec_1d);
     let mut tracker = OpenChannelCvBalanceTracker::new(f0_mpi);
+    let mut muscl_tracker = OpenChannelCvBalanceTracker::new(f0_muscl_mpi);
     for _ in 0..2 {
         let r = advance(&parent_mpi);
         assert!(r.converged);
         let snap =
             measure_subapp_open_channel_cv_fluxes(&comm, &parent_mpi, "cfd", &grid_1d, &spec_1d);
         tracker.record_step(snap, dt_solid, 0.0, 0.0);
+        let snap_muscl = measure_subapp_open_channel_cv_fluxes_muscl(
+            &comm,
+            &parent_mpi,
+            "cfd",
+            &grid_1d,
+            &spec_1d,
+        );
+        muscl_tracker.record_step(snap_muscl, dt_solid, 0.0, 0.0);
     }
     assert!(
         tracker.mass_rel_error(0.0) < 5e-3,
@@ -438,6 +516,16 @@ fn mpi_cv_flux_conservation_all_checks() {
         tracker.energy_rel_error(0.0) < 5e-3,
         "rank {rank}/{size}: adiabatic tracker energy_rel_error={}",
         tracker.energy_rel_error(0.0)
+    );
+    assert!(
+        muscl_tracker.mass_rel_error(0.0) < 1e-7,
+        "rank {rank}/{size}: adiabatic MUSCL tracker mass_rel_error={}",
+        muscl_tracker.mass_rel_error(0.0)
+    );
+    assert!(
+        muscl_tracker.energy_rel_error(0.0) < 1e-7,
+        "rank {rank}/{size}: adiabatic MUSCL tracker energy_rel_error={}",
+        muscl_tracker.energy_rel_error(0.0)
     );
 
     // ── Part 3: Live porous-slab flow with internal mass & energy source ─────
@@ -509,7 +597,50 @@ fn mpi_cv_flux_conservation_all_checks() {
         total_e_dot_inj
     );
 
+    // Discrete MUSCL + Riemann face-flux sampling with internal volumetric
+    // mass & energy sources: net outflow must telescope to the exact injected
+    // rates to solver residual precision across 1/2/4 ranks.
+    let fs0_muscl_mpi = measure_subapp_open_channel_cv_fluxes_muscl(
+        &comm,
+        &parent_src_mpi,
+        "cfd",
+        &grid_1d,
+        &spec_1d,
+    );
+    let fs0_muscl_ser = measure_subapp_open_channel_cv_fluxes_muscl(
+        &serial_comm,
+        &parent_src_ser,
+        "cfd",
+        &grid_1d,
+        &spec_1d,
+    );
+    assert_fluxes_close(
+        "source_slab_muscl",
+        rank,
+        size,
+        &fs0_muscl_mpi,
+        &fs0_muscl_ser,
+        1e-10,
+    );
+    let rel_m_src_muscl = (fs0_muscl_mpi.net_mass_outflow_rate() - total_m_dot_inj).abs()
+        / f0_ser.mass_flux_up.abs().max(1e-30);
+    let rel_e_src_muscl = (fs0_muscl_mpi.net_energy_outflow_rate() - total_e_dot_inj).abs()
+        / f0_ser.energy_flux_up.abs().max(1e-30);
+    assert!(
+        rel_m_src_muscl < 1e-7,
+        "rank {rank}/{size}: MUSCL steady mass source balance rel_err={rel_m_src_muscl:.3e} (net={}, inj={})",
+        fs0_muscl_mpi.net_mass_outflow_rate(),
+        total_m_dot_inj
+    );
+    assert!(
+        rel_e_src_muscl < 1e-7,
+        "rank {rank}/{size}: MUSCL steady energy source balance rel_err={rel_e_src_muscl:.3e} (net={}, inj={})",
+        fs0_muscl_mpi.net_energy_outflow_rate(),
+        total_e_dot_inj
+    );
+
     let mut src_tracker = OpenChannelCvBalanceTracker::new(fs0_mpi);
+    let mut src_muscl_tracker = OpenChannelCvBalanceTracker::new(fs0_muscl_mpi);
     for _ in 0..2 {
         let r = advance(&parent_src_mpi);
         assert!(r.converged);
@@ -520,7 +651,25 @@ fn mpi_cv_flux_conservation_all_checks() {
             &grid_1d,
             &spec_1d,
         );
-        src_tracker.record_step(snap, dt_solid, total_m_dot_inj * dt_solid, total_e_dot_inj * dt_solid);
+        src_tracker.record_step(
+            snap,
+            dt_solid,
+            total_m_dot_inj * dt_solid,
+            total_e_dot_inj * dt_solid,
+        );
+        let snap_muscl = measure_subapp_open_channel_cv_fluxes_muscl(
+            &comm,
+            &parent_src_mpi,
+            "cfd",
+            &grid_1d,
+            &spec_1d,
+        );
+        src_muscl_tracker.record_step(
+            snap_muscl,
+            dt_solid,
+            total_m_dot_inj * dt_solid,
+            total_e_dot_inj * dt_solid,
+        );
     }
     assert!(
         src_tracker.mass_rel_error(0.0) < 5e-3,
@@ -531,6 +680,16 @@ fn mpi_cv_flux_conservation_all_checks() {
         src_tracker.energy_rel_error(0.0) < 5e-3,
         "rank {rank}/{size}: source tracker energy_rel_error={}",
         src_tracker.energy_rel_error(0.0)
+    );
+    assert!(
+        src_muscl_tracker.mass_rel_error(0.0) < 1e-7,
+        "rank {rank}/{size}: source MUSCL tracker mass_rel_error={}",
+        src_muscl_tracker.mass_rel_error(0.0)
+    );
+    assert!(
+        src_muscl_tracker.energy_rel_error(0.0) < 1e-7,
+        "rank {rank}/{size}: source MUSCL tracker energy_rel_error={}",
+        src_muscl_tracker.energy_rel_error(0.0)
     );
 
     comm.barrier();

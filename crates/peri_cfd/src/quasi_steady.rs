@@ -41,10 +41,14 @@
 //! perform **zero heap allocations** and use **no `f64` atomics**.
 
 use std::any::TypeId;
+use std::fmt;
 use std::marker::PhantomData;
 
 use cfd_eos::{Eos, EosResource};
-use cfd_solver::{RkStage, SolverConfig, SolverState, TimeIntegratorResource};
+use cfd_riemann::RiemannFlux;
+use cfd_solver::{
+    RiemannFluxResource, RkStage, SolverConfig, SolverState, TimeIntegratorResource,
+};
 use cfd_state::{CfdState, ConsVar};
 use field_core::{FieldRegistry, FvMesh, MeshScheduleSet, StructuredMesh, UniformMesh};
 use grass_app::prelude::*;
@@ -61,6 +65,7 @@ use crate::deposit::{
 #[cfg(not(feature = "mpi-routing"))]
 use crate::drag::darcy_forchheimer_source_system;
 use crate::drag::{DragConfig, InterphaseForceField, PointPermeability};
+use crate::euler_porous::IntrinsicLimiter;
 #[cfg(not(feature = "mpi-routing"))]
 use crate::heat::compute_heat_exchange_system;
 use crate::heat::{
@@ -2586,25 +2591,99 @@ impl OpenChannelCvFluxes {
     }
 }
 
+/// Flux-sampling scheme for open-channel control-volume diagnostics over
+/// `[spec.i_up, spec.i_dn)`.
+#[derive(Clone, Copy)]
+pub enum OpenChannelCvFluxSampling<'a> {
+    /// Sample cell-centered physical Euler fluxes `ε ρ u_n` and
+    /// `ε (ρ E + p) u_n` on interior cell planes `spec.i_up` and `spec.i_dn`.
+    CellCentered,
+    /// Sample discrete volume-averaged MUSCL + Riemann numerical fluxes
+    /// `ε_f F_num(U_{intr,L}, U_{intr,R}; +ê_axis)` at the control-volume
+    /// bounding faces `spec.i_up - 1/2` (between `i_up - 1` and `i_up`) and
+    /// `spec.i_dn - 1/2` (between `i_dn - 1` and `i_dn`).
+    ///
+    /// Matches [`crate::euler_porous::VolumeAveragedMusclPlugin`] term-for-term
+    /// so steady-state fluxes telescope to solver residual precision.
+    MusclRiemann {
+        /// Riemann flux scheme (e.g. `Hllc`, `Rusanov`) matching the CFD solver.
+        flux: &'a dyn RiemannFlux,
+        /// Intrinsic slope limiter matching
+        /// [`crate::euler_porous::VolumeAveragedMusclPlugin`].
+        limiter: IntrinsicLimiter,
+    },
+}
+
+impl fmt::Debug for OpenChannelCvFluxSampling<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CellCentered => f.write_str("OpenChannelCvFluxSampling::CellCentered"),
+            Self::MusclRiemann { limiter, .. } => f
+                .debug_struct("OpenChannelCvFluxSampling::MusclRiemann")
+                .field("limiter", limiter)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+#[inline]
+fn limited_slope_cons(fwd: ConsVar, bwd: ConsVar, limiter: IntrinsicLimiter) -> ConsVar {
+    ConsVar::new(
+        limiter.limit(fwd.rho, bwd.rho),
+        limiter.limit(fwd.rho_u, bwd.rho_u),
+        limiter.limit(fwd.rho_v, bwd.rho_v),
+        limiter.limit(fwd.rho_w, bwd.rho_w),
+        limiter.limit(fwd.rho_e, bwd.rho_e),
+    )
+}
+
+#[inline]
+fn reduce_open_channel_cv_fluxes(
+    comm: &CommHandle,
+    loc: OpenChannelCvFluxes,
+) -> OpenChannelCvFluxes {
+    OpenChannelCvFluxes {
+        mass_cv: comm.all_reduce_sum(loc.mass_cv),
+        energy_cv: comm.all_reduce_sum(loc.energy_cv),
+        mass_flux_up: comm.all_reduce_sum(loc.mass_flux_up),
+        mass_flux_dn: comm.all_reduce_sum(loc.mass_flux_dn),
+        energy_flux_up: comm.all_reduce_sum(loc.energy_flux_up),
+        energy_flux_dn: comm.all_reduce_sum(loc.energy_flux_dn),
+        area_up: comm.all_reduce_sum(loc.area_up),
+        area_dn: comm.all_reduce_sum(loc.area_dn),
+    }
+}
+
 /// Rank-local allocation-free SoA scan computing gas mass & total-energy
-/// inventories inside `[spec.i_up, spec.i_dn)` and integrated axial fluxes on
-/// planes `spec.i_up` and `spec.i_dn`.
+/// inventories inside `[spec.i_up, spec.i_dn)` and integrated axial fluxes
+/// using the requested [`OpenChannelCvFluxSampling`] scheme.
 ///
-/// Uses Neumaier compensated summation over flat `state.u` and `porosity.eps`
-/// slices with zero heap allocations and no `f64` atomics (GPU-friendly
-/// reduction pattern). In multi-rank runs, call
-/// [`measure_open_channel_cv_fluxes`] to reduce across all ranks via
-/// [`CommHandle`].
+/// - [`OpenChannelCvFluxSampling::CellCentered`] samples cell-centered physical
+///   Euler fluxes on planes `spec.i_up` and `spec.i_dn`.
+/// - [`OpenChannelCvFluxSampling::MusclRiemann`] samples discrete
+///   volume-averaged MUSCL + Riemann fluxes on faces `spec.i_up - 1/2` and
+///   `spec.i_dn - 1/2` directly from flat `state.u` and `porosity.eps` slices,
+///   matching [`crate::euler_porous::VolumeAveragedMusclPlugin`] term-for-term.
+///   Ghost/halo layers of `state.u` and `porosity.eps` must be populated
+///   (`ng >= 2` for full 2nd-order reconstruction across MPI rank boundaries).
+///
+/// Uses Neumaier compensated summation with zero heap allocations and no `f64`
+/// atomics (GPU-friendly reduction pattern). In multi-rank runs, call
+/// [`measure_open_channel_cv_fluxes_with_sampling`] to reduce across all ranks
+/// via [`CommHandle`].
 ///
 /// # Panics
-/// Panics if `spec.axis >= 3` or `spec.i_dn >= global_grid.dims[spec.axis]`.
-pub fn measure_open_channel_cv_fluxes_local(
+/// Panics if `spec.axis >= 3`, `spec.i_up >= spec.i_dn`,
+/// `spec.i_dn >= global_grid.dims[spec.axis]`, or (for `MusclRiemann`)
+/// `mesh.n_ghost() < 1`.
+pub fn measure_open_channel_cv_fluxes_with_sampling_local(
     mesh: &UniformMesh,
     state: &CfdState,
     porosity: &PorosityField,
     eos: &dyn Eos,
     global_grid: &GlobalUniformGrid,
     spec: &OpenChannelCvSpec,
+    sampling: OpenChannelCvFluxSampling<'_>,
 ) -> OpenChannelCvFluxes {
     assert!(
         spec.axis < 3,
@@ -2654,48 +2733,145 @@ pub fn measure_open_channel_cv_fluxes_local(
         }
     }
 
-    // Helper closure to integrate axial fluxes across one transverse plane.
-    let sample_plane = |g_plane: usize| -> (f64, f64, f64) {
-        if g_plane < g_lo || g_plane >= g_hi {
-            return (0.0, 0.0, 0.0);
-        }
-        let l_plane = g_plane - g_lo;
-        let h_axis = mesh.spacing(spec.axis, l_plane);
-        let mut ranges = [0..ldims[0], 0..ldims[1], 0..ldims[2]];
-        ranges[spec.axis] = l_plane..(l_plane + 1);
+    // 2. Axial boundary fluxes at upstream and downstream planes/faces.
+    let (mass_flux_up, energy_flux_up, area_up, mass_flux_dn, energy_flux_dn, area_dn) =
+        match sampling {
+            OpenChannelCvFluxSampling::CellCentered => {
+                let sample_plane = |g_plane: usize| -> (f64, f64, f64) {
+                    if g_plane < g_lo || g_plane >= g_hi {
+                        return (0.0, 0.0, 0.0);
+                    }
+                    let l_plane = g_plane - g_lo;
+                    let h_axis = mesh.spacing(spec.axis, l_plane);
+                    let mut ranges = [0..ldims[0], 0..ldims[1], 0..ldims[2]];
+                    ranges[spec.axis] = l_plane..(l_plane + 1);
 
-        let mut fm_sum = 0.0_f64;
-        let mut fm_comp = 0.0_f64;
-        let mut fe_sum = 0.0_f64;
-        let mut fe_comp = 0.0_f64;
-        let mut a_sum = 0.0_f64;
-        let mut a_comp = 0.0_f64;
+                    let mut fm_sum = 0.0_f64;
+                    let mut fm_comp = 0.0_f64;
+                    let mut fe_sum = 0.0_f64;
+                    let mut fe_comp = 0.0_f64;
+                    let mut a_sum = 0.0_f64;
+                    let mut a_comp = 0.0_f64;
 
-        for lk in ranges[2].clone() {
-            for lj in ranges[1].clone() {
-                for li in ranges[0].clone() {
-                    let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
-                    let da = mesh.cell_volume(c) / h_axis;
-                    let eps = eps_col[c].max(1.0e-12);
-                    let u_cell = u_col[c];
-                    let u_intr = u_cell * (1.0 / eps);
-                    let p = eos.pressure(&u_intr);
-                    let mom_n = axial_momentum(&u_cell, spec.axis);
-                    let v_n = axial_momentum(&u_intr, spec.axis) / u_intr.rho.max(1.0e-30);
-                    let fe_density = (u_cell.rho_e + eps * p) * v_n;
+                    for lk in ranges[2].clone() {
+                        for lj in ranges[1].clone() {
+                            for li in ranges[0].clone() {
+                                let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
+                                let da = mesh.cell_volume(c) / h_axis;
+                                let eps = eps_col[c].max(1.0e-12);
+                                let u_cell = u_col[c];
+                                let u_intr = u_cell * (1.0 / eps);
+                                let p = eos.pressure(&u_intr);
+                                let mom_n = axial_momentum(&u_cell, spec.axis);
+                                let v_n =
+                                    axial_momentum(&u_intr, spec.axis) / u_intr.rho.max(1.0e-30);
+                                let fe_density = (u_cell.rho_e + eps * p) * v_n;
 
-                    neumaier_add(&mut fm_sum, &mut fm_comp, mom_n * da);
-                    neumaier_add(&mut fe_sum, &mut fe_comp, fe_density * da);
-                    neumaier_add(&mut a_sum, &mut a_comp, da);
-                }
+                                neumaier_add(&mut fm_sum, &mut fm_comp, mom_n * da);
+                                neumaier_add(&mut fe_sum, &mut fe_comp, fe_density * da);
+                                neumaier_add(&mut a_sum, &mut a_comp, da);
+                            }
+                        }
+                    }
+
+                    (fm_sum + fm_comp, fe_sum + fe_comp, a_sum + a_comp)
+                };
+
+                let (fm_up, fe_up, a_up) = sample_plane(spec.i_up);
+                let (fm_dn, fe_dn, a_dn) = sample_plane(spec.i_dn);
+                (fm_up, fe_up, a_up, fm_dn, fe_dn, a_dn)
             }
-        }
+            OpenChannelCvFluxSampling::MusclRiemann { flux, limiter } => {
+                assert!(
+                    ng >= 1,
+                    "MusclRiemann face-flux sampling requires at least 1 ghost layer, got ng={ng}"
+                );
+                let mut nhat = [0.0_f64; 3];
+                nhat[spec.axis] = 1.0;
 
-        (fm_sum + fm_comp, fe_sum + fe_comp, a_sum + a_comp)
-    };
+                let raw_idx = |base: [usize; 3], axis_raw: usize| -> usize {
+                    let mut idx = base;
+                    idx[spec.axis] = axis_raw;
+                    mesh.idx_raw(idx[0], idx[1], idx[2])
+                };
 
-    let (mass_flux_up, energy_flux_up, area_up) = sample_plane(spec.i_up);
-    let (mass_flux_dn, energy_flux_dn, area_dn) = sample_plane(spec.i_dn);
+                // Face `g_face - 1/2` separates cell `g_face - 1` (left) and
+                // cell `g_face` (right), owned uniquely by the rank containing
+                // interior cell `g_face`.
+                let sample_face = |g_face: usize| -> (f64, f64, f64) {
+                    if g_face < g_lo || g_face >= g_hi {
+                        return (0.0, 0.0, 0.0);
+                    }
+                    let l_r = g_face - g_lo;
+                    let ir_r = l_r + ng;
+                    let ir_l = ir_r - 1;
+                    let ir_rr = ir_r + 1;
+                    let h_axis = mesh.spacing(spec.axis, l_r);
+                    let mut ranges = [0..ldims[0], 0..ldims[1], 0..ldims[2]];
+                    ranges[spec.axis] = l_r..(l_r + 1);
+
+                    let mut fm_sum = 0.0_f64;
+                    let mut fm_comp = 0.0_f64;
+                    let mut fe_sum = 0.0_f64;
+                    let mut fe_comp = 0.0_f64;
+                    let mut a_sum = 0.0_f64;
+                    let mut a_comp = 0.0_f64;
+
+                    for lk in ranges[2].clone() {
+                        for lj in ranges[1].clone() {
+                            for li in ranges[0].clone() {
+                                let base = [li + ng, lj + ng, lk + ng];
+                                let c_r = raw_idx(base, ir_r);
+                                let c_l = raw_idx(base, ir_l);
+                                let eps_l = eps_col[c_l].max(1.0e-12);
+                                let eps_r = eps_col[c_r].max(1.0e-12);
+                                let eps_f = 0.5 * (eps_l + eps_r);
+                                let u_l = u_col[c_l] * (1.0 / eps_l);
+                                let u_r = u_col[c_r] * (1.0 / eps_r);
+
+                                let (u_face_l, u_face_r) = if g_face == 0 {
+                                    // Non-periodic global -axis boundary face:
+                                    // matches VolumeAveragedMusclPlugin (no slope reconstruction).
+                                    (u_l, u_r)
+                                } else {
+                                    let c_rr = raw_idx(base, ir_rr);
+                                    let eps_rr = eps_col[c_rr].max(1.0e-12);
+                                    let u_rr = u_col[c_rr] * (1.0 / eps_rr);
+                                    let slope_r =
+                                        limited_slope_cons(u_rr - u_r, u_r - u_l, limiter);
+                                    let u_face_r = u_r - slope_r * 0.5;
+
+                                    let u_face_l = if ir_l >= 1 {
+                                        let c_ll = raw_idx(base, ir_l - 1);
+                                        let eps_ll = eps_col[c_ll].max(1.0e-12);
+                                        let u_ll = u_col[c_ll] * (1.0 / eps_ll);
+                                        let slope_l =
+                                            limited_slope_cons(u_r - u_l, u_l - u_ll, limiter);
+                                        u_l + slope_l * 0.5
+                                    } else {
+                                        u_l
+                                    };
+                                    (u_face_l, u_face_r)
+                                };
+
+                                let fn_ = flux.flux_normal(&u_face_l, &u_face_r, eos, nhat) * eps_f;
+                                let da = mesh.cell_volume(c_r) / h_axis;
+
+                                neumaier_add(&mut fm_sum, &mut fm_comp, fn_.rho * da);
+                                neumaier_add(&mut fe_sum, &mut fe_comp, fn_.rho_e * da);
+                                neumaier_add(&mut a_sum, &mut a_comp, da);
+                            }
+                        }
+                    }
+
+                    (fm_sum + fm_comp, fe_sum + fe_comp, a_sum + a_comp)
+                };
+
+                let (fm_up, fe_up, a_up) = sample_face(spec.i_up);
+                let (fm_dn, fe_dn, a_dn) = sample_face(spec.i_dn);
+                (fm_up, fe_up, a_up, fm_dn, fe_dn, a_dn)
+            }
+        };
 
     OpenChannelCvFluxes {
         mass_cv: m_sum + m_comp,
@@ -2709,11 +2885,113 @@ pub fn measure_open_channel_cv_fluxes_local(
     }
 }
 
-/// MPI-safe open-channel control-volume mass and energy flux diagnostic.
+/// MPI-safe open-channel control-volume diagnostic using the requested
+/// [`OpenChannelCvFluxSampling`] scheme.
+///
+/// Evaluates [`measure_open_channel_cv_fluxes_with_sampling_local`] on each
+/// rank and reduces all inventory, flux, and plane-area totals via
+/// [`CommHandle::all_reduce_sum`] so every rank receives the identical global
+/// [`OpenChannelCvFluxes`].
+#[allow(clippy::too_many_arguments)]
+pub fn measure_open_channel_cv_fluxes_with_sampling(
+    comm: &CommHandle,
+    mesh: &UniformMesh,
+    state: &CfdState,
+    porosity: &PorosityField,
+    eos: &dyn Eos,
+    global_grid: &GlobalUniformGrid,
+    spec: &OpenChannelCvSpec,
+    sampling: OpenChannelCvFluxSampling<'_>,
+) -> OpenChannelCvFluxes {
+    let loc = measure_open_channel_cv_fluxes_with_sampling_local(
+        mesh,
+        state,
+        porosity,
+        eos,
+        global_grid,
+        spec,
+        sampling,
+    );
+    reduce_open_channel_cv_fluxes(comm, loc)
+}
+
+/// Rank-local allocation-free SoA scan computing gas mass & total-energy
+/// inventories inside `[spec.i_up, spec.i_dn)` and cell-centered physical axial
+/// fluxes on planes `spec.i_up` and `spec.i_dn`.
+///
+/// Uses Neumaier compensated summation over flat `state.u` and `porosity.eps`
+/// slices with zero heap allocations and no `f64` atomics (GPU-friendly
+/// reduction pattern). In multi-rank runs, call
+/// [`measure_open_channel_cv_fluxes`] to reduce across all ranks via
+/// [`CommHandle`]. For discrete MUSCL + Riemann face-flux sampling at faces
+/// `i_up - 1/2` and `i_dn - 1/2`, see
+/// [`measure_open_channel_cv_fluxes_muscl_local`].
+///
+/// # Panics
+/// Panics if `spec.axis >= 3` or `spec.i_dn >= global_grid.dims[spec.axis]`.
+pub fn measure_open_channel_cv_fluxes_local(
+    mesh: &UniformMesh,
+    state: &CfdState,
+    porosity: &PorosityField,
+    eos: &dyn Eos,
+    global_grid: &GlobalUniformGrid,
+    spec: &OpenChannelCvSpec,
+) -> OpenChannelCvFluxes {
+    measure_open_channel_cv_fluxes_with_sampling_local(
+        mesh,
+        state,
+        porosity,
+        eos,
+        global_grid,
+        spec,
+        OpenChannelCvFluxSampling::CellCentered,
+    )
+}
+
+/// Rank-local allocation-free SoA scan computing gas mass & total-energy
+/// inventories inside `[spec.i_up, spec.i_dn)` and discrete volume-averaged
+/// MUSCL + Riemann numerical fluxes at faces `spec.i_up - 1/2` and
+/// `spec.i_dn - 1/2`.
+///
+/// Matches [`crate::euler_porous::VolumeAveragedMusclPlugin`] term-for-term
+/// using `limiter` and `flux` directly over flat `state.u` and `porosity.eps`
+/// slices with zero heap allocations and no `f64` atomics. In multi-rank runs,
+/// call [`measure_open_channel_cv_fluxes_muscl`] to reduce across all ranks via
+/// [`CommHandle`].
+///
+/// # Panics
+/// Panics if `spec.axis >= 3`, `spec.i_up >= spec.i_dn`,
+/// `spec.i_dn >= global_grid.dims[spec.axis]`, or `mesh.n_ghost() < 1`.
+#[allow(clippy::too_many_arguments)]
+pub fn measure_open_channel_cv_fluxes_muscl_local(
+    mesh: &UniformMesh,
+    state: &CfdState,
+    porosity: &PorosityField,
+    eos: &dyn Eos,
+    flux: &dyn RiemannFlux,
+    limiter: IntrinsicLimiter,
+    global_grid: &GlobalUniformGrid,
+    spec: &OpenChannelCvSpec,
+) -> OpenChannelCvFluxes {
+    measure_open_channel_cv_fluxes_with_sampling_local(
+        mesh,
+        state,
+        porosity,
+        eos,
+        global_grid,
+        spec,
+        OpenChannelCvFluxSampling::MusclRiemann { flux, limiter },
+    )
+}
+
+/// MPI-safe open-channel control-volume mass and energy flux diagnostic
+/// (cell-centered physical flux path).
 ///
 /// Evaluates [`measure_open_channel_cv_fluxes_local`] on each rank and reduces
 /// all inventory, flux, and plane-area totals via [`CommHandle::all_reduce_sum`]
-/// so every rank receives the identical global [`OpenChannelCvFluxes`].
+/// so every rank receives the identical global [`OpenChannelCvFluxes`]. For
+/// discrete MUSCL + Riemann face-flux sampling at faces `i_up - 1/2` and
+/// `i_dn - 1/2`, see [`measure_open_channel_cv_fluxes_muscl`].
 pub fn measure_open_channel_cv_fluxes(
     comm: &CommHandle,
     mesh: &UniformMesh,
@@ -2723,17 +3001,48 @@ pub fn measure_open_channel_cv_fluxes(
     global_grid: &GlobalUniformGrid,
     spec: &OpenChannelCvSpec,
 ) -> OpenChannelCvFluxes {
-    let loc = measure_open_channel_cv_fluxes_local(mesh, state, porosity, eos, global_grid, spec);
-    OpenChannelCvFluxes {
-        mass_cv: comm.all_reduce_sum(loc.mass_cv),
-        energy_cv: comm.all_reduce_sum(loc.energy_cv),
-        mass_flux_up: comm.all_reduce_sum(loc.mass_flux_up),
-        mass_flux_dn: comm.all_reduce_sum(loc.mass_flux_dn),
-        energy_flux_up: comm.all_reduce_sum(loc.energy_flux_up),
-        energy_flux_dn: comm.all_reduce_sum(loc.energy_flux_dn),
-        area_up: comm.all_reduce_sum(loc.area_up),
-        area_dn: comm.all_reduce_sum(loc.area_dn),
-    }
+    measure_open_channel_cv_fluxes_with_sampling(
+        comm,
+        mesh,
+        state,
+        porosity,
+        eos,
+        global_grid,
+        spec,
+        OpenChannelCvFluxSampling::CellCentered,
+    )
+}
+
+/// MPI-safe open-channel control-volume mass and energy flux diagnostic using
+/// discrete MUSCL + Riemann face-flux sampling at faces `spec.i_up - 1/2` and
+/// `spec.i_dn - 1/2`.
+///
+/// Evaluates [`measure_open_channel_cv_fluxes_muscl_local`] on each rank and
+/// reduces all inventory, flux, and face-area totals via
+/// [`CommHandle::all_reduce_sum`] so every rank receives the identical global
+/// [`OpenChannelCvFluxes`].
+#[allow(clippy::too_many_arguments)]
+pub fn measure_open_channel_cv_fluxes_muscl(
+    comm: &CommHandle,
+    mesh: &UniformMesh,
+    state: &CfdState,
+    porosity: &PorosityField,
+    eos: &dyn Eos,
+    flux: &dyn RiemannFlux,
+    limiter: IntrinsicLimiter,
+    global_grid: &GlobalUniformGrid,
+    spec: &OpenChannelCvSpec,
+) -> OpenChannelCvFluxes {
+    measure_open_channel_cv_fluxes_with_sampling(
+        comm,
+        mesh,
+        state,
+        porosity,
+        eos,
+        global_grid,
+        spec,
+        OpenChannelCvFluxSampling::MusclRiemann { flux, limiter },
+    )
 }
 
 /// Convenience wrapper around [`measure_open_channel_cv_fluxes`] for a
@@ -2757,6 +3066,46 @@ pub fn measure_app_open_channel_cv_fluxes(
     let st = reg.expect::<CfdState>("CfdState");
     let por = reg.expect::<PorosityField>("PorosityField");
     measure_open_channel_cv_fluxes(comm, &mesh, &st, &por, eos.0.as_ref(), global_grid, spec)
+}
+
+/// Convenience wrapper around [`measure_open_channel_cv_fluxes_muscl`] for a
+/// standalone CFD [`App`] holding [`UniformMesh`], [`FieldRegistry`] (with
+/// [`CfdState`] and [`PorosityField`]), [`EosResource`],
+/// [`RiemannFluxResource`], and [`IntrinsicLimiter`].
+pub fn measure_app_open_channel_cv_fluxes_muscl(
+    comm: &CommHandle,
+    cfd_app: &App,
+    global_grid: &GlobalUniformGrid,
+    spec: &OpenChannelCvSpec,
+) -> OpenChannelCvFluxes {
+    let mesh = cfd_app
+        .get_resource_ref::<UniformMesh>()
+        .expect("UniformMesh resource required for open-channel CV flux diagnostic");
+    let reg = cfd_app
+        .get_resource_ref::<FieldRegistry>()
+        .expect("FieldRegistry resource required for open-channel CV flux diagnostic");
+    let eos = cfd_app
+        .get_resource_ref::<EosResource>()
+        .expect("EosResource required for open-channel CV flux diagnostic");
+    let flux = cfd_app
+        .get_resource_ref::<RiemannFluxResource>()
+        .expect("RiemannFluxResource required for discrete MUSCL open-channel CV flux diagnostic");
+    let limiter = cfd_app
+        .get_resource_ref::<IntrinsicLimiter>()
+        .expect("IntrinsicLimiter required for discrete MUSCL open-channel CV flux diagnostic");
+    let st = reg.expect::<CfdState>("CfdState");
+    let por = reg.expect::<PorosityField>("PorosityField");
+    measure_open_channel_cv_fluxes_muscl(
+        comm,
+        &mesh,
+        &st,
+        &por,
+        eos.0.as_ref(),
+        flux.0.as_ref(),
+        *limiter,
+        global_grid,
+        spec,
+    )
 }
 
 /// Convenience wrapper around [`measure_open_channel_cv_fluxes`] for a
@@ -2784,16 +3133,42 @@ pub fn measure_subapp_open_channel_cv_fluxes(
             })
         })
     });
-    OpenChannelCvFluxes {
-        mass_cv: comm.all_reduce_sum(loc.mass_cv),
-        energy_cv: comm.all_reduce_sum(loc.energy_cv),
-        mass_flux_up: comm.all_reduce_sum(loc.mass_flux_up),
-        mass_flux_dn: comm.all_reduce_sum(loc.mass_flux_dn),
-        energy_flux_up: comm.all_reduce_sum(loc.energy_flux_up),
-        energy_flux_dn: comm.all_reduce_sum(loc.energy_flux_dn),
-        area_up: comm.all_reduce_sum(loc.area_up),
-        area_dn: comm.all_reduce_sum(loc.area_dn),
-    }
+    reduce_open_channel_cv_fluxes(comm, loc)
+}
+
+/// Convenience wrapper around [`measure_open_channel_cv_fluxes_muscl`] for a
+/// `grass_multi` parent [`App`] containing a named CFD sub-App (e.g. `"cfd"`)
+/// configured with [`crate::euler_porous::VolumeAveragedMusclPlugin`].
+pub fn measure_subapp_open_channel_cv_fluxes_muscl(
+    comm: &CommHandle,
+    parent: &App,
+    cfd_ns: &str,
+    global_grid: &GlobalUniformGrid,
+    spec: &OpenChannelCvSpec,
+) -> OpenChannelCvFluxes {
+    let loc = inspect_subapp_resource::<UniformMesh, _>(parent, cfd_ns, |mesh| {
+        inspect_subapp_resource::<FieldRegistry, _>(parent, cfd_ns, |reg| {
+            inspect_subapp_resource::<EosResource, _>(parent, cfd_ns, |eos| {
+                inspect_subapp_resource::<RiemannFluxResource, _>(parent, cfd_ns, |flux| {
+                    inspect_subapp_resource::<IntrinsicLimiter, _>(parent, cfd_ns, |limiter| {
+                        let st = reg.expect::<CfdState>("CfdState");
+                        let por = reg.expect::<PorosityField>("PorosityField");
+                        measure_open_channel_cv_fluxes_muscl_local(
+                            mesh,
+                            &st,
+                            &por,
+                            eos.0.as_ref(),
+                            flux.0.as_ref(),
+                            *limiter,
+                            global_grid,
+                            spec,
+                        )
+                    })
+                })
+            })
+        })
+    });
+    reduce_open_channel_cv_fluxes(comm, loc)
 }
 
 /// Cumulative open-channel control-volume mass and energy conservation tracker
