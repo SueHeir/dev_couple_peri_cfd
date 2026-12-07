@@ -959,3 +959,415 @@ fn characteristic_pressure_outlet_rejects_invalid_alpha() {
 fn characteristic_subsonic_inflow_rejects_nonpositive_p0() {
     let _ = CharacteristicSubsonicInflow::isentropic_air(0.0, 300.0);
 }
+
+#[test]
+fn characteristic_far_field_preserves_freestream_all_sides_and_regimes() {
+    let sides = [
+        (BoundarySide::XLo, 0usize, -1.0f64),
+        (BoundarySide::XHi, 0, 1.0),
+        (BoundarySide::YLo, 1, -1.0),
+        (BoundarySide::YHi, 1, 1.0),
+        (BoundarySide::ZLo, 2, -1.0),
+        (BoundarySide::ZHi, 2, 1.0),
+    ];
+
+    let gases = [
+        (1.4, R_GAS, 101_325.0, 300.0),
+        (1.32, 415.0, 85_000.0, 480.0),
+    ];
+
+    // Cover transverse (M_n = 0), subsonic inflow/outflow, and supersonic inflow/outflow.
+    let normal_machs = [0.0, -0.35, 0.35, -1.8, 1.8];
+    let vt = [42.0, -17.5];
+
+    for &(gamma, r_gas, p_inf, t_inf) in &gases {
+        let eos = IdealGas { gamma, r_gas };
+        let rho_inf = p_inf / (r_gas * t_inf);
+        let c_inf = (gamma * r_gas * t_inf).sqrt();
+
+        for &(side, axis, out_sign) in &sides {
+            let t1 = (axis + 1) % 3;
+            let t2 = (axis + 2) % 3;
+
+            for &mach_n in &normal_machs {
+                let mut vel = [0.0; 3];
+                vel[axis] = out_sign * mach_n * c_inf;
+                vel[t1] = vt[0];
+                vel[t2] = vt[1];
+
+                let bc = CharacteristicFarField::from_p_t(p_inf, t_inf, vel, gamma, r_gas);
+                assert_eq!(bc.name(), "CharacteristicFarField");
+                assert!(!bc.is_periodic());
+                assert!((bc.t_inf() - t_inf).abs() / t_inf < 1e-14);
+                assert!((bc.c_inf() - c_inf).abs() / c_inf < 1e-14);
+
+                let u_inf =
+                    eos.prim_to_cons(&PrimVar::new(rho_inf, vel[0], vel[1], vel[2], p_inf, t_inf));
+                let mom_scale = rho_inf * c_inf;
+                let check_cons = |got: ConsVar, exp: ConsVar, scale: f64, tag: &str| {
+                    let err = ((got.rho - exp.rho).abs() / (rho_inf * scale))
+                        .max((got.rho_u - exp.rho_u).abs() / (mom_scale * scale))
+                        .max((got.rho_v - exp.rho_v).abs() / (mom_scale * scale))
+                        .max((got.rho_w - exp.rho_w).abs() / (mom_scale * scale))
+                        .max((got.rho_e - exp.rho_e).abs() / exp.rho_e.abs());
+                    assert!(
+                        err < 1e-13,
+                        "{tag} free-stream drift on {side:?} (M_n={mach_n}, gamma={gamma}): err={err:.3e}"
+                    );
+                };
+
+                let ghost = bc.ghost(&u_inf, side, &eos);
+                check_cons(ghost, u_inf, 1.0, "intrinsic");
+
+                // Verify VolumeAveragedBc composition at eps = 0.72.
+                let eps = 0.72;
+                let wrapped = VolumeAveragedBc::new(eps, bc);
+                let g_eps = wrapped.ghost(&(u_inf * eps), side, &eos);
+                check_cons(g_eps, u_inf * eps, eps, "volume-averaged");
+            }
+        }
+    }
+}
+
+#[test]
+fn characteristic_far_field_branches_and_tangential_advection() {
+    let gamma = 1.4;
+    let r_gas = R_GAS;
+    let eos = IdealGas { gamma, r_gas };
+    let p_inf = 101_325.0;
+    let t_inf = 300.0;
+    let rho_inf = p_inf / (r_gas * t_inf);
+    let c_inf = (gamma * r_gas * t_inf).sqrt();
+    let s_inf = p_inf / rho_inf.powf(gamma);
+
+    let sides = [
+        (BoundarySide::XLo, 0usize, -1.0f64),
+        (BoundarySide::XHi, 0, 1.0),
+        (BoundarySide::YLo, 1, -1.0),
+        (BoundarySide::YHi, 1, 1.0),
+        (BoundarySide::ZLo, 2, -1.0),
+        (BoundarySide::ZHi, 2, 1.0),
+    ];
+
+    let vt_inf = [35.0, -12.0];
+    let vt_int = [-21.0, 54.0];
+
+    // Interior thermodynamic state with distinct entropy (higher T, slightly lower p).
+    let p_i = 96_000.0;
+    let t_i = 340.0;
+    let rho_i = p_i / (r_gas * t_i);
+    let c_i = (gamma * r_gas * t_i).sqrt();
+    let s_i = p_i / rho_i.powf(gamma);
+    assert!((s_i - s_inf).abs() / s_inf > 0.1);
+
+    for &(side, axis, out_sign) in &sides {
+        let t1 = (axis + 1) % 3;
+        let t2 = (axis + 2) % 3;
+
+        let make_vel = |u_n: f64, vt: [f64; 2]| -> Vec3 {
+            let mut v = [0.0; 3];
+            v[axis] = out_sign * u_n;
+            v[t1] = vt[0];
+            v[t2] = vt[1];
+            v
+        };
+
+        // 1. Supersonic outflow (u_{n,i} > c_i): ghost == interior regardless of far-field.
+        {
+            let vel_inf = make_vel(-0.2 * c_inf, vt_inf);
+            let vel_i = make_vel(1.6 * c_i, vt_int);
+            let bc = CharacteristicFarField::air(p_inf, t_inf, vel_inf);
+            let u_i =
+                eos.prim_to_cons(&PrimVar::new(rho_i, vel_i[0], vel_i[1], vel_i[2], p_i, t_i));
+            let ghost = bc.ghost(&u_i, side, &eos);
+            assert!(
+                cons_max_rel_diff(ghost, u_i) < 1e-14,
+                "supersonic outflow should extrapolate interior on {side:?}"
+            );
+        }
+
+        // 2. Supersonic inflow (u_{n,i} < -c_i): ghost == far-field regardless of interior.
+        {
+            let vel_inf = make_vel(-1.8 * c_inf, vt_inf);
+            let vel_i = make_vel(-1.5 * c_i, vt_int);
+            let bc = CharacteristicFarField::air(p_inf, t_inf, vel_inf);
+            let u_i =
+                eos.prim_to_cons(&PrimVar::new(rho_i, vel_i[0], vel_i[1], vel_i[2], p_i, t_i));
+            let u_inf = eos.prim_to_cons(&PrimVar::new(
+                rho_inf, vel_inf[0], vel_inf[1], vel_inf[2], p_inf, t_inf,
+            ));
+            let ghost = bc.ghost(&u_i, side, &eos);
+            assert!(
+                cons_max_rel_diff(ghost, u_inf) < 1e-14,
+                "supersonic inflow should impose far-field on {side:?}"
+            );
+        }
+
+        // 3. Subsonic outflow (|u_{n,i}| < c_i and u_{n,b} > 0):
+        //    R+ from interior, R- from far-field; entropy & tangential velocity from interior.
+        {
+            let u_n_inf = 0.25 * c_inf;
+            let u_n_i = 0.45 * c_i;
+            let vel_inf = make_vel(u_n_inf, vt_inf);
+            let vel_i = make_vel(u_n_i, vt_int);
+            let bc = CharacteristicFarField::air(p_inf, t_inf, vel_inf);
+            let u_i =
+                eos.prim_to_cons(&PrimVar::new(rho_i, vel_i[0], vel_i[1], vel_i[2], p_i, t_i));
+            let ghost = bc.ghost(&u_i, side, &eos);
+            let pg = eos.cons_to_prim(&ghost);
+            let vel_g = [pg.u, pg.v, pg.w];
+            let c_g = eos.sound_speed(&ghost);
+
+            let gm1 = gamma - 1.0;
+            let r_plus = u_n_i + 2.0 * c_i / gm1;
+            let r_minus = u_n_inf - 2.0 * c_inf / gm1;
+            let exp_un = 0.5 * (r_plus + r_minus);
+            let exp_c = 0.25 * gm1 * (r_plus - r_minus);
+            assert!(exp_un > 0.0, "test setup must be subsonic outflow");
+
+            let u_n_g = out_sign * vel_g[axis];
+            assert!((u_n_g - exp_un).abs() < 1e-11, "subsonic outflow u_n on {side:?}");
+            assert!((c_g - exp_c).abs() < 1e-11, "subsonic outflow c on {side:?}");
+
+            // Entropy and tangential velocities must come from the interior.
+            let s_g = pg.p / pg.rho.powf(gamma);
+            assert!(
+                (s_g - s_i).abs() / s_i < 1e-13,
+                "subsonic outflow entropy should match interior on {side:?}"
+            );
+            assert!(
+                (vel_g[t1] - vt_int[0]).abs() < 1e-12 && (vel_g[t2] - vt_int[1]).abs() < 1e-12,
+                "subsonic outflow tangential velocity should advect from interior on {side:?}"
+            );
+        }
+
+        // 4. Subsonic inflow (|u_{n,i}| < c_i and u_{n,b} < 0):
+        //    R+ from interior, R- from far-field; entropy & tangential velocity from far-field.
+        {
+            let u_n_inf = -0.35 * c_inf;
+            let u_n_i = -0.20 * c_i;
+            let vel_inf = make_vel(u_n_inf, vt_inf);
+            let vel_i = make_vel(u_n_i, vt_int);
+            let bc = CharacteristicFarField::air(p_inf, t_inf, vel_inf);
+            let u_i =
+                eos.prim_to_cons(&PrimVar::new(rho_i, vel_i[0], vel_i[1], vel_i[2], p_i, t_i));
+            let ghost = bc.ghost(&u_i, side, &eos);
+            let pg = eos.cons_to_prim(&ghost);
+            let vel_g = [pg.u, pg.v, pg.w];
+            let c_g = eos.sound_speed(&ghost);
+
+            let gm1 = gamma - 1.0;
+            let r_plus = u_n_i + 2.0 * c_i / gm1;
+            let r_minus = u_n_inf - 2.0 * c_inf / gm1;
+            let exp_un = 0.5 * (r_plus + r_minus);
+            let exp_c = 0.25 * gm1 * (r_plus - r_minus);
+            assert!(exp_un < 0.0, "test setup must be subsonic inflow");
+
+            let u_n_g = out_sign * vel_g[axis];
+            assert!((u_n_g - exp_un).abs() < 1e-11, "subsonic inflow u_n on {side:?}");
+            assert!((c_g - exp_c).abs() < 1e-11, "subsonic inflow c on {side:?}");
+
+            // Entropy and tangential velocities must come from the far-field.
+            let s_g = pg.p / pg.rho.powf(gamma);
+            assert!(
+                (s_g - s_inf).abs() / s_inf < 1e-13,
+                "subsonic inflow entropy should match far-field on {side:?}"
+            );
+            assert!(
+                (vel_g[t1] - vt_inf[0]).abs() < 1e-12 && (vel_g[t2] - vt_inf[1]).abs() < 1e-12,
+                "subsonic inflow tangential velocity should advect from far-field on {side:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn characteristic_far_field_transverse_2d_euler_freestream_and_acoustic_transmission() {
+    let eos = IdealGas::air();
+    let p_inf = 101_325.0;
+    let t_inf = 300.0;
+    let rho_inf = p_inf / (R_GAS * t_inf);
+    let c_inf = (1.4 * R_GAS * t_inf).sqrt();
+    let u_inf = 0.25 * c_inf;
+    let (p0, t0) = isentropic_total_state(p_inf, t_inf, u_inf, 1.4, R_GAS);
+
+    // Part 1: 2-D uniform free-stream preservation with CharacteristicFarField on
+    // transverse YLo/YHi boundaries at eps = 1.0 and porous eps = 0.80.
+    for &eps in &[1.0, 0.80] {
+        let mesh_cfg = UniformMeshConfig {
+            nx: 16,
+            ny: 12,
+            nz: 1,
+            ng: 2,
+            bounds_lo: [0.0, 0.0, 0.0],
+            bounds_hi: [1.0, 0.75, 0.1],
+            ..Default::default()
+        };
+
+        let far = CharacteristicFarField::air(p_inf, t_inf, [u_inf, 0.0, 0.0]);
+        let mut bcs = BoundaryRegistry::default();
+        bcs.set(
+            BoundarySide::XLo,
+            CharacteristicSubsonicInflow::isentropic_air(p0, t0),
+        );
+        bcs.set(
+            BoundarySide::XHi,
+            CharacteristicPressureOutlet::air(p_inf, 0.15),
+        );
+        bcs.set(BoundarySide::YLo, far);
+        bcs.set(BoundarySide::YHi, far);
+        bcs.set(BoundarySide::ZLo, Periodic);
+        bcs.set(BoundarySide::ZHi, Periodic);
+
+        let mut app = App::new();
+        app.add_plugins(FieldDefaultPlugins { mesh: mesh_cfg })
+            .add_plugins(CfdStatePlugin::new(move |_x: Vec3| {
+                let eos = IdealGas::air();
+                eos.prim_to_cons(&PrimVar::new(rho_inf, u_inf, 0.0, 0.0, p_inf, t_inf)) * eps
+            }))
+            .add_plugins(IdealGasPlugin)
+            .add_plugins(PorosityPlugin::prescribed(move |_| eps))
+            .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
+            .add_plugins(IntegratorPlugin::rk3())
+            .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+                cfl: 0.35,
+                fixed_dt: None,
+                viscous: false,
+            }))
+            .add_plugins(VolumeAveragedMusclPlugin::<UniformMesh>::new(
+                Hllc,
+                IntrinsicLimiter::VanAlbada,
+            ));
+        app.prepare();
+
+        for _ in 0..30 {
+            app.run();
+        }
+
+        let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+        let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
+        let state = reg.expect::<CfdState>("CfdState");
+        let por = reg.expect::<PorosityField>("PorosityField");
+
+        let mut max_rel = 0.0f64;
+        for c in 0..mesh.n_cells_total() {
+            if !mesh.is_local_cell(c) {
+                continue;
+            }
+            let prim = eos.cons_to_prim(&(state.u[c] * (1.0 / por.eps[c])));
+            max_rel = max_rel
+                .max((prim.p - p_inf).abs() / p_inf)
+                .max((prim.rho - rho_inf).abs() / rho_inf)
+                .max((prim.u - u_inf).abs() / u_inf)
+                .max(prim.v.abs() / u_inf);
+        }
+        assert!(
+            max_rel < 1e-12,
+            "2-D transverse CharacteristicFarField free-stream drifted (eps={eps}): max_rel={max_rel:.3e}"
+        );
+    }
+
+    // Part 2: Transverse 1-D acoustic pulse traveling along +y through YHi is
+    // absorbed by CharacteristicFarField vs reflected by SlipWall.
+    let amp = 100.0;
+    let y0 = 0.45;
+    let sigma = 0.06;
+    let run_transverse_pulse = |use_far_field: bool| -> f64 {
+        let ny = 96usize;
+        let ly = 1.0;
+        let dy = ly / ny as f64;
+        let dt = 0.30 * dy / c_inf;
+        let t_target = 0.55 / c_inf + 0.40 / c_inf;
+        let n_steps = (t_target / dt).ceil() as usize;
+
+        let mesh_cfg = UniformMeshConfig {
+            nx: 1,
+            ny,
+            nz: 1,
+            ng: 2,
+            bounds_lo: [0.0, 0.0, 0.0],
+            bounds_hi: [0.1, ly, 0.1],
+            ..Default::default()
+        };
+
+        let mut bcs = BoundaryRegistry::default();
+        bcs.set(BoundarySide::XLo, Periodic);
+        bcs.set(BoundarySide::XHi, Periodic);
+        if use_far_field {
+            let far = CharacteristicFarField::air(p_inf, t_inf, [u_inf, 0.0, 0.0]);
+            bcs.set(BoundarySide::YLo, far);
+            bcs.set(BoundarySide::YHi, far);
+        } else {
+            bcs.set(BoundarySide::YLo, SlipWall);
+            bcs.set(BoundarySide::YHi, SlipWall);
+        }
+        bcs.set(BoundarySide::ZLo, Periodic);
+        bcs.set(BoundarySide::ZHi, Periodic);
+
+        let mut app = App::new();
+        app.add_plugins(FieldDefaultPlugins { mesh: mesh_cfg })
+            .add_plugins(CfdStatePlugin::new(move |x: Vec3| {
+                let eos = IdealGas::air();
+                let arg = (x[1] - y0) / sigma;
+                let dp = amp * (-arg * arg).exp();
+                let p = p_inf + dp;
+                let rho = rho_inf + dp / (c_inf * c_inf);
+                let v = dp / (rho_inf * c_inf);
+                let t = p / (rho * R_GAS);
+                eos.prim_to_cons(&PrimVar::new(rho, u_inf, v, 0.0, p, t))
+            }))
+            .add_plugins(IdealGasPlugin)
+            .add_plugins(PorosityPlugin::pure_gas())
+            .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
+            .add_plugins(IntegratorPlugin::rk3())
+            .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+                cfl: 0.35,
+                fixed_dt: Some(dt),
+                viscous: false,
+            }))
+            .add_plugins(VolumeAveragedMusclPlugin::<UniformMesh>::new(
+                HllcTextbook,
+                IntrinsicLimiter::VanAlbada,
+            ));
+        app.prepare();
+
+        for _ in 0..(3 * n_steps) {
+            app.run();
+        }
+
+        let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+        let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
+        let state = reg.expect::<CfdState>("CfdState");
+        let ng = mesh.n_ghost();
+        let mut max_dp = 0.0f64;
+        for j in 0..ny {
+            let c = mesh.idx_raw(ng, j + ng, ng);
+            let dp = eos.pressure(&state.u[c]) - p_inf;
+            max_dp = max_dp.max(dp.abs());
+        }
+        max_dp / amp
+    };
+
+    let refl_wall = run_transverse_pulse(false);
+    let refl_far = run_transverse_pulse(true);
+    assert!(
+        refl_wall > 0.70,
+        "SlipWall transverse boundary should reflect the acoustic pulse, got {refl_wall:.4}"
+    );
+    assert!(
+        refl_far < 0.02,
+        "CharacteristicFarField transverse boundary should absorb the acoustic pulse, got {refl_far:.4}"
+    );
+}
+
+#[test]
+#[should_panic(expected = "CharacteristicFarField requires finite p_inf > 0")]
+fn characteristic_far_field_rejects_nonpositive_p_inf() {
+    let _ = CharacteristicFarField::air(0.0, 300.0, [50.0, 0.0, 0.0]);
+}
+
+#[test]
+#[should_panic(expected = "CharacteristicFarField requires finite gamma > 1")]
+fn characteristic_far_field_rejects_invalid_gamma() {
+    let _ = CharacteristicFarField::from_p_t(101_325.0, 300.0, [50.0, 0.0, 0.0], 1.0, R_GAS);
+}

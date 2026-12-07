@@ -22,10 +22,10 @@
 //!    while using standard intrinsic BCs in [`BoundaryRegistry`].
 //!
 //! It also provides intrinsic [`SubsonicVelocityTempInflow`],
-//! [`BackPressureOutlet`], [`CharacteristicSubsonicInflow`], and
-//! [`CharacteristicPressureOutlet`] (with configurable gas constant `R`),
-//! together with the convenience wrappers [`PorousSubsonicInflow`] and
-//! [`PorousPressureOutlet`].
+//! [`BackPressureOutlet`], [`CharacteristicSubsonicInflow`],
+//! [`CharacteristicPressureOutlet`], and [`CharacteristicFarField`] (with
+//! configurable gas constant `R`), together with the convenience wrappers
+//! [`PorousSubsonicInflow`] and [`PorousPressureOutlet`].
 
 use std::marker::PhantomData;
 
@@ -503,6 +503,194 @@ impl BoundaryCondition for CharacteristicPressureOutlet {
 
     fn name(&self) -> &'static str {
         "CharacteristicPressureOutlet"
+    }
+}
+
+/// Intrinsic 1-D normal-characteristic (Riemann-invariant) far-field boundary
+/// condition.
+///
+/// Evaluates the 1-D Euler characteristic waves along the outward unit normal
+/// of any [`BoundarySide`] against a prescribed far-field state
+/// `(ρ_∞, u_∞, v_∞, w_∞, p_∞)`:
+///
+/// - **Supersonic outflow** (`u_{n,i} ≥ c_i`): all characteristics leave the
+///   domain; the ghost state is extrapolated from the adjacent interior cell.
+/// - **Supersonic inflow** (`u_{n,i} ≤ -c_i`): all characteristics enter from
+///   the far-field; the ghost state is set to the far-field state.
+/// - **Subsonic** (`|u_{n,i}| < c_i`): combines the outgoing interior Riemann
+///   invariant `R^+ = u_{n,i} + 2 c_i / (γ - 1)` with the incoming far-field
+///   Riemann invariant `R^- = u_{n,∞} - 2 c_∞ / (γ - 1)` to recover
+///   `u_{n,b} = (R^+ + R^-) / 2` and `c_b = (γ - 1)(R^+ - R^-) / 4`. Entropy
+///   and the two tangential velocity components are advected from the interior
+///   on outflow (`u_{n,b} ≥ 0`) and from the far-field on inflow (`u_{n,b} < 0`).
+///
+/// Preserves uniform free-stream states (transverse, oblique, subsonic, or
+/// supersonic) to floating-point round-off on every [`BoundarySide`], absorbs
+/// outgoing acoustic waves on transverse far-field boundaries, and composes
+/// with [`VolumeAveragedBc`] and [`VolumeAveragedBoundaryPlugin`] for porous
+/// boundaries.
+#[derive(Clone, Copy, Debug)]
+pub struct CharacteristicFarField {
+    /// Far-field static density `ρ_∞` [kg/m³].
+    pub rho_inf: f64,
+    /// Far-field velocity vector `[u_∞, v_∞, w_∞]` [m/s].
+    pub vel_inf: Vec3,
+    /// Far-field static pressure `p_∞` \[Pa\].
+    pub p_inf: f64,
+    /// Ratio of specific heats `γ = c_p / c_v` (`γ > 1`).
+    pub gamma: f64,
+    /// Specific gas constant `R` [J/(kg·K)].
+    pub r_gas: f64,
+}
+
+impl CharacteristicFarField {
+    /// Construct a 1-D normal-characteristic far-field BC from far-field
+    /// density `rho_inf`, velocity `vel_inf`, static pressure `p_inf`, ratio
+    /// of specific heats `gamma`, and gas constant `r_gas`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `rho_inf <= 0`, `p_inf <= 0`, `gamma <= 1`, `r_gas <= 0`, or
+    /// any argument is non-finite.
+    pub fn new(rho_inf: f64, vel_inf: Vec3, p_inf: f64, gamma: f64, r_gas: f64) -> Self {
+        assert!(
+            rho_inf.is_finite() && rho_inf > 0.0,
+            "CharacteristicFarField requires finite rho_inf > 0, got {rho_inf}"
+        );
+        assert!(
+            vel_inf.iter().all(|v| v.is_finite()),
+            "CharacteristicFarField requires finite vel_inf, got {vel_inf:?}"
+        );
+        assert!(
+            p_inf.is_finite() && p_inf > 0.0,
+            "CharacteristicFarField requires finite p_inf > 0, got {p_inf}"
+        );
+        assert!(
+            gamma.is_finite() && gamma > 1.0,
+            "CharacteristicFarField requires finite gamma > 1, got {gamma}"
+        );
+        assert!(
+            r_gas.is_finite() && r_gas > 0.0,
+            "CharacteristicFarField requires finite r_gas > 0, got {r_gas}"
+        );
+        Self {
+            rho_inf,
+            vel_inf,
+            p_inf,
+            gamma,
+            r_gas,
+        }
+    }
+
+    /// Construct a 1-D normal-characteristic far-field BC from far-field
+    /// static pressure `p_inf`, static temperature `t_inf`, velocity `vel_inf`,
+    /// ratio of specific heats `gamma`, and gas constant `r_gas`.
+    ///
+    /// Computes `ρ_∞ = p_∞ / (R T_∞)` for exact ideal-gas consistency.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `p_inf <= 0`, `t_inf <= 0`, `gamma <= 1`, `r_gas <= 0`, or
+    /// any argument is non-finite.
+    pub fn from_p_t(p_inf: f64, t_inf: f64, vel_inf: Vec3, gamma: f64, r_gas: f64) -> Self {
+        assert!(
+            p_inf.is_finite() && p_inf > 0.0,
+            "CharacteristicFarField requires finite p_inf > 0, got {p_inf}"
+        );
+        assert!(
+            t_inf.is_finite() && t_inf > 0.0,
+            "CharacteristicFarField requires finite t_inf > 0, got {t_inf}"
+        );
+        assert!(
+            r_gas.is_finite() && r_gas > 0.0,
+            "CharacteristicFarField requires finite r_gas > 0, got {r_gas}"
+        );
+        let rho_inf = p_inf / (r_gas * t_inf);
+        Self::new(rho_inf, vel_inf, p_inf, gamma, r_gas)
+    }
+
+    /// Convenience constructor for [`Self::from_p_t`] using standard dry-air
+    /// ideal-gas constants (`γ = 1.4`, `R = 287.058 J/(kg·K)`).
+    pub fn air(p_inf: f64, t_inf: f64, vel_inf: Vec3) -> Self {
+        Self::from_p_t(p_inf, t_inf, vel_inf, 1.4, crate::seam::R_GAS)
+    }
+
+    /// Far-field static temperature `T_∞ = p_∞ / (ρ_∞ R)` \[K\].
+    #[inline]
+    pub fn t_inf(&self) -> f64 {
+        self.p_inf / (self.rho_inf * self.r_gas)
+    }
+
+    /// Far-field speed of sound `c_∞ = sqrt(γ p_∞ / ρ_∞)` [m/s].
+    #[inline]
+    pub fn c_inf(&self) -> f64 {
+        (self.gamma * self.p_inf / self.rho_inf).sqrt()
+    }
+}
+
+impl BoundaryCondition for CharacteristicFarField {
+    fn ghost(&self, interior: &ConsVar, side: BoundarySide, eos: &dyn Eos) -> ConsVar {
+        let prim_i = eos.cons_to_prim(interior);
+        let c_i = eos.sound_speed(interior);
+        let c_inf = self.c_inf();
+        let (axis, out_sign) = side_axis_and_outward_sign(side);
+        let t1 = (axis + 1) % 3;
+        let t2 = (axis + 2) % 3;
+
+        let vel_i = [prim_i.u, prim_i.v, prim_i.w];
+        let u_n_i = out_sign * vel_i[axis];
+        let u_n_inf = out_sign * self.vel_inf[axis];
+
+        // Supersonic outflow: all characteristics leave the domain.
+        if u_n_i >= c_i {
+            return *interior;
+        }
+
+        // Supersonic inflow: all characteristics enter from the far-field.
+        if u_n_i <= -c_i {
+            return eos.prim_to_cons(&PrimVar::new(
+                self.rho_inf,
+                self.vel_inf[0],
+                self.vel_inf[1],
+                self.vel_inf[2],
+                self.p_inf,
+                self.t_inf(),
+            ));
+        }
+
+        // Subsonic branch: outgoing interior R+ and incoming far-field R-.
+        let gm1 = self.gamma - 1.0;
+        let r_plus = u_n_i + 2.0 * c_i / gm1;
+        let r_minus = u_n_inf - 2.0 * c_inf / gm1;
+
+        let u_n_b = 0.5 * (r_plus + r_minus);
+        let c_floor = (1e-6 * c_inf).max(1e-12);
+        let c_b = (0.25 * gm1 * (r_plus - r_minus)).max(c_floor);
+
+        // Entropy and tangential velocities advect from interior on outflow
+        // (u_{n,b} >= 0) and from far-field on inflow (u_{n,b} < 0).
+        let (rho_ref, c_ref, vt1, vt2) = if u_n_b >= 0.0 {
+            (prim_i.rho, c_i, vel_i[t1], vel_i[t2])
+        } else {
+            (self.rho_inf, c_inf, self.vel_inf[t1], self.vel_inf[t2])
+        };
+
+        let rho_b = rho_ref * (c_b / c_ref).powf(2.0 / gm1);
+        let p_b = rho_b * c_b * c_b / self.gamma;
+        let t_b = (c_b * c_b) / (self.gamma * self.r_gas);
+
+        let mut vel_b = [0.0; 3];
+        vel_b[axis] = out_sign * u_n_b;
+        vel_b[t1] = vt1;
+        vel_b[t2] = vt2;
+
+        eos.prim_to_cons(&PrimVar::new(
+            rho_b, vel_b[0], vel_b[1], vel_b[2], p_b, t_b,
+        ))
+    }
+
+    fn name(&self) -> &'static str {
+        "CharacteristicFarField"
     }
 }
 
