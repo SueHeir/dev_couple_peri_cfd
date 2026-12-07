@@ -136,12 +136,114 @@ pub fn reflect_normal_velocity(u: ConsVar, nhat: [f64; 3]) -> ConsVar {
     )
 }
 
+/// Compute cell-centered void-fraction gradients `∇ε_c` via the Green–Gauss
+/// divergence formula using arithmetic face averages `ε_f = 0.5 (ε_L + ε_R)`.
+fn compute_cell_eps_gradients<M: FvMesh>(mesh: &M, por: &PorosityField) -> Vec<[f64; 3]> {
+    let n_total = mesh.n_cells_total();
+    let mut grad = vec![[0.0f64; 3]; n_total];
+    mesh.for_each_face(&mut |f| {
+        let an = f.area_normal;
+        let eps_f = 0.5 * (por.eps[f.owner] + por.eps[f.other]);
+        let inv_vo = 1.0 / mesh.cell_volume(f.owner);
+        grad[f.owner][0] += eps_f * an[0] * inv_vo;
+        grad[f.owner][1] += eps_f * an[1] * inv_vo;
+        grad[f.owner][2] += eps_f * an[2] * inv_vo;
+        if f.patch.is_none() && mesh.is_local_cell(f.other) {
+            let inv_vr = 1.0 / mesh.cell_volume(f.other);
+            grad[f.other][0] -= eps_f * an[0] * inv_vr;
+            grad[f.other][1] -= eps_f * an[1] * inv_vr;
+            grad[f.other][2] -= eps_f * an[2] * inv_vr;
+        }
+    });
+    grad
+}
+
+/// Unit interface normal `m̂` oriented from `owner` toward `other`, derived
+/// from the face-averaged volume-fraction gradient `∇ε`.
+///
+/// On planar axis-aligned walls `m̂ == n̂` identically; on curved interfaces
+/// (`45°–90°` shoulders) `m̂` aligns with `-∇ε/|∇ε|` (when `owner` is gas) or
+/// `+∇ε/|∇ε|` (when `owner` is solid), so tangential flow along a staircase
+/// interface has `u · m̂ ≈ 0` and avoids spurious normal-impact shock heating.
+#[inline]
+pub fn interface_reflection_normal(
+    g_lo: [f64; 3],
+    g_hi: [f64; 3],
+    nhat: [f64; 3],
+    owner_is_gas: bool,
+) -> [f64; 3] {
+    let sign = if owner_is_gas { -1.0 } else { 1.0 };
+    let gx = sign * (g_lo[0] + g_hi[0]);
+    let gy = sign * (g_lo[1] + g_hi[1]);
+    let gz = sign * (g_lo[2] + g_hi[2]);
+    let norm = (gx * gx + gy * gy + gz * gz).sqrt();
+    if norm <= 1.0e-14 {
+        return nhat;
+    }
+    let mhat = [gx / norm, gy / norm, gz / norm];
+    let dot = mhat[0] * nhat[0] + mhat[1] * nhat[1] + mhat[2] * nhat[2];
+    if dot >= -1.0e-6 {
+        mhat
+    } else {
+        nhat
+    }
+}
+
+/// Evaluate the normal-projected slip-reflection wall pressure `p_*` along the
+/// curved interface normal `m̂` and project the impermeable pressure flux onto
+/// the Cartesian face normal `n̂`.
+///
+/// - `owner_is_gas == true`: `m̂` points from gas (`owner`) into solid (`other`).
+/// - `owner_is_gas == false`: `m̂` points from solid (`owner`) into gas (`other`).
+///
+/// Preserves:
+/// 1. Exact identity with Cartesian face-normal reflection whenever `m̂ == n̂`.
+/// 2. Exact uniform-pressure / quiescent equilibrium (`u = 0 => p_* = p`).
+/// 3. Zero spurious shock compression for pure tangential flow (`u · m̂ = 0 => p_* = p`).
+/// 4. Exact zero mass and energy flux (`F_ρ = 0, F_ρE = 0`) across the interface.
+#[inline]
+pub fn projected_impermeable_gas_flux(
+    u_gas_intr: ConsVar,
+    eps_gas: f64,
+    eos: &dyn Eos,
+    flux: &dyn RiemannFlux,
+    nhat: [f64; 3],
+    mhat: [f64; 3],
+    owner_is_gas: bool,
+) -> ConsVar {
+    let rho = u_gas_intr.rho;
+    let mom_m = u_gas_intr.rho_u * mhat[0] + u_gas_intr.rho_v * mhat[1] + u_gas_intr.rho_w * mhat[2];
+    let e_int = (u_gas_intr.rho_e - u_gas_intr.kinetic_energy()).max(0.0);
+    let ke_m = if rho > 0.0 {
+        0.5 * mom_m * mom_m / rho
+    } else {
+        0.0
+    };
+    let u_1d = ConsVar::new(rho, mom_m, 0.0, 0.0, e_int + ke_m);
+    let u_1d_refl = ConsVar::new(rho, -mom_m, 0.0, 0.0, e_int + ke_m);
+    let x_hat = [1.0, 0.0, 0.0];
+    let fn_m = if owner_is_gas {
+        flux.flux_normal(&u_1d, &u_1d_refl, eos, x_hat)
+    } else {
+        flux.flux_normal(&u_1d_refl, &u_1d, eos, x_hat)
+    };
+    let p_star = fn_m.rho_u.max(0.0);
+    ConsVar::new(
+        0.0,
+        eps_gas * p_star * nhat[0],
+        eps_gas * p_star * nhat[1],
+        eps_gas * p_star * nhat[2],
+        0.0,
+    )
+}
+
 /// Evaluate the impermeable-face reflected inviscid flux and consistent face
 /// void fraction `ε_f` when an interior face straddles `φ = phi_th`.
 ///
 /// Returns `Some((fn_, eps_f))` if the face straddles `phi_th` (one side gas,
 /// one side impermeable solid), or `None` otherwise.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub fn impermeable_straddling_flux(
     eps_l: f64,
     eps_r: f64,
@@ -341,6 +443,9 @@ pub fn volume_averaged_flux_system<M: FvMesh>(
 
     let n_total = mesh.n_cells_total();
     let mut grad_eps = vec![[0.0f64; 3]; n_total];
+    let eps_grad_ref = cfg
+        .impermeable_phi_threshold
+        .map(|_| compute_cell_eps_gradients(&*mesh, &por));
 
     mesh.for_each_face(&mut |f| {
         let an = f.area_normal;
@@ -362,12 +467,15 @@ pub fn volume_averaged_flux_system<M: FvMesh>(
                 let lo_solid = 1.0 - eps_l >= phi_th;
                 let hi_solid = 1.0 - eps_r >= phi_th;
                 if lo_solid != hi_solid {
+                    let mhat = if let Some(ref g) = eps_grad_ref {
+                        interface_reflection_normal(g[f.owner], g[f.other], nhat, !lo_solid)
+                    } else {
+                        nhat
+                    };
                     if !lo_solid {
                         // owner is gas, other is impermeable solid
-                        let u_refl = reflect_normal_velocity(u_l, nhat);
-                        let mut fn_gas = flux.flux_normal(&u_l, &u_refl, eos, nhat) * eps_l;
-                        fn_gas.rho = 0.0;
-                        fn_gas.rho_e = 0.0;
+                        let fn_gas =
+                            projected_impermeable_gas_flux(u_l, eps_l, eos, flux, nhat, mhat, true);
                         state.rhs[f.owner] -= fn_gas * inv_vo;
                         grad_eps[f.owner][0] += eps_l * inv_vo * nhat[0];
                         grad_eps[f.owner][1] += eps_l * inv_vo * nhat[1];
@@ -403,10 +511,9 @@ pub fn volume_averaged_flux_system<M: FvMesh>(
                         grad_eps[f.owner][2] += eps_l * inv_vo * nhat[2];
                         if mesh.is_local_cell(f.other) {
                             let inv_vr = area / mesh.cell_volume(f.other);
-                            let u_refl = reflect_normal_velocity(u_r, nhat);
-                            let mut fn_gas = flux.flux_normal(&u_refl, &u_r, eos, nhat) * eps_r;
-                            fn_gas.rho = 0.0;
-                            fn_gas.rho_e = 0.0;
+                            let fn_gas = projected_impermeable_gas_flux(
+                                u_r, eps_r, eos, flux, nhat, mhat, false,
+                            );
                             state.rhs[f.other] += fn_gas * inv_vr;
                             grad_eps[f.other][0] -= eps_r * inv_vr * nhat[0];
                             grad_eps[f.other][1] -= eps_r * inv_vr * nhat[1];
@@ -778,6 +885,9 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
 
     let n_total = mesh.n_cells_total();
     let mut grad_eps = vec![[0.0f64; 3]; n_total];
+    let eps_grad_ref = cfg
+        .impermeable_phi_threshold
+        .map(|_| compute_cell_eps_gradients(&*mesh, &por));
 
     mesh.for_each_face(&mut |f| {
         let an = f.area_normal;
@@ -800,12 +910,21 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
                 let lo_solid = 1.0 - eps_l >= phi_th;
                 let hi_solid = 1.0 - eps_r >= phi_th;
                 if lo_solid != hi_solid {
+                    let mhat = if let Some(ref g) = eps_grad_ref {
+                        interface_reflection_normal(g[f.owner], g[f.other], nhat, !lo_solid)
+                    } else {
+                        nhat
+                    };
                     if !lo_solid {
-                        let u_refl = reflect_normal_velocity(u_owner_intr, nhat);
-                        let mut fn_gas =
-                            flux.flux_normal(&u_owner_intr, &u_refl, eos, nhat) * eps_l;
-                        fn_gas.rho = 0.0;
-                        fn_gas.rho_e = 0.0;
+                        let fn_gas = projected_impermeable_gas_flux(
+                            u_owner_intr,
+                            eps_l,
+                            eos,
+                            flux,
+                            nhat,
+                            mhat,
+                            true,
+                        );
                         state.rhs[f.owner] -= fn_gas * inv_vo;
                         grad_eps[f.owner][0] += eps_l * inv_vo * nhat[0];
                         grad_eps[f.owner][1] += eps_l * inv_vo * nhat[1];
@@ -840,11 +959,15 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
                         grad_eps[f.owner][2] += eps_l * inv_vo * nhat[2];
                         if mesh.is_local_cell(f.other) {
                             let inv_vr = area / mesh.cell_volume(f.other);
-                            let u_refl = reflect_normal_velocity(u_other_intr, nhat);
-                            let mut fn_gas =
-                                flux.flux_normal(&u_refl, &u_other_intr, eos, nhat) * eps_r;
-                            fn_gas.rho = 0.0;
-                            fn_gas.rho_e = 0.0;
+                            let fn_gas = projected_impermeable_gas_flux(
+                                u_other_intr,
+                                eps_r,
+                                eos,
+                                flux,
+                                nhat,
+                                mhat,
+                                false,
+                            );
                             state.rhs[f.other] += fn_gas * inv_vr;
                             grad_eps[f.other][0] -= eps_r * inv_vr * nhat[0];
                             grad_eps[f.other][1] -= eps_r * inv_vr * nhat[1];
@@ -1042,3 +1165,101 @@ impl<M: FvMesh> Plugin for MmsSourcePlugin<M> {
 // ─── Re-exported volume-averaged subsonic boundary conditions ────────────────
 
 pub use crate::boundary::{PorousPressureOutlet, PorousSubsonicInflow};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cfd_eos::IdealGas;
+    use cfd_riemann::Hllc;
+    use cfd_state::PrimVar;
+
+    #[test]
+    fn projected_slip_reflection_matches_cartesian_on_planar_wall() {
+        let eos = IdealGas::air();
+        let flux = Hllc;
+        let prim = PrimVar::new(1.2, 500.0, 200.0, 0.0, 1.0e5, 300.0);
+        let u = eos.prim_to_cons(&prim);
+        let nhat = [1.0, 0.0, 0.0];
+        let f_proj = projected_impermeable_gas_flux(u, 0.9, &eos, &flux, nhat, nhat, true);
+        let u_refl = reflect_normal_velocity(u, nhat);
+        let mut f_cart = flux.flux_normal(&u, &u_refl, &eos, nhat) * 0.9;
+        f_cart.rho = 0.0;
+        f_cart.rho_e = 0.0;
+        assert_eq!(f_proj.rho, 0.0);
+        assert_eq!(f_proj.rho_e, 0.0);
+        assert!((f_proj.rho_u - f_cart.rho_u).abs() < 1e-9 * f_cart.rho_u.abs());
+        assert_eq!(f_proj.rho_v, 0.0);
+        assert_eq!(f_proj.rho_w, 0.0);
+    }
+
+    #[test]
+    fn projected_slip_reflection_eliminates_tangential_staircase_compression() {
+        let eos = IdealGas::air();
+        let flux = Hllc;
+        let p0 = 1.0e5;
+        let t0 = 300.0;
+        let rho0 = p0 / (eos.r_gas * t0);
+
+        // 60-degree shoulder: interface normal pointing into solid is
+        // mhat = (cos 60°, -sin 60°, 0) = (0.5, -sqrt(3)/2, 0).
+        // Purely tangential supersonic flow along the shoulder has u · mhat == 0.
+        let mhat = [0.5, -(3.0_f64.sqrt()) * 0.5, 0.0];
+        let speed = 1200.0;
+        let u_tan = eos.prim_to_cons(&PrimVar::new(
+            rho0,
+            speed * (3.0_f64.sqrt()) * 0.5,
+            speed * 0.5,
+            0.0,
+            p0,
+            t0,
+        ));
+        let nhat_x = [1.0, 0.0, 0.0];
+        let f_proj = projected_impermeable_gas_flux(u_tan, 1.0, &eos, &flux, nhat_x, mhat, true);
+        assert_eq!(f_proj.rho, 0.0);
+        assert_eq!(f_proj.rho_e, 0.0);
+        assert!(
+            (f_proj.rho_u - p0).abs() < 1e-8 * p0,
+            "tangential flow should feel pure static pressure p0={p0}, got {}",
+            f_proj.rho_u
+        );
+        assert_eq!(f_proj.rho_v, 0.0);
+
+        // Also check 90-degree crest (mhat = (0, -1, 0) on vertical face nhat = (1, 0, 0)):
+        // interface_reflection_normal must preserve mhat rather than falling back to nhat.
+        let m90 = interface_reflection_normal([0.0, 1.0, 0.0], [0.0, 1.0, 0.0], nhat_x, true);
+        assert!((m90[0]).abs() < 1e-12 && (m90[1] + 1.0).abs() < 1e-12);
+        let u_horiz = eos.prim_to_cons(&PrimVar::new(rho0, speed, 0.0, 0.0, p0, t0));
+        let f_90 = projected_impermeable_gas_flux(u_horiz, 1.0, &eos, &flux, nhat_x, m90, true);
+        assert!(
+            (f_90.rho_u - p0).abs() < 1e-8 * p0,
+            "90-deg crest flow should feel pure static pressure p0={p0}, got {}",
+            f_90.rho_u
+        );
+    }
+
+    #[test]
+    fn projected_slip_reflection_preserves_quiescent_pressure_both_orientations() {
+        let eos = IdealGas::air();
+        let flux = Hllc;
+        let p0 = 2.5e5;
+        let t0 = 400.0;
+        let rho0 = p0 / (eos.r_gas * t0);
+        let u_rest = eos.prim_to_cons(&PrimVar::new(rho0, 0.0, 0.0, 0.0, p0, t0));
+        let nhat = [0.0, 1.0, 0.0];
+        let mhat = [0.6, 0.8, 0.0];
+        for owner_is_gas in [true, false] {
+            let f = projected_impermeable_gas_flux(
+                u_rest,
+                0.75,
+                &eos,
+                &flux,
+                nhat,
+                mhat,
+                owner_is_gas,
+            );
+            assert_eq!(f.rho, 0.0);
+            assert_eq!(f.rho_e, 0.0);
+            assert!((f.rho_v - 0.75 * p0).abs() < 1e-10 * p0);
+        }
+    }
+}

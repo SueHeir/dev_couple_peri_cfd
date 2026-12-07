@@ -1013,6 +1013,7 @@ pub fn assemble_volume_averaged_viscous_pr<M: StructuredMesh>(
 /// do not restrict the global diffusive CFL via `1 / ε_min`. When `false`
 /// (time-accurate explicit integration), every cell's true `1 / ε_c` diffusive
 /// rate is included in the CFL bound.
+#[allow(clippy::too_many_arguments)]
 pub fn volume_averaged_viscous_cfl_system<M: StructuredMesh>(
     mesh: Res<M>,
     reg: Res<FieldRegistry>,
@@ -1120,6 +1121,7 @@ pub fn volume_averaged_viscous_cfl_system<M: StructuredMesh>(
 /// divided by `ε_c`. Strictly positive scalar scaling preserves the exact
 /// steady-state fixed point (`rhs == 0`) while eliminating the `O(1/ε_min)`
 /// explicit diffusive stiffness inside impermeable solid cells.
+#[allow(clippy::too_many_arguments)]
 pub fn solid_cell_diffusive_precond_system<M: StructuredMesh>(
     mesh: Res<M>,
     reg: Res<FieldRegistry>,
@@ -1751,10 +1753,7 @@ mod tests {
             .get_resource_ref::<UniformMesh>()
             .unwrap()
             .n_cells_total();
-        let mut u_vec = vec![ConsVar::ZERO; n];
-        for c in 0..n {
-            u_vec[c] = u0 * por.eps[c];
-        }
+        let u_vec: Vec<ConsVar> = por.eps.iter().take(n).map(|&eps| u0 * eps).collect();
         reg.register(CfdState {
             u: u_vec,
             rhs: vec![ConsVar::ZERO; n],
