@@ -5,11 +5,11 @@ use cfd_boundary::{
     BoundaryRegistry, PressureOutlet, SlipWall, StructuredBoundaryPlugin, SubsonicInflow,
 };
 use cfd_eos::{Eos, IdealGas};
-use cfd_riemann::Hllc;
+use cfd_riemann::{Hllc, RiemannFlux};
 use cfd_solver::{
     CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin,
 };
-use cfd_state::{CfdState, PrimVar};
+use cfd_state::{CfdState, ConsVar, PrimVar};
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, StructuredMesh, UniformMesh,
     UniformMeshConfig, Vec3,
@@ -416,4 +416,358 @@ fn cv_fluxes_steady_porous_slab_mass_and_energy_conservation() {
         "open-channel energy balance error too large: {}",
         tracker.energy_rel_error(0.0)
     );
+
+    // Discrete MUSCL + Riemann face-flux sampling must telescope to solver
+    // residual precision (~O(N_cv * (c/u) * abs_residual_tol) ~ 1e-8), orders
+    // of magnitude tighter than cell-centered physical flux sampling (~1e-3),
+    // both across the full slab and on an interior sub-CV straddling the
+    // porous drag/porosity gradient.
+    let f0_muscl =
+        measure_subapp_open_channel_cv_fluxes_muscl(&comm, &parent, "cfd", &global_grid, &spec);
+    assert!(
+        f0_muscl.steady_mass_rel_imbalance() < 1e-7,
+        "discrete MUSCL steady mass flux failed to telescope: {}",
+        f0_muscl.steady_mass_rel_imbalance()
+    );
+    assert!(
+        f0_muscl.steady_energy_rel_imbalance() < 1e-7,
+        "discrete MUSCL steady energy flux failed to telescope: {}",
+        f0_muscl.steady_energy_rel_imbalance()
+    );
+
+    let inner_spec = OpenChannelCvSpec::x_span(slab_i0 + 2, slab_i1 - 2);
+    let f_inner_muscl = measure_subapp_open_channel_cv_fluxes_muscl(
+        &comm,
+        &parent,
+        "cfd",
+        &global_grid,
+        &inner_spec,
+    );
+    assert!(
+        f_inner_muscl.steady_mass_rel_imbalance() < 1e-7,
+        "discrete MUSCL interior-slab mass flux failed to telescope: {}",
+        f_inner_muscl.steady_mass_rel_imbalance()
+    );
+    assert!(
+        f_inner_muscl.steady_energy_rel_imbalance() < 1e-7,
+        "discrete MUSCL interior-slab energy flux failed to telescope: {}",
+        f_inner_muscl.steady_energy_rel_imbalance()
+    );
+
+    let mut muscl_tracker = OpenChannelCvBalanceTracker::new(f0_muscl);
+    for _ in 0..3 {
+        parent.run();
+        let snap = measure_subapp_open_channel_cv_fluxes_muscl(
+            &comm,
+            &parent,
+            "cfd",
+            &global_grid,
+            &spec,
+        );
+        muscl_tracker.record_step(snap, dt_solid, 0.0, 0.0);
+    }
+    assert!(
+        muscl_tracker.mass_rel_error(0.0) < 1e-7,
+        "discrete MUSCL open-channel mass balance error too large: {}",
+        muscl_tracker.mass_rel_error(0.0)
+    );
+    assert!(
+        muscl_tracker.energy_rel_error(0.0) < 1e-7,
+        "discrete MUSCL open-channel energy balance error too large: {}",
+        muscl_tracker.energy_rel_error(0.0)
+    );
+}
+
+#[test]
+fn cv_fluxes_muscl_exact_discrete_rhs_telescoping_to_machine_precision() {
+    // Prove the exact finite-volume discrete divergence identity:
+    //   (F_dn - F_up) + sum_{c in [i_up, i_dn)} V_c * rhs_c = 0
+    // to machine precision (~1e-13) under VolumeAveragedMusclPlugin + Hllc on
+    // a 3-D channel with slip transverse walls and spatially varying porosity.
+    let cfg = UniformMeshConfig {
+        nx: 20,
+        ny: 3,
+        nz: 2,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [0.4, 0.06, 0.04],
+        ..Default::default()
+    };
+    let global_grid = GlobalUniformGrid::from_mesh_config(&cfg);
+
+    let mut bcs = BoundaryRegistry::default();
+    bcs.set(
+        BoundarySide::XLo,
+        SubsonicInflow {
+            rho: 1.2,
+            u: 25.0,
+            v: 0.0,
+            w: 0.0,
+            t: 310.0,
+        },
+    );
+    bcs.set(BoundarySide::XHi, PressureOutlet { p: 100_000.0 });
+    bcs.set(BoundarySide::YLo, SlipWall);
+    bcs.set(BoundarySide::YHi, SlipWall);
+    bcs.set(BoundarySide::ZLo, SlipWall);
+    bcs.set(BoundarySide::ZHi, SlipWall);
+
+    let init_fn = |x: Vec3| {
+        let eos = IdealGas::air();
+        let eps = 0.72 + 0.18 * (std::f64::consts::TAU * x[0] / 0.4).sin();
+        let rho = 1.15 + 0.12 * x[0] + 0.04 * x[1];
+        let u = 22.0 + 8.0 * (std::f64::consts::PI * x[0] / 0.4).cos();
+        let v = 1.5 * (std::f64::consts::PI * x[1] / 0.06).sin();
+        let w = -0.8 * (std::f64::consts::PI * x[2] / 0.04).sin();
+        let p = 1.01e5 + 4.0e3 * (std::f64::consts::PI * x[0] / 0.4).sin();
+        let t = p / (rho * R_GAS);
+        eos.prim_to_cons(&PrimVar::new(rho, u, v, w, p, t)) * eps
+    };
+    let por_fn = |x: Vec3| 0.72 + 0.18 * (std::f64::consts::TAU * x[0] / 0.4).sin();
+
+    // Forward Euler with dt = 0.0 executes Halo -> Boundary -> PreFlux -> Flux
+    // -> Update without changing state.u, leaving the exact discrete flux RHS
+    // in state.rhs!
+    let mut app = App::new();
+    app.add_plugins(FieldDefaultPlugins { mesh: cfg })
+        .add_plugins(CfdStatePlugin::new(init_fn))
+        .add_plugins(IdealGasPlugin)
+        .add_plugins(PorosityPlugin::prescribed(por_fn))
+        .add_plugins(StructuredBoundaryPlugin::<UniformMesh>::new(bcs))
+        .add_plugins(IntegratorPlugin::euler())
+        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+            cfl: 0.4,
+            fixed_dt: Some(0.0),
+            viscous: false,
+        }))
+        .add_plugins(VolumeAveragedMusclPlugin::<UniformMesh>::new(
+            Hllc,
+            IntrinsicLimiter::VanAlbada,
+        ));
+    app.prepare();
+    app.run();
+
+    let comm = CommHandle::serial();
+    let spec = OpenChannelCvSpec::x_span(3, 16);
+    let f = measure_app_open_channel_cv_fluxes_muscl(&comm, &app, &global_grid, &spec);
+
+    let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+    let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
+    let st = reg.expect::<CfdState>("CfdState");
+    let ng = mesh.n_ghost();
+    let dims = mesh.dims();
+
+    let mut rhs_m_sum = 0.0;
+    let mut rhs_e_sum = 0.0;
+    for k in 0..dims[2] {
+        for j in 0..dims[1] {
+            for i in spec.i_up..spec.i_dn {
+                let c = mesh.idx_raw(i + ng, j + ng, k + ng);
+                let vol = mesh.cell_volume(c);
+                rhs_m_sum += st.rhs[c].rho * vol;
+                rhs_e_sum += st.rhs[c].rho_e * vol;
+            }
+        }
+    }
+
+    let m_rel = (f.net_mass_outflow_rate() + rhs_m_sum).abs()
+        / f.mass_flux_up.abs().max(f.mass_flux_dn.abs()).max(1e-30);
+    let e_rel = (f.net_energy_outflow_rate() + rhs_e_sum).abs()
+        / f.energy_flux_up.abs().max(f.energy_flux_dn.abs()).max(1e-30);
+    assert!(
+        m_rel < 1e-13,
+        "exact discrete mass telescoping violated: rel_err={m_rel:.3e}"
+    );
+    assert!(
+        e_rel < 1e-13,
+        "exact discrete energy telescoping violated: rel_err={e_rel:.3e}"
+    );
+}
+
+#[test]
+fn cv_fluxes_muscl_riemann_exact_3d_all_axes_and_limiters() {
+    let cfg = UniformMeshConfig {
+        nx: 12,
+        ny: 5,
+        nz: 4,
+        ng: 2,
+        bounds_lo: [0.0, -0.25, 0.1],
+        bounds_hi: [1.2, 0.75, 0.9],
+        ..Default::default()
+    };
+    let global_grid = GlobalUniformGrid::from_mesh_config(&cfg);
+    let eos = IdealGas::air();
+    let riemann = Hllc;
+
+    let init_3d = |x: Vec3| {
+        let eos = IdealGas::air();
+        let eps = 0.65 + 0.12 * x[0] - 0.08 * x[1] + 0.05 * x[2];
+        let rho = 1.1 + 0.18 * x[0] + 0.09 * x[1] - 0.04 * x[2];
+        let u = 12.0 + 3.0 * x[0] - 2.0 * x[1] + x[2];
+        let v = -4.0 + 1.5 * x[1] + 0.5 * x[2];
+        let w = 2.5 + 0.8 * x[2] - 0.4 * x[0];
+        let p = 1.0e5 + 2.5e3 * x[0] - 1.0e3 * x[1] + 5.0e2 * x[2];
+        let t = p / (rho * R_GAS);
+        eos.prim_to_cons(&PrimVar::new(rho, u, v, w, p, t)) * eps
+    };
+    let por_3d = |x: Vec3| 0.65 + 0.12 * x[0] - 0.08 * x[1] + 0.05 * x[2];
+
+    let specs = [
+        OpenChannelCvSpec::new(0, 2, 9),
+        OpenChannelCvSpec::new(1, 1, 4),
+        OpenChannelCvSpec::new(2, 0, 3),
+    ];
+    let limiters = [
+        IntrinsicLimiter::Minmod,
+        IntrinsicLimiter::MonotonizedCentral,
+        IntrinsicLimiter::VanAlbada,
+        IntrinsicLimiter::Unlimited,
+    ];
+
+    for &limiter in &limiters {
+        let mut app = App::new();
+        app.add_plugins(FieldDefaultPlugins { mesh: cfg.clone() })
+            .add_plugins(IdealGasPlugin)
+            .add_plugins(CfdStatePlugin::new(init_3d))
+            .add_plugins(PorosityPlugin::prescribed(por_3d))
+            .add_plugins(VolumeAveragedMusclPlugin::<UniformMesh>::new(Hllc, limiter));
+        app.prepare();
+        {
+            let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+            let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
+            let mut por = reg.expect_mut::<PorosityField>("PorosityField");
+            por.set_prescribed(&*mesh, por_3d);
+        }
+
+        let comm = CommHandle::serial();
+        let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+        let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
+        let st = reg.expect::<CfdState>("CfdState");
+        let por = reg.expect::<PorosityField>("PorosityField");
+        let ng = mesh.n_ghost();
+        let dims = mesh.dims();
+
+        for spec in &specs {
+            let got = measure_open_channel_cv_fluxes_muscl(
+                &comm,
+                &mesh,
+                &st,
+                &por,
+                &eos,
+                &riemann,
+                limiter,
+                &global_grid,
+                spec,
+            );
+            let got_app =
+                measure_app_open_channel_cv_fluxes_muscl(&comm, &app, &global_grid, spec);
+            assert_eq!(
+                got, got_app,
+                "app MUSCL wrapper must match direct measurement (limiter={limiter:?}, axis={})",
+                spec.axis
+            );
+
+            // Independent brute-force face-flux oracle at faces i_up - 1/2 and i_dn - 1/2.
+            let mut nhat = [0.0_f64; 3];
+            nhat[spec.axis] = 1.0;
+
+            let sample_oracle_face = |g_face: usize| -> (f64, f64, f64) {
+                let mut fm = 0.0;
+                let mut fe = 0.0;
+                let mut area = 0.0;
+                let h_axis = mesh.spacing(spec.axis, g_face);
+                let mut ranges = [0..dims[0], 0..dims[1], 0..dims[2]];
+                ranges[spec.axis] = g_face..(g_face + 1);
+
+                for k in ranges[2].clone() {
+                    for j in ranges[1].clone() {
+                        for i in ranges[0].clone() {
+                            let base = [i + ng, j + ng, k + ng];
+                            let idx_at = |a_raw: usize| {
+                                let mut t = base;
+                                t[spec.axis] = a_raw;
+                                mesh.idx_raw(t[0], t[1], t[2])
+                            };
+                            let ir_r = g_face + ng;
+                            let ir_l = ir_r - 1;
+                            let c_l = idx_at(ir_l);
+                            let c_r = idx_at(ir_r);
+                            let eps_l = por.eps[c_l];
+                            let eps_r = por.eps[c_r];
+                            let eps_f = 0.5 * (eps_l + eps_r);
+                            let u_l = st.u[c_l] * (1.0 / eps_l);
+                            let u_r = st.u[c_r] * (1.0 / eps_r);
+
+                            let (uf_l, uf_r) = if g_face == 0 {
+                                (u_l, u_r)
+                            } else {
+                                let c_ll = idx_at(ir_l - 1);
+                                let c_rr = idx_at(ir_r + 1);
+                                let u_ll = st.u[c_ll] * (1.0 / por.eps[c_ll]);
+                                let u_rr = st.u[c_rr] * (1.0 / por.eps[c_rr]);
+                                let lim_cons = |a: ConsVar, b: ConsVar| {
+                                    ConsVar::new(
+                                        limiter.limit(a.rho, b.rho),
+                                        limiter.limit(a.rho_u, b.rho_u),
+                                        limiter.limit(a.rho_v, b.rho_v),
+                                        limiter.limit(a.rho_w, b.rho_w),
+                                        limiter.limit(a.rho_e, b.rho_e),
+                                    )
+                                };
+                                let sl = lim_cons(u_r - u_l, u_l - u_ll);
+                                let sr = lim_cons(u_rr - u_r, u_r - u_l);
+                                (u_l + sl * 0.5, u_r - sr * 0.5)
+                            };
+                            let fn_ = riemann.flux_normal(&uf_l, &uf_r, &eos, nhat) * eps_f;
+                            let da = mesh.cell_volume(c_r) / h_axis;
+                            fm += fn_.rho * da;
+                            fe += fn_.rho_e * da;
+                            area += da;
+                        }
+                    }
+                }
+                (fm, fe, area)
+            };
+
+            let (exp_fm_up, exp_fe_up, exp_a_up) = sample_oracle_face(spec.i_up);
+            let (exp_fm_dn, exp_fe_dn, exp_a_dn) = sample_oracle_face(spec.i_dn);
+
+            // Mass and energy CV inventory must match the cell-centered path identically.
+            let cc = measure_open_channel_cv_fluxes(&comm, &mesh, &st, &por, &eos, &global_grid, spec);
+            assert_eq!(got.mass_cv, cc.mass_cv);
+            assert_eq!(got.energy_cv, cc.energy_cv);
+
+            let rel = |a: f64, b: f64| (a - b).abs() / b.abs().max(1e-30);
+            assert!(
+                rel(got.mass_flux_up, exp_fm_up) < 1e-13,
+                "limiter={limiter:?} axis={} fm_up",
+                spec.axis
+            );
+            assert!(
+                rel(got.mass_flux_dn, exp_fm_dn) < 1e-13,
+                "limiter={limiter:?} axis={} fm_dn",
+                spec.axis
+            );
+            assert!(
+                rel(got.energy_flux_up, exp_fe_up) < 1e-13,
+                "limiter={limiter:?} axis={} fe_up",
+                spec.axis
+            );
+            assert!(
+                rel(got.energy_flux_dn, exp_fe_dn) < 1e-13,
+                "limiter={limiter:?} axis={} fe_dn",
+                spec.axis
+            );
+            assert!(
+                rel(got.area_up, exp_a_up) < 1e-13,
+                "limiter={limiter:?} axis={} area_up",
+                spec.axis
+            );
+            assert!(
+                rel(got.area_dn, exp_a_dn) < 1e-13,
+                "limiter={limiter:?} axis={} area_dn",
+                spec.axis
+            );
+        }
+    }
 }
