@@ -1085,6 +1085,16 @@ pub fn precond_cfl_system<M: FvMesh>(
 
 // ─── PreUpdate dual-time source & residual-monitoring system ─────────────────
 
+/// Schedule label for [`dual_time_pre_update_system`] in
+/// `MeshScheduleSet::PreUpdate`.
+///
+/// Downstream `PreUpdate` preconditioners (such as
+/// [`crate::heat::point_implicit_ltne_pre_update_system`]) order themselves
+/// `.after(DUAL_TIME_PRE_UPDATE_LABEL)` so that unscaled discrete PDE residual
+/// norms are recorded before any preconditioning and Weiss–Smith / BDF
+/// operators compose cleanly.
+pub const DUAL_TIME_PRE_UPDATE_LABEL: &str = "peri_cfd_dual_time_pre_update";
+
 /// `MeshScheduleSet::PreUpdate` system for dual-time stepping, exact unscaled
 /// PDE residual monitoring, and Weiss–Smith low-Mach preconditioning.
 ///
@@ -1256,7 +1266,10 @@ impl<M: FvMesh> Plugin for QuasiSteadyAdvancePlugin<M> {
             app.add_resource(QuasiSteadySoaBuffers::default());
         }
         app.add_update_system(precond_cfl_system::<M>, MeshScheduleSet::PreHalo);
-        app.add_update_system(dual_time_pre_update_system::<M>, MeshScheduleSet::PreUpdate);
+        app.add_update_system(
+            dual_time_pre_update_system::<M>.label(DUAL_TIME_PRE_UPDATE_LABEL),
+            MeshScheduleSet::PreUpdate,
+        );
     }
 }
 

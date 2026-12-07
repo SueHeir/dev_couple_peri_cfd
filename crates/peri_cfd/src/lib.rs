@@ -62,14 +62,19 @@ pub mod prelude {
         MmsSourcePlugin, PorosityPlugin, PrescribedPorosity, PrescribedPorosityTransient,
         VolumeAveragedConfig, VolumeAveragedFluxPlugin, VolumeAveragedMusclPlugin,
     };
+    #[cfg(feature = "mpi-routing")]
+    pub use crate::heat::compute_heat_exchange_all_stages_mpi_system;
     pub use crate::heat::{
-        apply_interphase_heat_source_system, bessel_i_scaled_all, build_peri_thermal_plugin_subapp,
-        build_peri_thermal_subapp, cfd_energy_source_system, compute_heat_exchange_system,
-        compute_interphase_heat_exchange, compute_interphase_heat_exchange_global,
-        couple_peri_cfd_thermal, equilibration_analytic, export_peri_points_thermal,
-        import_heat_exchange, record_back_plane_flux, schumann_analytic, steady_ltne_slab_analytic,
-        total_gas_energy, total_solid_energy, BackPlaneFlux, CfdEnergySourceField,
-        HeatExchangeConfig, HeatTransferCorrelation, InterphaseHeatTransfer, PeriPointThermal,
+        apply_interphase_heat_source_system, apply_point_implicit_ltne_precond,
+        bessel_i_scaled_all, build_peri_thermal_plugin_subapp, build_peri_thermal_subapp,
+        cfd_energy_source_system, compute_heat_exchange_all_stages_system,
+        compute_heat_exchange_system, compute_interphase_heat_exchange,
+        compute_interphase_heat_exchange_global, couple_peri_cfd_thermal, equilibration_analytic,
+        export_peri_points_thermal, import_heat_exchange, point_implicit_ltne_pre_update_system,
+        record_back_plane_flux, schumann_analytic, steady_ltne_slab_analytic, total_gas_energy,
+        total_solid_energy, BackPlaneFlux, CfdEnergySourceField, HeatExchangeConfig,
+        HeatTransferCorrelation, InterphaseHeatTransfer, PeriPointThermal, PointImplicitLtnePlugin,
+        POINT_IMPLICIT_LTNE_PRE_UPDATE_LABEL,
     };
     pub use crate::interp::{
         cell_intrinsic_pressure, cell_pressure_gradient, interpolate_gas_to_points,
@@ -96,8 +101,9 @@ pub mod prelude {
         precond_cfl_system, tick_cfd_quasi_steady_system,
         weiss_smith_beta_sq, weiss_smith_max_wave_speed, weiss_smith_preconditioned_flux_normal,
         DualTimeOrder, LowMachPrecond, OpenChannelCvBalanceTracker, OpenChannelCvFluxSampling,
-        OpenChannelCvFluxes, OpenChannelCvSpec, PorousFlowAdvanceMode, QuasiSteadyAdvancePlugin, QuasiSteadyConfig,
-        QuasiSteadyDriverState, QuasiSteadyReport, QuasiSteadySoaBuffers, WeissSmithPrecondConfig,
+        OpenChannelCvFluxes, OpenChannelCvSpec, PorousFlowAdvanceMode, QuasiSteadyAdvancePlugin,
+        QuasiSteadyConfig, QuasiSteadyDriverState, QuasiSteadyReport, QuasiSteadySoaBuffers,
+        WeissSmithPrecondConfig, DUAL_TIME_PRE_UPDATE_LABEL,
     };
     #[cfg(feature = "mpi-routing")]
     pub use crate::seam::{
