@@ -48,6 +48,7 @@ cfd_eos      = { git = "https://github.com/SueHeir/dev_field_efvm.git", branch =
 cfd_riemann  = { git = "https://github.com/SueHeir/dev_field_efvm.git", branch = "main" }
 cfd_solver   = { git = "https://github.com/SueHeir/dev_field_efvm.git", branch = "main" }
 cfd_state    = { git = "https://github.com/SueHeir/dev_field_efvm.git", branch = "main" }
+cfd_ibm      = { git = "https://github.com/SueHeir/dev_field_efvm.git", branch = "main" }
 # Shared substrates + framework (single source).
 soil_core       = { git = "https://github.com/SueHeir/soil.git", branch = "main", default-features = false, features = ["precision-double"] }
 soil_verlet     = { git = "https://github.com/SueHeir/soil.git", branch = "main", default-features = false, features = ["precision-double"] }
@@ -123,6 +124,10 @@ path = "examples/bench_f3_mpi_ltne/main.rs"
 name = "bench_multirate_long_duration"
 path = "examples/bench_multirate_long_duration/main.rs"
 
+[[example]]
+name = "bench_f6_fraction_interface_heatflux"
+path = "examples/bench_f6_fraction_interface_heatflux/main.rs"
+
 [dependencies]
 peri_cfd.workspace = true
 dem_cfd = { workspace = true, optional = true }
@@ -134,6 +139,7 @@ cfd_eos.workspace = true
 cfd_riemann.workspace = true
 cfd_solver.workspace = true
 cfd_state.workspace = true
+cfd_ibm.workspace = true
 soil_core.workspace = true
 soil_verlet.workspace = true
 field_core.workspace = true

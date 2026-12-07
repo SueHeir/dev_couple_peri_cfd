@@ -60,6 +60,7 @@ use soil_core::{
 use crate::deposit::{
     axis_stencil, GlobalUniformGrid, PeriPoint, PeriPointSet, PorosityConfig, PorosityField,
 };
+use crate::viscous_porous::InterfaceSharpeningConfig;
 use crate::interp::InterpolatedGasField;
 use crate::quasi_steady::{LowMachPrecond, QuasiSteadySoaBuffers, DUAL_TIME_PRE_UPDATE_LABEL};
 use crate::seam::{
@@ -314,6 +315,47 @@ pub fn compute_interphase_heat_exchange_global(
     out_heat: &mut InterphaseHeatTransfer,
     out_cfd_source: &mut CfdEnergySourceField,
 ) {
+    compute_interphase_heat_exchange_global_sharpened(
+        mesh,
+        global,
+        state,
+        porosity,
+        eos,
+        points,
+        solid_temps,
+        point_indices,
+        cfg,
+        corr,
+        0.0,
+        out_heat,
+        out_cfd_source,
+    );
+}
+
+/// Evaluate conservative gas ↔ solid interphase heat exchange with optional
+/// impermeable-interface stencil sharpening (`phi_threshold > 0.0`).
+///
+/// When `phi_threshold > 0.0` and a PD point's deposition stencil overlaps at
+/// least one solid-dominated cell (`φ_c >= phi_threshold`), the stencil weights
+/// are restricted to those solid-dominated cells and renormalized so
+/// `Σ_c w̃_{p,c} = 1` identically, conserving total energy to round-off while
+/// preventing diffuse kernel tails from spuriously pinning adjacent gas cells.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_interphase_heat_exchange_global_sharpened(
+    mesh: &UniformMesh,
+    global: &GlobalUniformGrid,
+    state: &CfdState,
+    porosity: &PorosityField,
+    eos: &dyn Eos,
+    points: &[PeriPoint],
+    solid_temps: &[f64],
+    point_indices: &[usize],
+    cfg: PorosityConfig,
+    corr: &HeatTransferCorrelation,
+    phi_threshold: f64,
+    out_heat: &mut InterphaseHeatTransfer,
+    out_cfd_source: &mut CfdEnergySourceField,
+) {
     assert_eq!(
         points.len(),
         solid_temps.len(),
@@ -368,11 +410,9 @@ pub fn compute_interphase_heat_exchange_global(
             cfg.kernel,
         );
 
-        // Pass 1: interpolate intrinsic gas state (rho, vel, T, eps) at point p.
-        let mut rho_g = 0.0;
-        let mut vel_g = [0.0; 3];
-        let mut t_g = 0.0;
-        let mut eps_g = 0.0;
+        let mut stencil_cells = [(0usize, 0.0f64); 27];
+        let mut n_stencil = 0usize;
+        let mut w_solid_sum = 0.0f64;
 
         for &(gi, wx) in sx.as_slice() {
             if gi < offset[0] || gi >= offset[0] + local_dims[0] {
@@ -392,17 +432,46 @@ pub fn compute_interphase_heat_exchange_global(
                     let lk = gk - offset[2];
                     let w = wxy * wz;
                     let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
-                    let eps = porosity.eps[c];
-                    let u_intr = state.u[c] * (1.0 / eps);
-                    let prim = eos.cons_to_prim(&u_intr);
-                    rho_g += w * prim.rho;
-                    vel_g[0] += w * prim.u;
-                    vel_g[1] += w * prim.v;
-                    vel_g[2] += w * prim.w;
-                    t_g += w * prim.t;
-                    eps_g += w * eps;
+                    stencil_cells[n_stencil] = (c, w);
+                    n_stencil += 1;
+                    if phi_threshold > 0.0 && 1.0 - porosity.eps[c] >= phi_threshold {
+                        w_solid_sum += w;
+                    }
                 }
             }
+        }
+
+        let sharpen = phi_threshold > 0.0 && w_solid_sum > 1.0e-14;
+        if sharpen {
+            let inv_ws = 1.0 / w_solid_sum;
+            for entry in &mut stencil_cells[..n_stencil] {
+                if 1.0 - porosity.eps[entry.0] >= phi_threshold {
+                    entry.1 *= inv_ws;
+                } else {
+                    entry.1 = 0.0;
+                }
+            }
+        }
+
+        // Pass 1: interpolate intrinsic gas state (rho, vel, T, eps) at point p.
+        let mut rho_g = 0.0;
+        let mut vel_g = [0.0; 3];
+        let mut t_g = 0.0;
+        let mut eps_g = 0.0;
+
+        for &(c, w) in &stencil_cells[..n_stencil] {
+            if w == 0.0 {
+                continue;
+            }
+            let eps = porosity.eps[c];
+            let u_intr = state.u[c] * (1.0 / eps);
+            let prim = eos.cons_to_prim(&u_intr);
+            rho_g += w * prim.rho;
+            vel_g[0] += w * prim.u;
+            vel_g[1] += w * prim.v;
+            vel_g[2] += w * prim.w;
+            t_g += w * prim.t;
+            eps_g += w * eps;
         }
 
         let du = vel_g[0] - p.vel[0];
@@ -420,27 +489,11 @@ pub fn compute_interphase_heat_exchange_global(
 
         // Pass 2: deposit equal-and-opposite volumetric source -Q_p * w_{p,c} / V_c
         // onto CFD cells using the exact same stencil weights.
-        for &(gi, wx) in sx.as_slice() {
-            if gi < offset[0] || gi >= offset[0] + local_dims[0] {
+        for &(c, w) in &stencil_cells[..n_stencil] {
+            if w == 0.0 {
                 continue;
             }
-            let li = gi - offset[0];
-            for &(gj, wy) in sy.as_slice() {
-                if gj < offset[1] || gj >= offset[1] + local_dims[1] {
-                    continue;
-                }
-                let lj = gj - offset[1];
-                let wxy = wx * wy;
-                for &(gk, wz) in sz.as_slice() {
-                    if gk < offset[2] || gk >= offset[2] + local_dims[2] {
-                        continue;
-                    }
-                    let lk = gk - offset[2];
-                    let w = wxy * wz;
-                    let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
-                    out_cfd_source.s_e[c] -= q_w * w / mesh.cell_volume(c);
-                }
-            }
+            out_cfd_source.s_e[c] -= q_w * w / mesh.cell_volume(c);
         }
     }
 
@@ -1054,13 +1107,17 @@ pub fn compute_heat_exchange_all_stages_system(
     point_th: Res<PeriPointThermal>,
     por_cfg: Res<PorosityConfig>,
     heat_cfg: Res<HeatExchangeConfig>,
+    sharpening: Option<Res<InterfaceSharpeningConfig>>,
     mut out_heat: ResMut<InterphaseHeatTransfer>,
     mut out_cfd_source: ResMut<CfdEnergySourceField>,
 ) {
     let state = reg.expect::<CfdState>("CfdState not registered");
     let por = reg.expect::<PorosityField>("PorosityField not registered");
-    compute_interphase_heat_exchange(
+    let global = GlobalUniformGrid::from_serial_mesh(&mesh);
+    let phi_th = sharpening.map_or(0.0, |s| s.phi_threshold);
+    compute_interphase_heat_exchange_global_sharpened(
         &mesh,
+        &global,
         &state,
         &por,
         &*eos.0,
@@ -1069,6 +1126,7 @@ pub fn compute_heat_exchange_all_stages_system(
         &point_th.point_indices,
         *por_cfg,
         &heat_cfg.correlation,
+        phi_th,
         &mut out_heat,
         &mut out_cfd_source,
     );
