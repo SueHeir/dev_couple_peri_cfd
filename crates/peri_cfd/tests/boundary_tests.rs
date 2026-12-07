@@ -9,10 +9,13 @@ use cfd_boundary::{
     StructuredBoundaryPlugin, SupersonicInflow, SupersonicOutflow,
 };
 use cfd_eos::{Eos, IdealGas};
-use cfd_riemann::Hllc;
+use cfd_riemann::{Hllc, HllcTextbook};
 use cfd_solver::{CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin};
 use cfd_state::{CfdState, ConsVar, PrimVar};
-use field_core::{BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, UniformMesh, UniformMeshConfig, Vec3};
+use field_core::{
+    BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, StructuredMesh, UniformMesh,
+    UniformMeshConfig, Vec3,
+};
 use grass_app::prelude::*;
 use peri_cfd::prelude::*;
 
@@ -602,4 +605,357 @@ fn volume_averaged_boundary_plugin_supersonic_throughflow() {
         max_rel < 1e-12,
         "Mach 2.5 supersonic porous throughflow drifted: max_rel={max_rel:.3e}"
     );
+}
+
+fn isentropic_total_state(p: f64, t: f64, speed: f64, gamma: f64, r_gas: f64) -> (f64, f64) {
+    let c = (gamma * r_gas * t).sqrt();
+    let m = speed / c;
+    let factor = 1.0 + 0.5 * (gamma - 1.0) * m * m;
+    let t0 = t * factor;
+    let p0 = p * factor.powf(gamma / (gamma - 1.0));
+    (p0, t0)
+}
+
+#[test]
+fn characteristic_subsonic_inflow_preserves_uniform_total_pressure_all_sides() {
+    let cases = [
+        (1.4, R_GAS, 101_325.0, 300.0, 0.08, [0.0, 0.0]),
+        (1.4, R_GAS, 125_000.0, 350.0, 0.35, [12.0, -7.5]),
+        (1.32, 415.0, 90_000.0, 520.0, 0.62, [-5.0, 9.0]),
+    ];
+
+    let sides = [
+        (BoundarySide::XLo, 0usize, 1.0f64),
+        (BoundarySide::XHi, 0, -1.0),
+        (BoundarySide::YLo, 1, 1.0),
+        (BoundarySide::YHi, 1, -1.0),
+        (BoundarySide::ZLo, 2, 1.0),
+        (BoundarySide::ZHi, 2, -1.0),
+    ];
+
+    for &(gamma, r_gas, p_inf, t_inf, mach_n, vt) in &cases {
+        let eos = IdealGas { gamma, r_gas };
+        let c_inf = (gamma * r_gas * t_inf).sqrt();
+        let u_n = mach_n * c_inf;
+        let speed = (u_n * u_n + vt[0] * vt[0] + vt[1] * vt[1]).sqrt();
+        let (p0, t0) = isentropic_total_state(p_inf, t_inf, speed, gamma, r_gas);
+        let rho_inf = p_inf / (r_gas * t_inf);
+
+        let bc = CharacteristicSubsonicInflow::isentropic(p0, t0, gamma, r_gas)
+            .with_tangential_vel(vt);
+        assert_eq!(bc.name(), "CharacteristicSubsonicInflow");
+        assert!(!bc.is_periodic());
+
+        for &(side, axis, in_sign) in &sides {
+            let mut vel = [0.0; 3];
+            vel[axis] = in_sign * u_n;
+            vel[(axis + 1) % 3] = vt[0];
+            vel[(axis + 2) % 3] = vt[1];
+
+            let u_intr = eos.prim_to_cons(&PrimVar::new(
+                rho_inf, vel[0], vel[1], vel[2], p_inf, t_inf,
+            ));
+            let ghost = bc.ghost(&u_intr, side, &eos);
+            let pg = eos.cons_to_prim(&ghost);
+            let speed_g = (pg.u * pg.u + pg.v * pg.v + pg.w * pg.w).sqrt();
+            let (p0_g, t0_g) = isentropic_total_state(pg.p, pg.t, speed_g, gamma, r_gas);
+
+            assert!(
+                (p0_g - p0).abs() / p0 < 1e-13,
+                "total pressure drift on {side:?} (M_n={mach_n}): rel={:.3e}",
+                (p0_g - p0).abs() / p0
+            );
+            assert!(
+                (t0_g - t0).abs() / t0 < 1e-13,
+                "total temperature drift on {side:?} (M_n={mach_n}): rel={:.3e}",
+                (t0_g - t0).abs() / t0
+            );
+            assert!(
+                cons_max_rel_diff(ghost, u_intr) < 1e-13,
+                "uniform ghost state mismatch on {side:?} (M_n={mach_n}): diff={:.3e}",
+                cons_max_rel_diff(ghost, u_intr)
+            );
+        }
+    }
+}
+
+#[test]
+fn characteristic_inflow_and_outlet_preserve_uniform_flow_total_pressure_in_1d_euler() {
+    let eos = IdealGas::air();
+    let p_inf = 101_325.0;
+    let t_inf = 300.0;
+    let rho_inf = p_inf / (R_GAS * t_inf);
+    let c_inf = (1.4 * R_GAS * t_inf).sqrt();
+    let u_inf = 0.30 * c_inf;
+    let (p0, t0) = isentropic_total_state(p_inf, t_inf, u_inf, 1.4, R_GAS);
+
+    for &eps in &[1.0, 0.78] {
+        let mesh_cfg = UniformMeshConfig {
+            nx: 24,
+            ny: 1,
+            nz: 1,
+            ng: 2,
+            bounds_lo: [0.0, 0.0, 0.0],
+            bounds_hi: [1.0, 0.1, 0.1],
+            ..Default::default()
+        };
+
+        let mut bcs = BoundaryRegistry::default();
+        bcs.set(
+            BoundarySide::XLo,
+            CharacteristicSubsonicInflow::isentropic_air(p0, t0),
+        );
+        bcs.set(
+            BoundarySide::XHi,
+            CharacteristicPressureOutlet::air(p_inf, 0.15),
+        );
+        bcs.set(BoundarySide::YLo, Periodic);
+        bcs.set(BoundarySide::YHi, Periodic);
+        bcs.set(BoundarySide::ZLo, Periodic);
+        bcs.set(BoundarySide::ZHi, Periodic);
+
+        let mut app = App::new();
+        app.add_plugins(FieldDefaultPlugins { mesh: mesh_cfg })
+            .add_plugins(CfdStatePlugin::new(move |_x: Vec3| {
+                let eos = IdealGas::air();
+                eos.prim_to_cons(&PrimVar::new(rho_inf, u_inf, 0.0, 0.0, p_inf, t_inf)) * eps
+            }))
+            .add_plugins(IdealGasPlugin)
+            .add_plugins(PorosityPlugin::prescribed(move |_| eps))
+            .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
+            .add_plugins(IntegratorPlugin::rk3())
+            .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+                cfl: 0.35,
+                fixed_dt: None,
+                viscous: false,
+            }))
+            .add_plugins(VolumeAveragedMusclPlugin::<UniformMesh>::new(
+                Hllc,
+                IntrinsicLimiter::VanAlbada,
+            ));
+        app.prepare();
+
+        for _ in 0..50 {
+            app.run();
+        }
+
+        let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+        let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
+        let state = reg.expect::<CfdState>("CfdState");
+        let por = reg.expect::<PorosityField>("PorosityField");
+
+        let mut max_p0_err = 0.0f64;
+        let mut max_p_err = 0.0f64;
+        let mut max_u_err = 0.0f64;
+        for c in 0..mesh.n_cells_total() {
+            if !mesh.is_local_cell(c) {
+                continue;
+            }
+            let prim = eos.cons_to_prim(&(state.u[c] * (1.0 / por.eps[c])));
+            let speed = (prim.u * prim.u + prim.v * prim.v + prim.w * prim.w).sqrt();
+            let (p0_c, _) = isentropic_total_state(prim.p, prim.t, speed, 1.4, R_GAS);
+            max_p0_err = max_p0_err.max((p0_c - p0).abs() / p0);
+            max_p_err = max_p_err.max((prim.p - p_inf).abs() / p_inf);
+            max_u_err = max_u_err.max((prim.u - u_inf).abs() / u_inf);
+        }
+
+        assert!(
+            max_p0_err < 1e-12,
+            "uniform-flow total pressure drifted (eps={eps}): max_p0_err={max_p0_err:.3e}"
+        );
+        assert!(
+            max_p_err < 1e-12,
+            "uniform-flow static pressure drifted (eps={eps}): max_p_err={max_p_err:.3e}"
+        );
+        assert!(
+            max_u_err < 1e-12,
+            "uniform-flow velocity drifted (eps={eps}): max_u_err={max_u_err:.3e}"
+        );
+    }
+}
+
+#[test]
+fn characteristic_pressure_outlet_absorbs_outgoing_acoustic_pulse() {
+    let eos = IdealGas::air();
+    let p_inf = 101_325.0;
+    let t_inf = 300.0;
+    let rho_inf = p_inf / (R_GAS * t_inf);
+    let c_inf = (1.4 * R_GAS * t_inf).sqrt();
+    let u_inf = 50.0;
+    let (p0, t0) = isentropic_total_state(p_inf, t_inf, u_inf, 1.4, R_GAS);
+    let amp = 100.0; // small-amplitude acoustic pulse (dp / p_inf ~ 1e-3)
+    let x0 = 0.45;
+    let sigma = 0.06;
+
+    // Helper: run a right-running Gaussian acoustic pulse through XHi and return
+    // the peak residual |p - p_inf| / amp remaining inside the domain after the
+    // pulse has exited (and any reflection has traveled back into the interior).
+    let run_pulse = |outlet_alpha: Option<f64>| -> f64 {
+        let nx = 128usize;
+        let lx = 1.0;
+        let dx = lx / nx as f64;
+        let dt = 0.30 * dx / (u_inf + c_inf);
+        // Time for pulse peak at x0 = 0.45 to reach x = 1.0 (~0.55/(u+c)) plus
+        // time for any reflection to travel ~0.40 m back into the domain.
+        let t_target = 0.55 / (u_inf + c_inf) + 0.45 / (c_inf - u_inf);
+        let n_steps = (t_target / dt).ceil() as usize;
+
+        let mesh_cfg = UniformMeshConfig {
+            nx,
+            ny: 1,
+            nz: 1,
+            ng: 2,
+            bounds_lo: [0.0, 0.0, 0.0],
+            bounds_hi: [lx, 0.1, 0.1],
+            ..Default::default()
+        };
+
+        let mut bcs = BoundaryRegistry::default();
+        bcs.set(
+            BoundarySide::XLo,
+            CharacteristicSubsonicInflow::isentropic_air(p0, t0),
+        );
+        match outlet_alpha {
+            Some(alpha) => {
+                bcs.set(
+                    BoundarySide::XHi,
+                    CharacteristicPressureOutlet::air(p_inf, alpha),
+                );
+            }
+            None => {
+                bcs.set(
+                    BoundarySide::XHi,
+                    BackPressureOutlet {
+                        p_out: p_inf,
+                        r_gas: R_GAS,
+                    },
+                );
+            }
+        }
+        bcs.set(BoundarySide::YLo, Periodic);
+        bcs.set(BoundarySide::YHi, Periodic);
+        bcs.set(BoundarySide::ZLo, Periodic);
+        bcs.set(BoundarySide::ZHi, Periodic);
+
+        let mut app = App::new();
+        app.add_plugins(FieldDefaultPlugins { mesh: mesh_cfg })
+            .add_plugins(CfdStatePlugin::new(move |x: Vec3| {
+                let eos = IdealGas::air();
+                let arg = (x[0] - x0) / sigma;
+                let dp = amp * (-arg * arg).exp();
+                let p = p_inf + dp;
+                let rho = rho_inf + dp / (c_inf * c_inf);
+                let u = u_inf + dp / (rho_inf * c_inf);
+                let t = p / (rho * R_GAS);
+                eos.prim_to_cons(&PrimVar::new(rho, u, 0.0, 0.0, p, t))
+            }))
+            .add_plugins(IdealGasPlugin)
+            .add_plugins(PorosityPlugin::pure_gas())
+            .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
+            .add_plugins(IntegratorPlugin::rk3())
+            .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+                cfl: 0.35,
+                fixed_dt: Some(dt),
+                viscous: false,
+            }))
+            .add_plugins(VolumeAveragedMusclPlugin::<UniformMesh>::new(
+                HllcTextbook,
+                IntrinsicLimiter::VanAlbada,
+            ));
+        app.prepare();
+
+        // IntegratorPlugin::rk3() executes one RK3 stage per `app.run()`.
+        for _ in 0..(3 * n_steps) {
+            app.run();
+        }
+
+        let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+        let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
+        let state = reg.expect::<CfdState>("CfdState");
+        let ng = mesh.n_ghost();
+        let mut max_dp = 0.0f64;
+        for i in 0..nx {
+            let c = mesh.idx_raw(i + ng, ng, ng);
+            let dp = eos.pressure(&state.u[c]) - p_inf;
+            max_dp = max_dp.max(dp.abs());
+        }
+        max_dp / amp
+    };
+
+    let refl_hard = run_pulse(None);
+    let refl_alpha_005 = run_pulse(Some(0.05));
+    let refl_nonrefl = run_pulse(Some(0.0));
+
+    assert!(
+        refl_hard > 0.70,
+        "hard BackPressureOutlet should reflect most of the acoustic pulse, got {refl_hard:.4}"
+    );
+    assert!(
+        refl_nonrefl < 0.005,
+        "CharacteristicPressureOutlet(alpha=0) reflection too large: {refl_nonrefl:.4}"
+    );
+    assert!(
+        refl_alpha_005 < 0.55 * refl_hard && refl_nonrefl < refl_alpha_005,
+        "CharacteristicPressureOutlet(alpha=0.05) should strongly damp reflection vs hard outlet: nonrefl={refl_nonrefl:.4}, alpha005={refl_alpha_005:.4}, hard={refl_hard:.4}"
+    );
+}
+
+#[test]
+fn characteristic_velocity_relaxed_and_outlet_steady_equivalence_and_orientation() {
+    let eos = IdealGas::air();
+    let p_out = 101_325.0;
+    let t_in = 300.0;
+    let rho_in = p_out / (R_GAS * t_in);
+    let u_in = 45.0;
+
+    // At steady state (interior u == u_in, p == p_out), both BCs reduce to
+    // exact fixed-state / BackPressureOutlet regardless of alpha.
+    let u_steady = eos.prim_to_cons(&PrimVar::new(rho_in, u_in, 0.0, 0.0, p_out, t_in));
+    for &alpha in &[0.0, 0.25, 0.5, 1.0] {
+        let inflow =
+            CharacteristicSubsonicInflow::velocity_relaxed(rho_in, [u_in, 0.0, 0.0], t_in, alpha);
+        let g_in = inflow.ghost(&u_steady, BoundarySide::XLo, &eos);
+        assert!(cons_max_rel_diff(g_in, u_steady) < 1e-14);
+
+        let outlet = CharacteristicPressureOutlet::air(p_out, alpha);
+        let g_out = outlet.ghost(&u_steady, BoundarySide::XHi, &eos);
+        let g_bp = BackPressureOutlet {
+            p_out,
+            r_gas: R_GAS,
+        }
+        .ghost(&u_steady, BoundarySide::XHi, &eos);
+        assert!(cons_max_rel_diff(g_out, g_bp) < 1e-14);
+    }
+
+    // Check sign symmetry between XHi (+x outward) and XLo (-x outward) for outlet.
+    let p_pert = p_out + 500.0;
+    let u_pos = eos.prim_to_cons(&PrimVar::new(rho_in, 30.0, 0.0, 0.0, p_pert, t_in));
+    let u_neg = eos.prim_to_cons(&PrimVar::new(rho_in, -30.0, 0.0, 0.0, p_pert, t_in));
+    let outlet = CharacteristicPressureOutlet::air(p_out, 0.25);
+    let g_xhi = eos.cons_to_prim(&outlet.ghost(&u_pos, BoundarySide::XHi, &eos));
+    let g_xlo = eos.cons_to_prim(&outlet.ghost(&u_neg, BoundarySide::XLo, &eos));
+    assert!((g_xhi.p - g_xlo.p).abs() < 1e-12);
+    assert!((g_xhi.u + g_xlo.u).abs() < 1e-12);
+    assert!(g_xhi.u > 30.0, "positive dp at XHi accelerates outward +x");
+    assert!(g_xlo.u < -30.0, "positive dp at XLo accelerates outward -x");
+
+    // Check VolumeAveragedBc composition at eps = 0.65.
+    let eps = 0.65;
+    let wrapped = VolumeAveragedBc::new(eps, outlet);
+    let g_eps = wrapped.ghost(&(u_pos * eps), BoundarySide::XHi, &eos);
+    let g_intr = eos.cons_to_prim(&(g_eps * (1.0 / eps)));
+    assert!((g_intr.p - g_xhi.p).abs() / g_xhi.p < 1e-13);
+    assert!((g_intr.u - g_xhi.u).abs() / g_xhi.u.abs() < 1e-13);
+}
+
+#[test]
+#[should_panic(expected = "CharacteristicPressureOutlet requires 0 <= alpha <= 1")]
+fn characteristic_pressure_outlet_rejects_invalid_alpha() {
+    let _ = CharacteristicPressureOutlet::air(101_325.0, 1.5);
+}
+
+#[test]
+#[should_panic(expected = "CharacteristicSubsonicInflow requires finite p0 > 0")]
+fn characteristic_subsonic_inflow_rejects_nonpositive_p0() {
+    let _ = CharacteristicSubsonicInflow::isentropic_air(0.0, 300.0);
 }

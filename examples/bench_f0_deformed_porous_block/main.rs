@@ -31,15 +31,14 @@
 use std::path::Path;
 
 use cfd_boundary::{
-    BoundaryCondition, BoundaryRegistry, Periodic, PressureOutlet, SlipWall,
-    StructuredBoundaryPlugin, SubsonicInflow,
+    BoundaryRegistry, Periodic, PressureOutlet, SlipWall, StructuredBoundaryPlugin, SubsonicInflow,
 };
 use cfd_eos::{Eos, IdealGas};
 use cfd_riemann::{Hllc, RiemannFlux};
 use cfd_solver::{
     CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin, SolverState,
 };
-use cfd_state::{CfdState, ConsVar, PrimVar};
+use cfd_state::{CfdState, PrimVar};
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, StructuredMesh, UniformMesh,
     UniformMeshConfig, Vec3,
@@ -1108,71 +1107,6 @@ fn run_gate4(only: Option<&str>, kernels: &[DepositionKernel]) {
     }
 }
 
-// ── Non-reflecting characteristic BCs for 2-D transient-to-steady video ──────
-//
-// In a finite-blockage 2-D channel with open bypass lanes (φ = 0), hard
-// `SubsonicInflow` (u' = 0 -> acoustic reflection R = +1) and hard
-// `PressureOutlet` (p' = 0 -> R = -1) trap quarter-wave acoustic sloshing
-// (period T_1 = 4 L_x / c_0 ≈ 0.42 ms) with zero radiation damping.
-//
-// The 1-D characteristic relaxation ghost-cell BCs below (Rudy–Strikwerda /
-// Poinsot–Lele LODI form) absorb outgoing acoustic waves with reflection
-// coefficient |R| = α ∈ (0, 1] while reducing identically to `SubsonicInflow`
-// (at u_i = u_in) and `PressureOutlet` (at p_i = p_out) at steady state.
-
-#[derive(Clone, Copy, Debug)]
-struct CharacteristicSubsonicInflow {
-    rho: f64,
-    u: f64,
-    v: f64,
-    w: f64,
-    t: f64,
-    /// Characteristic relaxation parameter α ∈ (0, 1]. α = 1 is hard
-    /// reflective `SubsonicInflow`; smaller α absorbs left-running waves.
-    alpha: f64,
-}
-
-impl BoundaryCondition for CharacteristicSubsonicInflow {
-    fn ghost(&self, interior: &ConsVar, _side: BoundarySide, eos: &dyn Eos) -> ConsVar {
-        let prim = eos.cons_to_prim(interior);
-        let c = (GAMMA_AIR * prim.p / prim.rho).sqrt();
-        let a = self.alpha.clamp(1e-3, 1.0);
-        let du = self.u - prim.u;
-        let u_g = prim.u + a * du;
-        let p_g = (prim.p + a * prim.rho * c * du).max(1.0);
-        eos.prim_to_cons(&PrimVar::new(self.rho, u_g, self.v, self.w, p_g, self.t))
-    }
-
-    fn name(&self) -> &'static str {
-        "CharacteristicSubsonicInflow"
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct CharacteristicPressureOutlet {
-    p: f64,
-    /// Characteristic relaxation parameter α ∈ (0, 1]. α = 1 is hard
-    /// reflective `PressureOutlet`; smaller α absorbs right-running waves.
-    alpha: f64,
-}
-
-impl BoundaryCondition for CharacteristicPressureOutlet {
-    fn ghost(&self, interior: &ConsVar, _side: BoundarySide, eos: &dyn Eos) -> ConsVar {
-        let mut prim = eos.cons_to_prim(interior);
-        let c = (GAMMA_AIR * prim.p / prim.rho).sqrt();
-        let a = self.alpha.clamp(1e-3, 1.0);
-        let dp = prim.p - self.p;
-        prim.p = (prim.p - a * dp).max(1.0);
-        prim.u += a * dp / (prim.rho * c);
-        prim.t = prim.p / (prim.rho * R_GAS);
-        eos.prim_to_cons(&prim)
-    }
-
-    fn name(&self) -> &'static str {
-        "CharacteristicPressureOutlet"
-    }
-}
-
 // ── Video Mode: Gate-4 `highcomp_m013` 2-D channel (transient → steady state) ─
 
 #[allow(clippy::too_many_arguments)]
@@ -1284,21 +1218,16 @@ fn run_video_2d(
     } else {
         bcs.set(
             BoundarySide::XLo,
-            CharacteristicSubsonicInflow {
-                rho: rho_in,
-                u: u_in,
-                v: 0.0,
-                w: 0.0,
-                t: T0,
-                alpha: bc_alpha,
-            },
+            CharacteristicSubsonicInflow::velocity_relaxed(
+                rho_in,
+                [u_in, 0.0, 0.0],
+                T0,
+                bc_alpha.clamp(1e-3, 1.0),
+            ),
         );
         bcs.set(
             BoundarySide::XHi,
-            CharacteristicPressureOutlet {
-                p: P_OUT,
-                alpha: bc_alpha,
-            },
+            CharacteristicPressureOutlet::air(P_OUT, bc_alpha.clamp(1e-3, 1.0)),
         );
     }
     bcs.set(BoundarySide::YLo, Periodic);

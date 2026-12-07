@@ -37,7 +37,8 @@ pub mod solid;
 /// Common imports for coupled PD ↔ CFD drivers and verification benchmarks.
 pub mod prelude {
     pub use crate::boundary::{
-        volume_averaged_boundary_system, BackPressureOutlet, PorousPressureOutlet,
+        volume_averaged_boundary_system, BackPressureOutlet, CharacteristicInflowSpec,
+        CharacteristicPressureOutlet, CharacteristicSubsonicInflow, PorousPressureOutlet,
         PorousSubsonicInflow, SubsonicVelocityTempInflow, VolumeAveragedBc,
         VolumeAveragedBoundaryPlugin,
     };
