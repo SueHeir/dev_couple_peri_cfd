@@ -21,9 +21,10 @@
 //!    porous solids, mass-source boundaries, or partially obstructed plugs)
 //!    while using standard intrinsic BCs in [`BoundaryRegistry`].
 //!
-//! It also provides intrinsic [`SubsonicVelocityTempInflow`] and
-//! [`BackPressureOutlet`] (with configurable gas constant `R`), together with
-//! the convenience wrappers [`PorousSubsonicInflow`] and
+//! It also provides intrinsic [`SubsonicVelocityTempInflow`],
+//! [`BackPressureOutlet`], [`CharacteristicSubsonicInflow`], and
+//! [`CharacteristicPressureOutlet`] (with configurable gas constant `R`),
+//! together with the convenience wrappers [`PorousSubsonicInflow`] and
 //! [`PorousPressureOutlet`].
 
 use std::marker::PhantomData;
@@ -151,6 +152,357 @@ impl BoundaryCondition for BackPressureOutlet {
 
     fn name(&self) -> &'static str {
         "BackPressureOutlet"
+    }
+}
+
+// ─── Intrinsic 1-D characteristic non-reflecting BCs ─────────────────────────
+
+/// Extract `(axis_index, outward_sign)` for a [`BoundarySide`].
+///
+/// The outward unit normal is `outward_sign * e_{axis_index}` and the inward
+/// unit normal is `-outward_sign * e_{axis_index}`.
+#[inline]
+fn side_axis_and_outward_sign(side: BoundarySide) -> (usize, f64) {
+    match side {
+        BoundarySide::XLo => (0, -1.0),
+        BoundarySide::XHi => (0, 1.0),
+        BoundarySide::YLo => (1, -1.0),
+        BoundarySide::YHi => (1, 1.0),
+        BoundarySide::ZLo => (2, -1.0),
+        BoundarySide::ZHi => (2, 1.0),
+    }
+}
+
+/// Specification for [`CharacteristicSubsonicInflow`].
+#[derive(Clone, Copy, Debug)]
+pub enum CharacteristicInflowSpec {
+    /// 1-D nonlinear Riemann invariant `R^- = u_n - 2 c / (γ - 1)` extrapolated
+    /// from the interior combined with isentropic stagnation `(p0, T0)` and
+    /// prescribed tangential velocity components.
+    ///
+    /// Preserves uniform subsonic flow and its total pressure `p0` to floating-point
+    /// round-off while transmitting outgoing acoustic waves without reflection.
+    IsentropicStagnation {
+        /// Total (stagnation) pressure `p_0` \[Pa\].
+        p0: f64,
+        /// Total (stagnation) temperature `T_0` \[K\].
+        t0: f64,
+        /// Ratio of specific heats `γ = c_p / c_v` (`γ > 1`).
+        gamma: f64,
+        /// Specific gas constant `R` [J/(kg·K)].
+        r_gas: f64,
+        /// Prescribed tangential velocity components `[v_t1, v_t2]` [m/s] along
+        /// the two transverse axes in cyclic order (`(y, z)` for X faces,
+        /// `(z, x)` for Y faces, `(x, y)` for Z faces).
+        tangential_vel: [f64; 2],
+    },
+    /// 1-D linearized characteristic velocity-relaxation inflow
+    /// (Rudy–Strikwerda / Poinsot–Lele LODI form).
+    ///
+    /// Relaxes the inward-normal velocity toward `vel` and adjusts static
+    /// pressure along the outgoing acoustic characteristic with reflection
+    /// coefficient `|R| = alpha ∈ [0, 1]`. Reduces to hard fixed-velocity inflow
+    /// at steady state (`u_n = u_target`) or `alpha = 1`, while letting upstream
+    /// static pressure float to match downstream flow resistance.
+    VelocityRelaxed {
+        /// Prescribed inlet density `ρ` [kg/m³].
+        rho: f64,
+        /// Prescribed target velocity `[u, v, w]` [m/s].
+        vel: Vec3,
+        /// Prescribed static temperature `T` \[K\].
+        temp: f64,
+        /// Characteristic relaxation parameter `α ∈ [0, 1]`.
+        alpha: f64,
+    },
+}
+
+/// Intrinsic 1-D characteristic subsonic inflow boundary condition.
+///
+/// Supports two formulations via [`CharacteristicInflowSpec`]:
+///
+/// - [`CharacteristicSubsonicInflow::isentropic`] — exact 1-D nonlinear
+///   Riemann invariant `R^-` extrapolation coupled with isentropic stagnation
+///   `(p_0, T_0)`.
+/// - [`CharacteristicSubsonicInflow::velocity_relaxed`] — linearized
+///   Rudy–Strikwerda / Poinsot–Lele characteristic relaxation toward a target
+///   `(ρ, u, v, w, T)` state with reflection coefficient `|R| = α`.
+///
+/// Works on any [`BoundarySide`] and composes with [`VolumeAveragedBc`] and
+/// [`VolumeAveragedBoundaryPlugin`] for porous boundaries.
+#[derive(Clone, Copy, Debug)]
+pub struct CharacteristicSubsonicInflow {
+    /// Underlying characteristic inflow formulation.
+    pub spec: CharacteristicInflowSpec,
+}
+
+impl CharacteristicSubsonicInflow {
+    /// Construct a 1-D nonlinear Riemann `R^-` + isentropic `(p0, T0)` inflow
+    /// with zero tangential velocity.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `p0 <= 0`, `t0 <= 0`, `gamma <= 1`, `r_gas <= 0`, or any
+    /// argument is non-finite.
+    pub fn isentropic(p0: f64, t0: f64, gamma: f64, r_gas: f64) -> Self {
+        assert!(
+            p0.is_finite() && p0 > 0.0,
+            "CharacteristicSubsonicInflow requires finite p0 > 0, got {p0}"
+        );
+        assert!(
+            t0.is_finite() && t0 > 0.0,
+            "CharacteristicSubsonicInflow requires finite t0 > 0, got {t0}"
+        );
+        assert!(
+            gamma.is_finite() && gamma > 1.0,
+            "CharacteristicSubsonicInflow requires finite gamma > 1, got {gamma}"
+        );
+        assert!(
+            r_gas.is_finite() && r_gas > 0.0,
+            "CharacteristicSubsonicInflow requires finite r_gas > 0, got {r_gas}"
+        );
+        Self {
+            spec: CharacteristicInflowSpec::IsentropicStagnation {
+                p0,
+                t0,
+                gamma,
+                r_gas,
+                tangential_vel: [0.0, 0.0],
+            },
+        }
+    }
+
+    /// Convenience constructor for [`Self::isentropic`] using standard dry-air
+    /// ideal-gas constants (`γ = 1.4`, `R = 287.058 J/(kg·K)`).
+    pub fn isentropic_air(p0: f64, t0: f64) -> Self {
+        Self::isentropic(p0, t0, 1.4, crate::seam::R_GAS)
+    }
+
+    /// Set the prescribed tangential velocity components `[v_t1, v_t2]` [m/s]
+    /// for an [`CharacteristicInflowSpec::IsentropicStagnation`] inflow.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `self` is not `IsentropicStagnation` or if any component is
+    /// non-finite.
+    pub fn with_tangential_vel(mut self, tangential_vel: [f64; 2]) -> Self {
+        assert!(
+            tangential_vel[0].is_finite() && tangential_vel[1].is_finite(),
+            "CharacteristicSubsonicInflow requires finite tangential_vel, got {tangential_vel:?}"
+        );
+        match &mut self.spec {
+            CharacteristicInflowSpec::IsentropicStagnation {
+                tangential_vel: vt, ..
+            } => {
+                *vt = tangential_vel;
+            }
+            CharacteristicInflowSpec::VelocityRelaxed { .. } => {
+                panic!("with_tangential_vel is only valid for IsentropicStagnation inflow");
+            }
+        }
+        self
+    }
+
+    /// Construct a 1-D linearized characteristic velocity-relaxation inflow
+    /// with reflection coefficient `|R| = alpha ∈ [0, 1]`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `rho <= 0`, `temp <= 0`, `alpha` is outside `[0, 1]`, or any
+    /// argument is non-finite.
+    pub fn velocity_relaxed(rho: f64, vel: Vec3, temp: f64, alpha: f64) -> Self {
+        assert!(
+            rho.is_finite() && rho > 0.0,
+            "CharacteristicSubsonicInflow requires finite rho > 0, got {rho}"
+        );
+        assert!(
+            vel.iter().all(|v| v.is_finite()),
+            "CharacteristicSubsonicInflow requires finite vel, got {vel:?}"
+        );
+        assert!(
+            temp.is_finite() && temp > 0.0,
+            "CharacteristicSubsonicInflow requires finite temp > 0, got {temp}"
+        );
+        assert!(
+            alpha.is_finite() && (0.0..=1.0).contains(&alpha),
+            "CharacteristicSubsonicInflow requires 0 <= alpha <= 1, got {alpha}"
+        );
+        Self {
+            spec: CharacteristicInflowSpec::VelocityRelaxed {
+                rho,
+                vel,
+                temp,
+                alpha,
+            },
+        }
+    }
+}
+
+impl BoundaryCondition for CharacteristicSubsonicInflow {
+    fn ghost(&self, interior: &ConsVar, side: BoundarySide, eos: &dyn Eos) -> ConsVar {
+        let prim = eos.cons_to_prim(interior);
+        let c_i = eos.sound_speed(interior);
+        let (axis, out_sign) = side_axis_and_outward_sign(side);
+        let in_sign = -out_sign;
+        let vel_i = [prim.u, prim.v, prim.w];
+        let u_n_i = in_sign * vel_i[axis];
+
+        match self.spec {
+            CharacteristicInflowSpec::IsentropicStagnation {
+                p0,
+                t0,
+                gamma,
+                r_gas,
+                tangential_vel,
+            } => {
+                let gm1 = gamma - 1.0;
+                let gp1 = gamma + 1.0;
+                let vt_sq =
+                    tangential_vel[0] * tangential_vel[0] + tangential_vel[1] * tangential_vel[1];
+                let h0_eff = (gamma * r_gas / gm1) * t0 - 0.5 * vt_sq;
+                assert!(
+                    h0_eff > 0.0,
+                    "CharacteristicSubsonicInflow tangential kinetic energy exceeds total enthalpy"
+                );
+
+                // Outgoing Riemann invariant leaving the domain from the interior.
+                let r_minus = u_n_i - 2.0 * c_i / gm1;
+                // Quadratic: ((γ+1)/(γ-1)) c_b^2 + 2 R^- c_b + ((γ-1)/2) (R^-)^2 - (γ-1) h0_eff = 0.
+                let disc_quarter = (gp1 * h0_eff - 0.5 * gm1 * r_minus * r_minus).max(0.0);
+                let a_q = gp1 / gm1;
+                let mut c_b = (-r_minus + disc_quarter.sqrt()) / a_q;
+                let mut u_n_b = r_minus + 2.0 * c_b / gm1;
+
+                // Clamp at the sonic limit if the interior state would choke the inlet.
+                if u_n_b > c_b {
+                    c_b = (2.0 * gm1 * h0_eff / gp1).sqrt();
+                    u_n_b = c_b;
+                } else if c_b <= 0.0 {
+                    c_b = (gm1 * h0_eff).sqrt();
+                    u_n_b = 0.0;
+                }
+
+                let t_b = (c_b * c_b) / (gamma * r_gas);
+                let p_b = p0 * (t_b / t0).powf(gamma / gm1);
+                let rho_b = p_b / (r_gas * t_b);
+
+                let mut vel_b = [0.0; 3];
+                vel_b[axis] = in_sign * u_n_b;
+                vel_b[(axis + 1) % 3] = tangential_vel[0];
+                vel_b[(axis + 2) % 3] = tangential_vel[1];
+
+                eos.prim_to_cons(&PrimVar::new(
+                    rho_b, vel_b[0], vel_b[1], vel_b[2], p_b, t_b,
+                ))
+            }
+            CharacteristicInflowSpec::VelocityRelaxed {
+                rho,
+                vel,
+                temp,
+                alpha,
+            } => {
+                let a = alpha.clamp(0.0, 1.0);
+                let u_n_target = in_sign * vel[axis];
+                let du_n = u_n_target - u_n_i;
+                let u_n_g = u_n_i + a * du_n;
+                let p_g = (prim.p + a * prim.rho * c_i * du_n).max(1.0);
+
+                let mut vel_g = vel;
+                vel_g[axis] = in_sign * u_n_g;
+
+                eos.prim_to_cons(&PrimVar::new(
+                    rho, vel_g[0], vel_g[1], vel_g[2], p_g, temp,
+                ))
+            }
+        }
+    }
+
+    fn name(&self) -> &'static str {
+        "CharacteristicSubsonicInflow"
+    }
+}
+
+/// Intrinsic 1-D characteristic non-reflecting pressure outlet boundary condition
+/// (Rudy–Strikwerda / Poinsot–Lele LODI form).
+///
+/// Relaxes the static pressure toward `p_out` while adjusting the outward-normal
+/// velocity along the outgoing acoustic characteristic so that outgoing acoustic
+/// waves reflect with amplitude `|R| = alpha ∈ [0, 1]`:
+///
+/// - `alpha = 0`: purely non-reflecting acoustic outflow (`|R| = 0`).
+/// - `0 < alpha < 1`: weakly reflecting pressure outlet (e.g. `alpha = 0.05`–`0.25`)
+///   that absorbs outgoing acoustic waves while anchoring the mean outlet pressure
+///   to `p_out`.
+/// - `alpha = 1`: hard reflective pressure outlet (`|R| = 1`).
+///
+/// Reduces identically to [`BackPressureOutlet`] at steady state (`p_i = p_out`),
+/// works on any [`BoundarySide`], and composes with [`VolumeAveragedBc`] and
+/// [`VolumeAveragedBoundaryPlugin`].
+#[derive(Clone, Copy, Debug)]
+pub struct CharacteristicPressureOutlet {
+    /// Prescribed target static back pressure `p_out` \[Pa\].
+    pub p_out: f64,
+    /// Specific gas constant `R` [J/(kg·K)].
+    pub r_gas: f64,
+    /// Characteristic relaxation parameter `α ∈ [0, 1]`.
+    pub alpha: f64,
+}
+
+impl CharacteristicPressureOutlet {
+    /// Construct a characteristic pressure outlet with target pressure `p_out`,
+    /// gas constant `r_gas`, and relaxation parameter `alpha ∈ [0, 1]`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `p_out <= 0`, `r_gas <= 0`, `alpha` is outside `[0, 1]`, or
+    /// any argument is non-finite.
+    pub fn new(p_out: f64, r_gas: f64, alpha: f64) -> Self {
+        assert!(
+            p_out.is_finite() && p_out > 0.0,
+            "CharacteristicPressureOutlet requires finite p_out > 0, got {p_out}"
+        );
+        assert!(
+            r_gas.is_finite() && r_gas > 0.0,
+            "CharacteristicPressureOutlet requires finite r_gas > 0, got {r_gas}"
+        );
+        assert!(
+            alpha.is_finite() && (0.0..=1.0).contains(&alpha),
+            "CharacteristicPressureOutlet requires 0 <= alpha <= 1, got {alpha}"
+        );
+        Self {
+            p_out,
+            r_gas,
+            alpha,
+        }
+    }
+
+    /// Convenience constructor using standard dry-air `R = 287.058 J/(kg·K)`.
+    pub fn air(p_out: f64, alpha: f64) -> Self {
+        Self::new(p_out, crate::seam::R_GAS, alpha)
+    }
+}
+
+impl BoundaryCondition for CharacteristicPressureOutlet {
+    fn ghost(&self, interior: &ConsVar, side: BoundarySide, eos: &dyn Eos) -> ConsVar {
+        let mut prim = eos.cons_to_prim(interior);
+        let c = eos.sound_speed(interior);
+        let (axis, out_sign) = side_axis_and_outward_sign(side);
+        let a = self.alpha.clamp(0.0, 1.0);
+        let dp = prim.p - self.p_out;
+        prim.p = (prim.p - a * dp).max(1.0);
+
+        let mut vel = [prim.u, prim.v, prim.w];
+        let u_out = out_sign * vel[axis];
+        vel[axis] = out_sign * (u_out + a * dp / (prim.rho * c));
+        prim.u = vel[0];
+        prim.v = vel[1];
+        prim.w = vel[2];
+
+        prim.t = prim.p / (prim.rho * self.r_gas);
+        eos.prim_to_cons(&prim)
+    }
+
+    fn name(&self) -> &'static str {
+        "CharacteristicPressureOutlet"
     }
 }
 
