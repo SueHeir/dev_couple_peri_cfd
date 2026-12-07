@@ -35,11 +35,7 @@ fn mpi_volume_conservation_across_ranks_and_deformation() {
         bounds_hi: [1.0, 0.8, 0.4],
         ..Default::default()
     };
-    let global = GlobalUniformGrid {
-        dims: [cfg_mesh.nx, cfg_mesh.ny, cfg_mesh.nz],
-        bounds_lo: cfg_mesh.bounds_lo,
-        bounds_hi: cfg_mesh.bounds_hi,
-    };
+    let global = GlobalUniformGrid::from_mesh_config(&cfg_mesh);
 
     let decomp = decomp_for_size(size);
     let sub_mesh =

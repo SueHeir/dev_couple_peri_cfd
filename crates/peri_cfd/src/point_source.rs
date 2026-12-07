@@ -50,7 +50,7 @@ use field_core::{FieldRegistry, FvMesh, MeshScheduleSet, StructuredMesh, Uniform
 use grass_app::prelude::*;
 use grass_scheduler::Res;
 
-use crate::deposit::{axis_stencil, GlobalUniformGrid, PeriPoint, PorosityConfig};
+use crate::deposit::{GlobalUniformGrid, PeriPoint, PorosityConfig};
 
 /// Neumaier compensated accumulation step.
 #[inline]
@@ -149,30 +149,9 @@ fn deposit_impl(
             continue;
         }
 
-        let sx = axis_stencil(
-            p.pos[0],
-            global.bounds_lo[0],
-            global.bounds_hi[0],
-            global.dims[0],
-            cfg.wrap.periodic[0],
-            cfg.kernel,
-        );
-        let sy = axis_stencil(
-            p.pos[1],
-            global.bounds_lo[1],
-            global.bounds_hi[1],
-            global.dims[1],
-            cfg.wrap.periodic[1],
-            cfg.kernel,
-        );
-        let sz = axis_stencil(
-            p.pos[2],
-            global.bounds_lo[2],
-            global.bounds_hi[2],
-            global.dims[2],
-            cfg.wrap.periodic[2],
-            cfg.kernel,
-        );
+        let sx = global.axis_stencil(0, p.pos[0], cfg.wrap.periodic[0], cfg.kernel);
+        let sy = global.axis_stencil(1, p.pos[1], cfg.wrap.periodic[1], cfg.kernel);
+        let sz = global.axis_stencil(2, p.pos[2], cfg.wrap.periodic[2], cfg.kernel);
 
         for &(gi, wx) in sx.as_slice() {
             if gi < offset[0] || gi >= offset[0] + local_dims[0] {

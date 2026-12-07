@@ -119,11 +119,7 @@ fn volume_conservation_static_and_deforming() {
 #[test]
 fn volume_conservation_decomposed_ranks_matches_serial() {
     let cfg_mesh = make_mesh_cfg(16, 12, 8, [1.0, 0.75, 0.5]);
-    let global = GlobalUniformGrid {
-        dims: [cfg_mesh.nx, cfg_mesh.ny, cfg_mesh.nz],
-        bounds_lo: cfg_mesh.bounds_lo,
-        bounds_hi: cfg_mesh.bounds_hi,
-    };
+    let global = GlobalUniformGrid::from_mesh_config(&cfg_mesh);
     let serial_mesh = UniformMesh::from_config(&cfg_mesh);
 
     let mut pts = make_block_points([0.02, 0.02, 0.02], [0.98, 0.73, 0.48], [12, 9, 6], 0.15);

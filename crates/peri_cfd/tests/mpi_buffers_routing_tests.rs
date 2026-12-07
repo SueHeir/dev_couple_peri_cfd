@@ -155,7 +155,7 @@ fn verify_csr_metadata(bufs: &MpiCouplingBuffers, comm: &MpiCommBackend, expecte
 fn verify_forward_and_reverse_on_mesh(
     comm: &MpiCommBackend,
     sub_mesh: &UniformMesh,
-    global: GlobalUniformGrid,
+    global: &GlobalUniformGrid,
     pcfg: PorosityConfig,
     local_points: &[PeriPoint],
 ) {
@@ -354,11 +354,7 @@ fn mpi_buffers_public_routing_forward_reverse_and_metadata() {
         bounds_hi: [1.0, 0.8, 0.4],
         ..Default::default()
     };
-    let global = GlobalUniformGrid {
-        dims: [cfg_mesh.nx, cfg_mesh.ny, cfg_mesh.nz],
-        bounds_lo: cfg_mesh.bounds_lo,
-        bounds_hi: cfg_mesh.bounds_hi,
-    };
+    let global = GlobalUniformGrid::from_mesh_config(&cfg_mesh);
     let decomp = decomp_for_size(size);
     let sub_mesh =
         UniformMesh::from_config_decomposed(&cfg_mesh, decomp, rank_pos(rank, decomp));
@@ -377,8 +373,8 @@ fn mpi_buffers_public_routing_forward_reverse_and_metadata() {
     // Case A: Round-robin partitioned global cloud (cross-rank stencil overlap)
     let all_pts = build_global_points(12, 8, 4);
     let local_rr = partition_points_round_robin(&all_pts, rank as usize, size as usize);
-    verify_forward_and_reverse_on_mesh(&comm, &sub_mesh, global, pcfg_trilinear, &local_rr);
-    verify_forward_and_reverse_on_mesh(&comm, &sub_mesh, global, pcfg_bspline, &local_rr);
+    verify_forward_and_reverse_on_mesh(&comm, &sub_mesh, &global, pcfg_trilinear, &local_rr);
+    verify_forward_and_reverse_on_mesh(&comm, &sub_mesh, &global, pcfg_bspline, &local_rr);
 
     // Case B: Asymmetric / empty-rank cloud localized inside rank 0's quadrant
     let localized_local: Vec<PeriPoint> = if rank == 0 {
@@ -397,12 +393,12 @@ fn mpi_buffers_public_routing_forward_reverse_and_metadata() {
     } else {
         Vec::new()
     };
-    verify_forward_and_reverse_on_mesh(&comm, &sub_mesh, global, pcfg_bspline, &localized_local);
+    verify_forward_and_reverse_on_mesh(&comm, &sub_mesh, &global, pcfg_bspline, &localized_local);
 
     // On 4 ranks (2x2x1), rank 3 occupies the opposite quadrant and should receive 0 points.
     if size == 4 {
         let mut sparse_bufs = MpiCouplingBuffers::default();
-        sparse_bufs.configure_subdomain(&sub_mesh, global, pcfg_bspline);
+        sparse_bufs.configure_subdomain(&sub_mesh, &global, pcfg_bspline);
         sparse_bufs.sync_points(&comm, &localized_local);
         if rank == 3 {
             assert_eq!(
@@ -432,7 +428,7 @@ fn mpi_buffers_public_routing_forward_reverse_and_metadata() {
     }
 
     // Upgrade to bounding-box routing via ensure_routing_matches
-    bufs.ensure_routing_matches(&sub_mesh, global, pcfg_trilinear, &comm);
+    bufs.ensure_routing_matches(&sub_mesh, &global, pcfg_trilinear, &comm);
     assert!(bufs.is_subdomain_configured());
     let cfg_got = bufs.routed_porosity_config().expect("routed config set");
     assert_eq!(cfg_got.kernel, pcfg_trilinear.kernel);

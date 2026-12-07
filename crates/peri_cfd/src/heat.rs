@@ -58,7 +58,7 @@ use soil_core::{
 };
 
 use crate::deposit::{
-    axis_stencil, GlobalUniformGrid, PeriPoint, PeriPointSet, PorosityConfig, PorosityField,
+    GlobalUniformGrid, PeriPoint, PeriPointSet, PorosityConfig, PorosityField,
 };
 use crate::viscous_porous::InterfaceSharpeningConfig;
 use crate::interp::InterpolatedGasField;
@@ -393,30 +393,9 @@ pub fn compute_interphase_heat_exchange_global_sharpened(
     let mut q_comp = 0.0f64;
 
     for (k, p) in points.iter().enumerate() {
-        let sx = axis_stencil(
-            p.pos[0],
-            global.bounds_lo[0],
-            global.bounds_hi[0],
-            global.dims[0],
-            cfg.wrap.periodic[0],
-            cfg.kernel,
-        );
-        let sy = axis_stencil(
-            p.pos[1],
-            global.bounds_lo[1],
-            global.bounds_hi[1],
-            global.dims[1],
-            cfg.wrap.periodic[1],
-            cfg.kernel,
-        );
-        let sz = axis_stencil(
-            p.pos[2],
-            global.bounds_lo[2],
-            global.bounds_hi[2],
-            global.dims[2],
-            cfg.wrap.periodic[2],
-            cfg.kernel,
-        );
+        let sx = global.axis_stencil(0, p.pos[0], cfg.wrap.periodic[0], cfg.kernel);
+        let sy = global.axis_stencil(1, p.pos[1], cfg.wrap.periodic[1], cfg.kernel);
+        let sz = global.axis_stencil(2, p.pos[2], cfg.wrap.periodic[2], cfg.kernel);
 
         let mut stencil_cells = [(0usize, 0.0f64); 27];
         let mut n_stencil = 0usize;
@@ -1173,6 +1152,7 @@ pub fn compute_heat_exchange_all_stages_mpi_system(
     let por = reg.expect::<PorosityField>("PorosityField not registered");
     let global = mpi_bufs
         .global_grid
+        .clone()
         .unwrap_or_else(|| GlobalUniformGrid::from_serial_mesh(&mesh));
     crate::seam::compute_interphase_heat_exchange_mpi(
         &mesh,

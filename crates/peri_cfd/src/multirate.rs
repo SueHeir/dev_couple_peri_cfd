@@ -1638,8 +1638,8 @@ impl MultirateDriver {
                 .capture(&self.scratch_temps, &self.scratch_phi, &self.scratch_mdot);
         }
         if self.conservation.is_none() {
-            if let Some((grid, spec)) = self.cv_spec {
-                let cv0 = self.measure_cv(parent, &grid, &spec);
+            if let Some((grid, spec)) = self.cv_spec.as_ref() {
+                let cv0 = self.measure_cv(parent, grid, spec);
                 let es0 = self.measure_solid_energy(parent);
                 self.conservation = Some(MultirateConservationTracker::new(cv0, es0));
             }
@@ -1707,7 +1707,8 @@ impl MultirateDriver {
 
         let gas_cv = self
             .cv_spec
-            .map(|(grid, spec)| self.measure_cv(parent, &grid, &spec));
+            .as_ref()
+            .map(|(grid, spec)| self.measure_cv(parent, grid, spec));
 
         if let (Some(tracker), Some(cv_snap)) = (self.conservation.as_mut(), gas_cv) {
             tracker.record_exchange_with_work(

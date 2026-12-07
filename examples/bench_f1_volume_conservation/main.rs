@@ -142,11 +142,7 @@ fn run_deforming_host_sweep() {
 
 fn run_decomposition_sweep() {
     let cfg_mesh = make_mesh_cfg(24, 16, 8, [1.0, 0.8, 0.4]);
-    let global = GlobalUniformGrid {
-        dims: [cfg_mesh.nx, cfg_mesh.ny, cfg_mesh.nz],
-        bounds_lo: cfg_mesh.bounds_lo,
-        bounds_hi: cfg_mesh.bounds_hi,
-    };
+    let global = GlobalUniformGrid::from_mesh_config(&cfg_mesh);
     let serial_mesh = UniformMesh::from_config(&cfg_mesh);
 
     let mut pts = make_block_points([0.05, 0.05, 0.04], [0.95, 0.75, 0.36], [16, 12, 6], 0.14);

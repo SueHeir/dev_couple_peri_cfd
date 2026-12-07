@@ -2506,16 +2506,28 @@ impl OpenChannelCvSpec {
             n_axis >= 2,
             "OpenChannelCvSpec requires at least 2 cells along axis {axis}, got {n_axis}"
         );
-        let dx = grid.spacing(axis);
-        let lo = grid.bounds_lo[axis];
         let min_i = margin_cells.min(n_axis - 2);
         let max_i = n_axis
             .saturating_sub(1 + margin_cells)
             .max(min_i + 1)
             .min(n_axis - 1);
 
-        let raw_up = ((coord_up - lo) / dx + 1.0e-12).floor();
-        let raw_dn = ((coord_dn - lo) / dx + 1.0e-12).floor();
+        let (raw_up, raw_dn) = if let Some(ref edges) = grid.edges[axis] {
+            let idx_of = |coord: f64| -> f64 {
+                edges
+                    .partition_point(|&e| e <= coord + 1.0e-12)
+                    .saturating_sub(1)
+                    .min(n_axis - 1) as f64
+            };
+            (idx_of(coord_up), idx_of(coord_dn))
+        } else {
+            let dx = grid.spacing(axis);
+            let lo = grid.bounds_lo[axis];
+            (
+                ((coord_up - lo) / dx + 1.0e-12).floor(),
+                ((coord_dn - lo) / dx + 1.0e-12).floor(),
+            )
+        };
 
         let i_up = if raw_up <= min_i as f64 {
             min_i

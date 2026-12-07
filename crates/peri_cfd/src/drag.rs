@@ -60,7 +60,7 @@ use grass_app::prelude::*;
 use grass_scheduler::{Res, ResMut};
 
 use crate::deposit::{
-    axis_stencil, GlobalUniformGrid, PeriPoint, PeriPointSet, PorosityConfig, PorosityField,
+    GlobalUniformGrid, PeriPoint, PeriPointSet, PorosityConfig, PorosityField,
 };
 use crate::interp::cell_pressure_gradient;
 use crate::seam::R_GAS;
@@ -1298,30 +1298,9 @@ pub fn assemble_darcy_forchheimer_exchange_global_sharpened(
     let gamma_cell = if use_point_implicit && phi_threshold > 0.0 {
         let mut gc = vec![0.0f64; state.rhs.len()];
         for (idx, p) in points.iter().enumerate() {
-            let sx = axis_stencil(
-                p.pos[0],
-                global.bounds_lo[0],
-                global.bounds_hi[0],
-                global.dims[0],
-                porosity_cfg.wrap.periodic[0],
-                porosity_cfg.kernel,
-            );
-            let sy = axis_stencil(
-                p.pos[1],
-                global.bounds_lo[1],
-                global.bounds_hi[1],
-                global.dims[1],
-                porosity_cfg.wrap.periodic[1],
-                porosity_cfg.kernel,
-            );
-            let sz = axis_stencil(
-                p.pos[2],
-                global.bounds_lo[2],
-                global.bounds_hi[2],
-                global.dims[2],
-                porosity_cfg.wrap.periodic[2],
-                porosity_cfg.kernel,
-            );
+            let sx = global.axis_stencil(0, p.pos[0], porosity_cfg.wrap.periodic[0], porosity_cfg.kernel);
+            let sy = global.axis_stencil(1, p.pos[1], porosity_cfg.wrap.periodic[1], porosity_cfg.kernel);
+            let sz = global.axis_stencil(2, p.pos[2], porosity_cfg.wrap.periodic[2], porosity_cfg.kernel);
             let mut sc = [(0usize, 0.0f64); 27];
             let mut ns = 0usize;
             let mut ws = 0.0f64;
@@ -1399,30 +1378,9 @@ pub fn assemble_darcy_forchheimer_exchange_global_sharpened(
     let mut totals = DragExchangeTotals::default();
 
     for (idx, p) in points.iter().enumerate() {
-        let sx = axis_stencil(
-            p.pos[0],
-            global.bounds_lo[0],
-            global.bounds_hi[0],
-            global.dims[0],
-            porosity_cfg.wrap.periodic[0],
-            porosity_cfg.kernel,
-        );
-        let sy = axis_stencil(
-            p.pos[1],
-            global.bounds_lo[1],
-            global.bounds_hi[1],
-            global.dims[1],
-            porosity_cfg.wrap.periodic[1],
-            porosity_cfg.kernel,
-        );
-        let sz = axis_stencil(
-            p.pos[2],
-            global.bounds_lo[2],
-            global.bounds_hi[2],
-            global.dims[2],
-            porosity_cfg.wrap.periodic[2],
-            porosity_cfg.kernel,
-        );
+        let sx = global.axis_stencil(0, p.pos[0], porosity_cfg.wrap.periodic[0], porosity_cfg.kernel);
+        let sy = global.axis_stencil(1, p.pos[1], porosity_cfg.wrap.periodic[1], porosity_cfg.kernel);
+        let sz = global.axis_stencil(2, p.pos[2], porosity_cfg.wrap.periodic[2], porosity_cfg.kernel);
 
         let mut stencil_cells = [(0usize, 0.0f64); 27];
         let mut stencil_ijk = [(0usize, 0usize, 0usize); 27];
