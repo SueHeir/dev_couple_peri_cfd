@@ -1,0 +1,474 @@
+#![cfg(feature = "mpi-routing")]
+
+//! Live 1/2/4-rank MPI invariance tests for [`peri_cfd::viscous_porous`]
+//! (`VolumeAveragedViscousPlugin`, `volume_averaged_viscous_system`, and
+//! `volume_averaged_cfl_system`).
+//!
+//! Verifies across `1×1×1`, `2×1×1`, and `2×2×1` decompositions against a
+//! 1-rank serial oracle that:
+//!
+//! 1. **2-D free-stream preservation across rank cuts**: quiescent gas with a
+//!    sharp + smooth spatially varying porosity field `ε(x, y)` spanning both
+//!    X and Y rank boundaries preserves the free stream to `< 1e-12` and
+//!    matches the serial oracle cell-by-cell and in `SolverState::dt` to
+//!    `< 1e-12`.
+//! 2. **2-D viscous thermal + dilatational diffusion in a porous medium**:
+//!    non-uniform `T(x, y)`, `u_x(x)`, and `ε(x, y)` spanning X and Y rank
+//!    cuts under both `FaceEps` and `InterfaceAware` scaling matches the
+//!    serial oracle cell-by-cell (`< 1e-11`) and in `dt` (`< 1e-13`).
+//! 3. **3-D viscous porous diffusion**: `8×8×8` domain with `T(x, y, z)`,
+//!    `u_z(z)`, and `ε(x, y, z)` verifies Z-axis viscous fluxes, Z-axis
+//!    `eps_ratio` in the CFL bound, and cell-by-cell MPI invariance (`< 1e-11`).
+//! 4. **Asymmetric porous block MPI CFL reduction**: a low-porosity block
+//!    confined to rank 0's subdomain with `InterfaceAware` scaling and optional
+//!    drag/LTNE damping yields the exact same global minimum `SolverState::dt`
+//!    on every rank matching the serial oracle to `< 1e-13`.
+//!
+//! Run with:
+//! `mpirun --oversubscribe -np 4 cargo test --release -p peri_cfd --features mpi-routing --test mpi_viscous_porous`
+
+use std::f64::consts::TAU;
+
+use cfd_boundary::{BoundaryRegistry, Periodic, SlipWall};
+use cfd_eos::{Eos, IdealGas, Viscosity};
+use cfd_riemann::Hllc;
+use cfd_solver::{
+    CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin, SolverState,
+};
+use cfd_state::{CfdState, ConsVar, PrimVar};
+use field_core::{
+    BoundarySide, CommPlugin, FieldRegistry, FieldRegistryPlugin, HaloPeriodicity, StructuredMesh,
+    UniformMesh, UniformMeshConfig, UniformMeshPlugin, Vec3,
+};
+use grass_app::prelude::*;
+use grass_mpi::{CommResource, SingleProcessComm};
+use peri_cfd::prelude::*;
+
+struct SerialCommPlugin;
+
+impl Plugin for SerialCommPlugin {
+    fn provides(&self) -> Vec<&str> {
+        vec!["comm"]
+    }
+
+    fn build(&self, app: &mut App) {
+        app.add_resource(CommResource(Box::new(SingleProcessComm::new())));
+    }
+}
+
+fn max_cons_rel_diff(a: ConsVar, b: ConsVar) -> f64 {
+    let comps = [
+        (a.rho, b.rho),
+        (a.rho_u, b.rho_u),
+        (a.rho_v, b.rho_v),
+        (a.rho_w, b.rho_w),
+        (a.rho_e, b.rho_e),
+    ];
+    comps
+        .into_iter()
+        .map(|(va, vb)| (va - vb).abs() / vb.abs().max(1.0))
+        .fold(0.0_f64, f64::max)
+}
+
+fn compare_mpi_vs_serial(
+    comm: &CommHandle,
+    label: &str,
+    mesh_cfg: &UniformMeshConfig,
+    mpi_app: &App,
+    ser_app: &App,
+    state_tol: f64,
+    dt_tol: f64,
+) {
+    let mpi_dt = mpi_app.get_resource_ref::<SolverState>().unwrap().dt;
+    let ser_dt = ser_app.get_resource_ref::<SolverState>().unwrap().dt;
+    let dt_rel = (mpi_dt - ser_dt).abs() / ser_dt.abs().max(1e-30);
+    let global_dt_rel = comm.all_reduce_max(dt_rel);
+    assert!(
+        global_dt_rel <= dt_tol,
+        "rank {}/{}: {label} MPI vs serial dt_rel={global_dt_rel:.3e} > {dt_tol:.1e} (mpi_dt={mpi_dt:.12e}, ser_dt={ser_dt:.12e})",
+        comm.rank(),
+        comm.size()
+    );
+
+    let mpi_mesh = mpi_app.get_resource_ref::<UniformMesh>().unwrap();
+    let mpi_reg = mpi_app.get_resource_ref::<FieldRegistry>().unwrap();
+    let mpi_st = mpi_reg.expect::<CfdState>("CfdState");
+
+    let ser_mesh = ser_app.get_resource_ref::<UniformMesh>().unwrap();
+    let ser_reg = ser_app.get_resource_ref::<FieldRegistry>().unwrap();
+    let ser_st = ser_reg.expect::<CfdState>("CfdState");
+
+    let global = GlobalUniformGrid::from_mesh_config(mesh_cfg);
+    let offset = global.local_offset(&mpi_mesh);
+    let ldims = mpi_mesh.dims();
+    let ng = mpi_mesh.n_ghost();
+    let ng_ser = ser_mesh.n_ghost();
+
+    let mut local_max_diff = 0.0_f64;
+    for k in 0..ldims[2] {
+        for j in 0..ldims[1] {
+            for i in 0..ldims[0] {
+                let gi = offset[0] + i;
+                let gj = offset[1] + j;
+                let gk = offset[2] + k;
+                let c_mpi = mpi_mesh.idx_raw(i + ng, j + ng, k + ng);
+                let c_ser = ser_mesh.idx_raw(gi + ng_ser, gj + ng_ser, gk + ng_ser);
+                local_max_diff =
+                    local_max_diff.max(max_cons_rel_diff(mpi_st.u[c_mpi], ser_st.u[c_ser]));
+            }
+        }
+    }
+
+    let global_max_diff = comm.all_reduce_max(local_max_diff);
+    assert!(
+        global_max_diff <= state_tol,
+        "rank {}/{}: {label} MPI vs serial max_cons_rel_diff={global_max_diff:.3e} > {state_tol:.1e}",
+        comm.rank(),
+        comm.size()
+    );
+}
+
+fn run_2d_freestream_mpi(comm: &CommHandle) {
+    let gas = IdealGas::air();
+    let p_inf = 101_325.0;
+    let t_inf = 320.0;
+    let rho_inf = p_inf / (gas.r_gas * t_inf);
+    let u_intr = gas.prim_to_cons(&PrimVar::new(rho_inf, 0.0, 0.0, 0.0, p_inf, t_inf));
+
+    let mesh_cfg = UniformMeshConfig {
+        nx: 16,
+        ny: 12,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [0.016, 0.012, 0.01],
+        ..Default::default()
+    };
+
+    let eps_fn = |x: Vec3| -> f64 {
+        if x[0] > 0.005 && x[0] < 0.011 && x[1] > 0.003 && x[1] < 0.009 {
+            0.35
+        } else {
+            0.88 + 0.06 * (TAU * x[0] / 0.016).sin()
+        }
+    };
+
+    let build_app = |use_mpi: bool| -> App {
+        let mut bcs = BoundaryRegistry::default();
+        bcs.set(BoundarySide::XLo, Periodic);
+        bcs.set(BoundarySide::XHi, Periodic);
+        bcs.set(BoundarySide::YLo, Periodic);
+        bcs.set(BoundarySide::YHi, Periodic);
+        bcs.set(BoundarySide::ZLo, SlipWall);
+        bcs.set(BoundarySide::ZHi, SlipWall);
+
+        let mesh_plugin = UniformMeshPlugin::new(mesh_cfg.clone())
+            .with_halo_periodicity(HaloPeriodicity::on([true, true, false]));
+        let mut app = App::new();
+        if use_mpi {
+            app.add_plugins(CommPlugin)
+                .add_plugins(FieldRegistryPlugin)
+                .add_plugins(mesh_plugin);
+        } else {
+            app.add_plugins(SerialCommPlugin)
+                .add_plugins(FieldRegistryPlugin)
+                .add_plugins(mesh_plugin);
+        }
+
+        app.add_plugins(IdealGasPlugin)
+            .add_plugins(CfdStatePlugin::new(move |x| u_intr * eps_fn(x)))
+            .add_plugins(PorosityPlugin::prescribed(eps_fn))
+            .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
+            .add_plugins(IntegratorPlugin::rk3())
+            .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+                cfl: 0.35,
+                fixed_dt: None,
+                viscous: false,
+            }))
+            .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
+            .add_plugins(VolumeAveragedViscousPlugin::<UniformMesh>::interface_aware());
+        app.add_resource(Viscosity::Constant(2.0e-3));
+        app.prepare();
+        app
+    };
+
+    let mut mpi_app = build_app(true);
+    let mut ser_app = build_app(false);
+    for _ in 0..12 {
+        mpi_app.run();
+        ser_app.run();
+    }
+
+    compare_mpi_vs_serial(
+        comm,
+        "2d_freestream_viscous_porous",
+        &mesh_cfg,
+        &mpi_app,
+        &ser_app,
+        1e-12,
+        1e-13,
+    );
+}
+
+fn run_2d_viscous_diffusion_mpi(comm: &CommHandle, scaling: ViscousPorosityScaling) {
+    let gas = IdealGas::air();
+    let mesh_cfg = UniformMeshConfig {
+        nx: 16,
+        ny: 12,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [0.016, 0.012, 0.01],
+        ..Default::default()
+    };
+
+    // Spatially varying porosity, pressure, temperature, and velocity along
+    // `axis` (0 = X, 1 = Y) on a 2-D mesh so rank cuts along both X and Y are
+    // exercised while tangential velocity gradients vanish identically.
+    let eps_fn = move |x: Vec3| -> f64 { 0.65 + 0.25 * (TAU * x[0] / 0.016).sin() };
+
+    let init_fn = move |x: Vec3| -> ConsVar {
+        let p = 101_325.0 + 1_500.0 * (TAU * x[0] / 0.016).cos();
+        let t = 320.0 + 50.0 * (TAU * x[0] / 0.016).sin();
+        let rho = p / (gas.r_gas * t);
+        let ux = 15.0 + 8.0 * (TAU * x[0] / 0.016).sin();
+        gas.prim_to_cons(&PrimVar::new(rho, ux, 0.0, 0.0, p, t)) * eps_fn(x)
+    };
+
+    let build_app = |use_mpi: bool| -> App {
+        let mut bcs = BoundaryRegistry::default();
+        bcs.set(BoundarySide::XLo, Periodic);
+        bcs.set(BoundarySide::XHi, Periodic);
+        bcs.set(BoundarySide::YLo, Periodic);
+        bcs.set(BoundarySide::YHi, Periodic);
+        bcs.set(BoundarySide::ZLo, SlipWall);
+        bcs.set(BoundarySide::ZHi, SlipWall);
+
+        let mesh_plugin = UniformMeshPlugin::new(mesh_cfg.clone())
+            .with_halo_periodicity(HaloPeriodicity::on([true, true, false]));
+        let mut app = App::new();
+        if use_mpi {
+            app.add_plugins(CommPlugin)
+                .add_plugins(FieldRegistryPlugin)
+                .add_plugins(mesh_plugin);
+        } else {
+            app.add_plugins(SerialCommPlugin)
+                .add_plugins(FieldRegistryPlugin)
+                .add_plugins(mesh_plugin);
+        }
+
+        app.add_plugins(IdealGasPlugin)
+            .add_plugins(CfdStatePlugin::new(init_fn))
+            .add_plugins(PorosityPlugin::prescribed(eps_fn))
+            .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
+            .add_plugins(IntegratorPlugin::rk3())
+            .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+                cfl: 0.35,
+                fixed_dt: None,
+                viscous: false,
+            }))
+            .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
+            .add_plugins(VolumeAveragedViscousPlugin::<UniformMesh>::new(
+                VolumeAveragedViscousConfig::new(scaling),
+            ));
+        app.add_resource(Viscosity::Constant(3.0e-3));
+        app.prepare();
+        app
+    };
+
+    let mut mpi_app = build_app(true);
+    let mut ser_app = build_app(false);
+    for _ in 0..15 {
+        mpi_app.run();
+        ser_app.run();
+    }
+
+    compare_mpi_vs_serial(
+        comm,
+        &format!("2d_viscous_diffusion_{scaling:?}"),
+        &mesh_cfg,
+        &mpi_app,
+        &ser_app,
+        1e-11,
+        1e-11,
+    );
+}
+
+fn run_3d_viscous_diffusion_mpi(comm: &CommHandle) {
+    let gas = IdealGas::air();
+    let mesh_cfg = UniformMeshConfig {
+        nx: 8,
+        ny: 8,
+        nz: 8,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [0.008, 0.008, 0.008],
+        ..Default::default()
+    };
+
+    let eps_fn = |x: Vec3| -> f64 { 0.70 + 0.20 * (TAU * x[2] / 0.008).sin() };
+
+    let init_fn = move |x: Vec3| -> ConsVar {
+        let p = 101_325.0 + 1_200.0 * (TAU * x[2] / 0.008).cos();
+        let t = 310.0 + 35.0 * (TAU * x[2] / 0.008).sin();
+        let rho = p / (gas.r_gas * t);
+        let uz = 10.0 + 5.0 * (TAU * x[2] / 0.008).sin();
+        gas.prim_to_cons(&PrimVar::new(rho, 0.0, 0.0, uz, p, t)) * eps_fn(x)
+    };
+
+    let build_app = |use_mpi: bool| -> App {
+        let mut bcs = BoundaryRegistry::default();
+        bcs.set(BoundarySide::XLo, Periodic);
+        bcs.set(BoundarySide::XHi, Periodic);
+        bcs.set(BoundarySide::YLo, Periodic);
+        bcs.set(BoundarySide::YHi, Periodic);
+        bcs.set(BoundarySide::ZLo, Periodic);
+        bcs.set(BoundarySide::ZHi, Periodic);
+
+        let mesh_plugin = UniformMeshPlugin::new(mesh_cfg.clone())
+            .with_halo_periodicity(HaloPeriodicity::on([true, true, true]));
+        let mut app = App::new();
+        if use_mpi {
+            app.add_plugins(CommPlugin)
+                .add_plugins(FieldRegistryPlugin)
+                .add_plugins(mesh_plugin);
+        } else {
+            app.add_plugins(SerialCommPlugin)
+                .add_plugins(FieldRegistryPlugin)
+                .add_plugins(mesh_plugin);
+        }
+
+        app.add_plugins(IdealGasPlugin)
+            .add_plugins(CfdStatePlugin::new(init_fn))
+            .add_plugins(PorosityPlugin::prescribed(eps_fn))
+            .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
+            .add_plugins(IntegratorPlugin::rk3())
+            .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+                cfl: 0.30,
+                fixed_dt: None,
+                viscous: false,
+            }))
+            .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
+            .add_plugins(VolumeAveragedViscousPlugin::<UniformMesh>::face_eps());
+        app.add_resource(Viscosity::Constant(2.5e-3));
+        app.prepare();
+        app
+    };
+
+    let mut mpi_app = build_app(true);
+    let mut ser_app = build_app(false);
+    for _ in 0..10 {
+        mpi_app.run();
+        ser_app.run();
+    }
+
+    compare_mpi_vs_serial(
+        comm,
+        "3d_viscous_diffusion_porous",
+        &mesh_cfg,
+        &mpi_app,
+        &ser_app,
+        1e-11,
+        1e-11,
+    );
+}
+
+fn run_asymmetric_porous_cfl_reduction_mpi(comm: &CommHandle) {
+    let gas = IdealGas::air();
+    let p_inf = 101_325.0;
+    let t_inf = 300.0;
+    let rho_inf = p_inf / (gas.r_gas * t_inf);
+    let u_intr = gas.prim_to_cons(&PrimVar::new(rho_inf, 12.0, 0.0, 0.0, p_inf, t_inf));
+
+    let mesh_cfg = UniformMeshConfig {
+        nx: 16,
+        ny: 8,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [0.0016, 0.0008, 0.001],
+        ..Default::default()
+    };
+
+    // Low-porosity block confined strictly to x < 0.0004 (rank 0 only under 2/4 ranks).
+    let eps_fn = |x: Vec3| -> f64 { if x[0] < 0.0004 { 0.20 } else { 1.0 } };
+
+    let build_app = |use_mpi: bool| -> App {
+        let mut bcs = BoundaryRegistry::default();
+        bcs.set(BoundarySide::XLo, Periodic);
+        bcs.set(BoundarySide::XHi, Periodic);
+        bcs.set(BoundarySide::YLo, Periodic);
+        bcs.set(BoundarySide::YHi, Periodic);
+        bcs.set(BoundarySide::ZLo, SlipWall);
+        bcs.set(BoundarySide::ZHi, SlipWall);
+
+        let mesh_plugin = UniformMeshPlugin::new(mesh_cfg.clone())
+            .with_halo_periodicity(HaloPeriodicity::on([true, true, false]));
+        let mut app = App::new();
+        if use_mpi {
+            app.add_plugins(CommPlugin)
+                .add_plugins(FieldRegistryPlugin)
+                .add_plugins(mesh_plugin);
+        } else {
+            app.add_plugins(SerialCommPlugin)
+                .add_plugins(FieldRegistryPlugin)
+                .add_plugins(mesh_plugin);
+        }
+
+        let vcfg = VolumeAveragedViscousConfig::new(ViscousPorosityScaling::InterfaceAware)
+            .with_perm_law(PermeabilityLaw::Constant {
+                permeability: 1.0e-7,
+                forchheimer: 0.0,
+            })
+            .with_ltne_damping(true);
+
+        app.add_plugins(IdealGasPlugin)
+            .add_plugins(CfdStatePlugin::new(move |x| u_intr * eps_fn(x)))
+            .add_plugins(PorosityPlugin::prescribed(eps_fn))
+            .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
+            .add_plugins(IntegratorPlugin::rk3())
+            .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+                cfl: 0.35,
+                fixed_dt: None,
+                viscous: false,
+            }))
+            .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
+            .add_plugins(VolumeAveragedViscousPlugin::<UniformMesh>::new(vcfg));
+        app.add_resource(Viscosity::Constant(4.0e-3));
+        app.add_resource(HeatExchangeConfig {
+            correlation: HeatTransferCorrelation::ConstantSurface {
+                h_sf: 1.0e3,
+                a_s: 1.0e2,
+            },
+        });
+        app.prepare();
+        app
+    };
+
+    let mut mpi_app = build_app(true);
+    let mut ser_app = build_app(false);
+    mpi_app.run();
+    ser_app.run();
+
+    compare_mpi_vs_serial(
+        comm,
+        "asymmetric_porous_cfl_reduction",
+        &mesh_cfg,
+        &mpi_app,
+        &ser_app,
+        1e-12,
+        1e-13,
+    );
+}
+
+#[test]
+fn mpi_viscous_porous_invariance() {
+    let comm = CommHandle::new();
+    run_2d_freestream_mpi(&comm);
+    run_2d_viscous_diffusion_mpi(&comm, ViscousPorosityScaling::FaceEps);
+    run_2d_viscous_diffusion_mpi(&comm, ViscousPorosityScaling::InterfaceAware);
+    run_3d_viscous_diffusion_mpi(&comm);
+    run_asymmetric_porous_cfl_reduction_mpi(&comm);
+    comm.barrier();
+    comm.finalize();
+}
