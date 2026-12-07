@@ -29,6 +29,30 @@ jobs:
           ! grep -R -E '192\.168\.|ssh://git@|path = "\.\./' --include='Cargo.toml' .
       - name: Test peri_cfd (serial)
         run: timeout 180 cargo test -p peri_cfd -- --nocapture
+      - name: Test peri_cfd (lib unit tests with mpi-routing)
+        run: timeout 180 cargo test -p peri_cfd --features mpi-routing --lib -- --nocapture
+      - name: Test peri_cfd (1/2/4-rank MPI util)
+        env:
+          OMPI_MCA_rmaps_base_oversubscribe: "1"
+        run: |
+          set -euo pipefail
+          MPI_BIN=$(cargo test -p peri_cfd --features mpi-routing --test mpi_util_tests --no-run --message-format=json \
+            | python3 -c 'import json,sys; [print(m["executable"]) for line in sys.stdin if (m:=json.loads(line)).get("executable") and "mpi_util_tests" in m["executable"]]' | tail -n 1)
+          test -n "$MPI_BIN"
+          for np in 1 2 4; do
+            timeout 60 mpirun --oversubscribe -np "$np" "$MPI_BIN" --nocapture
+          done
+      - name: Test peri_cfd (1/2/4-rank MPI buffers public routing)
+        env:
+          OMPI_MCA_rmaps_base_oversubscribe: "1"
+        run: |
+          set -euo pipefail
+          MPI_BIN=$(cargo test -p peri_cfd --features mpi-routing --test mpi_buffers_routing_tests --no-run --message-format=json \
+            | python3 -c 'import json,sys; [print(m["executable"]) for line in sys.stdin if (m:=json.loads(line)).get("executable") and "mpi_buffers_routing_tests" in m["executable"]]' | tail -n 1)
+          test -n "$MPI_BIN"
+          for np in 1 2 4; do
+            timeout 60 mpirun --oversubscribe -np "$np" "$MPI_BIN" --nocapture
+          done
       - name: Test peri_cfd (4-rank MPI volume conservation)
         env:
           OMPI_MCA_rmaps_base_oversubscribe: "1"
