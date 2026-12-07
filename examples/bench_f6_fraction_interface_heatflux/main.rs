@@ -2040,7 +2040,10 @@ fn conjugate_couette_suth_exact() -> (f64, f64, f64) {
     (t_w, q_w, tau_w)
 }
 
-/// Compute the maximum stable explicit timestep for a `peri_thermal` sub-App.
+/// Compute the maximum stable explicit timestep for a `peri_thermal` sub-App,
+/// accounting for `surface_correction` amplification factors (which rescale
+/// effective bond conductivity when `Dim::Two` is used on 3-D cell volumes with
+/// arbitrary slab thickness `lz`).
 fn peri_thermal_stable_dt(peri: &App) -> f64 {
     let atoms = peri.get_resource_ref::<Atom>().unwrap();
     let reg = peri.get_resource_ref::<AtomDataRegistry>().unwrap();
@@ -2051,7 +2054,13 @@ fn peri_thermal_stable_dt(peri: &App) -> f64 {
     let th = reg.expect::<PeriThermalAtom>("peri_thermal_stable_dt");
     let bonds = reg.expect::<BondStore>("peri_thermal_stable_dt");
     let tag_idx = ThermalTagIndex::build(&atoms);
-    compute_min_stable_dt(&atoms, &pd, &th, &bonds, &table, &cfg, &domain, &tag_idx)
+    let raw_dt = compute_min_stable_dt(&atoms, &pd, &th, &bonds, &table, &cfg, &domain, &tag_idx);
+    let n = atoms.nlocal() as usize;
+    let max_sc = th.surface_correction[..n]
+        .iter()
+        .flat_map(|c| c.iter().copied())
+        .fold(1.0_f64, f64::max);
+    raw_dt / max_sc
 }
 
 /// Subcycle a `peri_thermal` sub-App over `dt_total` with constant interphase
@@ -3161,7 +3170,7 @@ fn run_conjugate_couette_ref(ny_gas: usize) {
 
     let mut prev_t = Vec::new();
     let max_steps = 400_000usize;
-    let k_sub = 20usize;
+    let k_sub = 5usize;
     let mut dt_acc = 0.0f64;
     let mut steps = 0usize;
     for s in 1..=max_steps {
@@ -3323,8 +3332,8 @@ fn run_conjugate_couette_frac(ny_gas: usize, kernel: DepositionKernel) {
         }
     }
 
-    let rho_s = 25.0;
-    let rho_s_cs = 25.0;
+    let rho_s = 100.0;
+    let rho_s_cs = 100.0;
     let horizon = 2.51 * ds;
     let domain = Domain {
         boundaries_low: [0.0, -h_solid - collar_depth - ds, 0.0],
@@ -3407,7 +3416,9 @@ fn run_conjugate_couette_frac(ny_gas: usize, kernel: DepositionKernel) {
     };
 
     let k_ref = thermal_conductivity_pr(sutherland_viscosity(SUTH_COUETTE_T1), GAMMA, R_GAS_AIR, pr);
-    let h_stiff = 1.0e4 * k_ref / (dy * dy);
+    // Bi_cell = 50 gives < 0.1% LTNE series resistance while keeping explicit
+    // solid-side LTNE coupling `dt_cfd * h_sf / rho_s_cs ~ 0.15 << 1`.
+    let h_stiff = 50.0 * k_ref / (dy * dy);
     let k_imperm = (1.0e-5 * SUTH_COUETTE_H).powi(2);
 
     let mut app = App::new();
@@ -3485,7 +3496,7 @@ fn run_conjugate_couette_frac(ny_gas: usize, kernel: DepositionKernel) {
 
     let mut prev_t = Vec::new();
     let max_steps = 400_000usize;
-    let k_sub = 20usize;
+    let k_sub = 1usize;
     let mut dt_acc = 0.0f64;
     let mut steps = 0usize;
     for s in 1..=max_steps {
@@ -4019,7 +4030,9 @@ fn run_conjugate_cyl_fraction(nx: usize, ny: usize, kernel: DepositionKernel) {
     };
 
     let k_stag = thermal_conductivity_pr(visc.mu(t_stag), GAMMA, R_GAS_AIR, pr);
-    let h_stiff = 1.0e4 * k_stag / (dx * dx);
+    // Bi_cell = 100 keeps LTNE series resistance < 0.06% while maintaining
+    // `dt_cfd * h_sf / rho_s_cs <= 0.07 << 1` for explicit solid coupling.
+    let h_stiff = 100.0 * k_stag / (dx * dx);
     let k_imperm = 1.0e-12;
 
     let mut app = App::new();
@@ -4103,7 +4116,7 @@ fn run_conjugate_cyl_fraction(nx: usize, ny: usize, kernel: DepositionKernel) {
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(default_max_steps);
-    let k_sub = 20usize;
+    let k_sub = 1usize;
     let mut dt_acc = 0.0f64;
     let mut steps = 0usize;
 
