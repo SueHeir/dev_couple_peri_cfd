@@ -39,7 +39,8 @@
 
 use std::any::TypeId;
 
-use cfd_solver::RiemannFluxResource;
+use cfd_solver::{RiemannFluxResource, SolverState};
+use cfd_state::{CfdState, ConsVar};
 use field_core::{FieldRegistry, FvMesh, MeshScheduleSet, UniformMesh};
 use grass_app::prelude::*;
 use grass_multi::{MultiAppExt, MultiRes, MultiResMut, SubApps};
@@ -74,8 +75,8 @@ use crate::point_source::{
 use crate::quasi_steady::{
     advance_subapp_quasi_steady, measure_subapp_open_channel_cv_fluxes,
     measure_subapp_open_channel_cv_fluxes_muscl, OpenChannelCvBalanceTracker, OpenChannelCvFluxes,
-    OpenChannelCvSpec, QuasiSteadyAdvancePlugin, QuasiSteadyConfig, QuasiSteadyDriverState,
-    QuasiSteadyReport,
+    OpenChannelCvSpec, PorousFlowAdvanceMode, QuasiSteadyAdvancePlugin, QuasiSteadyConfig,
+    QuasiSteadyDriverState, QuasiSteadyReport,
 };
 #[cfg(feature = "mpi-routing")]
 use crate::seam::{
@@ -84,7 +85,8 @@ use crate::seam::{
 };
 use crate::seam::{
     deposit_points_system, export_peri_points, import_gas_state, import_interphase_forces,
-    interpolate_gas_system, CfdNs, CouplePhase, PeriNs, PeriSolidFraction, PorosityRateTracker,
+    inspect_subapp_resource, interpolate_gas_system, with_subapp_resource, CfdNs, CouplePhase,
+    PeriNs, PeriSolidFraction, PorosityRateTracker,
 };
 
 /// Safely inspect an optional resource `T` on a named `grass_multi` sub-App.
@@ -796,9 +798,14 @@ pub fn tick_peri_multirate_system(
     mut subs: ResMut<SubApps>,
     mut ctrl: ResMut<MultirateStepControl>,
 ) {
+    if ctrl.solid_substeps == 0 {
+        ctrl.last_solid_bc_watts = 0.0;
+        return;
+    }
+
     subs.prepare("peri");
     let dt_solid = ctrl.dt_solid;
-    let n_solid = ctrl.solid_substeps.max(1);
+    let n_solid = ctrl.solid_substeps;
 
     if let Some(participant) = subs.find("peri") {
         if let Some(cell) = participant.resource_cell(TypeId::of::<Atom>()) {
@@ -1031,6 +1038,137 @@ pub fn couple_peri_cfd_multirate(
     parent.prepare();
     prepare_coupled_subapps(&parent);
     parent
+}
+
+/// Snapshot the conservative gas state vector `CfdState.u` from the `"cfd"`
+/// sub-App of a `grass_multi` coupled parent [`App`].
+///
+/// Useful together with [`relax_initial_gas_equilibrium`] and
+/// [`seed_cfd_state`] when running multiple coupled trajectories (for example
+/// an explicit RK3 reference and a multirate sweep) from the identical
+/// converged `t = 0` gas equilibrium state.
+pub fn snapshot_cfd_state(parent: &App) -> Vec<ConsVar> {
+    inspect_subapp_resource::<FieldRegistry, Vec<ConsVar>>(parent, "cfd", |reg| {
+        reg.expect::<CfdState>("CfdState not registered on cfd sub-App")
+            .u
+            .clone()
+    })
+}
+
+/// Seed the `"cfd"` sub-App of a `grass_multi` coupled parent [`App`] with a
+/// previously computed conservative gas state `u_init` and reset
+/// `SolverState.time` to `0.0`.
+///
+/// # Panics
+/// Panics if `u_init.len()` does not match the `"cfd"` sub-App's `CfdState.u`
+/// length, or if `"cfd"`, `FieldRegistry`, `CfdState`, or `SolverState` is
+/// missing.
+pub fn seed_cfd_state(parent: &App, u_init: &[ConsVar]) {
+    with_subapp_resource::<FieldRegistry>(parent, "cfd", |reg| {
+        let mut st = reg.expect_mut::<CfdState>("CfdState not registered on cfd sub-App");
+        assert_eq!(
+            st.u.len(),
+            u_init.len(),
+            "seed_cfd_state: length mismatch (cfd has {}, u_init has {})",
+            st.u.len(),
+            u_init.len()
+        );
+        st.u.copy_from_slice(u_init);
+    });
+    with_subapp_resource::<SolverState>(parent, "cfd", |s| {
+        s.time = 0.0;
+    });
+}
+
+/// Relax the `"cfd"` sub-App of a [`couple_peri_cfd_multirate`] parent [`App`]
+/// to quasi-steady gas equilibrium at the frozen initial solid state (`t = 0`)
+/// without advancing `"peri"`.
+///
+/// Executes one `Export → TickCfd → Import` pass in
+/// [`PorousFlowAdvanceMode::QuasiSteady`] with `solid_substeps = 0` so solid
+/// temperatures, positions, velocities, and thermal energy remain strictly
+/// untouched. After convergence, `"cfd"`'s `SolverState.time` is restored to
+/// its pre-relaxation value (`0.0` at `t = 0`), and the parent's
+/// [`QuasiSteadyConfig`], [`MultirateStepControl`], and
+/// [`QuasiSteadyDriverState`] are restored so [`MultirateDriver`] starts
+/// cleanly at `t = 0`.
+///
+/// Callers can either continue directly with [`MultirateDriver`] on `parent`
+/// or copy the converged equilibrium state to additional coupled Apps via
+/// [`snapshot_cfd_state`] and [`seed_cfd_state`].
+pub fn relax_initial_gas_equilibrium(
+    parent: &mut App,
+    qs_cfg: &QuasiSteadyConfig,
+) -> QuasiSteadyReport {
+    let saved_qs = parent.get_resource_ref::<QuasiSteadyConfig>().map(|r| *r);
+    let saved_ctrl = parent
+        .get_resource_ref::<MultirateStepControl>()
+        .map(|r| *r);
+    let saved_driver_state = parent
+        .get_resource_ref::<QuasiSteadyDriverState>()
+        .map(|r| *r);
+    let saved_cfd_time =
+        try_inspect_subapp_resource::<SolverState, f64>(parent, "cfd", |s| s.time).unwrap_or(0.0);
+
+    let mut init_qs = *qs_cfg;
+    init_qs.mode = PorousFlowAdvanceMode::QuasiSteady;
+    init_qs.sync_physical_clock = false;
+
+    if let Some(cell) = parent.resource_cell(TypeId::of::<QuasiSteadyConfig>()) {
+        let mut b = cell.borrow_mut();
+        if let Some(qs) = b.downcast_mut::<QuasiSteadyConfig>() {
+            *qs = init_qs;
+        }
+    }
+    if let Some(cell) = parent.resource_cell(TypeId::of::<MultirateStepControl>()) {
+        let mut b = cell.borrow_mut();
+        if let Some(ctrl) = b.downcast_mut::<MultirateStepControl>() {
+            ctrl.dt_exch = 1.0e-9;
+            ctrl.solid_substeps = 0;
+            ctrl.dt_solid = 1.0e-9;
+            ctrl.last_solid_bc_watts = 0.0;
+        }
+    }
+
+    parent.run();
+
+    let report = parent
+        .get_resource_ref::<QuasiSteadyDriverState>()
+        .and_then(|s| s.last_report)
+        .unwrap_or_default();
+
+    with_subapp_resource::<SolverState>(parent, "cfd", |s| {
+        s.time = saved_cfd_time;
+    });
+    if let (Some(prev), Some(cell)) = (
+        saved_qs,
+        parent.resource_cell(TypeId::of::<QuasiSteadyConfig>()),
+    ) {
+        let mut b = cell.borrow_mut();
+        if let Some(qs) = b.downcast_mut::<QuasiSteadyConfig>() {
+            *qs = prev;
+        }
+    }
+    if let (Some(prev), Some(cell)) = (
+        saved_ctrl,
+        parent.resource_cell(TypeId::of::<MultirateStepControl>()),
+    ) {
+        let mut b = cell.borrow_mut();
+        if let Some(ctrl) = b.downcast_mut::<MultirateStepControl>() {
+            *ctrl = prev;
+        }
+    }
+    if let (Some(prev), Some(cell)) = (
+        saved_driver_state,
+        parent.resource_cell(TypeId::of::<QuasiSteadyDriverState>()),
+    ) {
+        let mut b = cell.borrow_mut();
+        if let Some(st) = b.downcast_mut::<QuasiSteadyDriverState>() {
+            *st = prev;
+        }
+    }
+
+    report
 }
 
 // ─── Multirate step report & outer driver ────────────────────────────────────

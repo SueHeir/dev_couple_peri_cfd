@@ -14,12 +14,18 @@
 //!    `PointImplicitLtnePlugin`, `PeriPointMassSource` injection, characteristic
 //!    inflow/outlet BCs, adaptive exchange intervals, and global mass/energy
 //!    conservation.
+//! 5. Initial quasi-steady gas equilibrium relaxation (`relax_initial_gas_equilibrium`)
+//!    and state transfer (`snapshot_cfd_state`, `seed_cfd_state`), verifying
+//!    convergence without advancing the solid, clean restoration of driver/clock
+//!    state, exact state seeding, and length-mismatch rejection.
 
 use cfd_boundary::{BoundaryRegistry, Periodic, StructuredBoundaryPlugin};
 use cfd_eos::{Eos, IdealGas};
 use cfd_riemann::Hllc;
-use cfd_solver::{CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin};
-use cfd_state::{CfdState, PrimVar};
+use cfd_solver::{
+    CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin, SolverState,
+};
+use cfd_state::{CfdState, ConsVar, PrimVar};
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, StructuredMesh, UniformMesh,
     UniformMeshConfig, Vec3,
@@ -405,4 +411,255 @@ fn multirate_coupled_slab_exchanges_fraction_drag_heat_and_mass_sources() {
         })
     });
     assert!(min_t_gas > 250.0 && min_t_gas < 600.0, "unphysical gas T={min_t_gas}");
+}
+
+fn build_test_coupled_slab(nx: usize, slab_i0: usize, slab_i1: usize, qs_cfg: QuasiSteadyConfig) -> App {
+    let lx = 0.24;
+    let dx = lx / nx as f64;
+    let phi = 0.14;
+    let eps_slab = 1.0 - phi;
+    let t_s0 = 300.0;
+    let t_in = 500.0;
+    let p_out = 101_325.0;
+    let u_in = 4.0;
+    let gamma = 1.4;
+    let c_p = gamma * R_GAS / (gamma - 1.0);
+    let rho_in = p_out / (R_GAS * t_in);
+    let mu_g = 2.0e-5;
+    let t0_in = t_in + 0.5 * u_in * u_in / c_p;
+    let p0_in = p_out * (t0_in / t_in).powf(gamma / (gamma - 1.0)) + 200.0;
+
+    let points: Vec<PeriPoint> = (slab_i0..slab_i1)
+        .map(|i| PeriPoint {
+            id: (i - slab_i0 + 1) as u64,
+            pos: [(i as f64 + 0.5) * dx, 0.5, 0.5],
+            vel: [0.0; 3],
+            volume: phi * dx,
+        })
+        .collect();
+
+    let domain = Domain {
+        boundaries_low: [0.0, 0.0, 0.0],
+        boundaries_high: [lx, 1.0, 1.0],
+        size: [lx, 1.0, 1.0],
+        boundary_type: [
+            BoundaryType::Fixed,
+            BoundaryType::Periodic,
+            BoundaryType::Periodic,
+        ],
+        ..Default::default()
+    };
+
+    let th_cfg = ThermalConfig {
+        dim: Dim::One,
+        conductivity: 5.0,
+        heat_capacity: Some(1.5e6),
+        initial_temperature: t_s0,
+        surface_correction: true,
+        dt: Some(0.05),
+        fixed_layers: Vec::new(),
+        ..Default::default()
+    };
+    let peri = build_peri_thermal_subapp(&points, 1200.0, 0.05, th_cfg, 2.01 * dx, domain);
+
+    let mesh_cfg = UniformMeshConfig {
+        nx,
+        ny: 1,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [lx, 1.0, 1.0],
+        ..Default::default()
+    };
+    let mut bcs = BoundaryRegistry::default();
+    bcs.set(
+        BoundarySide::XLo,
+        CharacteristicSubsonicInflow::isentropic(p0_in, t0_in, gamma, R_GAS),
+    );
+    bcs.set(
+        BoundarySide::XHi,
+        CharacteristicPressureOutlet::new(p_out, R_GAS, 0.25),
+    );
+    bcs.set(BoundarySide::YLo, Periodic);
+    bcs.set(BoundarySide::YHi, Periodic);
+    bcs.set(BoundarySide::ZLo, Periodic);
+    bcs.set(BoundarySide::ZHi, Periodic);
+
+    let x0 = slab_i0 as f64 * dx;
+    let x1 = slab_i1 as f64 * dx;
+    let mut cfd = App::new();
+    cfd.add_plugins(FieldDefaultPlugins { mesh: mesh_cfg })
+        .add_plugins(CfdStatePlugin::new(move |x: Vec3| {
+            let eos = IdealGas::air();
+            let e = if x[0] >= x0 && x[0] <= x1 {
+                eps_slab
+            } else {
+                1.0
+            };
+            eos.prim_to_cons(&PrimVar::new(rho_in, u_in / e, 0.0, 0.0, p_out, t_in)) * e
+        }))
+        .add_plugins(IdealGasPlugin)
+        .add_plugins(PorosityPlugin::pure_gas())
+        .add_plugins(StructuredBoundaryPlugin::<UniformMesh>::new(bcs))
+        .add_plugins(IntegratorPlugin::rk3())
+        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+            cfl: 0.4,
+            fixed_dt: None,
+            viscous: false,
+        }))
+        .add_plugins(VolumeAveragedMusclPlugin::<UniformMesh>::new(
+            Hllc,
+            IntrinsicLimiter::VanAlbada,
+        ));
+
+    let spec = MultirateExchangeSpec {
+        porosity: PorosityConfig {
+            kernel: DepositionKernel::Trilinear,
+            wrap: BoundaryWrap {
+                periodic: [false, true, true],
+            },
+            eps_min: 1e-6,
+        },
+        drag: Some(DragConfig {
+            viscosity: mu_g,
+            include_pressure_grad: true,
+            include_drag_work: true,
+            stage_weights: StageWeightScheme::TvdRk3,
+            phi_min: 1e-12,
+            integration: DragIntegration::PointImplicit,
+        }),
+        heat: Some(HeatTransferCorrelation::ConstantSurface {
+            h_sf: 200.0,
+            a_s: 200.0,
+        }),
+        point_implicit_ltne: true,
+        mass_source: false,
+    };
+    let perm = PointPermeability::uniform(PermeabilityLaw::Constant {
+        permeability: 1.0e-7,
+        forchheimer: 50.0,
+    });
+
+    couple_peri_cfd_multirate(peri, cfd, spec, Some(perm), qs_cfg)
+}
+
+#[test]
+fn relax_initial_gas_equilibrium_converges_without_advancing_solid_and_seeds_cleanly() {
+    let nx = 24usize;
+    let slab_i0 = 6usize;
+    let slab_i1 = 18usize;
+    let n_pts = slab_i1 - slab_i0;
+
+    let qs_dual = QuasiSteadyConfig {
+        mode: PorousFlowAdvanceMode::DualTime {
+            order: DualTimeOrder::Bdf1,
+            point_implicit_scale: true,
+        },
+        preconditioning: LowMachPrecond::WeissSmith(WeissSmithPrecondConfig::default()),
+        max_substeps: 6_000,
+        min_substeps: 10,
+        check_interval: 20,
+        consecutive_checks: 2,
+        rel_residual_tol: 1e-7,
+        abs_residual_tol: 1e-9,
+        state_change_tol: 1e-8,
+        sync_physical_clock: true,
+        zero_porosity_rate: true,
+    };
+
+    let mut parent = build_test_coupled_slab(nx, slab_i0, slab_i1, qs_dual);
+
+    let ts_before: Vec<f64> =
+        inspect_subapp_resource::<AtomDataRegistry, Vec<f64>>(&parent, "peri", |reg| {
+            reg.expect::<PeriThermalAtom>("PeriThermalAtom").temperature[..n_pts].to_vec()
+        });
+    let u_before = snapshot_cfd_state(&parent);
+
+    // Even when passed a DualTime config, `relax_initial_gas_equilibrium` must
+    // relax in QuasiSteady mode and leave solid state, CFD clock, and parent
+    // driver state completely untouched.
+    let report = relax_initial_gas_equilibrium(&mut parent, &qs_dual);
+    assert!(
+        report.converged && !report.diverged,
+        "initial gas equilibrium failed to converge: {:?}",
+        report
+    );
+    assert!(report.substeps > 0);
+
+    // Solid temperatures must be bit-for-bit unchanged (zero solid advance).
+    let ts_after: Vec<f64> =
+        inspect_subapp_resource::<AtomDataRegistry, Vec<f64>>(&parent, "peri", |reg| {
+            reg.expect::<PeriThermalAtom>("PeriThermalAtom").temperature[..n_pts].to_vec()
+        });
+    assert_eq!(ts_before, ts_after, "solid temperature changed during t=0 gas relaxation");
+
+    // CFD clock must remain at 0.0 and parent driver counters must be restored.
+    let cfd_time = inspect_subapp_resource::<SolverState, f64>(&parent, "cfd", |s| s.time);
+    assert_eq!(cfd_time, 0.0, "CFD clock shifted during initial equilibrium relaxation");
+    {
+        let ds = parent
+            .get_resource_ref::<QuasiSteadyDriverState>()
+            .expect("QuasiSteadyDriverState present");
+        assert_eq!(ds.total_macro_steps, 0);
+        assert_eq!(ds.total_substeps, 0);
+        let restored_qs = parent
+            .get_resource_ref::<QuasiSteadyConfig>()
+            .expect("QuasiSteadyConfig present");
+        assert!(matches!(
+            restored_qs.mode,
+            PorousFlowAdvanceMode::DualTime {
+                order: DualTimeOrder::Bdf1,
+                point_implicit_scale: true
+            }
+        ));
+    }
+
+    // Gas field must have relaxed from the uniform initial guess into a
+    // physical steady profile (positive pressure drop across the slab).
+    let u_eq = snapshot_cfd_state(&parent);
+    assert_ne!(u_before, u_eq, "gas state did not evolve during relaxation");
+    let dp_slab = inspect_subapp_resource::<UniformMesh, f64>(&parent, "cfd", |mesh| {
+        inspect_subapp_resource::<FieldRegistry, f64>(&parent, "cfd", |reg| {
+            let st = reg.expect::<CfdState>("CfdState");
+            let por = reg.expect::<PorosityField>("PorosityField");
+            let eos = IdealGas::air();
+            let ng = mesh.n_ghost();
+            let c_up = mesh.idx_raw(slab_i0 - 2 + ng, ng, ng);
+            let c_dn = mesh.idx_raw(slab_i1 + 2 + ng, ng, ng);
+            cell_intrinsic_pressure(&st, &por, &eos, c_up)
+                - cell_intrinsic_pressure(&st, &por, &eos, c_dn)
+        })
+    });
+    assert!(dp_slab > 10.0, "expected positive slab pressure drop after relaxation, got {dp_slab} Pa");
+
+    // Seed a second freshly built coupled App and verify exact state transfer
+    // and clock reset to 0.0.
+    let parent2 = build_test_coupled_slab(nx, slab_i0, slab_i1, qs_dual);
+    with_subapp_resource::<SolverState>(&parent2, "cfd", |s| {
+        s.time = 1.25;
+    });
+    seed_cfd_state(&parent2, &u_eq);
+    assert_eq!(snapshot_cfd_state(&parent2), u_eq);
+    let cfd_time2 = inspect_subapp_resource::<SolverState, f64>(&parent2, "cfd", |s| s.time);
+    assert_eq!(cfd_time2, 0.0);
+
+    // Continuing with MultirateDriver on the relaxed parent must converge
+    // cleanly and advance the solid.
+    let mut driver = MultirateDriver::new(MultirateConfig {
+        policy: ExchangeIntervalPolicy::Fixed { dt_exch: 0.1 },
+        dt_solid_max: 0.05,
+        quasi_steady: qs_dual,
+    });
+    let step_rep = driver.step(&mut parent, 0.1);
+    assert!(step_rep.cfd_report.converged && !step_rep.cfd_report.diverged);
+    assert!(step_rep.q_gs_watts > 0.0);
+}
+
+#[test]
+#[should_panic(expected = "seed_cfd_state: length mismatch")]
+fn seed_cfd_state_panics_on_length_mismatch() {
+    let qs_cfg = QuasiSteadyConfig::default();
+    let parent = build_test_coupled_slab(16, 4, 12, qs_cfg);
+    let wrong = vec![ConsVar::new(0.0, 0.0, 0.0, 0.0, 0.0); 3];
+    seed_cfd_state(&parent, &wrong);
 }

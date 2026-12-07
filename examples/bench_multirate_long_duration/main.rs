@@ -33,9 +33,7 @@ use std::time::Instant;
 use cfd_boundary::{BoundaryRegistry, Periodic, StructuredBoundaryPlugin};
 use cfd_eos::{Eos, IdealGas};
 use cfd_riemann::Hllc;
-use cfd_solver::{
-    CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin, SolverState,
-};
+use cfd_solver::{CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin};
 use cfd_state::{CfdState, PrimVar};
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, MeshScheduleSet, StructuredMesh, UniformMesh,
@@ -348,56 +346,6 @@ fn l2_rel_delta_diff(a: &[f64], b: &[f64], base: f64) -> f64 {
     (num / den.max(1e-30)).sqrt()
 }
 
-/// Relax a newly built CFD + Peri coupled App to exact quasi-steady gas
-/// equilibrium at the initial solid temperature `T_s = T_S0` (t = 0) and
-/// return the converged `CfdState.u` vector so both explicit RK3 and multirate
-/// runs start from the identical physical gas state with zero acoustic startup
-/// discrepancy.
-fn compute_initial_quasi_steady_gas_state() -> Vec<cfd_state::ConsVar> {
-    let peri = build_peri_app(0.05, true);
-    let cfd = build_cfd_app(None);
-    let mut qs_init = default_qs_cfg();
-    qs_init.mode = PorousFlowAdvanceMode::QuasiSteady;
-    qs_init.rel_residual_tol = 1e-8;
-    qs_init.abs_residual_tol = 1e-10;
-    qs_init.state_change_tol = 1e-9;
-
-    let spec = MultirateExchangeSpec {
-        porosity: make_porosity_cfg(),
-        drag: Some(make_drag_cfg()),
-        heat: Some(make_heat_corr()),
-        point_implicit_ltne: true,
-        mass_source: true,
-    };
-    let mut parent = couple_peri_cfd_multirate(peri, cfd, spec, Some(make_perm()), qs_init);
-    // Run one tiny step with zero solid advance by calling Export + TickCfd
-    // directly via a 1e-9 s driver step (solid changes by < 1e-8 K).
-    let mut driver = MultirateDriver::new(MultirateConfig {
-        policy: ExchangeIntervalPolicy::Fixed { dt_exch: 1e-9 },
-        dt_solid_max: 1e-9,
-        quasi_steady: qs_init,
-    });
-    let rep = driver.step(&mut parent, 1e-9);
-    assert!(
-        rep.cfd_report.converged && !rep.cfd_report.diverged,
-        "initial quasi-steady gas relaxation failed: {:?}",
-        rep.cfd_report
-    );
-    inspect_subapp_resource::<FieldRegistry, Vec<cfd_state::ConsVar>>(&parent, "cfd", |reg| {
-        reg.expect::<CfdState>("CfdState").u.clone()
-    })
-}
-
-fn seed_cfd_state(parent: &App, u_init: &[cfd_state::ConsVar]) {
-    with_subapp_resource::<FieldRegistry>(parent, "cfd", |reg| {
-        let mut st = reg.expect_mut::<CfdState>("CfdState");
-        st.u.copy_from_slice(u_init);
-    });
-    with_subapp_resource::<SolverState>(parent, "cfd", |s| {
-        s.time = 0.0;
-    });
-}
-
 // ─── Gate 1: Short-window equivalence to fully time-accurate explicit RK3 ────
 
 struct ShortWindowResult {
@@ -683,9 +631,34 @@ fn main() {
         T_IN
     );
 
-    // Compute exact quasi-steady t=0 gas state once so Gate 1 compares
-    // identical physical initial states.
-    let u_init = compute_initial_quasi_steady_gas_state();
+    // Compute exact quasi-steady t=0 gas state once via the reusable library
+    // helper so Gate 1 compares identical physical initial states.
+    let mut qs_init = default_qs_cfg();
+    qs_init.mode = PorousFlowAdvanceMode::QuasiSteady;
+    qs_init.rel_residual_tol = 1e-8;
+    qs_init.abs_residual_tol = 1e-10;
+    qs_init.state_change_tol = 1e-9;
+    let init_spec = MultirateExchangeSpec {
+        porosity: make_porosity_cfg(),
+        drag: Some(make_drag_cfg()),
+        heat: Some(make_heat_corr()),
+        point_implicit_ltne: true,
+        mass_source: true,
+    };
+    let mut init_parent = couple_peri_cfd_multirate(
+        build_peri_app(0.05, true),
+        build_cfd_app(None),
+        init_spec,
+        Some(make_perm()),
+        qs_init,
+    );
+    let init_report = relax_initial_gas_equilibrium(&mut init_parent, &qs_init);
+    assert!(
+        init_report.converged && !init_report.diverged,
+        "initial quasi-steady gas relaxation failed: {:?}",
+        init_report
+    );
+    let u_init = snapshot_cfd_state(&init_parent);
 
     // ── Gate 1: Short-window equivalence to fully time-accurate explicit RK3 ──
     let t_short = 0.05;
