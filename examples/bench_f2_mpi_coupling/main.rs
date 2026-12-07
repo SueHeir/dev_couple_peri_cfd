@@ -234,7 +234,7 @@ fn run_slab_gate(comm: &CommHandle, kernel: DepositionKernel, kname: &str) {
         cfd,
         porosity_cfg,
         drag_cfg,
-        PointPermeability::uniform(law),
+        PointPermeability::uniform(law.clone()),
         3,
     );
 

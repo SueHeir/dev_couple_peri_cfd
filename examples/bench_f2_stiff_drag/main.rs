@@ -156,7 +156,7 @@ fn run_relaxation(
         cfd,
         porosity_cfg,
         drag_cfg,
-        PointPermeability::uniform(law),
+        PointPermeability::uniform(law.clone()),
         3,
     );
 
@@ -274,7 +274,7 @@ fn run_stiff_slab(
     };
     let mut bcs = BoundaryRegistry::default();
     let g_target = rho_in * u_in;
-    let dp_est = compressible_darcy_forchheimer_dp(law, eps, slab_len, g_target, mu, t0, p_out);
+    let dp_est = compressible_darcy_forchheimer_dp(&law, eps, slab_len, g_target, mu, t0, p_out);
     let p_in = p_out + dp_est;
     bcs.set(BoundarySide::XLo, PressureInlet { p: p_in, t: t0 });
     bcs.set(BoundarySide::XHi, PressureOutlet { p: p_out });
@@ -336,7 +336,7 @@ fn run_stiff_slab(
         cfd,
         porosity_cfg,
         drag_cfg,
-        PointPermeability::uniform(law),
+        PointPermeability::uniform(law.clone()),
         3,
     );
 
@@ -469,13 +469,13 @@ fn main() {
     };
     let tau_ns = law_ns.relaxation_timescale(eps_ns, rho0, mu, u0);
     let t_end = 1.0e-3;
-    let u_exact = darcy_forchheimer_relaxation_analytic(law_ns, eps_ns, rho0, mu, u0, t_end);
+    let u_exact = darcy_forchheimer_relaxation_analytic(&law_ns, eps_ns, rho0, mu, u0, t_end);
     for &steps in &[10usize, 20, 40, 80, 160, 320] {
         let dt = t_end / steps as f64;
-        let r_exp = run_relaxation(phi_ns, law_ns, u0, dt, steps, DragIntegration::Explicit, false);
+        let r_exp = run_relaxation(phi_ns, law_ns.clone(), u0, dt, steps, DragIntegration::Explicit, false);
         let r_imp = run_relaxation(
             phi_ns,
-            law_ns,
+            law_ns.clone(),
             u0,
             dt,
             steps,
@@ -505,10 +505,10 @@ fn main() {
     for &ratio in &[0.5f64, 1.0, 2.0, 3.0, 5.0, 10.0, 50.0, 100.0, 1000.0] {
         let dt = ratio * tau_stiff;
         let r_exp =
-            run_relaxation(phi_stiff, law_stiff, u0, dt, 20, DragIntegration::Explicit, true);
+            run_relaxation(phi_stiff, law_stiff.clone(), u0, dt, 20, DragIntegration::Explicit, true);
         let r_imp = run_relaxation(
             phi_stiff,
-            law_stiff,
+            law_stiff.clone(),
             u0,
             dt,
             20,
@@ -534,7 +534,7 @@ fn main() {
         forchheimer: 1.0e5,
     };
     for &phi in &[0.45f64, 0.50, 0.55] {
-        let r = run_stiff_slab(80, phi, law_slab, 10.0, p_out, DragIntegration::PointImplicit, 6000);
+        let r = run_stiff_slab(80, phi, law_slab.clone(), 10.0, p_out, DragIntegration::PointImplicit, 6000);
         println!(
             "STIFF_SLAB,{phi:.2},{:.6e},{:.6e},{:.4},{:.6e},{:.6e},{:.6e},{:.6}",
             r.tau_drag,
@@ -549,7 +549,7 @@ fn main() {
 
     // 4. Grid convergence on the stiff phi = 0.50, u = 10 m/s slab.
     for &nx in &[40usize, 80, 160] {
-        let r = run_stiff_slab(nx, 0.50, law_slab, 10.0, p_out, DragIntegration::PointImplicit, 8000);
+        let r = run_stiff_slab(nx, 0.50, law_slab.clone(), 10.0, p_out, DragIntegration::PointImplicit, 8000);
         println!(
             "STIFF_GRID_CONV,{nx},{:.6e},{:.6e},{:.4},{:.6e},{:.6e},{:.6e},{:.6}",
             r.tau_drag,

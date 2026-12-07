@@ -1968,25 +1968,27 @@ mod mpi_routing {
         }
 
         #[inline]
-        fn law_for_local(&self, local_idx: usize, perm: &PointPermeability) -> PermeabilityLaw {
+        fn law_ref_for_local<'a>(
+            &'a self,
+            local_idx: usize,
+            perm: &'a PointPermeability,
+        ) -> &'a PermeabilityLaw {
             if !self.global_laws.is_empty() {
                 return self
                     .global_laws
                     .get(local_idx)
-                    .copied()
-                    .unwrap_or(perm.default_law);
+                    .unwrap_or(&perm.default_law);
             }
             if perm.laws.is_empty() {
-                return perm.default_law;
+                return &perm.default_law;
             }
             let n_global: usize = self.counts.iter().sum();
             if perm.laws.len() == n_global && self.local_count != n_global {
                 perm.laws
                     .get(self.local_offset + local_idx)
-                    .copied()
-                    .unwrap_or(perm.default_law)
+                    .unwrap_or(&perm.default_law)
             } else {
-                perm.law_for(local_idx)
+                perm.law_ref(local_idx)
             }
         }
     }
@@ -2275,7 +2277,7 @@ mod mpi_routing {
             let eps = s[4];
             let grad_p = [s[5], s[6], s[7]];
 
-            let law = bufs.law_for_local(k, permeability);
+            let law = bufs.law_ref_for_local(k, permeability);
             let phi_p = (1.0 - eps).max(drag_cfg.phi_min);
             let v_bulk = p.volume / phi_p;
             let f_drag = if use_point_implicit {

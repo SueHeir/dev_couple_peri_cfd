@@ -213,7 +213,7 @@ fn run_df_explicit_ref(nx: usize, phi: f64, law: PermeabilityLaw, u_in: f64, mu:
         cfd,
         porosity_cfg,
         drag_cfg,
-        PointPermeability::uniform(law),
+        PointPermeability::uniform(law.clone()),
         3,
     );
 
@@ -227,7 +227,7 @@ fn run_df_explicit_ref(nx: usize, phi: f64, law: PermeabilityLaw, u_in: f64, mu:
         }
         steps += 200;
         let (dp_now, _, _, _, _) =
-            measure_df_slab(&parent, nx, slab_i0, slab_i1, slab_len, area, phi, law, mu);
+            measure_df_slab(&parent, nx, slab_i0, slab_i1, slab_len, area, phi, law.clone(), mu);
         if prev_dp.is_finite() && (dp_now - prev_dp).abs() <= 1e-6 * dp_now.abs().max(1.0) {
             streak += 1;
             if streak >= 3 {
@@ -306,7 +306,7 @@ fn run_df_quasi_steady(
         cfd,
         porosity_cfg,
         drag_cfg,
-        PointPermeability::uniform(law),
+        PointPermeability::uniform(law.clone()),
         dt_solid,
         qs_cfg,
     );
@@ -882,7 +882,7 @@ fn main() {
         forchheimer: 150.0,
     };
 
-    let exp_ref = run_df_explicit_ref(nx_df, phi_df, law_df, u_in_df, mu_df, p_out_df, t0_df);
+    let exp_ref = run_df_explicit_ref(nx_df, phi_df, law_df.clone(), u_in_df, mu_df, p_out_df, t0_df);
     println!(
         "DF_EXP_REF,{nx_df},{:.6},{:.6},{:.6e},{},{:.6e},{:.6}",
         exp_ref.dp_sim,
@@ -899,7 +899,7 @@ fn main() {
         let out = run_df_quasi_steady(
             nx_df,
             phi_df,
-            law_df,
+            law_df.clone(),
             u_in_df,
             mu_df,
             p_out_df,
@@ -938,7 +938,7 @@ fn main() {
         let out = run_df_quasi_steady(
             nx_df,
             phi_df,
-            law_df,
+            law_df.clone(),
             u_in_df,
             mu_df,
             p_out_df,
@@ -982,7 +982,7 @@ fn main() {
         let out = run_df_quasi_steady(
             nx_g,
             phi_df,
-            law_df,
+            law_df.clone(),
             u_in_df,
             mu_df,
             p_out_df,
@@ -1097,14 +1097,14 @@ fn main() {
     let t_end_tr = 1.0 * tau_tr;
     let dt_pseudo_tr = 1.0e-4;
     let u_ana_tr =
-        darcy_forchheimer_relaxation_analytic(law_tr, eps_tr, rho0_tr, mu_tr, u0_tr, t_end_tr);
+        darcy_forchheimer_relaxation_analytic(&law_tr, eps_tr, rho0_tr, mu_tr, u0_tr, t_end_tr);
     let (u_rk3_tr, _, _) = run_transient_relaxation(
         None,
         1,
         t_end_tr,
         dt_pseudo_tr,
         phi_tr,
-        law_tr,
+        law_tr.clone(),
         u0_tr,
         rho0_tr,
         p0_tr,
@@ -1120,7 +1120,7 @@ fn main() {
                 t_end_tr,
                 dt_pseudo_tr,
                 phi_tr,
-                law_tr,
+                law_tr.clone(),
                 u0_tr,
                 rho0_tr,
                 p0_tr,

@@ -117,7 +117,7 @@ pub fn face_viscous_factor(eps_lo: f64, eps_hi: f64, scaling: ViscousPorositySca
 
 /// Configuration resource for [`volume_averaged_viscous_system`] and
 /// [`volume_averaged_cfl_system`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct VolumeAveragedViscousConfig {
     /// Face porosity scaling applied to viscous stress and heat conduction.
     pub scaling: ViscousPorosityScaling,
@@ -223,7 +223,7 @@ impl<M: StructuredMesh> VolumeAveragedViscousPlugin<M> {
 
 impl<M: StructuredMesh> Plugin for VolumeAveragedViscousPlugin<M> {
     fn build(&self, app: &mut App) {
-        app.add_resource(self.config);
+        app.add_resource(self.config.clone());
         app.add_update_system(volume_averaged_cfl_system::<M>, MeshScheduleSet::Setup);
         app.add_update_system(volume_averaged_viscous_system::<M>, MeshScheduleSet::Flux);
     }
@@ -395,7 +395,7 @@ pub fn volume_averaged_cfl_lambda_max<M: StructuredMesh>(
                 let inv_h2 = 2.0 * (1.0 / (dx * dx) + 1.0 / (dy * dy) + 1.0 / (dz * dz));
 
                 let lam_drag = if phi_c > EPS_FLOOR {
-                    if let Some(perm_law) = vcfg.perm_law {
+                    if let Some(ref perm_law) = vcfg.perm_law {
                         let (inv_k, _) = perm_law.inv_k_and_beta_f(eps_c);
                         eps_c * mu * inv_k / rho_safe
                     } else {

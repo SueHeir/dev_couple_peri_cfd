@@ -205,7 +205,7 @@ fn run_rigid_slab(nx: usize, u_in: f64, min_steps: usize, max_steps: usize) -> R
         cfd,
         porosity_cfg,
         drag_cfg,
-        PointPermeability::uniform(law),
+        PointPermeability::uniform(law.clone()),
         3,
     );
 
@@ -290,7 +290,7 @@ fn run_rigid_slab(nx: usize, u_in: f64, min_steps: usize, max_steps: usize) -> R
     let rho_avg = 0.5 * (rho_up + rho_dn);
     let u_sup = mdot / rho_avg;
     let dp_analytic = compressible_darcy_forchheimer_dp(
-        law, EPS0, slab_len, mdot, MU_AIR, t_slab, p_dn,
+        &law, EPS0, slab_len, mdot, MU_AIR, t_slab, p_dn,
     );
     let dp_inc = slab_len * law.analytic_dp_dx(EPS0, rho_avg, MU_AIR, u_sup);
     let re_k = law.forchheimer_number(EPS0, rho_avg, MU_AIR, u_sup);
