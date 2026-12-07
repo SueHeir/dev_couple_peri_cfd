@@ -73,7 +73,7 @@ dependencies = [
 [[package]]
 name = "cfd_boundary"
 version = "0.1.0"
-source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#29b10a6a0bf88897eb2c57a2c9c730429cfa0003"
+source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#7d4ad5286f5da97fa1d708f80a999ced11a6c6a6"
 dependencies = [
  "cfd_eos",
  "cfd_state",
@@ -85,7 +85,7 @@ dependencies = [
 [[package]]
 name = "cfd_eos"
 version = "0.1.0"
-source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#29b10a6a0bf88897eb2c57a2c9c730429cfa0003"
+source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#7d4ad5286f5da97fa1d708f80a999ced11a6c6a6"
 dependencies = [
  "cfd_state",
 ]
@@ -93,7 +93,7 @@ dependencies = [
 [[package]]
 name = "cfd_ibm"
 version = "0.1.0"
-source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#29b10a6a0bf88897eb2c57a2c9c730429cfa0003"
+source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#7d4ad5286f5da97fa1d708f80a999ced11a6c6a6"
 dependencies = [
  "cfd_eos",
  "cfd_state",
@@ -105,7 +105,7 @@ dependencies = [
 [[package]]
 name = "cfd_riemann"
 version = "0.1.0"
-source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#29b10a6a0bf88897eb2c57a2c9c730429cfa0003"
+source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#7d4ad5286f5da97fa1d708f80a999ced11a6c6a6"
 dependencies = [
  "cfd_eos",
  "cfd_state",
@@ -114,7 +114,7 @@ dependencies = [
 [[package]]
 name = "cfd_solver"
 version = "0.1.0"
-source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#29b10a6a0bf88897eb2c57a2c9c730429cfa0003"
+source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#7d4ad5286f5da97fa1d708f80a999ced11a6c6a6"
 dependencies = [
  "cfd_eos",
  "cfd_riemann",
@@ -129,7 +129,7 @@ dependencies = [
 [[package]]
 name = "cfd_state"
 version = "0.1.0"
-source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#29b10a6a0bf88897eb2c57a2c9c730429cfa0003"
+source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#7d4ad5286f5da97fa1d708f80a999ced11a6c6a6"
 dependencies = [
  "field_core",
 ]
@@ -192,6 +192,7 @@ version = "0.1.0"
 dependencies = [
  "cfd_boundary",
  "cfd_eos",
+ "cfd_ibm",
  "cfd_riemann",
  "cfd_solver",
  "cfd_state",

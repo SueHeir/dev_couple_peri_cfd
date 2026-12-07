@@ -34,6 +34,7 @@ pub mod quasi_steady;
 pub mod seam;
 pub mod snapshot;
 pub mod solid;
+pub mod viscous_porous;
 
 /// Common imports for coupled PD ↔ CFD drivers and verification benchmarks.
 pub mod prelude {
@@ -144,5 +145,13 @@ pub mod prelude {
         build_thermo_mechanical_peri_subapp, clamp_and_damp_post_force_system,
         clamp_and_quench_post_integration_system, init_state_families_serial, ClampCollar,
         StateSolidSpec, SOLID_CLAMP_FORCE_LABEL, SOLID_EXT_FORCE_LABEL,
+    };
+    pub use crate::viscous_porous::{
+        assemble_volume_averaged_viscous_pr, face_diffusive_weight,
+        solid_cell_diffusive_precond_system, volume_averaged_viscous_cell_states_pr,
+        volume_averaged_viscous_cfl_system, volume_averaged_viscous_face_flux,
+        volume_averaged_viscous_system, InterfaceDiffusiveClosure, InterfaceSharpeningConfig,
+        VolumeAveragedViscousConfig, VolumeAveragedViscousPlugin,
+        SOLID_CELL_DIFFUSIVE_PRECOND_LABEL,
     };
 }

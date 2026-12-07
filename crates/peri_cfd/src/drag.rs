@@ -60,6 +60,7 @@ use crate::deposit::{
 };
 use crate::interp::cell_pressure_gradient;
 use crate::seam::R_GAS;
+use crate::viscous_porous::InterfaceSharpeningConfig;
 
 /// Per-point porous permeability and Forchheimer resistance law.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -611,6 +612,39 @@ pub fn assemble_darcy_forchheimer_exchange_global_with_dt(
     dt: f64,
     out_forces: &mut Vec<PointForce>,
 ) -> DragExchangeTotals {
+    assemble_darcy_forchheimer_exchange_global_sharpened(
+        mesh,
+        global,
+        state,
+        porosity,
+        eos,
+        points,
+        permeability,
+        porosity_cfg,
+        drag_cfg,
+        dt,
+        0.0,
+        out_forces,
+    )
+}
+
+/// Evaluate Darcy–Forchheimer drag + `-V_p ∇p` with optional conservative
+/// impermeable-interface stencil sharpening (`phi_threshold > 0.0`).
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_darcy_forchheimer_exchange_global_sharpened(
+    mesh: &UniformMesh,
+    global: &GlobalUniformGrid,
+    state: &mut CfdState,
+    porosity: &PorosityField,
+    eos: &dyn Eos,
+    points: &[PeriPoint],
+    permeability: &PointPermeability,
+    porosity_cfg: PorosityConfig,
+    drag_cfg: DragConfig,
+    dt: f64,
+    phi_threshold: f64,
+    out_forces: &mut Vec<PointForce>,
+) -> DragExchangeTotals {
     let local_dims = mesh.dims();
     let ng = mesh.n_ghost();
     let offset = global.local_offset(mesh);
@@ -656,15 +690,10 @@ pub fn assemble_darcy_forchheimer_exchange_global_with_dt(
             porosity_cfg.kernel,
         );
 
-        // 1. Gather intrinsic gas state and pressure gradient using adjoint weights.
-        let mut rho = 0.0;
-        let mut u_g = [0.0; 3];
-        let mut m_g_pred = 0.0;
-        let mut u_g_pred = [0.0; 3];
-        let mut eps = 0.0;
-        let mut grad_p = [0.0; 3];
         let mut stencil_cells = [(0usize, 0.0f64); 27];
+        let mut stencil_ijk = [(0usize, 0usize, 0usize); 27];
         let mut n_stencil = 0usize;
+        let mut w_solid_sum = 0.0f64;
 
         for &(gi, wx) in sx.as_slice() {
             if gi < offset[0] || gi >= offset[0] + local_dims[0] {
@@ -684,31 +713,12 @@ pub fn assemble_darcy_forchheimer_exchange_global_with_dt(
                     let lk = gk - offset[2];
                     let w = wxy * wz;
                     let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
-                    let ec = porosity.eps[c];
-                    let u_intr = state.u[c] * (1.0 / ec);
-                    let prim = eos.cons_to_prim(&u_intr);
-                    let gp = cell_pressure_gradient(mesh, state, porosity, eos, li, lj, lk);
-
-                    rho += w * prim.rho;
-                    u_g[0] += w * prim.u;
-                    u_g[1] += w * prim.v;
-                    u_g[2] += w * prim.w;
-                    eps += w * ec;
-                    grad_p[0] += w * gp[0];
-                    grad_p[1] += w * gp[1];
-                    grad_p[2] += w * gp[2];
-
-                    if use_point_implicit {
-                        let m_pred_c = (state.u[c].rho + dt * state.rhs[c].rho).max(1e-30);
-                        let inv_m = 1.0 / m_pred_c;
-                        m_g_pred += w * m_pred_c;
-                        u_g_pred[0] += w * (state.u[c].rho_u + dt * state.rhs[c].rho_u) * inv_m;
-                        u_g_pred[1] += w * (state.u[c].rho_v + dt * state.rhs[c].rho_v) * inv_m;
-                        u_g_pred[2] += w * (state.u[c].rho_w + dt * state.rhs[c].rho_w) * inv_m;
-                    }
-
                     stencil_cells[n_stencil] = (c, w);
+                    stencil_ijk[n_stencil] = (li, lj, lk);
                     n_stencil += 1;
+                    if phi_threshold > 0.0 && 1.0 - porosity.eps[c] >= phi_threshold {
+                        w_solid_sum += w;
+                    }
                 }
             }
         }
@@ -716,6 +726,55 @@ pub fn assemble_darcy_forchheimer_exchange_global_with_dt(
         if n_stencil == 0 {
             out_forces.push(PointForce::default());
             continue;
+        }
+
+        if phi_threshold > 0.0 && w_solid_sum > 1.0e-14 {
+            let inv_ws = 1.0 / w_solid_sum;
+            for entry in &mut stencil_cells[..n_stencil] {
+                if 1.0 - porosity.eps[entry.0] >= phi_threshold {
+                    entry.1 *= inv_ws;
+                } else {
+                    entry.1 = 0.0;
+                }
+            }
+        }
+
+        // 1. Gather intrinsic gas state and pressure gradient using adjoint weights.
+        let mut rho = 0.0;
+        let mut u_g = [0.0; 3];
+        let mut m_g_pred = 0.0;
+        let mut u_g_pred = [0.0; 3];
+        let mut eps = 0.0;
+        let mut grad_p = [0.0; 3];
+
+        for s in 0..n_stencil {
+            let (c, w) = stencil_cells[s];
+            if w == 0.0 {
+                continue;
+            }
+            let (li, lj, lk) = stencil_ijk[s];
+            let ec = porosity.eps[c];
+            let u_intr = state.u[c] * (1.0 / ec);
+            let prim = eos.cons_to_prim(&u_intr);
+            let gp = cell_pressure_gradient(mesh, state, porosity, eos, li, lj, lk);
+
+            rho += w * prim.rho;
+            u_g[0] += w * prim.u;
+            u_g[1] += w * prim.v;
+            u_g[2] += w * prim.w;
+            eps += w * ec;
+            grad_p[0] += w * gp[0];
+            grad_p[1] += w * gp[1];
+            grad_p[2] += w * gp[2];
+
+            if use_point_implicit {
+                let m_pred_c = (state.u[c].rho + dt * state.rhs[c].rho).max(1e-30);
+                let inv_m = 1.0 / m_pred_c;
+                m_g_pred += w * m_pred_c;
+                u_g_pred[0] += w * (state.u[c].rho_u + dt * state.rhs[c].rho_u) * inv_m;
+                u_g_pred[1] += w * (state.u[c].rho_v + dt * state.rhs[c].rho_v) * inv_m;
+                u_g_pred[2] += w * (state.u[c].rho_w + dt * state.rhs[c].rho_w) * inv_m;
+            }
         }
 
         // 2. Evaluate per-point Darcy–Forchheimer drag + pressure-gradient force.
@@ -829,14 +888,18 @@ pub fn darcy_forchheimer_source_system(
     porosity_cfg: Res<PorosityConfig>,
     permeability: Res<PointPermeability>,
     drag_cfg: Res<DragConfig>,
+    sharpening: Option<Res<InterfaceSharpeningConfig>>,
     mut forces: ResMut<InterphaseForceField>,
 ) {
     let mut state = reg.expect_mut::<CfdState>("CfdState not registered");
     let por = reg.expect::<PorosityField>("PorosityField not registered");
+    let global = GlobalUniformGrid::from_serial_mesh(&mesh);
+    let phi_th = sharpening.map_or(0.0, |s| s.phi_threshold);
 
     let mut stage_forces = Vec::new();
-    let totals = assemble_darcy_forchheimer_exchange_with_dt(
+    let totals = assemble_darcy_forchheimer_exchange_global_sharpened(
         &mesh,
+        &global,
         &mut state,
         &por,
         &*eos.0,
@@ -845,6 +908,7 @@ pub fn darcy_forchheimer_source_system(
         *porosity_cfg,
         *drag_cfg,
         solver.dt,
+        phi_th,
         &mut stage_forces,
     );
 
