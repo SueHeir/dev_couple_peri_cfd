@@ -64,6 +64,7 @@ use crate::deposit::{
 };
 use crate::interp::cell_pressure_gradient;
 use crate::seam::R_GAS;
+use crate::viscous_porous::InterfaceSharpeningConfig;
 
 /// Interpolation mode for [`TabulatedPermeability`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -470,10 +471,10 @@ impl TabulatedPermeability {
     #[inline]
     pub fn inv_k_and_beta_f_at_phi(&self, phi: f64) -> (f64, f64) {
         let n = self.phi.len();
-        if n == 1 || !(phi > self.phi[0]) {
+        if n == 1 || phi.is_nan() || phi <= self.phi[0] {
             return (self.inv_k[0], self.forchheimer[0]);
         }
-        if !(phi < self.phi[n - 1]) {
+        if phi >= self.phi[n - 1] {
             return (self.inv_k[n - 1], self.forchheimer[n - 1]);
         }
 
@@ -1237,6 +1238,39 @@ pub fn assemble_darcy_forchheimer_exchange_global_with_dt(
     dt: f64,
     out_forces: &mut Vec<PointForce>,
 ) -> DragExchangeTotals {
+    assemble_darcy_forchheimer_exchange_global_sharpened(
+        mesh,
+        global,
+        state,
+        porosity,
+        eos,
+        points,
+        permeability,
+        porosity_cfg,
+        drag_cfg,
+        dt,
+        0.0,
+        out_forces,
+    )
+}
+
+/// Evaluate Darcy–Forchheimer drag + `-V_p ∇p` with optional conservative
+/// impermeable-interface stencil sharpening (`phi_threshold > 0.0`).
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_darcy_forchheimer_exchange_global_sharpened(
+    mesh: &UniformMesh,
+    global: &GlobalUniformGrid,
+    state: &mut CfdState,
+    porosity: &PorosityField,
+    eos: &dyn Eos,
+    points: &[PeriPoint],
+    permeability: &PointPermeability,
+    porosity_cfg: PorosityConfig,
+    drag_cfg: DragConfig,
+    dt: f64,
+    phi_threshold: f64,
+    out_forces: &mut Vec<PointForce>,
+) -> DragExchangeTotals {
     let local_dims = mesh.dims();
     let ng = mesh.n_ghost();
     let offset = global.local_offset(mesh);
@@ -1247,6 +1281,114 @@ pub fn assemble_darcy_forchheimer_exchange_global_with_dt(
     // uncontaminated pre-drag inviscid RHS `state.rhs` regardless of point order.
     let mut drag_rhs = if use_point_implicit {
         vec![[0.0f64; 4]; state.rhs.len()]
+    } else {
+        Vec::new()
+    };
+
+    // When stencil sharpening (`phi_threshold > 0`) redirects boundary-point
+    // weights onto solid-dominated cells, multiple points can overlap on a
+    // single corner solid cell `c`. Accumulating the exact cell-local drag
+    // conductance `gamma_cell[c] = Σ_p (w̃_{p,c} / V_c) v_bulk_p β_{p,c}`
+    // and applying the exact cell-local point-implicit denominator
+    // `1 / (1 + dt * gamma_cell[c] / m_pred_c)` guarantees:
+    //   1. Unconditional stability (`λ ∈ (0, 1)`) for any overlap factor and `K -> 0`.
+    //   2. Exact `O(K) -> 0` no-slip velocity inside impermeable solid cells at steady state
+    //      (eliminating spurious solid-cell slip and shear-work bias).
+    //   3. Exact machine-precision momentum conservation (`Σ f_drag_p + Σ V_c s_drag_c == 0`).
+    let gamma_cell = if use_point_implicit && phi_threshold > 0.0 {
+        let mut gc = vec![0.0f64; state.rhs.len()];
+        for (idx, p) in points.iter().enumerate() {
+            let sx = axis_stencil(
+                p.pos[0],
+                global.bounds_lo[0],
+                global.bounds_hi[0],
+                global.dims[0],
+                porosity_cfg.wrap.periodic[0],
+                porosity_cfg.kernel,
+            );
+            let sy = axis_stencil(
+                p.pos[1],
+                global.bounds_lo[1],
+                global.bounds_hi[1],
+                global.dims[1],
+                porosity_cfg.wrap.periodic[1],
+                porosity_cfg.kernel,
+            );
+            let sz = axis_stencil(
+                p.pos[2],
+                global.bounds_lo[2],
+                global.bounds_hi[2],
+                global.dims[2],
+                porosity_cfg.wrap.periodic[2],
+                porosity_cfg.kernel,
+            );
+            let mut sc = [(0usize, 0.0f64); 27];
+            let mut ns = 0usize;
+            let mut ws = 0.0f64;
+            for &(gi, wx) in sx.as_slice() {
+                if gi < offset[0] || gi >= offset[0] + local_dims[0] {
+                    continue;
+                }
+                let li = gi - offset[0];
+                for &(gj, wy) in sy.as_slice() {
+                    if gj < offset[1] || gj >= offset[1] + local_dims[1] {
+                        continue;
+                    }
+                    let lj = gj - offset[1];
+                    let wxy = wx * wy;
+                    for &(gk, wz) in sz.as_slice() {
+                        if gk < offset[2] || gk >= offset[2] + local_dims[2] {
+                            continue;
+                        }
+                        let lk = gk - offset[2];
+                        let w = wxy * wz;
+                        let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
+                        sc[ns] = (c, w);
+                        ns += 1;
+                        if 1.0 - porosity.eps[c] >= phi_threshold {
+                            ws += w;
+                        }
+                    }
+                }
+            }
+            if ns == 0 {
+                continue;
+            }
+            if ws > 1.0e-14 {
+                let inv_ws = 1.0 / ws;
+                for entry in &mut sc[..ns] {
+                    if 1.0 - porosity.eps[entry.0] >= phi_threshold {
+                        entry.1 *= inv_ws;
+                    } else {
+                        entry.1 = 0.0;
+                    }
+                }
+            }
+            let mut eps_p = 0.0;
+            for &(c, w) in &sc[..ns] {
+                if w > 0.0 {
+                    eps_p += w * porosity.eps[c];
+                }
+            }
+            let phi_p = (1.0 - eps_p).max(drag_cfg.phi_min);
+            let v_bulk = p.volume / phi_p;
+            let law = permeability.law_for(idx);
+            for &(c, w) in &sc[..ns] {
+                if w > 0.0 {
+                    let ec = porosity.eps[c];
+                    let rho_c = (state.u[c].rho / ec).max(1e-30);
+                    let m_pred_c = (state.u[c].rho + dt * state.rhs[c].rho).max(1e-30);
+                    let inv_m = 1.0 / m_pred_c;
+                    let ux = (state.u[c].rho_u + dt * state.rhs[c].rho_u) * inv_m - p.vel[0];
+                    let uy = (state.u[c].rho_v + dt * state.rhs[c].rho_v) * inv_m - p.vel[1];
+                    let uz = (state.u[c].rho_w + dt * state.rhs[c].rho_w) * inv_m - p.vel[2];
+                    let speed = (ux * ux + uy * uy + uz * uz).sqrt();
+                    let beta = law.beta_df(ec, rho_c, drag_cfg.viscosity, speed);
+                    gc[c] += w * (v_bulk / mesh.cell_volume(c)) * beta;
+                }
+            }
+        }
+        gc
     } else {
         Vec::new()
     };
@@ -1282,15 +1424,10 @@ pub fn assemble_darcy_forchheimer_exchange_global_with_dt(
             porosity_cfg.kernel,
         );
 
-        // 1. Gather intrinsic gas state and pressure gradient using adjoint weights.
-        let mut rho = 0.0;
-        let mut u_g = [0.0; 3];
-        let mut m_g_pred = 0.0;
-        let mut u_g_pred = [0.0; 3];
-        let mut eps = 0.0;
-        let mut grad_p = [0.0; 3];
         let mut stencil_cells = [(0usize, 0.0f64); 27];
+        let mut stencil_ijk = [(0usize, 0usize, 0usize); 27];
         let mut n_stencil = 0usize;
+        let mut w_solid_sum = 0.0f64;
 
         for &(gi, wx) in sx.as_slice() {
             if gi < offset[0] || gi >= offset[0] + local_dims[0] {
@@ -1310,31 +1447,12 @@ pub fn assemble_darcy_forchheimer_exchange_global_with_dt(
                     let lk = gk - offset[2];
                     let w = wxy * wz;
                     let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
-                    let ec = porosity.eps[c];
-                    let u_intr = state.u[c] * (1.0 / ec);
-                    let prim = eos.cons_to_prim(&u_intr);
-                    let gp = cell_pressure_gradient(mesh, state, porosity, eos, li, lj, lk);
-
-                    rho += w * prim.rho;
-                    u_g[0] += w * prim.u;
-                    u_g[1] += w * prim.v;
-                    u_g[2] += w * prim.w;
-                    eps += w * ec;
-                    grad_p[0] += w * gp[0];
-                    grad_p[1] += w * gp[1];
-                    grad_p[2] += w * gp[2];
-
-                    if use_point_implicit {
-                        let m_pred_c = (state.u[c].rho + dt * state.rhs[c].rho).max(1e-30);
-                        let inv_m = 1.0 / m_pred_c;
-                        m_g_pred += w * m_pred_c;
-                        u_g_pred[0] += w * (state.u[c].rho_u + dt * state.rhs[c].rho_u) * inv_m;
-                        u_g_pred[1] += w * (state.u[c].rho_v + dt * state.rhs[c].rho_v) * inv_m;
-                        u_g_pred[2] += w * (state.u[c].rho_w + dt * state.rhs[c].rho_w) * inv_m;
-                    }
-
                     stencil_cells[n_stencil] = (c, w);
+                    stencil_ijk[n_stencil] = (li, lj, lk);
                     n_stencil += 1;
+                    if phi_threshold > 0.0 && 1.0 - porosity.eps[c] >= phi_threshold {
+                        w_solid_sum += w;
+                    }
                 }
             }
         }
@@ -1344,39 +1462,60 @@ pub fn assemble_darcy_forchheimer_exchange_global_with_dt(
             continue;
         }
 
-        // 2. Evaluate per-point Darcy–Forchheimer drag + pressure-gradient force.
+        if phi_threshold > 0.0 && w_solid_sum > 1.0e-14 {
+            let inv_ws = 1.0 / w_solid_sum;
+            for entry in &mut stencil_cells[..n_stencil] {
+                if 1.0 - porosity.eps[entry.0] >= phi_threshold {
+                    entry.1 *= inv_ws;
+                } else {
+                    entry.1 = 0.0;
+                }
+            }
+        }
+
+        // 1. Gather intrinsic gas state and pressure gradient using adjoint weights.
+        let mut rho = 0.0;
+        let mut u_g = [0.0; 3];
+        let mut m_g_pred = 0.0;
+        let mut u_g_pred = [0.0; 3];
+        let mut eps = 0.0;
+        let mut grad_p = [0.0; 3];
+
+        for s in 0..n_stencil {
+            let (c, w) = stencil_cells[s];
+            if w == 0.0 {
+                continue;
+            }
+            let (li, lj, lk) = stencil_ijk[s];
+            let ec = porosity.eps[c];
+            let u_intr = state.u[c] * (1.0 / ec);
+            let prim = eos.cons_to_prim(&u_intr);
+            let gp = cell_pressure_gradient(mesh, state, porosity, eos, li, lj, lk);
+
+            rho += w * prim.rho;
+            u_g[0] += w * prim.u;
+            u_g[1] += w * prim.v;
+            u_g[2] += w * prim.w;
+            eps += w * ec;
+            grad_p[0] += w * gp[0];
+            grad_p[1] += w * gp[1];
+            grad_p[2] += w * gp[2];
+
+            if use_point_implicit {
+                let m_pred_c = (state.u[c].rho + dt * state.rhs[c].rho).max(1e-30);
+                let inv_m = 1.0 / m_pred_c;
+                m_g_pred += w * m_pred_c;
+                u_g_pred[0] += w * (state.u[c].rho_u + dt * state.rhs[c].rho_u) * inv_m;
+                u_g_pred[1] += w * (state.u[c].rho_v + dt * state.rhs[c].rho_v) * inv_m;
+                u_g_pred[2] += w * (state.u[c].rho_w + dt * state.rhs[c].rho_w) * inv_m;
+            }
+        }
+
+        // 2. Evaluate per-point Darcy–Forchheimer drag + pressure-gradient force,
+        //    and deposit exact equal-and-opposite drag sink into CFD cells.
         let law = permeability.law_ref(idx);
         let phi_p = (1.0 - eps).max(drag_cfg.phi_min);
         let v_bulk = p.volume / phi_p;
-        let f_drag = if use_point_implicit {
-            let u_rel_pred = [
-                u_g_pred[0] - p.vel[0],
-                u_g_pred[1] - p.vel[1],
-                u_g_pred[2] - p.vel[2],
-            ];
-            let pi = point_implicit_darcy_forchheimer(
-                law,
-                eps,
-                rho,
-                drag_cfg.viscosity,
-                m_g_pred,
-                u_rel_pred,
-                dt,
-            );
-            [
-                v_bulk * pi.force_density[0],
-                v_bulk * pi.force_density[1],
-                v_bulk * pi.force_density[2],
-            ]
-        } else {
-            let u_rel = [u_g[0] - p.vel[0], u_g[1] - p.vel[1], u_g[2] - p.vel[2]];
-            let rel_speed =
-                (u_rel[0] * u_rel[0] + u_rel[1] * u_rel[1] + u_rel[2] * u_rel[2]).sqrt();
-            let beta = law.beta_df(eps, rho, drag_cfg.viscosity, rel_speed);
-            let coeff = v_bulk * beta;
-            [coeff * u_rel[0], coeff * u_rel[1], coeff * u_rel[2]]
-        };
-
         let f_pgrad = if drag_cfg.include_pressure_grad {
             [
                 -p.volume * grad_p[0],
@@ -1387,35 +1526,107 @@ pub fn assemble_darcy_forchheimer_exchange_global_with_dt(
             [0.0; 3]
         };
 
-        let drag_work = if drag_cfg.include_drag_work {
-            f_drag[0] * p.vel[0] + f_drag[1] * p.vel[1] + f_drag[2] * p.vel[2]
-        } else {
-            0.0
-        };
-
-        // 3. Deposit exact equal-and-opposite drag sink into CFD cells.
-        for &(c, w) in &stencil_cells[..n_stencil] {
-            let inv_vc = 1.0 / mesh.cell_volume(c);
-            let w_inv_v = w * inv_vc;
-            if use_point_implicit {
-                drag_rhs[c][0] += f_drag[0] * w_inv_v;
-                drag_rhs[c][1] += f_drag[1] * w_inv_v;
-                drag_rhs[c][2] += f_drag[2] * w_inv_v;
-                if drag_cfg.include_drag_work {
-                    drag_rhs[c][3] += drag_work * w_inv_v;
+        let f_drag = if use_point_implicit && !gamma_cell.is_empty() {
+            // Cell-exact point-implicit drag deposition: each cell `c` uses its
+            // own cumulative drag conductance `gamma_cell[c]` and predicted mass
+            // `m_pred_c`, driving steady-state solid-cell velocity to `O(K) -> 0`
+            // while conserving momentum identically (`Σ f_drag_p + Σ V_c s_c == 0`).
+            let mut f_sum = [0.0f64; 3];
+            for &(c, w) in &stencil_cells[..n_stencil] {
+                if w <= 0.0 {
+                    continue;
                 }
-            } else {
-                state.rhs[c].rho_u -= f_drag[0] * w_inv_v;
-                state.rhs[c].rho_v -= f_drag[1] * w_inv_v;
-                state.rhs[c].rho_w -= f_drag[2] * w_inv_v;
+                let vc = mesh.cell_volume(c);
+                let inv_vc = 1.0 / vc;
+                let ec = porosity.eps[c];
+                let rho_c = (state.u[c].rho / ec).max(1e-30);
+                let m_pred_c = (state.u[c].rho + dt * state.rhs[c].rho).max(1e-30);
+                let inv_m = 1.0 / m_pred_c;
+                let ux = (state.u[c].rho_u + dt * state.rhs[c].rho_u) * inv_m - p.vel[0];
+                let uy = (state.u[c].rho_v + dt * state.rhs[c].rho_v) * inv_m - p.vel[1];
+                let uz = (state.u[c].rho_w + dt * state.rhs[c].rho_w) * inv_m - p.vel[2];
+                let speed = (ux * ux + uy * uy + uz * uz).sqrt();
+                let beta = law.beta_df(ec, rho_c, drag_cfg.viscosity, speed);
+                let coeff = (w * v_bulk * beta) / (1.0 + dt * gamma_cell[c] * inv_m);
+                let fx = coeff * ux;
+                let fy = coeff * uy;
+                let fz = coeff * uz;
+                f_sum[0] += fx;
+                f_sum[1] += fy;
+                f_sum[2] += fz;
+                drag_rhs[c][0] += fx * inv_vc;
+                drag_rhs[c][1] += fy * inv_vc;
+                drag_rhs[c][2] += fz * inv_vc;
                 if drag_cfg.include_drag_work {
-                    state.rhs[c].rho_e -= drag_work * w_inv_v;
+                    let dw = fx * p.vel[0] + fy * p.vel[1] + fz * p.vel[2];
+                    drag_rhs[c][3] += dw * inv_vc;
                 }
+                totals.cfd_drag_sink[0] -= fx;
+                totals.cfd_drag_sink[1] -= fy;
+                totals.cfd_drag_sink[2] -= fz;
             }
-            totals.cfd_drag_sink[0] -= w * f_drag[0];
-            totals.cfd_drag_sink[1] -= w * f_drag[1];
-            totals.cfd_drag_sink[2] -= w * f_drag[2];
-        }
+            f_sum
+        } else {
+            let f_drag = if use_point_implicit {
+                let u_rel_pred = [
+                    u_g_pred[0] - p.vel[0],
+                    u_g_pred[1] - p.vel[1],
+                    u_g_pred[2] - p.vel[2],
+                ];
+                let pi = point_implicit_darcy_forchheimer(
+                    law,
+                    eps,
+                    rho,
+                    drag_cfg.viscosity,
+                    m_g_pred,
+                    u_rel_pred,
+                    dt,
+                );
+                [
+                    v_bulk * pi.force_density[0],
+                    v_bulk * pi.force_density[1],
+                    v_bulk * pi.force_density[2],
+                ]
+            } else {
+                let u_rel = [u_g[0] - p.vel[0], u_g[1] - p.vel[1], u_g[2] - p.vel[2]];
+                let rel_speed =
+                    (u_rel[0] * u_rel[0] + u_rel[1] * u_rel[1] + u_rel[2] * u_rel[2]).sqrt();
+                let beta = law.beta_df(eps, rho, drag_cfg.viscosity, rel_speed);
+                let coeff = v_bulk * beta;
+                [coeff * u_rel[0], coeff * u_rel[1], coeff * u_rel[2]]
+            };
+
+            let drag_work = if drag_cfg.include_drag_work {
+                f_drag[0] * p.vel[0] + f_drag[1] * p.vel[1] + f_drag[2] * p.vel[2]
+            } else {
+                0.0
+            };
+
+            // 3. Deposit exact equal-and-opposite drag sink into CFD cells.
+            for &(c, w) in &stencil_cells[..n_stencil] {
+                let inv_vc = 1.0 / mesh.cell_volume(c);
+                let w_inv_v = w * inv_vc;
+                if use_point_implicit {
+                    drag_rhs[c][0] += f_drag[0] * w_inv_v;
+                    drag_rhs[c][1] += f_drag[1] * w_inv_v;
+                    drag_rhs[c][2] += f_drag[2] * w_inv_v;
+                    if drag_cfg.include_drag_work {
+                        drag_rhs[c][3] += drag_work * w_inv_v;
+                    }
+                } else {
+                    state.rhs[c].rho_u -= f_drag[0] * w_inv_v;
+                    state.rhs[c].rho_v -= f_drag[1] * w_inv_v;
+                    state.rhs[c].rho_w -= f_drag[2] * w_inv_v;
+                    if drag_cfg.include_drag_work {
+                        state.rhs[c].rho_e -= drag_work * w_inv_v;
+                    }
+                }
+                totals.cfd_drag_sink[0] -= w * f_drag[0];
+                totals.cfd_drag_sink[1] -= w * f_drag[1];
+                totals.cfd_drag_sink[2] -= w * f_drag[2];
+            }
+            f_drag
+        };
 
         totals.pd_drag_force[0] += f_drag[0];
         totals.pd_drag_force[1] += f_drag[1];
@@ -1455,14 +1666,18 @@ pub fn darcy_forchheimer_source_system(
     porosity_cfg: Res<PorosityConfig>,
     permeability: Res<PointPermeability>,
     drag_cfg: Res<DragConfig>,
+    sharpening: Option<Res<InterfaceSharpeningConfig>>,
     mut forces: ResMut<InterphaseForceField>,
 ) {
     let mut state = reg.expect_mut::<CfdState>("CfdState not registered");
     let por = reg.expect::<PorosityField>("PorosityField not registered");
+    let global = GlobalUniformGrid::from_serial_mesh(&mesh);
+    let phi_th = sharpening.map_or(0.0, |s| s.phi_threshold);
 
     let mut stage_forces = Vec::new();
-    let totals = assemble_darcy_forchheimer_exchange_with_dt(
+    let totals = assemble_darcy_forchheimer_exchange_global_sharpened(
         &mesh,
+        &global,
         &mut state,
         &por,
         &*eos.0,
@@ -1471,6 +1686,7 @@ pub fn darcy_forchheimer_source_system(
         *porosity_cfg,
         *drag_cfg,
         solver.dt,
+        phi_th,
         &mut stage_forces,
     );
 

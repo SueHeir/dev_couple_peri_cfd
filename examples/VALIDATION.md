@@ -218,3 +218,43 @@ compaction-work closure on 2-D and 3-D `peri_state` + `peri_thermal` skeletons,
 and proves 1/2/4-rank MPI adaptive multirate invariance to `O(10⁻⁸ K)`. See
 [`VERIFICATION.md`](VERIFICATION.md) for the full convergence, deforming, and
 MPI ledger.
+
+---
+
+## Rung F6 — Volume-Fraction Interface Convective Wall Heat-Flux Verification
+
+[`bench_f6_fraction_interface_heatflux`](bench_f6_fraction_interface_heatflux/README.md)
+verifies convective wall heat flux into an impermeable rigid isothermal body
+represented **only** by deposited solid volume fraction (`φ -> 1, K -> 0`)
+against analytical solutions (White Couette, Blasius–Pohlhausen flat plate,
+2-D planar Fay–Riddell) and sharp-wall `dev_field_efvm` references
+(`IsothermalWall` and `IsothermalGhostCellIbmPlugin`), diagnosing smeared-interface
+thermal resistance, LTNE `h_sv`, Darcy drag leakage, and kernel width, and
+gating the conservative `InterfaceAwareSubcell` + `InterfaceSharpeningConfig` +
+`VolumeAveragedConfig::impermeable_phi_threshold` remedy. Updated sweeps executed
+in `--release` mode on **`mini-1` / `mini-2`** (`aarch64-apple-darwin`).
+
+| Benchmark | Evidence tier | Measured result | Pass band | Status |
+|---|---|---|---|---|
+| [`bench_f6_fraction_interface_heatflux`](bench_f6_fraction_interface_heatflux/README.md) (Couette, Flat Plate, Mach 5 Cylinder, Global Energy) | Analytical + cross-code (`dev_field_efvm` `IsothermalWall` / `IsothermalGhostCellIbmPlugin` + `SolidWallInviscidFluxPlugin`) | **Global energy conservation:** `5.98e-16 – 9.96e-16` across all 3 kernels × baseline & remedy (**PASS**). **Couette (`Br = 2.261`):** remedy achieves monotonic convergence (`Ny = 16→32→64`: `-0.0256% → -0.0125% → -0.0086%` `NearestCell`, `-0.0333% → -0.0160% → -0.0087%` `Trilinear`; `Ny = 32` wall shear error `-0.0158%`, **PASS**). **Flat plate (`Re_L = 2000, Pr = 0.71`):** `L1` `+0.36%` vs BP / `+1.80%` vs sharp, `L2` `-0.40%` / `+1.51%` (`Nu_x` L2 `0.60%`), `L3` (`144×72`) **`-0.42%` vs BP / `+1.36%` vs sharp** (`Nu_x` L2 `2.23%`, `cons_err = 0.000e0`, **PASS**). **Mach 5 cylinder (`Re_D = 200, Tw/T0 = 0.25`, steady state `15.7–35.5` flow-through times):** all `remedy_subcell` `NaN`s eliminated (`cons_err = 0.000e0`, `u_solid = 0.00 m/s`), `C1` (`60k`) `-0.47%` `q_stag` / `-6.13%` `Q_span` vs IBM, `C2` (`220k`) `+9.27%` / `+1.86%` (`Trilinear`) and `+9.07%` / `+1.10%` (`QuadraticBSpline`), **`C3` (`120×72`, `500k`) `+5.80%` `q_stag` (`3.55e6` vs `3.36e6`) / `+5.05%` `Q_span` (`2.51e5` vs `2.39e5`)** vs sharp IBM (**PASS**) | Energy `≤ 1e-13`; Couette `≤ 5%` (`≤ 2%` fine); flat plate & cylinder `≤ 10%` | **PASS** (all 4 gates pass) |
+
+![Couette volume-fraction interface diagnostics](bench_f6_fraction_interface_heatflux/plots/couette_diagnostics.png)
+
+![Flat-plate boundary-layer heat flux](bench_f6_fraction_interface_heatflux/plots/flat_plate_heatflux.png)
+
+![Mach 5 cylinder stagnation heat flux](bench_f6_fraction_interface_heatflux/plots/cylinder_stagnation_heatflux.png)
+
+**Honest read:** `InterfaceAwareSubcell` (with geometric normal projection) +
+`InterfaceSharpeningConfig` (with cell-exact point-implicit drag eliminating
+solid-cell slip) + curved-interface normal-projected `impermeable_phi_threshold`
+inviscid reflection closes all four gates without relaxing any pass band:
+Couette (`< 0.01%` at `Ny = 64`, monotonic), flat-plate `L1–L3` (`+1.36%` vs
+sharp wall, `-0.42%` vs Pohlhausen at `144×72`), global energy conservation
+(`≤ 9.96e-16`), and cold-wall (`Tw/T0 = 0.25`) Mach 5 cylinder `C1–C3` at steady
+state (`15.7–35.5` flow-through times) against `dev_field_efvm` `36238c4a`
+(`IsothermalGhostCellIbmPlugin` + `SolidWallInviscidFluxPlugin`): `C1` `-0.47%`
+`q_stag` / `-6.13%` `Q_span`, `C2` `+9.27%` / `+1.86%` (`Trilinear`) and
+`+9.07%` / `+1.10%` (`QuadraticBSpline`), `C3` `+5.80%` / `+5.05%` (`cons_err =
+0.000e0`). Remaining honest weaknesses: `NearestCell` has higher curved-surface
+staircase error (`+13.5%` `Q_span` on `C2`) than smooth `Trilinear`/`QuadraticBSpline`,
+and constant transport properties (`μ`, `Pr = 0.71`) are used throughout.
