@@ -31,6 +31,7 @@ pub mod mpi_util;
 pub mod multirate;
 pub mod point_source;
 pub mod quasi_steady;
+pub mod redeposit;
 pub mod seam;
 pub mod snapshot;
 pub mod solid;
@@ -116,6 +117,12 @@ pub mod prelude {
         OpenChannelCvFluxes, OpenChannelCvSpec, PorousFlowAdvanceMode, QuasiSteadyAdvancePlugin,
         QuasiSteadyConfig, QuasiSteadyDriverState, QuasiSteadyReport, QuasiSteadySoaBuffers,
         WeissSmithPrecondConfig, DUAL_TIME_PRE_UPDATE_LABEL,
+    };
+    pub use crate::redeposit::{
+        redeposit_and_preserve_intrinsic, redeposit_and_preserve_intrinsic_ramped,
+        redeposit_and_preserve_intrinsic_ramped_with_config,
+        rescale_conserved_preserve_intrinsic, RampedRedepositBuffers, RampedRedepositConfig,
+        RampedRedepositPlugin, RampedRedepositReport,
     };
     #[cfg(feature = "mpi-routing")]
     pub use crate::seam::{
