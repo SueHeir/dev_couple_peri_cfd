@@ -232,6 +232,14 @@ pub struct InterphaseHeatTransfer {
     pub q_watts: Vec<f64>,
     /// Compensated sum `Σ_p Q̇_{gs,p}` \[W\] over all coupled points.
     pub total_q_watts: f64,
+    /// Whether the most recently imported `q_dot_solid` payload has already
+    /// been written into `PeriThermalAtom.heat_source` on `PeriNs`.
+    ///
+    /// Reset to `false` by [`import_heat_exchange`] and set to `true` after
+    /// [`apply_interphase_heat_source_system`] writes it on substep 1 of a
+    /// multirate solid advance so subsequent solid substeps preserve each
+    /// atom's migrated/permuted `heat_source` column under MPI.
+    pub applied: bool,
 }
 
 /// Per-cell volumetric gas energy source `S_{E,c}` [W/m³_bulk] deposited on
@@ -1417,16 +1425,25 @@ pub fn import_heat_exchange(
     dst.q_watts.clear();
     dst.q_watts.extend_from_slice(&src.q_watts);
     dst.total_q_watts = src.total_q_watts;
+    dst.applied = false;
 }
 
-/// PD sub-App `PreForce` system: write imported interphase heat sources into
-/// `PeriThermalAtom.heat_source` (zeroing any uncoupled / fictitious points).
+/// PD sub-App `PreForce` / `PreInitialIntegration` system: write imported
+/// interphase heat sources into `PeriThermalAtom.heat_source` (zeroing any
+/// uncoupled / fictitious points).
+///
+/// Applies each imported payload once (before any `comm_exchange` or
+/// `sort_atoms_by_bin` permutation on substep 1 of a multirate advance) so
+/// subsequent solid substeps retain the atom-aligned `heat_source` column.
 pub fn apply_interphase_heat_source_system(
     atoms: Res<Atom>,
     reg: Res<AtomDataRegistry>,
-    heat: Res<InterphaseHeatTransfer>,
+    mut heat: ResMut<InterphaseHeatTransfer>,
     solid_frac: Option<Res<PeriSolidFraction>>,
 ) {
+    if heat.applied {
+        return;
+    }
     let nlocal = atoms.nlocal() as usize;
     let mut th = reg.expect_mut::<PeriThermalAtom>("PeriThermalAtom not registered");
     for s in th.heat_source[..nlocal].iter_mut() {
@@ -1438,6 +1455,7 @@ pub fn apply_interphase_heat_source_system(
             th.heat_source[idx] = phi * q_dot;
         }
     }
+    heat.applied = true;
 }
 
 /// Assemble a `grass_multi` parent [`App`] for two-temperature (LTNE) coupled
@@ -1911,6 +1929,7 @@ thermo = 100
             q_dot_solid: vec![q_dot_solid; n_pts],
             q_watts: vec![0.0; n_pts],
             total_q_watts: 0.0,
+            applied: false,
         });
         app.prepare();
 

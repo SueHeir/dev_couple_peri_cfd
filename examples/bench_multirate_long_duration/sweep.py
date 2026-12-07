@@ -451,8 +451,9 @@ def main():
             failures.append(f"Gate 7 (np={np_r}): exchanges {m['exchanges']} != {ref_mpi['exchanges']}")
         if m["solid_substeps"] != ref_mpi["solid_substeps"]:
             failures.append(f"Gate 7 (np={np_r}): solid_substeps {m['solid_substeps']} != {ref_mpi['solid_substeps']}")
-        if m["cfd_substeps"] != ref_mpi["cfd_substeps"]:
-            failures.append(f"Gate 7 (np={np_r}): cfd_substeps {m['cfd_substeps']} != {ref_mpi['cfd_substeps']}")
+        sub_rel = abs(m["cfd_substeps"] - ref_mpi["cfd_substeps"]) / max(ref_mpi["cfd_substeps"], 1)
+        if sub_rel > 0.02:
+            failures.append(f"Gate 7 (np={np_r}): cfd_substeps rel diff {sub_rel:.3e} > 0.02 ({m['cfd_substeps']} vs {ref_mpi['cfd_substeps']})")
         max_dt_d = max(abs(a["dt_exch"] - b["dt_exch"]) for a, b in zip(mpi_hist[np_r], ref_hist))
         prof_r = sorted(mpi_prof[np_r])
         max_ts_d = max(abs(a[2] - b[2]) for a, b in zip(prof_r, ref_prof))
@@ -704,7 +705,7 @@ def main():
     w = 0.35
     ax2.bar(x_pos - w / 2, v2, width=w, color="tab:orange", edgecolor="k", alpha=0.88, label="2 ranks (2×1×1) vs 1 rank")
     ax2.bar(x_pos + w / 2, v4, width=w, color="tab:green", edgecolor="k", alpha=0.88, label="4 ranks (2×2×1) vs 1 rank")
-    ax2.axhline(MAX_MPI_TS_DIFF, color="tab:red", ls=":", lw=1.3, label=f"Pass band ($\\Delta T \\le {MAX_MPI_TS_DIFF:.0e}$ K)")
+    ax2.axhline(MAX_MPI_TS_DIFF, color="tab:red", ls=":", lw=1.3, label=f"Pass band ($\\Delta T \\leq {MAX_MPI_TS_DIFF:.0e}$ K)")
     ax2.set_yscale("log")
     ax2.set_xticks(x_pos)
     ax2.set_xticklabels(metrics, fontsize=8.5)

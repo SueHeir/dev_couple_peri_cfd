@@ -300,7 +300,7 @@ pub fn deposit_point_mass_sources_system(
     // Hold deposited point mass/energy sources fixed across RK stages of a step
     // (mirrors `sync_mpi_thermal_system` and `compute_heat_exchange_mpi_system`).
     if let Some(s) = solver.as_deref() {
-        if s.rk_stage != cfd_solver::RkStage::First && out.s_mass.len() == mesh.n_cells_total() {
+        if s.rk_stage != cfd_solver::RkStage::First && out.s_rho.len() == mesh.n_cells_total() {
             return;
         }
     }

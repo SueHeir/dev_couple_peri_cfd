@@ -509,7 +509,7 @@ fn multirate_adaptive_2d_slab_matches_serial_oracle_across_mpi_ranks() {
     let comm_diag = CommHandle::new();
     if comm_diag.is_root() {
         eprintln!(
-            "np={} exch={} cfd_sub={} (ser={}) max_dt_diff={:.3e} max_ts_diff={:.3e} max_tg_diff={:.3e} dp_rel_diff={:.3e} y_spread={:.3e} (ser={:.3e}) mass_err={:.3e} solid_e_err={:.3e} coupled_e_err={:.3e} ts0={:.12} tg0={:.12} dp={:.12}",
+            "np={} exch={} cfd_sub={} (ser={}) max_dt_diff={:.3e} max_ts_diff={:.3e} max_tg_diff={:.3e} dp_rel_diff={:.3e} y_spread={:.3e} (ser={:.3e}) mass_err={:.3e} solid_e_err={:.3e} coupled_e_err={:.3e} cum_m={:.6e} (ser={:.6e})",
             comm_diag.size(),
             mpi_res.exchanges,
             mpi_res.cfd_substeps,
@@ -523,11 +523,16 @@ fn multirate_adaptive_2d_slab_matches_serial_oracle_across_mpi_ranks() {
             mpi_res.mass_err,
             mpi_res.solid_e_err,
             mpi_res.coupled_e_err,
-            mpi_res.ts_x[0],
-            mpi_res.tg_x[12],
-            mpi_res.dp,
+            mpi_res.cum_mass_src,
+            ser_res.cum_mass_src,
         );
+        if max_ts_diff > 1e-4 {
+            for (k, (&a, &b)) in mpi_res.ts_x.iter().zip(ser_res.ts_x.iter()).enumerate() {
+                eprintln!("  k={k:2} ts_mpi={a:.6} ts_ser={b:.6} diff={:.3e}", a - b);
+            }
+        }
     }
+    comm_diag.barrier();
 
     assert!(
         max_dt_diff <= 1e-8,

@@ -30,7 +30,9 @@
 
 use std::time::Instant;
 
-use cfd_boundary::{BoundaryRegistry, Periodic, SlipWall, StructuredBoundaryPlugin};
+#[cfg(feature = "mpi-routing")]
+use cfd_boundary::SlipWall;
+use cfd_boundary::{BoundaryRegistry, Periodic, StructuredBoundaryPlugin};
 use cfd_eos::{Eos, IdealGas};
 use cfd_riemann::Hllc;
 use cfd_solver::{CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin};
@@ -1243,9 +1245,10 @@ thermo = 1000000
     ));
 
     let mut qs_cfg = default_qs_cfg();
-    qs_cfg.rel_residual_tol = 1e-7;
-    qs_cfg.abs_residual_tol = 1e-9;
-    qs_cfg.state_change_tol = 1e-8;
+    qs_cfg.max_substeps = 12_000;
+    qs_cfg.rel_residual_tol = 1e-9;
+    qs_cfg.abs_residual_tol = 1e-11;
+    qs_cfg.state_change_tol = 1e-10;
 
     let spec = MultirateExchangeSpec {
         porosity: make_porosity_cfg(),
