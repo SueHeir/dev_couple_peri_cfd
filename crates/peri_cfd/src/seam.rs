@@ -1076,6 +1076,7 @@ mod mpi_routing {
         routed_closure_flat: Vec<f64>,
         recv_scratch: Vec<f64>,
         drag_rhs_scratch: Vec<[f64; 4]>,
+        gamma_cell_scratch: Vec<f64>,
         stage_forces_scratch: Vec<PointForce>,
     }
 
@@ -2174,8 +2175,14 @@ mod mpi_routing {
         let local_dims = mesh.dims();
         let ng = mesh.n_ghost();
         let offset = global.local_offset(mesh);
-        let use_point_implicit =
-            drag_cfg.integration == DragIntegration::PointImplicit && dt > 0.0;
+        let use_cell_exact = dt > 0.0
+            && drag_cfg.integration == DragIntegration::CellExactPointImplicit
+            && (permeability.laws.is_empty() || comm.size() == 1);
+        let use_point_implicit = dt > 0.0
+            && matches!(
+                drag_cfg.integration,
+                DragIntegration::PointImplicit | DragIntegration::CellExactPointImplicit
+            );
         let n_routed = bufs.global_points.len();
 
         // Pass 1: local weighted stencil gather over routed points only.
@@ -2258,6 +2265,279 @@ mod mpi_routing {
 
         // Pass 2: sparse reverse reduction to owning PD ranks.
         bufs.reverse_reduce_f64_internal(comm, DRAG_GATHER_STRIDE);
+
+        if use_cell_exact {
+            // Cell-exact point-implicit MPI path:
+            // 3. Owner computes `v_bulk` and `f_pgrad` from globally reduced `eps` and `grad_p`.
+            out_forces.clear();
+            out_forces.reserve(bufs.local_count);
+            bufs.owned_closure_flat.resize(bufs.local_count, 0.0);
+
+            let mut local_pd_pgrad_force = [0.0f64; 3];
+            for k in 0..bufs.local_count {
+                let p = bufs.local_points[k];
+                let b = k * DRAG_GATHER_STRIDE;
+                let s = &bufs.owned_reduced_soa[b..b + DRAG_GATHER_STRIDE];
+                let eps = s[4];
+                let grad_p = [s[5], s[6], s[7]];
+                let phi_p = (1.0 - eps).max(drag_cfg.phi_min);
+                bufs.owned_closure_flat[k] = p.volume / phi_p;
+                let f_pgrad = if drag_cfg.include_pressure_grad {
+                    [
+                        -p.volume * grad_p[0],
+                        -p.volume * grad_p[1],
+                        -p.volume * grad_p[2],
+                    ]
+                } else {
+                    [0.0; 3]
+                };
+                local_pd_pgrad_force[0] += f_pgrad[0];
+                local_pd_pgrad_force[1] += f_pgrad[1];
+                local_pd_pgrad_force[2] += f_pgrad[2];
+                out_forces.push(PointForce {
+                    drag: [0.0; 3],
+                    pressure_grad: f_pgrad,
+                });
+            }
+
+            // 4. Forward-scatter `v_bulk` (stride 1) to overlapping CFD ranks.
+            bufs.forward_exchange_closure_internal(comm, 1);
+
+            // 5a. Accumulate exact cell-local drag conductance `gamma_cell[c]`.
+            bufs.gamma_cell_scratch.resize(state.rhs.len(), 0.0);
+            bufs.gamma_cell_scratch.fill(0.0);
+            bufs.drag_rhs_scratch.resize(state.rhs.len(), [0.0; 4]);
+            bufs.drag_rhs_scratch.fill([0.0; 4]);
+
+            for idx in 0..n_routed {
+                let p = bufs.global_points[idx];
+                let v_bulk = bufs.routed_closure_flat[idx];
+                let law = if permeability.laws.is_empty() {
+                    &permeability.default_law
+                } else if !bufs.global_laws.is_empty() {
+                    bufs.global_laws
+                        .get(idx)
+                        .unwrap_or(&permeability.default_law)
+                } else {
+                    permeability.law_ref(idx)
+                };
+                let sx = axis_stencil(
+                    p.pos[0],
+                    global.bounds_lo[0],
+                    global.bounds_hi[0],
+                    global.dims[0],
+                    porosity_cfg.wrap.periodic[0],
+                    porosity_cfg.kernel,
+                );
+                let sy = axis_stencil(
+                    p.pos[1],
+                    global.bounds_lo[1],
+                    global.bounds_hi[1],
+                    global.dims[1],
+                    porosity_cfg.wrap.periodic[1],
+                    porosity_cfg.kernel,
+                );
+                let sz = axis_stencil(
+                    p.pos[2],
+                    global.bounds_lo[2],
+                    global.bounds_hi[2],
+                    global.dims[2],
+                    porosity_cfg.wrap.periodic[2],
+                    porosity_cfg.kernel,
+                );
+                for &(gi, wx) in sx.as_slice() {
+                    if gi < offset[0] || gi >= offset[0] + local_dims[0] {
+                        continue;
+                    }
+                    let li = gi - offset[0];
+                    for &(gj, wy) in sy.as_slice() {
+                        if gj < offset[1] || gj >= offset[1] + local_dims[1] {
+                            continue;
+                        }
+                        let lj = gj - offset[1];
+                        let wxy = wx * wy;
+                        for &(gk, wz) in sz.as_slice() {
+                            if gk < offset[2] || gk >= offset[2] + local_dims[2] {
+                                continue;
+                            }
+                            let lk = gk - offset[2];
+                            let w = wxy * wz;
+                            if w <= 0.0 {
+                                continue;
+                            }
+                            let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
+                            let ec = porosity.eps[c];
+                            let rho_c = (state.u[c].rho / ec).max(1e-30);
+                            let m_pred_c = (state.u[c].rho + dt * state.rhs[c].rho).max(1e-30);
+                            let inv_m = 1.0 / m_pred_c;
+                            let ux =
+                                (state.u[c].rho_u + dt * state.rhs[c].rho_u) * inv_m - p.vel[0];
+                            let uy =
+                                (state.u[c].rho_v + dt * state.rhs[c].rho_v) * inv_m - p.vel[1];
+                            let uz =
+                                (state.u[c].rho_w + dt * state.rhs[c].rho_w) * inv_m - p.vel[2];
+                            let speed = (ux * ux + uy * uy + uz * uz).sqrt();
+                            let beta = law.beta_df(ec, rho_c, drag_cfg.viscosity, speed);
+                            bufs.gamma_cell_scratch[c] +=
+                                w * (v_bulk / mesh.cell_volume(c)) * beta;
+                        }
+                    }
+                }
+            }
+
+            // 5b. Evaluate cell-exact point-implicit drag force per (point, cell) pair.
+            bufs.partial_soa.resize(n_routed * 3, 0.0);
+            bufs.partial_soa.fill(0.0);
+            let mut local_cfd_sink = [0.0f64; 3];
+            for idx in 0..n_routed {
+                let p = bufs.global_points[idx];
+                let v_bulk = bufs.routed_closure_flat[idx];
+                let law = if permeability.laws.is_empty() {
+                    &permeability.default_law
+                } else if !bufs.global_laws.is_empty() {
+                    bufs.global_laws
+                        .get(idx)
+                        .unwrap_or(&permeability.default_law)
+                } else {
+                    permeability.law_ref(idx)
+                };
+                let sx = axis_stencil(
+                    p.pos[0],
+                    global.bounds_lo[0],
+                    global.bounds_hi[0],
+                    global.dims[0],
+                    porosity_cfg.wrap.periodic[0],
+                    porosity_cfg.kernel,
+                );
+                let sy = axis_stencil(
+                    p.pos[1],
+                    global.bounds_lo[1],
+                    global.bounds_hi[1],
+                    global.dims[1],
+                    porosity_cfg.wrap.periodic[1],
+                    porosity_cfg.kernel,
+                );
+                let sz = axis_stencil(
+                    p.pos[2],
+                    global.bounds_lo[2],
+                    global.bounds_hi[2],
+                    global.dims[2],
+                    porosity_cfg.wrap.periodic[2],
+                    porosity_cfg.kernel,
+                );
+                let mut f_sum = [0.0f64; 3];
+                for &(gi, wx) in sx.as_slice() {
+                    if gi < offset[0] || gi >= offset[0] + local_dims[0] {
+                        continue;
+                    }
+                    let li = gi - offset[0];
+                    for &(gj, wy) in sy.as_slice() {
+                        if gj < offset[1] || gj >= offset[1] + local_dims[1] {
+                            continue;
+                        }
+                        let lj = gj - offset[1];
+                        let wxy = wx * wy;
+                        for &(gk, wz) in sz.as_slice() {
+                            if gk < offset[2] || gk >= offset[2] + local_dims[2] {
+                                continue;
+                            }
+                            let lk = gk - offset[2];
+                            let w = wxy * wz;
+                            if w <= 0.0 {
+                                continue;
+                            }
+                            let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
+                            let inv_vc = 1.0 / mesh.cell_volume(c);
+                            let ec = porosity.eps[c];
+                            let rho_c = (state.u[c].rho / ec).max(1e-30);
+                            let m_pred_c = (state.u[c].rho + dt * state.rhs[c].rho).max(1e-30);
+                            let inv_m = 1.0 / m_pred_c;
+                            let ux =
+                                (state.u[c].rho_u + dt * state.rhs[c].rho_u) * inv_m - p.vel[0];
+                            let uy =
+                                (state.u[c].rho_v + dt * state.rhs[c].rho_v) * inv_m - p.vel[1];
+                            let uz =
+                                (state.u[c].rho_w + dt * state.rhs[c].rho_w) * inv_m - p.vel[2];
+                            let speed = (ux * ux + uy * uy + uz * uz).sqrt();
+                            let beta = law.beta_df(ec, rho_c, drag_cfg.viscosity, speed);
+                            let coeff = (w * v_bulk * beta)
+                                / (1.0 + dt * bufs.gamma_cell_scratch[c] * inv_m);
+                            let fx = coeff * ux;
+                            let fy = coeff * uy;
+                            let fz = coeff * uz;
+                            f_sum[0] += fx;
+                            f_sum[1] += fy;
+                            f_sum[2] += fz;
+                            bufs.drag_rhs_scratch[c][0] += fx * inv_vc;
+                            bufs.drag_rhs_scratch[c][1] += fy * inv_vc;
+                            bufs.drag_rhs_scratch[c][2] += fz * inv_vc;
+                            if drag_cfg.include_drag_work {
+                                let dw = fx * p.vel[0] + fy * p.vel[1] + fz * p.vel[2];
+                                bufs.drag_rhs_scratch[c][3] += dw * inv_vc;
+                            }
+                            local_cfd_sink[0] -= fx;
+                            local_cfd_sink[1] -= fy;
+                            local_cfd_sink[2] -= fz;
+                        }
+                    }
+                }
+                let b = idx * 3;
+                bufs.partial_soa[b] = f_sum[0];
+                bufs.partial_soa[b + 1] = f_sum[1];
+                bufs.partial_soa[b + 2] = f_sum[2];
+            }
+
+            for (rhs, d) in state.rhs.iter_mut().zip(bufs.drag_rhs_scratch.iter()) {
+                rhs.rho_u -= d[0];
+                rhs.rho_v -= d[1];
+                rhs.rho_w -= d[2];
+                rhs.rho_e -= d[3];
+            }
+
+            // 6. Reverse-reduce per-point drag forces back to owning PD ranks.
+            bufs.reverse_reduce_f64_internal(comm, 3);
+            let mut local_pd_drag_force = [0.0f64; 3];
+            for (k, out_f) in out_forces.iter_mut().enumerate().take(bufs.local_count) {
+                let b = k * 3;
+                let fd = [
+                    bufs.owned_reduced_soa[b],
+                    bufs.owned_reduced_soa[b + 1],
+                    bufs.owned_reduced_soa[b + 2],
+                ];
+                out_f.drag = fd;
+                local_pd_drag_force[0] += fd[0];
+                local_pd_drag_force[1] += fd[1];
+                local_pd_drag_force[2] += fd[2];
+            }
+
+            let (cfd_drag_sink, pd_drag_force, pd_pgrad_force) = if comm.size() > 1 {
+                (
+                    [
+                        comm.all_reduce_sum_f64(local_cfd_sink[0]),
+                        comm.all_reduce_sum_f64(local_cfd_sink[1]),
+                        comm.all_reduce_sum_f64(local_cfd_sink[2]),
+                    ],
+                    [
+                        comm.all_reduce_sum_f64(local_pd_drag_force[0]),
+                        comm.all_reduce_sum_f64(local_pd_drag_force[1]),
+                        comm.all_reduce_sum_f64(local_pd_drag_force[2]),
+                    ],
+                    [
+                        comm.all_reduce_sum_f64(local_pd_pgrad_force[0]),
+                        comm.all_reduce_sum_f64(local_pd_pgrad_force[1]),
+                        comm.all_reduce_sum_f64(local_pd_pgrad_force[2]),
+                    ],
+                )
+            } else {
+                (local_cfd_sink, local_pd_drag_force, local_pd_pgrad_force)
+            };
+
+            return DragExchangeTotals {
+                cfd_drag_sink,
+                pd_drag_force,
+                pd_pgrad_force,
+            };
+        }
 
         // Pass 3: evaluate nonlinear Darcy–Forchheimer closure once per owned PD point.
         out_forces.clear();

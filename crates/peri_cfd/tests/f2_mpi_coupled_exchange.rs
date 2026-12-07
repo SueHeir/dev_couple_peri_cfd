@@ -744,7 +744,7 @@ fn verify_localized_slab_and_empty_ranks(comm: &MpiCommBackend) {
     }
 
     let serial_state = populate_analytic_state(&serial_mesh, &global, &serial_por, &eos);
-    let mut sub_state = populate_analytic_state(&sub_mesh, &global, &sub_por, &eos);
+    let sub_state = populate_analytic_state(&sub_mesh, &global, &sub_por, &eos);
 
     // Interpolation with empty sender & receiver ranks.
     let serial_gas =
@@ -772,71 +772,78 @@ fn verify_localized_slab_and_empty_ranks(comm: &MpiCommBackend) {
         permeability: 1.5e-7,
         forchheimer: 140.0,
     });
-    let dcfg = DragConfig {
-        viscosity: 1.85e-5,
-        include_pressure_grad: true,
-        include_drag_work: true,
-        stage_weights: StageWeightScheme::TvdRk3,
-        phi_min: 1e-12,
-        integration: DragIntegration::PointImplicit,
-    };
-    let mut serial_state_drag = populate_analytic_state(&serial_mesh, &global, &serial_por, &eos);
-    let mut serial_forces = Vec::new();
-    let serial_totals = assemble_darcy_forchheimer_exchange_with_dt(
-        &serial_mesh,
-        &mut serial_state_drag,
-        &serial_por,
-        &eos,
-        &all_pts,
-        &perm,
-        pcfg,
-        dcfg,
-        1e-5,
-        &mut serial_forces,
-    );
-    let mut mpi_forces = Vec::new();
-    let mpi_totals = assemble_darcy_forchheimer_exchange_mpi_with_dt(
-        &sub_mesh,
-        &global,
-        &mut sub_state,
-        &sub_por,
-        &eos,
-        &perm,
-        pcfg,
-        dcfg,
-        1e-5,
-        comm,
-        &mut bufs,
-        &mut mpi_forces,
-    );
-    assert_eq!(mpi_forces.len(), local_pts.len());
-    let pair_res = norm3([
-        mpi_totals.cfd_drag_sink[0] + mpi_totals.pd_drag_force[0],
-        mpi_totals.cfd_drag_sink[1] + mpi_totals.pd_drag_force[1],
-        mpi_totals.cfd_drag_sink[2] + mpi_totals.pd_drag_force[2],
-    ]) / norm3(mpi_totals.pd_drag_force).max(1e-30);
-    assert!(pair_res < 1e-13);
-    let tot_err = norm3([
-        mpi_totals.pd_drag_force[0] - serial_totals.pd_drag_force[0],
-        mpi_totals.pd_drag_force[1] - serial_totals.pd_drag_force[1],
-        mpi_totals.pd_drag_force[2] - serial_totals.pd_drag_force[2],
-    ]) / norm3(serial_totals.pd_drag_force).max(1e-30);
-    assert!(tot_err < 1e-13);
+    for &integration in &[
+        DragIntegration::PointImplicit,
+        DragIntegration::CellExactPointImplicit,
+    ] {
+        let dcfg = DragConfig {
+            viscosity: 1.85e-5,
+            include_pressure_grad: true,
+            include_drag_work: true,
+            stage_weights: StageWeightScheme::TvdRk3,
+            phi_min: 1e-12,
+            integration,
+        };
+        let mut serial_state_drag = populate_analytic_state(&serial_mesh, &global, &serial_por, &eos);
+        let mut sub_state_drag = populate_analytic_state(&sub_mesh, &global, &sub_por, &eos);
+        let mut serial_forces = Vec::new();
+        let serial_totals = assemble_darcy_forchheimer_exchange_with_dt(
+            &serial_mesh,
+            &mut serial_state_drag,
+            &serial_por,
+            &eos,
+            &all_pts,
+            &perm,
+            pcfg,
+            dcfg,
+            1e-5,
+            &mut serial_forces,
+        );
+        let mut mpi_forces = Vec::new();
+        let mpi_totals = assemble_darcy_forchheimer_exchange_mpi_with_dt(
+            &sub_mesh,
+            &global,
+            &mut sub_state_drag,
+            &sub_por,
+            &eos,
+            &perm,
+            pcfg,
+            dcfg,
+            1e-5,
+            comm,
+            &mut bufs,
+            &mut mpi_forces,
+        );
+        assert_eq!(mpi_forces.len(), local_pts.len());
+        let pair_res = norm3([
+            mpi_totals.cfd_drag_sink[0] + mpi_totals.pd_drag_force[0],
+            mpi_totals.cfd_drag_sink[1] + mpi_totals.pd_drag_force[1],
+            mpi_totals.cfd_drag_sink[2] + mpi_totals.pd_drag_force[2],
+        ]) / norm3(mpi_totals.pd_drag_force).max(1e-30);
+        assert!(pair_res < 1e-13);
+        let tot_err = norm3([
+            mpi_totals.pd_drag_force[0] - serial_totals.pd_drag_force[0],
+            mpi_totals.pd_drag_force[1] - serial_totals.pd_drag_force[1],
+            mpi_totals.pd_drag_force[2] - serial_totals.pd_drag_force[2],
+        ]) / norm3(serial_totals.pd_drag_force).max(1e-30);
+        assert!(tot_err < 1e-13);
 
-    for k in 0..lnk {
-        for j in 0..lnj {
-            for i in 0..lni {
-                let c_sub = sub_mesh.idx_raw(i + ng, j + ng, k + ng);
-                let c_ser = serial_mesh.idx_raw(
-                    offset[0] + i + ng,
-                    offset[1] + j + ng,
-                    offset[2] + k + ng,
-                );
-                assert!(
-                    (sub_state.rhs[c_sub].rho_u - serial_state_drag.rhs[c_ser].rho_u).abs()
-                        / serial_state_drag.rhs[c_ser].rho_u.abs().max(1.0)
-                        < 1e-12
-                );
+        for k in 0..lnk {
+            for j in 0..lnj {
+                for i in 0..lni {
+                    let c_sub = sub_mesh.idx_raw(i + ng, j + ng, k + ng);
+                    let c_ser = serial_mesh.idx_raw(
+                        offset[0] + i + ng,
+                        offset[1] + j + ng,
+                        offset[2] + k + ng,
+                    );
+                    assert!(
+                        (sub_state_drag.rhs[c_sub].rho_u - serial_state_drag.rhs[c_ser].rho_u)
+                            .abs()
+                            / serial_state_drag.rhs[c_ser].rho_u.abs().max(1.0)
+                            < 1e-12
+                    );
+                }
             }
         }
     }

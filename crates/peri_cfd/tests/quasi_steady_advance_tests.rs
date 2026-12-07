@@ -1177,3 +1177,350 @@ fn couple_peri_cfd_thermal_quasi_steady_prepares_plugin_backed_subapps_exactly_o
     });
     assert_eq!(exported, 16);
 }
+
+#[test]
+fn moving_bed_quasi_steady_refresh_preserves_intrinsic_pressure_and_soa_capacity() {
+    use field_core::FvMesh;
+    use grass_multi::SubApps;
+    use soil_core::Atom;
+
+    let nx = 24usize;
+    let lx = 1.0;
+    let ly = 0.1;
+    let lz = 0.1;
+    let dx = lx / nx as f64;
+    let vc = dx * ly * lz;
+    let p_amb = 101_325.0;
+    let t_amb = 300.0;
+    let rho_amb = p_amb / (R_GAS * t_amb);
+    let phi_bed = 0.45;
+    let eps_bed = 1.0 - phi_bed;
+
+    // Quiescent uniform-pressure periodic box so any Delta p = -(Delta eps / eps) p_amb
+    // shock from an unpreserved porosity jump would immediately show up as a ~45-80 kPa
+    // acoustic disturbance.
+    let cfg_mesh = UniformMeshConfig {
+        nx,
+        ny: 1,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [lx, ly, lz],
+        ..Default::default()
+    };
+    let mut bcs = BoundaryRegistry::default();
+    bcs.set(BoundarySide::XLo, cfd_boundary::Periodic);
+    bcs.set(BoundarySide::XHi, cfd_boundary::Periodic);
+    bcs.set(BoundarySide::YLo, SlipWall);
+    bcs.set(BoundarySide::YHi, SlipWall);
+    bcs.set(BoundarySide::ZLo, SlipWall);
+    bcs.set(BoundarySide::ZHi, SlipWall);
+
+    let slab_i0 = 6usize;
+    let slab_i1 = 12usize;
+    let mut initial_pts = Vec::new();
+    for i in slab_i0..slab_i1 {
+        initial_pts.push(PeriPoint {
+            id: (i + 1) as u64,
+            pos: [(i as f64 + 0.5) * dx, 0.5 * ly, 0.5 * lz],
+            vel: [0.0; 3],
+            volume: phi_bed * vc,
+        });
+    }
+    let peri = build_peri_subapp(&initial_pts, 1500.0, 1.0e-3);
+
+    let init_gas = move |x: Vec3| {
+        let eos = IdealGas::air();
+        let x0 = slab_i0 as f64 * dx;
+        let x1 = slab_i1 as f64 * dx;
+        let e = if x[0] >= x0 && x[0] <= x1 {
+            eps_bed
+        } else {
+            1.0
+        };
+        eos.prim_to_cons(&PrimVar::new(rho_amb, 0.0, 0.0, 0.0, p_amb, t_amb)) * e
+    };
+
+    let mut cfd = App::new();
+    cfd.add_plugins(FieldDefaultPlugins { mesh: cfg_mesh })
+        .add_plugins(CfdStatePlugin::new(init_gas))
+        .add_plugins(IdealGasPlugin)
+        .add_plugins(PorosityPlugin::pure_gas())
+        .add_plugins(StructuredBoundaryPlugin::<UniformMesh>::new(bcs))
+        .add_plugins(IntegratorPlugin::rk3())
+        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+            cfl: 0.4,
+            fixed_dt: None,
+            viscous: false,
+        }))
+        .add_plugins(VolumeAveragedMusclPlugin::<UniformMesh>::new(
+            Hllc,
+            IntrinsicLimiter::VanAlbada,
+        ));
+
+    let porosity_cfg = PorosityConfig {
+        kernel: DepositionKernel::NearestCell,
+        wrap: BoundaryWrap::NONE,
+        eps_min: 1e-6,
+    };
+    let drag_cfg = DragConfig {
+        viscosity: 1.85e-5,
+        include_pressure_grad: true,
+        include_drag_work: true,
+        stage_weights: StageWeightScheme::TvdRk3,
+        phi_min: 1e-12,
+        integration: DragIntegration::CellExactPointImplicit,
+    };
+    let qs_cfg = QuasiSteadyConfig {
+        mode: PorousFlowAdvanceMode::QuasiSteady,
+        preconditioning: LowMachPrecond::None,
+        max_substeps: 200,
+        min_substeps: 4,
+        check_interval: 4,
+        consecutive_checks: 1,
+        rel_residual_tol: 1e-6,
+        abs_residual_tol: 1e-9,
+        state_change_tol: 1e-9,
+        sync_physical_clock: true,
+        zero_porosity_rate: true,
+    };
+
+    let mut parent = couple_peri_cfd_momentum_quasi_steady(
+        peri,
+        cfd,
+        porosity_cfg,
+        drag_cfg,
+        PointPermeability::uniform(PermeabilityLaw::Constant {
+            permeability: 1.0e-7,
+            forchheimer: 0.0,
+        }),
+        0.05,
+        qs_cfg,
+    );
+
+    // Macro-step 1: establishes initial deposited porosity and quiescent equilibrium.
+    parent.run();
+    let cap_after_step1 = inspect_subapp_resource::<QuasiSteadySoaBuffers, usize>(
+        &parent,
+        "cfd",
+        |b| b.prev_eps.capacity(),
+    );
+    assert!(cap_after_step1 >= nx);
+
+    // Shift the porous bed by 3 cells (large Delta eps = +/- 0.45 in vacated/newly
+    // occupied cells, which without intrinsic preservation would inject a ~83 kPa shock).
+    with_subapp_resource::<Atom>(&parent, "peri", |atoms| {
+        for i in 0..(atoms.nlocal() as usize) {
+            atoms.pos[i][0] += 3.0 * dx;
+        }
+    });
+
+    // Macro-step 2: export_peri_points updates PeriPointSet, then
+    // tick_cfd_quasi_steady_system -> advance_subapp_quasi_steady automatically
+    // rescales U_eps *= eps_new / eps_old before marching.
+    parent.run();
+
+    let driver = parent
+        .get_resource_ref::<QuasiSteadyDriverState>()
+        .expect("QuasiSteadyDriverState");
+    let rep2 = driver.last_report.expect("last_report");
+    assert!(
+        rep2.max_eps_change_rescaled > 0.40,
+        "expected large porosity jump (> 0.40), got {:.4}",
+        rep2.max_eps_change_rescaled
+    );
+    assert!(
+        rep2.converged,
+        "moving-bed refresh should stay at quiescent equilibrium and converge immediately: {rep2:?}"
+    );
+    assert!(
+        rep2.substeps <= qs_cfg.min_substeps + qs_cfg.check_interval,
+        "expected immediate convergence with zero shock, took {} substeps",
+        rep2.substeps
+    );
+
+    let (max_p_err, max_rho_err, max_u, cap_after_step2) =
+        inspect_subapp_resource::<UniformMesh, _>(&parent, "cfd", |mesh| {
+            inspect_subapp_resource::<FieldRegistry, _>(&parent, "cfd", |reg| {
+                let state = reg.expect::<CfdState>("CfdState");
+                let por = reg.expect::<PorosityField>("PorosityField");
+                let eos = IdealGas::air();
+                let mut mp = 0.0f64;
+                let mut mr = 0.0f64;
+                let mut mu = 0.0f64;
+                for c in 0..mesh.n_cells_total() {
+                    if !mesh.is_local_cell(c) {
+                        continue;
+                    }
+                    let u_intr = state.u[c] * (1.0 / por.eps[c]);
+                    let pr = eos.cons_to_prim(&u_intr);
+                    mp = mp.max((pr.p - p_amb).abs() / p_amb);
+                    mr = mr.max((pr.rho - rho_amb).abs() / rho_amb);
+                    mu = mu.max(pr.u.abs().max(pr.v.abs()).max(pr.w.abs()));
+                }
+                let cap = inspect_subapp_resource::<QuasiSteadySoaBuffers, usize>(
+                    &parent,
+                    "cfd",
+                    |b| b.prev_eps.capacity(),
+                );
+                (mp, mr, mu, cap)
+            })
+        });
+    assert!(
+        max_p_err < 1.0e-12,
+        "artificial pressure shock detected across moving-bed refresh: max rel dp = {max_p_err:.3e}"
+    );
+    assert!(
+        max_rho_err < 1.0e-12,
+        "intrinsic density drift across moving-bed refresh: max rel drho = {max_rho_err:.3e}"
+    );
+    assert!(
+        max_u < 1.0e-11,
+        "spurious velocity across moving-bed refresh: max |u| = {max_u:.3e}"
+    );
+    assert_eq!(
+        cap_after_step2, cap_after_step1,
+        "QuasiSteadySoaBuffers::prev_eps reallocated during moving-bed refresh"
+    );
+
+    // Explicit pre-advance helper (`redeposit_subapp_preserve_intrinsic`) followed by
+    // `advance_subapp_quasi_steady` must NOT double-rescale.
+    with_subapp_resource::<PeriPointSet>(&parent, "cfd", |pts| {
+        for p in &mut pts.points {
+            p.pos[0] += 2.0 * dx;
+        }
+    });
+    let (pre_delta, rep3) = {
+        let cell = parent
+            .resource_cell(std::any::TypeId::of::<SubApps>())
+            .unwrap();
+        let mut br = cell.borrow_mut();
+        let subs = br.downcast_mut::<SubApps>().unwrap();
+        let d = redeposit_subapp_preserve_intrinsic(subs, "cfd");
+        let r = advance_subapp_quasi_steady(subs, "cfd", 0.05, &qs_cfg);
+        (d, r)
+    };
+    assert!(
+        pre_delta > 0.40,
+        "expected pre-advance redeposit delta > 0.40, got {pre_delta}"
+    );
+    assert_eq!(
+        rep3.max_eps_change_rescaled, 0.0,
+        "advance_subapp_quasi_steady must not double-rescale after explicit redeposit"
+    );
+    assert!(rep3.converged);
+    let max_p_err3 = inspect_subapp_resource::<UniformMesh, f64>(&parent, "cfd", |mesh| {
+        inspect_subapp_resource::<FieldRegistry, f64>(&parent, "cfd", |reg| {
+            let state = reg.expect::<CfdState>("CfdState");
+            let por = reg.expect::<PorosityField>("PorosityField");
+            let eos = IdealGas::air();
+            let mut mp = 0.0f64;
+            for c in 0..mesh.n_cells_total() {
+                if !mesh.is_local_cell(c) {
+                    continue;
+                }
+                let p = cell_intrinsic_pressure(&state, &por, &eos, c);
+                mp = mp.max((p - p_amb).abs() / p_amb);
+            }
+            mp
+        })
+    });
+    assert!(
+        max_p_err3 < 1.0e-12,
+        "pressure error after explicit redeposit + advance: {max_p_err3:.3e}"
+    );
+}
+
+#[test]
+fn direct_porosity_update_preserve_intrinsic_helper_avoids_pressure_shock() {
+    use field_core::FvMesh;
+    let nx = 16usize;
+    let cfg_mesh = UniformMeshConfig {
+        nx,
+        ny: 1,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [1.0, 0.1, 0.1],
+        ..Default::default()
+    };
+    let mut bcs = BoundaryRegistry::default();
+    bcs.set(BoundarySide::XLo, cfd_boundary::Periodic);
+    bcs.set(BoundarySide::XHi, cfd_boundary::Periodic);
+    bcs.set(BoundarySide::YLo, SlipWall);
+    bcs.set(BoundarySide::YHi, SlipWall);
+    bcs.set(BoundarySide::ZLo, SlipWall);
+    bcs.set(BoundarySide::ZHi, SlipWall);
+
+    let p_amb = 101_325.0;
+    let t_amb = 300.0;
+    let rho_amb = p_amb / (R_GAS * t_amb);
+    let eps0 = 0.85;
+
+    let mut cfd = App::new();
+    cfd.add_plugins(FieldDefaultPlugins { mesh: cfg_mesh })
+        .add_plugins(CfdStatePlugin::new(move |_| {
+            let eos = IdealGas::air();
+            eos.prim_to_cons(&PrimVar::new(rho_amb, 0.0, 0.0, 0.0, p_amb, t_amb)) * eps0
+        }))
+        .add_plugins(IdealGasPlugin)
+        .add_plugins(PorosityPlugin::prescribed(move |_| eps0))
+        .add_plugins(StructuredBoundaryPlugin::<UniformMesh>::new(bcs))
+        .add_plugins(IntegratorPlugin::rk3())
+        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+            cfl: 0.4,
+            fixed_dt: None,
+            viscous: false,
+        }))
+        .add_plugins(VolumeAveragedMusclPlugin::<UniformMesh>::new(
+            Hllc,
+            IntrinsicLimiter::VanAlbada,
+        ))
+        .add_plugins(QuasiSteadyAdvancePlugin::<UniformMesh>::new());
+    cfd.prepare();
+
+    let n_total = cfd
+        .get_resource_ref::<UniformMesh>()
+        .unwrap()
+        .n_cells_total();
+    let new_eps: Vec<f64> = (0..n_total)
+        .map(|c| if c % 2 == 0 { 0.40 } else { 0.95 })
+        .collect();
+    let max_delta = update_app_porosity_preserve_intrinsic(&mut cfd, &new_eps, 1e-6);
+    assert!((max_delta - 0.45).abs() < 1e-12, "max_delta={max_delta}");
+
+    let qs_cfg = QuasiSteadyConfig {
+        mode: PorousFlowAdvanceMode::QuasiSteady,
+        preconditioning: LowMachPrecond::None,
+        max_substeps: 100,
+        min_substeps: 4,
+        check_interval: 4,
+        consecutive_checks: 1,
+        rel_residual_tol: 1e-6,
+        abs_residual_tol: 1e-9,
+        state_change_tol: 1e-9,
+        sync_physical_clock: true,
+        zero_porosity_rate: true,
+    };
+    let rep = advance_porous_flow_quasi_steady(&mut cfd, 0.1, &qs_cfg);
+    assert!(
+        rep.converged,
+        "direct porosity refresh did not converge: {rep:?}"
+    );
+
+    let mesh = cfd.get_resource_ref::<UniformMesh>().unwrap();
+    let reg = cfd.get_resource_ref::<FieldRegistry>().unwrap();
+    let state = reg.expect::<CfdState>("CfdState");
+    let por = reg.expect::<PorosityField>("PorosityField");
+    let eos = IdealGas::air();
+    for c in 0..mesh.n_cells_total() {
+        if !mesh.is_local_cell(c) {
+            continue;
+        }
+        let p = cell_intrinsic_pressure(&state, &por, &eos, c);
+        assert!(
+            (p - p_amb).abs() / p_amb < 1.0e-12,
+            "cell {c} pressure deviated after direct porosity refresh: p={p:.6}"
+        );
+    }
+}

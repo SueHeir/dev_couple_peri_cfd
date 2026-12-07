@@ -50,7 +50,9 @@ use cfd_solver::{
     RiemannFluxResource, RkStage, SolverConfig, SolverState, TimeIntegratorResource,
 };
 use cfd_state::{CfdState, ConsVar};
-use field_core::{FieldRegistry, FvMesh, MeshScheduleSet, StructuredMesh, UniformMesh};
+use field_core::{
+    FieldRegistry, FvMesh, MeshScheduleSet, StructuredMesh, UniformMesh, UniformMeshConfig,
+};
 use grass_app::prelude::*;
 use grass_multi::{tick_n_times, MultiAppExt, SubApps};
 use grass_scheduler::prelude::*;
@@ -60,7 +62,8 @@ use grass_scheduler::{Res, ResMut};
 use grass_mpi::{CommBackend, CommResource};
 
 use crate::deposit::{
-    DepositionStats, GlobalUniformGrid, PeriPointSet, PorosityConfig, PorosityField,
+    deposit_solid_fraction_global, DepositionStats, GlobalUniformGrid, PeriPointSet,
+    PorosityConfig, PorosityField,
 };
 #[cfg(not(feature = "mpi-routing"))]
 use crate::drag::darcy_forchheimer_source_system;
@@ -75,6 +78,7 @@ use crate::heat::{
 };
 use crate::interp::InterpolatedGasField;
 use crate::mpi_util::CommHandle;
+use crate::redeposit::rescale_conserved_preserve_intrinsic;
 #[cfg(feature = "mpi-routing")]
 use crate::seam::{
     compute_heat_exchange_mpi_system, darcy_forchheimer_source_mpi_system, sync_mpi_thermal_system,
@@ -486,6 +490,10 @@ pub struct QuasiSteadyReport {
     pub min_pressure: f64,
     /// Minimum intrinsic cell density (kg/m³) over local cells at exit.
     pub min_density: f64,
+    /// Maximum owned-cell void-fraction change `max_c |ε_new - ε_old|` across
+    /// which intrinsic gas-state preservation (`U_ε *= ε_new / ε_old`) was
+    /// applied before pseudo-time relaxation (`0.0` if porosity did not change).
+    pub max_eps_change_rescaled: f64,
 }
 
 // ─── Allocation-free SoA scratch & history buffers ───────────────────────────
@@ -584,6 +592,13 @@ pub struct QuasiSteadySoaBuffers {
     pub last_residual_linf: f64,
     /// Whether [`dual_time_pre_update_system`] has run at least once.
     pub pre_update_active: bool,
+
+    // Pre-update void-fraction snapshot `ε_old` (flat SoA column) used to
+    // preserve intrinsic gas states (`U_ε *= ε_new / ε_old`) across moving-bed
+    // and deforming porosity refreshes without heap allocations.
+    pub prev_eps: Vec<f64>,
+    /// Whether `PorosityField` has been populated by a prior advance/deposition.
+    pub has_deposited_eps: bool,
 }
 
 impl QuasiSteadySoaBuffers {
@@ -621,6 +636,7 @@ impl QuasiSteadySoaBuffers {
             self.inv_hx.resize(n_cells, 0.0);
             self.inv_hy.resize(n_cells, 0.0);
             self.inv_hz.resize(n_cells, 0.0);
+            self.prev_eps.resize(n_cells, 1.0);
             self.geom_initialized = false;
         }
     }
@@ -1694,6 +1710,74 @@ fn check_positivity<M: FvMesh>(
     (ok, min_p, min_rho)
 }
 
+/// Re-deposit [`PeriPointSet`] into [`PorosityField`] on `host` (if registered
+/// and previously deposited) while storing the pre-update void fraction `ε_old`
+/// into the flat SoA slice `prev_eps`.
+///
+/// Returns `Some(eps_floor)` if a deposition occurred and `prev_eps` now holds
+/// `ε_old` while `PorosityField::eps` holds `ε_new`, or `None` if no prior
+/// deposition had occurred yet (preserving step-0 `PorosityPlugin::pure_gas()`
+/// initialization semantics) or if `PeriPointSet` / `PorosityConfig` /
+/// `DepositionStats` are not registered.
+fn redeposit_host_saving_old_eps<H: CfdAdvanceHost>(
+    host: &mut H,
+    prev_eps: &mut [f64],
+    has_deposited_eps: bool,
+) -> Option<f64> {
+    let por_cfg = host.with_res::<PorosityConfig, PorosityConfig>(|c| *c)?;
+    let has_points = host.with_res::<PeriPointSet, bool>(|_| true).unwrap_or(false);
+    let stats_deposited = host.with_res::<DepositionStats, bool>(|s| s.deposited_volume_local > 0.0)?;
+    if !has_points {
+        return None;
+    }
+    let tracker_initialized = host
+        .with_res::<PorosityRateTracker, bool>(|tr| tr.initialized)
+        .unwrap_or(false);
+    if !has_deposited_eps && !tracker_initialized && !stats_deposited {
+        return None;
+    }
+
+    let global_from_cfg =
+        host.with_res::<UniformMeshConfig, GlobalUniformGrid>(GlobalUniformGrid::from_mesh_config);
+    let stats_new = host.with_res::<UniformMesh, Option<DepositionStats>>(|mesh| {
+        let global = global_from_cfg.unwrap_or_else(|| GlobalUniformGrid::from_serial_mesh(mesh));
+        host.with_res::<FieldRegistry, Option<DepositionStats>>(|reg| {
+            let mut por = reg.get_mut::<PorosityField>()?;
+            let n_copy = prev_eps.len().min(por.eps.len());
+            prev_eps[..n_copy].copy_from_slice(&por.eps[..n_copy]);
+
+            host.with_res::<PeriPointSet, DepositionStats>(|points| {
+                #[cfg(feature = "mpi-routing")]
+                {
+                    let mpi_done = host.with_res::<CommResource, Option<DepositionStats>>(|comm_res| {
+                        host.with_res_mut::<MpiCouplingBuffers, DepositionStats>(|mpi_bufs| {
+                            mpi_bufs.configure_subdomain(mesh, global, por_cfg);
+                            mpi_bufs.sync_points(comm_res.0.as_ref(), &points.points);
+                            deposit_solid_fraction_global(
+                                mesh,
+                                &global,
+                                mpi_bufs.global_points(),
+                                &mut por,
+                                por_cfg,
+                            )
+                        })
+                    });
+                    if let Some(Some(st)) = mpi_done {
+                        return st;
+                    }
+                }
+                deposit_solid_fraction_global(mesh, &global, &points.points, &mut por, por_cfg)
+            })
+        })
+        .flatten()
+    })??;
+
+    let _ = host.with_res_mut::<DepositionStats, ()>(|st| {
+        *st = stats_new;
+    });
+    Some(por_cfg.eps_min.max(1e-12))
+}
+
 fn advance_host<H: CfdAdvanceHost>(
     host: &mut H,
     dt_solid: f64,
@@ -1739,6 +1823,108 @@ fn advance_host<H: CfdAdvanceHost>(
         .with_res::<UniformMesh, usize>(|m| m.n_cells_total())
         .expect("UniformMesh not registered on CFD App");
 
+    // Prepare SoA buffers (allocation-free after first advance) and optional
+    // fallback scratch if the caller did not register QuasiSteadyAdvancePlugin.
+    let mut fallback_bufs = if has_bufs {
+        host.with_res_mut::<QuasiSteadySoaBuffers, ()>(|bufs| {
+            bufs.ensure_size(n_total);
+        });
+        None
+    } else {
+        Some(QuasiSteadySoaBuffers::with_capacity(n_total))
+    };
+
+    // In DualTime mode, rotate physical-time history (`U_ε^n` at `ε_old`)
+    // BEFORE rescaling the warm-start iterate `state.u` to `ε_new`, so the
+    // physical BDF time derivative `(α_0 U_ε + α_1 U_ε^n + α_2 U_ε^{n-1}) / Δt`
+    // retains the true conserved state at time level `n`.
+    if let PorousFlowAdvanceMode::DualTime {
+        order,
+        point_implicit_scale,
+    } = cfg.mode
+    {
+        host.with_res::<FieldRegistry, ()>(|reg| {
+            let state = reg.expect::<CfdState>("CfdState not registered");
+            host.with_res_mut::<QuasiSteadySoaBuffers, ()>(|bufs| {
+                let alpha = bufs.begin_dual_time_step(&state, n_total, dt_solid, order);
+                bufs.active_dt_solid = dt_solid;
+                bufs.active_alpha = alpha;
+                bufs.active_point_implicit_scale = point_implicit_scale;
+            });
+        });
+    } else if has_bufs {
+        host.with_res_mut::<QuasiSteadySoaBuffers, ()>(|bufs| {
+            bufs.active_dt_solid = 0.0;
+            bufs.active_alpha = [0.0; 3];
+            bufs.active_point_implicit_scale = false;
+        });
+    }
+
+    // Intrinsic gas-state preservation across moving-bed / deforming porosity
+    // updates: snapshot `ε_old` into the flat SoA `prev_eps` column, re-deposit
+    // `PeriPointSet` -> `ε_new`, and rescale `U_ε *= ε_new / ε_old` on owned
+    // cells before pseudo-time relaxation so refreshes never inject artificial
+    // `Δp = -(Δε / ε) p` pressure shocks.
+    let has_deposited_eps = if let Some(ref fb) = fallback_bufs {
+        fb.has_deposited_eps
+    } else {
+        host.with_res::<QuasiSteadySoaBuffers, bool>(|b| b.has_deposited_eps)
+            .unwrap_or(false)
+    };
+    let mut prev_eps_buf = if let Some(ref mut fb) = fallback_bufs {
+        std::mem::take(&mut fb.prev_eps)
+    } else {
+        host.with_res_mut::<QuasiSteadySoaBuffers, Vec<f64>>(|b| std::mem::take(&mut b.prev_eps))
+            .unwrap_or_else(|| vec![1.0; n_total])
+    };
+    if prev_eps_buf.len() != n_total {
+        prev_eps_buf.resize(n_total, 1.0);
+    }
+
+    #[allow(unused_mut)]
+    let mut max_eps_change_rescaled = 0.0f64;
+    if let Some(eps_floor) =
+        redeposit_host_saving_old_eps(host, &mut prev_eps_buf, has_deposited_eps)
+    {
+        max_eps_change_rescaled = host
+            .with_res::<UniformMesh, f64>(|mesh| {
+                host.with_res::<FieldRegistry, f64>(|reg| {
+                    let mut state = reg.expect_mut::<CfdState>("CfdState not registered");
+                    let por = reg.expect::<PorosityField>("PorosityField not registered");
+                    rescale_conserved_preserve_intrinsic(
+                        mesh,
+                        &mut state,
+                        &prev_eps_buf,
+                        &por.eps,
+                        eps_floor,
+                    )
+                })
+                .unwrap_or(0.0)
+            })
+            .unwrap_or(0.0);
+    }
+
+    if let Some(ref mut fb) = fallback_bufs {
+        fb.prev_eps = prev_eps_buf;
+    } else {
+        let _ = host.with_res_mut::<QuasiSteadySoaBuffers, ()>(|b| {
+            b.prev_eps = prev_eps_buf;
+        });
+    }
+
+    #[cfg(feature = "mpi-routing")]
+    {
+        if let Some(g_max_eps) = host.with_res::<CommResource, f64>(|comm_res| {
+            if comm_res.size() > 1 {
+                -comm_res.0.all_reduce_min_f64(-max_eps_change_rescaled)
+            } else {
+                max_eps_change_rescaled
+            }
+        }) {
+            max_eps_change_rescaled = g_max_eps;
+        }
+    }
+
     // Optionally hold `deps_dt = 0.0` during fixed-solid pseudo-time relaxation;
     // otherwise lock `PorosityRateTracker` to the macroscopic interval `dt_solid`
     // so live `deps_dt = (ε_curr - ε_prev) / dt_solid` persists across all
@@ -1762,16 +1948,8 @@ fn advance_host<H: CfdAdvanceHost>(
         });
     }
 
-    // Prepare SoA buffers (allocation-free after first advance) and optional
-    // fallback scratch if the caller did not register QuasiSteadyAdvancePlugin.
-    let mut fallback_bufs = if has_bufs {
-        None
-    } else {
-        Some(QuasiSteadySoaBuffers::with_capacity(n_total))
-    };
-
     // Compute MPI-consistent reference scales via `update_ref_scales` and set
-    // up dual-time / preconditioning state.
+    // up preconditioning / convergence-monitoring snapshots from the preserved state.
     host.with_res::<UniformMesh, ()>(|mesh| {
         host.with_res::<FieldRegistry, ()>(|reg| {
             host.with_res::<EosResource, ()>(|eos| {
@@ -1805,23 +1983,6 @@ fn advance_host<H: CfdAdvanceHost>(
                         if let LowMachPrecond::WeissSmith(ws) = cfg.preconditioning {
                             if ws.anderson_depth > 0 {
                                 bufs.reset_aa_from_state(&state, n_total, ws.anderson_depth);
-                            }
-                        }
-                        match cfg.mode {
-                            PorousFlowAdvanceMode::QuasiSteady => {
-                                bufs.active_dt_solid = 0.0;
-                                bufs.active_alpha = [0.0; 3];
-                                bufs.active_point_implicit_scale = false;
-                            }
-                            PorousFlowAdvanceMode::DualTime {
-                                order,
-                                point_implicit_scale,
-                            } => {
-                                let alpha =
-                                    bufs.begin_dual_time_step(&state, n_total, dt_solid, order);
-                                bufs.active_dt_solid = dt_solid;
-                                bufs.active_alpha = alpha;
-                                bufs.active_point_implicit_scale = point_implicit_scale;
                             }
                         }
                     });
@@ -2024,11 +2185,13 @@ fn advance_host<H: CfdAdvanceHost>(
     }
 
     // Disarm dual-time source and preconditioning outside the driver so any
-    // subsequent manual ticks behave normally.
+    // subsequent manual ticks behave normally, and mark `has_deposited_eps`
+    // so subsequent porosity refreshes preserve intrinsic gas states.
     if fallback_bufs.is_none() {
         let _ = host.with_res_mut::<QuasiSteadySoaBuffers, ()>(|bufs| {
             bufs.active_dt_solid = 0.0;
             bufs.active_precond = LowMachPrecond::None;
+            bufs.has_deposited_eps = true;
         });
     }
 
@@ -2113,6 +2276,7 @@ fn advance_host<H: CfdAdvanceHost>(
         final_state_change_l2,
         min_pressure,
         min_density,
+        max_eps_change_rescaled,
     }
 }
 
@@ -2183,6 +2347,157 @@ fn read_current_residual<H: CfdAdvanceHost>(
         })
         .unwrap_or(f64::NAN)
     }
+}
+
+/// Preserve the intrinsic gas state `U_intr = U_ε / ε` across a cell-wise
+/// void-fraction update `ε_old -> ε_new` by rescaling `U_ε *= ε_new / ε_old`
+/// on every owned cell of `mesh`.
+///
+/// Allocation-free, mesh-generic, and bit-exact no-op on cells where
+/// `ε_new == ε_old`. Returns the maximum local `|ε_new - ε_old|` across owned
+/// cells.
+#[inline]
+pub fn preserve_intrinsic_gas_state_on_porosity_update<M: FvMesh>(
+    mesh: &M,
+    state: &mut CfdState,
+    old_eps: &[f64],
+    new_eps: &[f64],
+    eps_floor: f64,
+) -> f64 {
+    rescale_conserved_preserve_intrinsic(mesh, state, old_eps, new_eps, eps_floor)
+}
+
+/// Update [`PorosityField::eps`] on a standalone CFD [`App`] to `new_eps` while
+/// rescaling `CfdState::u` (`U_ε *= ε_new / ε_old`) on owned cells in a single
+/// allocation-free pass so intrinsic `(ρ, u, p, T)` is preserved to machine
+/// precision.
+///
+/// Returns the maximum local `|ε_new - ε_old|` across owned cells.
+pub fn update_app_porosity_preserve_intrinsic(
+    cfd: &mut App,
+    new_eps: &[f64],
+    eps_floor: f64,
+) -> f64 {
+    update_host_porosity_preserve_intrinsic(cfd, new_eps, eps_floor)
+}
+
+/// Update [`PorosityField::eps`] on a named CFD sub-App inside `grass_multi`
+/// [`SubApps`] to `new_eps` while rescaling `CfdState::u`
+/// (`U_ε *= ε_new / ε_old`) on owned cells in a single allocation-free pass
+/// before calling [`advance_subapp_quasi_steady`].
+///
+/// Returns the maximum local `|ε_new - ε_old|` across owned cells.
+pub fn update_subapp_porosity_preserve_intrinsic(
+    subs: &mut SubApps,
+    ns: &str,
+    new_eps: &[f64],
+    eps_floor: f64,
+) -> f64 {
+    subs.prepare(ns);
+    let mut host = SubAppHost { subs, ns };
+    update_host_porosity_preserve_intrinsic(&mut host, new_eps, eps_floor)
+}
+
+fn update_host_porosity_preserve_intrinsic<H: CfdAdvanceHost>(
+    host: &mut H,
+    new_eps: &[f64],
+    eps_floor: f64,
+) -> f64 {
+    let floor = eps_floor.max(1e-30);
+    let max_delta = host
+        .with_res::<UniformMesh, f64>(|mesh| {
+            host.with_res::<FieldRegistry, f64>(|reg| {
+                let mut state = reg.expect_mut::<CfdState>("CfdState not registered");
+                let mut por = reg.expect_mut::<PorosityField>("PorosityField not registered");
+                let n = mesh
+                    .n_cells_total()
+                    .min(state.u.len())
+                    .min(por.eps.len())
+                    .min(new_eps.len());
+                let mut local_max = 0.0f64;
+                for (c, &e_new) in new_eps.iter().enumerate().take(n) {
+                    let e_old = por.eps[c];
+                    por.eps[c] = e_new;
+                    if !mesh.is_local_cell(c) {
+                        continue;
+                    }
+                    let eo = e_old.max(floor);
+                    let en = e_new.max(floor);
+                    let delta = (en - eo).abs();
+                    if delta > local_max {
+                        local_max = delta;
+                    }
+                    if delta > 0.0 {
+                        state.u[c] = state.u[c] * (en / eo);
+                    }
+                }
+                local_max
+            })
+            .unwrap_or(0.0)
+        })
+        .unwrap_or(0.0);
+
+    let _ = host.with_res_mut::<QuasiSteadySoaBuffers, ()>(|bufs| {
+        bufs.has_deposited_eps = true;
+    });
+    max_delta
+}
+
+/// Re-deposit [`PeriPointSet`] on a named CFD sub-App inside `grass_multi`
+/// [`SubApps`] and preserve the intrinsic gas state (`U_ε *= ε_new / ε_old`)
+/// using the flat SoA [`QuasiSteadySoaBuffers::prev_eps`] scratch column
+/// (allocation-free once sized).
+///
+/// Returns the maximum local `|ε_new - ε_old|` across owned cells.
+pub fn redeposit_subapp_preserve_intrinsic(subs: &mut SubApps, ns: &str) -> f64 {
+    subs.prepare(ns);
+    let mut host = SubAppHost { subs, ns };
+    let n_total = host
+        .with_res::<UniformMesh, usize>(|m| m.n_cells_total())
+        .expect("UniformMesh not registered on CFD sub-App");
+
+    let has_bufs = host
+        .with_res::<QuasiSteadySoaBuffers, bool>(|_| true)
+        .unwrap_or(false);
+    let mut prev_eps_buf = if has_bufs {
+        host.with_res_mut::<QuasiSteadySoaBuffers, Vec<f64>>(|b| {
+            b.ensure_size(n_total);
+            std::mem::take(&mut b.prev_eps)
+        })
+        .unwrap_or_else(|| vec![1.0; n_total])
+    } else {
+        vec![1.0; n_total]
+    };
+
+    let max_delta = if let Some(eps_floor) =
+        redeposit_host_saving_old_eps(&mut host, &mut prev_eps_buf, true)
+    {
+        host.with_res::<UniformMesh, f64>(|mesh| {
+            host.with_res::<FieldRegistry, f64>(|reg| {
+                let mut state = reg.expect_mut::<CfdState>("CfdState not registered");
+                let por = reg.expect::<PorosityField>("PorosityField not registered");
+                rescale_conserved_preserve_intrinsic(
+                    mesh,
+                    &mut state,
+                    &prev_eps_buf,
+                    &por.eps,
+                    eps_floor,
+                )
+            })
+            .unwrap_or(0.0)
+        })
+        .unwrap_or(0.0)
+    } else {
+        0.0
+    };
+
+    if has_bufs {
+        let _ = host.with_res_mut::<QuasiSteadySoaBuffers, ()>(|b| {
+            b.prev_eps = prev_eps_buf;
+            b.has_deposited_eps = true;
+        });
+    }
+    max_delta
 }
 
 /// Advance a standalone prepared CFD [`App`] over a macroscopic solid timestep

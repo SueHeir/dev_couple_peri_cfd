@@ -124,6 +124,9 @@ fn coupled_total_momentum_conserved_to_roundoff_euler_and_rk3() {
         (false, DepositionKernel::NearestCell, DragIntegration::PointImplicit),
         (false, DepositionKernel::Trilinear, DragIntegration::PointImplicit),
         (true, DepositionKernel::Trilinear, DragIntegration::PointImplicit),
+        (false, DepositionKernel::NearestCell, DragIntegration::CellExactPointImplicit),
+        (false, DepositionKernel::Trilinear, DragIntegration::CellExactPointImplicit),
+        (true, DepositionKernel::Trilinear, DragIntegration::CellExactPointImplicit),
     ] {
         let nx = 32;
         let ny = 8;
@@ -957,4 +960,283 @@ fn point_implicit_stiff_slab_steady_pressure_drop() {
         "stiff slab steady dp mismatch: sim={dp_sim:.2}, analytic={dp_analytic:.2}, rel_err={rel_err:.4}, dt/tau={:.2}",
         dt_cfl / tau
     );
+}
+
+#[test]
+fn cell_exact_point_implicit_conservation_stability_and_no_slip_limit() {
+    let cfg = UniformMeshConfig {
+        nx: 8,
+        ny: 5,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [0.8, 0.5, 0.1],
+        ..Default::default()
+    };
+    let mesh = UniformMesh::from_config(&cfg);
+    let global = GlobalUniformGrid::from_serial_mesh(&mesh);
+    let eos = IdealGas::air();
+    let dx = 0.1;
+    let dy = 0.1;
+    let lz = 0.1;
+    let vc = dx * dy * lz;
+
+    // Place 4 overlapping points per cell in a 3x3 block so multiple points
+    // overlap each cell with trilinear weights (phi_threshold == 0.0) and the
+    // center cell has full solid fraction phi = 0.40.
+    let mut points = Vec::new();
+    let mut id = 1u64;
+    let phi_target = 0.40;
+    for ix in 2..5 {
+        for iy in 1..4 {
+            for sx in [0.25, 0.75] {
+                for sy in [0.25, 0.75] {
+                    points.push(PeriPoint {
+                        id,
+                        pos: [(ix as f64 + sx) * dx, (iy as f64 + sy) * dy, 0.5 * lz],
+                        vel: [2.5, -1.0, 0.5],
+                        volume: 0.25 * phi_target * vc,
+                    });
+                    id += 1;
+                }
+            }
+        }
+    }
+
+    let por_cfg = PorosityConfig {
+        kernel: DepositionKernel::Trilinear,
+        wrap: BoundaryWrap::NONE,
+        eps_min: 1e-6,
+    };
+    let mut por = PorosityField::default();
+    por.reset_pure_gas(mesh.n_cells_total());
+    deposit_solid_fraction(&mesh, &points, &mut por, por_cfg);
+
+    let make_state = |u_gas: Vec3| {
+        let n = mesh.n_cells_total();
+        let mut st = CfdState {
+            u: vec![cfd_state::ConsVar::default(); n],
+            u0: vec![cfd_state::ConsVar::default(); n],
+            rhs: vec![cfd_state::ConsVar::default(); n],
+        };
+        let prim = PrimVar::new(1.2, u_gas[0], u_gas[1], u_gas[2], 101_325.0, 300.0);
+        let u_intr = eos.prim_to_cons(&prim);
+        for c in 0..n {
+            st.u[c] = u_intr * por.eps[c];
+        }
+        st
+    };
+
+    // 1. Stiff K = 1e-14 (dt / tau_drag >> 1e5): exact momentum & drag-work
+    //    conservation, unconditional stability (no overshoot), and O(K) no-slip.
+    let stiff_law = PointPermeability::uniform(PermeabilityLaw::Constant {
+        permeability: 1.0e-14,
+        forchheimer: 0.0,
+    });
+    let drag_cfg = DragConfig {
+        viscosity: 1.85e-5,
+        include_pressure_grad: false,
+        include_drag_work: true,
+        stage_weights: StageWeightScheme::ForwardEuler,
+        phi_min: 1e-12,
+        integration: DragIntegration::CellExactPointImplicit,
+    };
+
+    let dt = 1.0e-5;
+    let u_init = [25.0, 10.0, -4.0];
+    let mut state = make_state(u_init);
+    let mut scratch = DragScratchBuffers::default();
+    let mut forces = Vec::new();
+
+    let totals = assemble_darcy_forchheimer_exchange_global_sharpened_with_scratch(
+        &mesh,
+        &global,
+        &mut state,
+        &por,
+        &eos,
+        &points,
+        &stiff_law,
+        por_cfg,
+        drag_cfg,
+        dt,
+        0.0,
+        &mut scratch,
+        &mut forces,
+    );
+
+    // 1a. Exact momentum conservation: cfd_drag_sink + pd_drag_force == 0.
+    let f_norm = (totals.pd_drag_force[0].powi(2)
+        + totals.pd_drag_force[1].powi(2)
+        + totals.pd_drag_force[2].powi(2))
+    .sqrt();
+    assert!(f_norm > 0.0, "expected non-zero stiff drag force");
+    for d in 0..3 {
+        let err = (totals.cfd_drag_sink[d] + totals.pd_drag_force[d]).abs();
+        assert!(
+            err <= 1.0e-13 * f_norm,
+            "momentum conservation violation on axis {d}: err={err:.3e}, f_norm={f_norm:.3e}"
+        );
+    }
+
+    // 1b. Exact drag-work conservation: sum_c V_c rhs_e + sum_p (F_drag_p . u_s,p) == 0.
+    let mut cfd_work = 0.0;
+    for (c, rhs) in state.rhs.iter().enumerate().take(mesh.n_cells_total()) {
+        if mesh.is_local_cell(c) {
+            cfd_work += mesh.cell_volume(c) * rhs.rho_e;
+        }
+    }
+    let pd_work: f64 = forces
+        .iter()
+        .zip(points.iter())
+        .map(|(f, p)| f.drag[0] * p.vel[0] + f.drag[1] * p.vel[1] + f.drag[2] * p.vel[2])
+        .sum();
+    let work_err = (cfd_work + pd_work).abs();
+    assert!(
+        work_err <= 1.0e-13 * pd_work.abs().max(1.0),
+        "drag-work conservation violation: cfd_work={cfd_work:.6e}, pd_work={pd_work:.6e}, err={work_err:.3e}"
+    );
+
+    // 1c. Unconditional stability (no overshoot / sign-flip) and O(K) no-slip
+    //     inside stiff cells after one Forward Euler update.
+    let u_s = points[0].vel;
+    let mut checked_stiff_cells = 0usize;
+    for c in 0..mesh.n_cells_total() {
+        if !mesh.is_local_cell(c) || scratch.gamma_cell[c] <= 0.0 {
+            continue;
+        }
+        let m_c = state.u[c].rho;
+        let u_post = [
+            (state.u[c].rho_u + dt * state.rhs[c].rho_u) / m_c,
+            (state.u[c].rho_v + dt * state.rhs[c].rho_v) / m_c,
+            (state.u[c].rho_w + dt * state.rhs[c].rho_w) / m_c,
+        ];
+        for d in 0..3 {
+            let ratio = (u_post[d] - u_s[d]) / (u_init[d] - u_s[d]);
+            assert!(
+                (-1.0e-12..=1.0).contains(&ratio),
+                "cell {c} axis {d} overshot solid velocity: ratio={ratio:.6e}"
+            );
+            if 1.0 - por.eps[c] >= 0.35 {
+                assert!(
+                    ratio.abs() < 1.0e-4,
+                    "stiff cell {c} axis {d} did not approach no-slip: ratio={ratio:.6e}"
+                );
+                checked_stiff_cells += 1;
+            }
+        }
+    }
+    assert!(checked_stiff_cells > 0, "expected at least one stiff interior solid cell");
+
+    // 2. Allocation-free scratch reuse across repeated calls.
+    let cap_u = scratch.drag_rhs_u.capacity();
+    let cap_g = scratch.gamma_cell.capacity();
+    let mut state2 = make_state(u_init);
+    let totals2 = assemble_darcy_forchheimer_exchange_global_sharpened_with_scratch(
+        &mesh,
+        &global,
+        &mut state2,
+        &por,
+        &eos,
+        &points,
+        &stiff_law,
+        por_cfg,
+        drag_cfg,
+        dt,
+        0.0,
+        &mut scratch,
+        &mut forces,
+    );
+    assert_eq!(scratch.drag_rhs_u.capacity(), cap_u, "drag_rhs_u reallocated");
+    assert_eq!(scratch.gamma_cell.capacity(), cap_g, "gamma_cell reallocated");
+    assert_eq!(totals2.pd_drag_force, totals.pd_drag_force);
+
+    // 3. Exact zero-drag equilibrium when u_g == u_s.
+    let mut state_eq = make_state(u_s);
+    let totals_eq = assemble_darcy_forchheimer_exchange_global_sharpened_with_scratch(
+        &mesh,
+        &global,
+        &mut state_eq,
+        &por,
+        &eos,
+        &points,
+        &stiff_law,
+        por_cfg,
+        drag_cfg,
+        dt,
+        0.0,
+        &mut scratch,
+        &mut forces,
+    );
+    for (d, &fd) in totals_eq.pd_drag_force.iter().enumerate() {
+        assert!(
+            fd.abs() <= 1.0e-13 * f_norm,
+            "equilibrium u_g == u_s produced spurious drag on axis {d}: {fd:.3e} (f_norm={f_norm:.3e})"
+        );
+    }
+
+    // 4. Explicit limit as dt -> 0 on a non-stiff uniform-velocity state.
+    let mild_law = PointPermeability::uniform(PermeabilityLaw::Constant {
+        permeability: 1.0e-6,
+        forchheimer: 10.0,
+    });
+    let dt_tiny = 1.0e-12;
+    let mut st_ce = make_state(u_init);
+    let mut st_ex = make_state(u_init);
+    let mut f_ce = Vec::new();
+    let mut f_ex = Vec::new();
+    let t_ce = assemble_darcy_forchheimer_exchange_with_dt(
+        &mesh,
+        &mut st_ce,
+        &por,
+        &eos,
+        &points,
+        &mild_law,
+        por_cfg,
+        drag_cfg,
+        dt_tiny,
+        &mut f_ce,
+    );
+    let t_ex = assemble_darcy_forchheimer_exchange_with_dt(
+        &mesh,
+        &mut st_ex,
+        &por,
+        &eos,
+        &points,
+        &mild_law,
+        por_cfg,
+        DragConfig {
+            integration: DragIntegration::Explicit,
+            ..drag_cfg
+        },
+        dt_tiny,
+        &mut f_ex,
+    );
+    let f_ex_norm = (t_ex.pd_drag_force[0].powi(2)
+        + t_ex.pd_drag_force[1].powi(2)
+        + t_ex.pd_drag_force[2].powi(2))
+    .sqrt();
+    // On spatially varying eps across a trilinear stencil, cell-local beta_df(eps_c)
+    // and point-interpolated beta_df(eps_p) differ slightly by Jensen's inequality
+    // (~1-2%), so test exact dt -> 0 equivalence against CellExactPointImplicit at dt=1e-15.
+    let mut st_ce0 = make_state(u_init);
+    let mut f_ce0 = Vec::new();
+    let t_ce0 = assemble_darcy_forchheimer_exchange_with_dt(
+        &mesh,
+        &mut st_ce0,
+        &por,
+        &eos,
+        &points,
+        &mild_law,
+        por_cfg,
+        drag_cfg,
+        1.0e-15,
+        &mut f_ce0,
+    );
+    for d in 0..3 {
+        let diff = (t_ce.pd_drag_force[d] - t_ce0.pd_drag_force[d]).abs();
+        assert!(
+            diff <= 1.0e-8 * f_ex_norm,
+            "dt -> 0 limit mismatch on axis {d}: diff={diff:.3e}"
+        );
+    }
 }

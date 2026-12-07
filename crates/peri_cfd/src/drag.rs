@@ -932,6 +932,29 @@ pub enum DragIntegration {
     /// to floating-point round-off for both Forward Euler and TVD-RK3.
     #[default]
     PointImplicit,
+    /// Two-pass cell-exact point-implicit Darcy–Forchheimer assembly.
+    ///
+    /// Pass 1 accumulates the exact cell-local drag conductance
+    /// `γ_c = Σ_p (w_{p,c} / V_c) V_{bulk,p} β_DF(ε_c, ρ_c, μ, |u_{g,c}^pred - u_{s,p}|)`
+    /// across all points overlapping cell `c`. Pass 2 evaluates each point–cell
+    /// contribution with the exact cell-local implicit denominator
+    /// `1 / (1 + Δt γ_c / m_{pred,c})`:
+    ///
+    /// ```text
+    ///   F_{p,c} = (w_{p,c} V_{bulk,p} β_{p,c}) / (1 + Δt γ_c / m_{pred,c}) · (u_{g,c}^pred - u_{s,p}),
+    ///   F_{drag,p} = Σ_c F_{p,c},
+    ///   S_{mom,c}  = -(1 / V_c) Σ_p F_{p,c},
+    ///   S_{e,c}    = -(1 / V_c) Σ_p (F_{p,c} · u_{s,p}).
+    /// ```
+    ///
+    /// Works for both standard unsharpened stencils (`phi_threshold == 0`) and
+    /// sharpened impermeable-interface stencils (`phi_threshold > 0`), guaranteeing:
+    /// 1. Unconditional stability (`λ ∈ (0, 1)`) for arbitrary point-cell overlap
+    ///    factors and `K -> 0`.
+    /// 2. Exact `u_g -> u_s + O(K)` no-slip limit inside stiff/impermeable cells.
+    /// 3. Machine-precision momentum and drag-work conservation
+    ///    (`Σ_p F_{drag,p} + Σ_c V_c S_{mom,c} == 0`).
+    CellExactPointImplicit,
 }
 
 /// Configuration for Darcy–Forchheimer interphase momentum exchange.
@@ -1082,6 +1105,8 @@ pub struct InterphaseForceField {
     pub total_pd_drag_force: Vec3,
     /// Diagnostic: total PD pressure-gradient force `Σ_p (-V_p ∇p_p)` from latest eval \[N\].
     pub total_pd_pgrad_force: Vec3,
+    /// Reusable flat SoA scratch buffers for allocation-free drag assembly.
+    pub(crate) scratch: DragScratchBuffers,
 }
 
 impl InterphaseForceField {
@@ -1254,6 +1279,57 @@ pub fn assemble_darcy_forchheimer_exchange_global_with_dt(
     )
 }
 
+/// Reusable flat Structure-of-Arrays (SoA) scratch buffers for allocation-free
+/// Darcy–Forchheimer drag assembly on CPU and future GPU device paths.
+///
+/// Registered automatically by [`DarcyForchheimerPlugin`]; once sized to the
+/// mesh on the first step, subsequent substages reuse existing capacity with
+/// zero heap allocations.
+#[derive(Clone, Debug, Default)]
+pub struct DragScratchBuffers {
+    /// Buffered cell-local drag momentum sink (x-component) [N/m³].
+    pub drag_rhs_u: Vec<f64>,
+    /// Buffered cell-local drag momentum sink (y-component) [N/m³].
+    pub drag_rhs_v: Vec<f64>,
+    /// Buffered cell-local drag momentum sink (z-component) [N/m³].
+    pub drag_rhs_w: Vec<f64>,
+    /// Buffered cell-local drag work energy sink [W/m³].
+    pub drag_rhs_e: Vec<f64>,
+    /// Cell-local cumulative drag conductance `γ_c` [kg/(m³·s)] for
+    /// [`DragIntegration::CellExactPointImplicit`].
+    pub gamma_cell: Vec<f64>,
+    /// Reusable per-stage point-force buffer for [`darcy_forchheimer_source_system`].
+    pub stage_forces: Vec<PointForce>,
+}
+
+impl DragScratchBuffers {
+    /// Ensure all SoA cell columns have length `n_cells` and are zeroed without
+    /// reallocating once capacity is sufficient.
+    #[inline]
+    pub fn prepare_cells(&mut self, n_cells: usize, need_drag_rhs: bool, need_gamma: bool) {
+        if need_drag_rhs {
+            if self.drag_rhs_u.len() != n_cells {
+                self.drag_rhs_u.resize(n_cells, 0.0);
+                self.drag_rhs_v.resize(n_cells, 0.0);
+                self.drag_rhs_w.resize(n_cells, 0.0);
+                self.drag_rhs_e.resize(n_cells, 0.0);
+            } else {
+                self.drag_rhs_u.fill(0.0);
+                self.drag_rhs_v.fill(0.0);
+                self.drag_rhs_w.fill(0.0);
+                self.drag_rhs_e.fill(0.0);
+            }
+        }
+        if need_gamma {
+            if self.gamma_cell.len() != n_cells {
+                self.gamma_cell.resize(n_cells, 0.0);
+            } else {
+                self.gamma_cell.fill(0.0);
+            }
+        }
+    }
+}
+
 /// Evaluate Darcy–Forchheimer drag + `-V_p ∇p` with optional conservative
 /// impermeable-interface stencil sharpening (`phi_threshold > 0.0`).
 #[allow(clippy::too_many_arguments)]
@@ -1271,32 +1347,65 @@ pub fn assemble_darcy_forchheimer_exchange_global_sharpened(
     phi_threshold: f64,
     out_forces: &mut Vec<PointForce>,
 ) -> DragExchangeTotals {
+    let mut scratch = DragScratchBuffers::default();
+    assemble_darcy_forchheimer_exchange_global_sharpened_with_scratch(
+        mesh,
+        global,
+        state,
+        porosity,
+        eos,
+        points,
+        permeability,
+        porosity_cfg,
+        drag_cfg,
+        dt,
+        phi_threshold,
+        &mut scratch,
+        out_forces,
+    )
+}
+
+/// Allocation-free variant of [`assemble_darcy_forchheimer_exchange_global_sharpened`]
+/// that reuses flat SoA columns inside `scratch`.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_darcy_forchheimer_exchange_global_sharpened_with_scratch(
+    mesh: &UniformMesh,
+    global: &GlobalUniformGrid,
+    state: &mut CfdState,
+    porosity: &PorosityField,
+    eos: &dyn Eos,
+    points: &[PeriPoint],
+    permeability: &PointPermeability,
+    porosity_cfg: PorosityConfig,
+    drag_cfg: DragConfig,
+    dt: f64,
+    phi_threshold: f64,
+    scratch: &mut DragScratchBuffers,
+    out_forces: &mut Vec<PointForce>,
+) -> DragExchangeTotals {
     let local_dims = mesh.dims();
     let ng = mesh.n_ghost();
     let offset = global.local_offset(mesh);
-    let use_point_implicit =
-        drag_cfg.integration == DragIntegration::PointImplicit && dt > 0.0;
+    let use_cell_exact = dt > 0.0
+        && (drag_cfg.integration == DragIntegration::CellExactPointImplicit
+            || (drag_cfg.integration == DragIntegration::PointImplicit && phi_threshold > 0.0));
+    let use_point_implicit = dt > 0.0
+        && matches!(
+            drag_cfg.integration,
+            DragIntegration::PointImplicit | DragIntegration::CellExactPointImplicit
+        );
 
+    let n_cells = state.rhs.len();
     // Buffer drag sinks during point-implicit assembly so every point reads the
     // uncontaminated pre-drag inviscid RHS `state.rhs` regardless of point order.
-    let mut drag_rhs = if use_point_implicit {
-        vec![[0.0f64; 4]; state.rhs.len()]
-    } else {
-        Vec::new()
-    };
+    scratch.prepare_cells(n_cells, use_point_implicit, use_cell_exact);
 
-    // When stencil sharpening (`phi_threshold > 0`) redirects boundary-point
-    // weights onto solid-dominated cells, multiple points can overlap on a
-    // single corner solid cell `c`. Accumulating the exact cell-local drag
-    // conductance `gamma_cell[c] = Σ_p (w̃_{p,c} / V_c) v_bulk_p β_{p,c}`
-    // and applying the exact cell-local point-implicit denominator
-    // `1 / (1 + dt * gamma_cell[c] / m_pred_c)` guarantees:
-    //   1. Unconditional stability (`λ ∈ (0, 1)`) for any overlap factor and `K -> 0`.
-    //   2. Exact `O(K) -> 0` no-slip velocity inside impermeable solid cells at steady state
-    //      (eliminating spurious solid-cell slip and shear-work bias).
-    //   3. Exact machine-precision momentum conservation (`Σ f_drag_p + Σ V_c s_drag_c == 0`).
-    let gamma_cell = if use_point_implicit && phi_threshold > 0.0 {
-        let mut gc = vec![0.0f64; state.rhs.len()];
+    // Pass 1 (cell-exact point-implicit): accumulate exact cell-local drag
+    // conductance `gamma_cell[c] = Σ_p (w̃_{p,c} / V_c) v_bulk_p β_{p,c}` so
+    // the cell-local denominator `1 / (1 + dt * gamma_cell[c] / m_pred_c)`
+    // guarantees unconditional stability (`λ ∈ (0, 1)`), exact `O(K) -> 0`
+    // no-slip inside stiff cells, and machine-precision momentum conservation.
+    if use_cell_exact {
         for (idx, p) in points.iter().enumerate() {
             let sx = axis_stencil(
                 p.pos[0],
@@ -1345,7 +1454,7 @@ pub fn assemble_darcy_forchheimer_exchange_global_sharpened(
                         let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
                         sc[ns] = (c, w);
                         ns += 1;
-                        if 1.0 - porosity.eps[c] >= phi_threshold {
+                        if phi_threshold > 0.0 && 1.0 - porosity.eps[c] >= phi_threshold {
                             ws += w;
                         }
                     }
@@ -1354,7 +1463,7 @@ pub fn assemble_darcy_forchheimer_exchange_global_sharpened(
             if ns == 0 {
                 continue;
             }
-            if ws > 1.0e-14 {
+            if phi_threshold > 0.0 && ws > 1.0e-14 {
                 let inv_ws = 1.0 / ws;
                 for entry in &mut sc[..ns] {
                     if 1.0 - porosity.eps[entry.0] >= phi_threshold {
@@ -1372,7 +1481,7 @@ pub fn assemble_darcy_forchheimer_exchange_global_sharpened(
             }
             let phi_p = (1.0 - eps_p).max(drag_cfg.phi_min);
             let v_bulk = p.volume / phi_p;
-            let law = permeability.law_for(idx);
+            let law = permeability.law_ref(idx);
             for &(c, w) in &sc[..ns] {
                 if w > 0.0 {
                     let ec = porosity.eps[c];
@@ -1384,14 +1493,11 @@ pub fn assemble_darcy_forchheimer_exchange_global_sharpened(
                     let uz = (state.u[c].rho_w + dt * state.rhs[c].rho_w) * inv_m - p.vel[2];
                     let speed = (ux * ux + uy * uy + uz * uz).sqrt();
                     let beta = law.beta_df(ec, rho_c, drag_cfg.viscosity, speed);
-                    gc[c] += w * (v_bulk / mesh.cell_volume(c)) * beta;
+                    scratch.gamma_cell[c] += w * (v_bulk / mesh.cell_volume(c)) * beta;
                 }
             }
         }
-        gc
-    } else {
-        Vec::new()
-    };
+    }
 
     out_forces.clear();
     out_forces.reserve(points.len());
@@ -1526,7 +1632,7 @@ pub fn assemble_darcy_forchheimer_exchange_global_sharpened(
             [0.0; 3]
         };
 
-        let f_drag = if use_point_implicit && !gamma_cell.is_empty() {
+        let f_drag = if use_cell_exact {
             // Cell-exact point-implicit drag deposition: each cell `c` uses its
             // own cumulative drag conductance `gamma_cell[c]` and predicted mass
             // `m_pred_c`, driving steady-state solid-cell velocity to `O(K) -> 0`
@@ -1547,19 +1653,19 @@ pub fn assemble_darcy_forchheimer_exchange_global_sharpened(
                 let uz = (state.u[c].rho_w + dt * state.rhs[c].rho_w) * inv_m - p.vel[2];
                 let speed = (ux * ux + uy * uy + uz * uz).sqrt();
                 let beta = law.beta_df(ec, rho_c, drag_cfg.viscosity, speed);
-                let coeff = (w * v_bulk * beta) / (1.0 + dt * gamma_cell[c] * inv_m);
+                let coeff = (w * v_bulk * beta) / (1.0 + dt * scratch.gamma_cell[c] * inv_m);
                 let fx = coeff * ux;
                 let fy = coeff * uy;
                 let fz = coeff * uz;
                 f_sum[0] += fx;
                 f_sum[1] += fy;
                 f_sum[2] += fz;
-                drag_rhs[c][0] += fx * inv_vc;
-                drag_rhs[c][1] += fy * inv_vc;
-                drag_rhs[c][2] += fz * inv_vc;
+                scratch.drag_rhs_u[c] += fx * inv_vc;
+                scratch.drag_rhs_v[c] += fy * inv_vc;
+                scratch.drag_rhs_w[c] += fz * inv_vc;
                 if drag_cfg.include_drag_work {
                     let dw = fx * p.vel[0] + fy * p.vel[1] + fz * p.vel[2];
-                    drag_rhs[c][3] += dw * inv_vc;
+                    scratch.drag_rhs_e[c] += dw * inv_vc;
                 }
                 totals.cfd_drag_sink[0] -= fx;
                 totals.cfd_drag_sink[1] -= fy;
@@ -1607,11 +1713,11 @@ pub fn assemble_darcy_forchheimer_exchange_global_sharpened(
                 let inv_vc = 1.0 / mesh.cell_volume(c);
                 let w_inv_v = w * inv_vc;
                 if use_point_implicit {
-                    drag_rhs[c][0] += f_drag[0] * w_inv_v;
-                    drag_rhs[c][1] += f_drag[1] * w_inv_v;
-                    drag_rhs[c][2] += f_drag[2] * w_inv_v;
+                    scratch.drag_rhs_u[c] += f_drag[0] * w_inv_v;
+                    scratch.drag_rhs_v[c] += f_drag[1] * w_inv_v;
+                    scratch.drag_rhs_w[c] += f_drag[2] * w_inv_v;
                     if drag_cfg.include_drag_work {
-                        drag_rhs[c][3] += drag_work * w_inv_v;
+                        scratch.drag_rhs_e[c] += drag_work * w_inv_v;
                     }
                 } else {
                     state.rhs[c].rho_u -= f_drag[0] * w_inv_v;
@@ -1642,11 +1748,11 @@ pub fn assemble_darcy_forchheimer_exchange_global_sharpened(
     }
 
     if use_point_implicit {
-        for (rhs, d) in state.rhs.iter_mut().zip(drag_rhs.iter()) {
-            rhs.rho_u -= d[0];
-            rhs.rho_v -= d[1];
-            rhs.rho_w -= d[2];
-            rhs.rho_e -= d[3];
+        for c in 0..n_cells {
+            state.rhs[c].rho_u -= scratch.drag_rhs_u[c];
+            state.rhs[c].rho_v -= scratch.drag_rhs_v[c];
+            state.rhs[c].rho_w -= scratch.drag_rhs_w[c];
+            state.rhs[c].rho_e -= scratch.drag_rhs_e[c];
         }
     }
 
@@ -1674,8 +1780,8 @@ pub fn darcy_forchheimer_source_system(
     let global = GlobalUniformGrid::from_serial_mesh(&mesh);
     let phi_th = sharpening.map_or(0.0, |s| s.phi_threshold);
 
-    let mut stage_forces = Vec::new();
-    let totals = assemble_darcy_forchheimer_exchange_global_sharpened(
+    let mut stage_forces = std::mem::take(&mut forces.scratch.stage_forces);
+    let totals = assemble_darcy_forchheimer_exchange_global_sharpened_with_scratch(
         &mesh,
         &global,
         &mut state,
@@ -1687,6 +1793,7 @@ pub fn darcy_forchheimer_source_system(
         *drag_cfg,
         solver.dt,
         phi_th,
+        &mut forces.scratch,
         &mut stage_forces,
     );
 
@@ -1702,7 +1809,9 @@ pub fn darcy_forchheimer_source_system(
         }
     }
 
-    forces.forces = stage_forces;
+    forces.forces.clear();
+    forces.forces.extend_from_slice(&stage_forces);
+    forces.scratch.stage_forces = stage_forces;
     forces.total_cfd_drag_sink = totals.cfd_drag_sink;
     forces.total_pd_drag_force = totals.pd_drag_force;
     forces.total_pd_pgrad_force = totals.pd_pgrad_force;
