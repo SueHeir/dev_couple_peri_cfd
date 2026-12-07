@@ -236,7 +236,7 @@ in `--release` mode on **`mini-1` / `mini-2`** (`aarch64-apple-darwin`).
 
 | Benchmark | Evidence tier | Measured result | Pass band | Status |
 |---|---|---|---|---|
-| [`bench_f6_fraction_interface_heatflux`](bench_f6_fraction_interface_heatflux/README.md) (Couette, Flat Plate, Mach 5 Cylinder, Global Energy) | Analytical + cross-code (`dev_field_efvm` `IsothermalWall` / `IsothermalGhostCellIbmPlugin`) | **Global energy conservation:** `5.98e-16 – 9.96e-16` across all 3 kernels × baseline & remedy (**PASS**). **Couette (`Br = 2.261`):** remedy achieves monotonic convergence (`Ny = 16→32→64`: `-0.0256% → -0.0125% → -0.0086%` `NearestCell`, `-0.0333% → -0.0160% → -0.0087%` `Trilinear`, **PASS**). **Flat plate (`Re_L = 2000, Pr = 0.71`):** `L1` `+0.27%` vs BP / `+1.71%` vs sharp, `L2` `-0.40%` / `+1.51%` (`Nu_x` L2 `0.60%`), `L3` (`144×72`) **`-0.42%` vs BP / `+1.36%` vs sharp** (`Nu_x` L2 `2.23%`, `cons_err = 0.000e0`, **PASS**). **Mach 5 cylinder (`Re_D = 200`):** all `remedy_subcell` `NaN`s eliminated (`cons_err = 0.000e0`, `p_stag` within `0.02%–1.2%` of IBM), `C1` `q_stag = 2.98e6` (`-6.2%` vs `q_FR = 3.18e6`), but `C3` (`120×72`) remains `+68.2%` (`q_stag`) / `+87.6%` (`Q_span`) vs IBM (`4.60e6` / `3.21e5` vs `2.73e6` / `1.71e5`) (**FAIL**) | Energy `≤ 1e-13`; Couette `≤ 5%` (`≤ 2%` fine); flat plate & cylinder `≤ 10%` | **PARTIAL FAIL** (Energy, Couette `16–64`, Flat-Plate `L1–L3` **PASS**; Mach 5 cylinder `C3` vs IBM **FAIL**) |
+| [`bench_f6_fraction_interface_heatflux`](bench_f6_fraction_interface_heatflux/README.md) (Couette, Flat Plate, Mach 5 Cylinder, Global Energy) | Analytical + cross-code (`dev_field_efvm` `IsothermalWall` / `IsothermalGhostCellIbmPlugin`) | **Global energy conservation:** `5.98e-16 – 9.96e-16` across all 3 kernels × baseline & remedy (**PASS**). **Couette (`Br = 2.261`):** remedy achieves monotonic convergence (`Ny = 16→32→64`: `-0.0256% → -0.0125% → -0.0086%` `NearestCell`, `-0.0333% → -0.0160% → -0.0087%` `Trilinear`; `Ny = 32` wall shear error `-0.0158%`, **PASS**). **Flat plate (`Re_L = 2000, Pr = 0.71`):** `L1` `+0.36%` vs BP / `+1.80%` vs sharp, `L2` `-0.40%` / `+1.51%` (`Nu_x` L2 `0.60%`), `L3` (`144×72`) **`-0.42%` vs BP / `+1.36%` vs sharp** (`Nu_x` L2 `2.23%`, `cons_err = 0.000e0`, **PASS**). **Mach 5 cylinder (`Re_D = 200, Tw/T0 = 0.25`):** all `remedy_subcell` `NaN`s eliminated (`cons_err = 0.000e0`, `u_solid = 0.00 m/s`, `p_stag` within `0.55%` of IBM), `C1` `q_stag = 2.87e6` (`-9.7%` vs `q_FR = 3.18e6`), `C2` `Trilinear` `3.30e6` (`+3.9%` vs `q_FR`), `C2` `QuadraticBSpline` `3.13e6` (`-1.65%` vs `q_FR`); `C3` (`120×72`, pure-gas CFL `t = 2.16e-4 s` vs IBM `2.12e-4 s`) remains `+49.7%` (`q_stag`) / `+69.1%` (`Q_span`) vs cold-wall IBM (`4.09e6` / `2.90e5` vs `2.73e6` / `1.71e5`) (**FAIL**; warm-wall `Tw/T0 = 0.75` diagnostic without `cfd_ibm` `0.1 Tw` ghost-cell clamping matches sharp IBM to `-3.27%` `q_stag` on `C1`, `+0.23%` stagnation `T_f` and `+3.6%` `60°–90°` shoulder load on `C2`) | Energy `≤ 1e-13`; Couette `≤ 5%` (`≤ 2%` fine); flat plate & cylinder `≤ 10%` | **PARTIAL FAIL** (Energy, Couette `16–64`, Flat-Plate `L1–L3` **PASS**; Mach 5 cylinder `C3` cold-wall vs IBM **FAIL**) |
 
 ![Couette volume-fraction interface diagnostics](bench_f6_fraction_interface_heatflux/plots/couette_diagnostics.png)
 
@@ -245,11 +245,18 @@ in `--release` mode on **`mini-1` / `mini-2`** (`aarch64-apple-darwin`).
 ![Mach 5 cylinder stagnation heat flux](bench_f6_fraction_interface_heatflux/plots/cylinder_stagnation_heatflux.png)
 
 **Honest read:** `InterfaceAwareSubcell` (with geometric normal projection) +
-`InterfaceSharpeningConfig` (with overlap-safe point-implicit drag) +
-`impermeable_phi_threshold` inviscid reflection closes Couette (`< 0.01%` at
-`Ny = 64`, monotonic), flat-plate `L1–L3` (`+1.36%` vs sharp wall, `-0.42%` vs
-Pohlhausen at `144×72`), and global energy conservation (`≤ 9.96e-16`), and
-eliminates all Mach 5 cylinder `remedy_subcell` `NaN`s with `0.000e0`
-interphase conservation. Closing the remaining Mach 5 cylinder `C3` `+68% / +88%`
-offset vs sharp IBM requires completing the pure-gas-CFL bow-shock relaxation
-and addressing tangential staircase reflection along the `45°–90°` cylinder shoulder.
+`InterfaceSharpeningConfig` (with cell-exact point-implicit drag eliminating
+solid-cell slip) + curved-interface normal-projected `impermeable_phi_threshold`
+inviscid reflection closes Couette (`< 0.01%` at `Ny = 64`, monotonic),
+flat-plate `L1–L3` (`+1.36%` vs sharp wall, `-0.42%` vs Pohlhausen at `144×72`),
+and global energy conservation (`≤ 9.96e-16`), eliminates all Mach 5 cylinder
+`remedy_subcell` `NaN`s with `0.000e0` interphase conservation, and matches
+2-D Fay–Riddell stagnation heating to `-9.7%` (`C1`), `+3.9%` (`C2 Trilinear`),
+and `-1.65%` (`C2 QuadraticBSpline`) as well as warm-wall (`Tw/T0 = 0.75`) sharp
+IBM to `-3.27%` (`C1` `q_stag`) and `+3.6%` (`C2` `60°–90°` shoulder). Cold-wall
+(`Tw/T0 = 0.25`) `C3` Gate 4 remains an honest `FAIL` against
+`dev_field_efvm::cfd_ibm::IsothermalGhostCellIbmPlugin` due to (a) `cfd_ibm`'s
+`0.1 Tw` ghost-cell temperature clamp creating a `6×–21×` density jump across
+unsealed HLLC faces (blowing cold dense ghost gas into the IBM boundary layer)
+and (b) wake near-vacuum viscous CFL (`dt ≈ 2.2e-9 s`) limiting `C3` to `~1.2`
+flow-through times at `160k` steps.
