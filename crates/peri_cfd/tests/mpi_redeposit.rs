@@ -19,7 +19,13 @@
 //!    reduction of `max_point_displacement` selects the same adaptive
 //!    `n_substeps_executed` on every rank, preserves global gas mass/energy to
 //!    `< 1e-12`, and matches the 1-rank serial oracle cell-by-cell (`< 1e-11`).
-//! 3. **Collective fallback on rank-local point-count mismatch**: when only
+//! 3. **Distributed rank-local points with zero-point (pure-gas) ranks**:
+//!    only rank 0 owns the porous block's points and `PeriPointThermal` while
+//!    all ranks `> 0` hold zero local points and zero local temperatures;
+//!    verifies that ramping (`n_substeps_executed >= 6`, `cfd_steps_executed > 0`),
+//!    intermediate thermal interpolation, and 1-vs-N-rank cell-by-cell MPI
+//!    invariance (`< 1e-11`) are preserved rather than silently disabled.
+//! 4. **Collective fallback on rank-local point-count mismatch**: when only
 //!    rank 0 changes its local point count, all ranks collectively agree to
 //!    fall back to `n_substeps_executed == 1, cfd_steps_executed == 0` without
 //!    deadlocking.
@@ -38,10 +44,11 @@ use cfd_solver::{
 use cfd_state::{CfdState, ConsVar, PrimVar};
 use field_core::{
     BoundarySide, CommPlugin, FieldRegistry, FieldRegistryPlugin, FvMesh, HaloPeriodicity,
-    StructuredMesh, UniformMesh, UniformMeshConfig, UniformMeshPlugin, Vec3,
+    MeshScheduleSet, StructuredMesh, UniformMesh, UniformMeshConfig, UniformMeshPlugin, Vec3,
 };
 use grass_app::prelude::*;
 use grass_mpi::{CommResource, SingleProcessComm};
+use grass_scheduler::{Res, ResMut};
 use peri_cfd::prelude::*;
 
 struct SerialCommPlugin;
@@ -465,6 +472,228 @@ fn run_distributed_points_adaptive_mpi(comm: &CommHandle) {
     );
 }
 
+#[derive(Default)]
+struct ThermalSamples {
+    first_temps: Vec<f64>,
+}
+
+fn record_thermal_sample_system(
+    thermal: Res<PeriPointThermal>,
+    mut samples: ResMut<ThermalSamples>,
+) {
+    if let Some(&t0) = thermal.temps.first() {
+        samples.first_temps.push(t0);
+    }
+}
+
+fn run_distributed_zero_point_ranks_mpi(comm: &CommHandle) {
+    let gas = IdealGas::air();
+    let mesh_cfg = UniformMeshConfig {
+        nx: 16,
+        ny: 12,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [0.016, 0.012, 0.001],
+        ..Default::default()
+    };
+    let por_cfg = PorosityConfig {
+        kernel: DepositionKernel::QuadraticBSpline,
+        wrap: BoundaryWrap::ALL,
+        eps_min: 1e-4,
+    };
+    let cfg = RampedRedepositConfig::new(3, 4).with_max_cell_displacement(1.0);
+
+    // Porous block starts entirely inside rank 0's subdomain and translates
+    // across both X and Y rank boundaries (+5 cells in X, +3 cells in Y;
+    // Euclidean = sqrt(34) ≈ 5.83 cells -> adaptive n_sub >= 6).
+    let pts0_all = build_block_points(0.001, 0.005, 0.001, 0.005, 6, 6, 0.001, 0.45);
+    let mut pts1_all = pts0_all.clone();
+    for p in &mut pts1_all.points {
+        p.pos[0] += 0.005;
+        p.pos[1] += 0.003;
+    }
+    let th0_all = PeriPointThermal {
+        point_indices: (0..pts0_all.points.len()).collect(),
+        temps: vec![300.0; pts0_all.points.len()],
+    };
+    let th1_all = PeriPointThermal {
+        point_indices: (0..pts1_all.points.len()).collect(),
+        temps: (0..pts1_all.points.len())
+            .map(|i| 500.0 + 3.0 * i as f64)
+            .collect(),
+    };
+
+    // Only rank 0 owns PD points and thermal entries; all other ranks are
+    // pure-gas ranks with zero local points and zero local temperatures.
+    let (pts0_local, pts1_local, th0_local, th1_local) = if comm.is_root() {
+        (
+            pts0_all.clone(),
+            pts1_all.clone(),
+            th0_all.clone(),
+            th1_all.clone(),
+        )
+    } else {
+        (
+            PeriPointSet { points: Vec::new() },
+            PeriPointSet { points: Vec::new() },
+            PeriPointThermal {
+                point_indices: Vec::new(),
+                temps: Vec::new(),
+            },
+            PeriPointThermal {
+                point_indices: Vec::new(),
+                temps: Vec::new(),
+            },
+        )
+    };
+    if !comm.is_root() {
+        assert!(pts0_local.points.is_empty());
+        assert!(pts1_local.points.is_empty());
+        assert!(th0_local.temps.is_empty());
+        assert!(th1_local.temps.is_empty());
+    }
+
+    let prim_fn = |xc: Vec3| -> PrimVar {
+        let rho = 1.15 + 0.20 * (TAU * xc[0] / 0.016).sin() * (TAU * xc[1] / 0.012).cos();
+        let u = 45.0 + 15.0 * (TAU * xc[0] / 0.016).cos();
+        let v = -8.0 + 12.0 * (TAU * xc[1] / 0.012).sin();
+        let p = 102_000.0 + 12_000.0 * (TAU * xc[0] / 0.016).sin();
+        let t = p / (rho * gas.r_gas);
+        PrimVar::new(rho, u, v, 0.0, p, t)
+    };
+
+    let build_with_tap = |use_mpi: bool, with_mpi_buffers: bool| -> App {
+        let mut bcs = BoundaryRegistry::default();
+        bcs.set(BoundarySide::XLo, Periodic);
+        bcs.set(BoundarySide::XHi, Periodic);
+        bcs.set(BoundarySide::YLo, Periodic);
+        bcs.set(BoundarySide::YHi, Periodic);
+        bcs.set(BoundarySide::ZLo, SlipWall);
+        bcs.set(BoundarySide::ZHi, SlipWall);
+
+        let mesh_plugin = UniformMeshPlugin::new(mesh_cfg.clone())
+            .with_halo_periodicity(HaloPeriodicity::on([true, true, false]));
+
+        let mut app = App::new();
+        if use_mpi {
+            app.add_plugins(CommPlugin);
+        } else {
+            app.add_plugins(SerialCommPlugin);
+        }
+        app.add_plugins(FieldRegistryPlugin)
+            .add_plugins(mesh_plugin)
+            .add_plugins(IdealGasPlugin)
+            .add_plugins(CfdStatePlugin::new(|_| ConsVar::default()))
+            .add_plugins(PorosityPlugin::pure_gas())
+            .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+                cfl: 0.3,
+                fixed_dt: None,
+                viscous: false,
+            }))
+            .add_plugins(IntegratorPlugin::rk3())
+            .add_plugins(VolumeAveragedMusclPlugin::<UniformMesh>::new(
+                Hllc,
+                IntrinsicLimiter::Minmod,
+            ))
+            .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
+            .add_plugins(RampedRedepositPlugin::new(cfg));
+        app.add_resource(mesh_cfg.clone());
+        app.add_resource(por_cfg);
+        app.add_resource(DepositionStats::default());
+        app.add_resource(PeriPointThermal {
+            point_indices: Vec::new(),
+            temps: Vec::new(),
+        });
+        app.add_resource(ThermalSamples::default());
+        app.add_update_system(record_thermal_sample_system, MeshScheduleSet::PostUpdate);
+        if use_mpi && with_mpi_buffers {
+            app.add_resource(MpiCouplingBuffers::default());
+        }
+        app.prepare();
+        app
+    };
+
+    let mut mpi_app = build_with_tap(true, true);
+    let mut ser_app = build_with_tap(false, false);
+
+    init_intrinsic(&mut mpi_app, &gas, prim_fn);
+    init_intrinsic(&mut ser_app, &gas, prim_fn);
+
+    redeposit_and_preserve_intrinsic(&mut mpi_app, pts0_local, Some(th0_local));
+    redeposit_and_preserve_intrinsic(&mut ser_app, pts0_all, Some(th0_all));
+
+    let mpi_rep = redeposit_and_preserve_intrinsic_ramped_with_config(
+        &mut mpi_app,
+        pts1_local,
+        Some(th1_local),
+    );
+    let ser_rep =
+        redeposit_and_preserve_intrinsic_ramped_with_config(&mut ser_app, pts1_all, Some(th1_all));
+
+    // All ranks (including zero-point ranks) must execute the full adaptive ramp.
+    assert!(
+        mpi_rep.n_substeps_executed >= 6,
+        "rank {}/{}: expected adaptive n_substeps >= 6 with zero-point ranks, got {}",
+        comm.rank(),
+        comm.size(),
+        mpi_rep.n_substeps_executed
+    );
+    assert_eq!(
+        mpi_rep.cfd_steps_executed,
+        (mpi_rep.n_substeps_executed - 1) * cfg.cfd_steps_per_substep,
+        "rank {}/{}: expected intermediate CFD steps to execute with zero-point ranks",
+        comm.rank(),
+        comm.size()
+    );
+
+    // Verify thermal interpolation was NOT disabled when other ranks held zero temps.
+    let mpi_samples = mpi_app.get_resource_ref::<ThermalSamples>().unwrap();
+    let ser_samples = ser_app.get_resource_ref::<ThermalSamples>().unwrap();
+    if comm.is_root() {
+        assert_eq!(
+            mpi_samples.first_temps.len(),
+            ser_samples.first_temps.len(),
+            "rank 0 thermal sample count mismatch"
+        );
+        assert!(
+            !mpi_samples.first_temps.is_empty(),
+            "expected intermediate thermal samples during ramp"
+        );
+        // First intermediate substep must be strictly interpolated between 300 K and 500 K.
+        let expected_first = 300.0 + (1.0 / mpi_rep.n_substeps_executed as f64) * (500.0 - 300.0);
+        assert!(
+            (mpi_samples.first_temps[0] - expected_first).abs() < 1e-12,
+            "expected interpolated first-substep temperature {expected_first}, got {}",
+            mpi_samples.first_temps[0]
+        );
+        for (i, (&tm, &ts)) in mpi_samples
+            .first_temps
+            .iter()
+            .zip(ser_samples.first_temps.iter())
+            .enumerate()
+        {
+            assert!(
+                (tm - ts).abs() < 1e-12,
+                "intermediate thermal sample {i} mismatch: mpi={tm}, ser={ts}"
+            );
+        }
+    } else {
+        assert!(mpi_samples.first_temps.is_empty());
+    }
+
+    compare_mpi_vs_serial(
+        comm,
+        "distributed_zero_point_ranks",
+        &mesh_cfg,
+        &mpi_app,
+        &ser_app,
+        &mpi_rep,
+        &ser_rep,
+        1e-11,
+    );
+}
+
 fn run_mismatched_point_count_collective_fallback_mpi(comm: &CommHandle) {
     let gas = IdealGas::air();
     let mesh_cfg = UniformMeshConfig {
@@ -511,6 +740,7 @@ fn mpi_redeposit_invariance() {
     let comm = CommHandle::new();
     run_replicated_points_ramped_mpi(&comm);
     run_distributed_points_adaptive_mpi(&comm);
+    run_distributed_zero_point_ranks_mpi(&comm);
     run_mismatched_point_count_collective_fallback_mpi(&comm);
     comm.barrier();
     comm.finalize();

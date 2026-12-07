@@ -598,9 +598,11 @@ pub fn redeposit_and_preserve_intrinsic(
 /// `target_thermal`, if `Some`) identically and does **not** run additional
 /// CFD steps afterwards.
 ///
-/// If the current and target point counts differ on any rank (or if no prior
-/// [`PeriPointSet`] is registered), all ranks fall back collectively to a
-/// single-step re-deposition (`n_sub = 1`).
+/// If the current and target point counts differ on any rank, no prior
+/// [`PeriPointSet`] is registered on any rank, or the global target point count
+/// is zero, all ranks fall back collectively to a single-step re-deposition
+/// (`n_sub = 1`). Ranks owning zero local points still participate in ramping
+/// and thermal interpolation whenever the global count is non-zero.
 pub fn redeposit_and_preserve_intrinsic_ramped(
     app: &mut App,
     target_points: PeriPointSet,
@@ -631,20 +633,28 @@ pub fn redeposit_and_preserve_intrinsic_ramped(
 
     // Capture old point kinematics and optional old temperatures.
     bufs.old_points.clear();
-    if let Some(p) = app.get_resource_ref::<PeriPointSet>() {
+    let has_old_points = if let Some(p) = app.get_resource_ref::<PeriPointSet>() {
         bufs.old_points.extend_from_slice(&p.points);
-    }
+        true
+    } else {
+        false
+    };
     bufs.old_temps.clear();
-    if let Some(th) = app.get_resource_ref::<PeriPointThermal>() {
+    let has_old_temps = if let Some(th) = app.get_resource_ref::<PeriPointThermal>() {
         bufs.old_temps.extend_from_slice(&th.temps);
-    }
+        true
+    } else {
+        false
+    };
 
-    let local_can_ramp = bufs.old_points.len() == target_points.points.len()
-        && !target_points.points.is_empty();
-    let global_can_ramp = app_all_reduce_min(app, if local_can_ramp { 1.0 } else { 0.0 }) > 0.5;
+    let local_can_ramp = has_old_points && bufs.old_points.len() == target_points.points.len();
+    let all_ranks_can_ramp =
+        app_all_reduce_min(app, if local_can_ramp { 1.0 } else { 0.0 }) > 0.5;
+    let global_target_points = app_all_reduce_sum(app, target_points.points.len() as f64);
+    let global_can_ramp = all_ranks_can_ramp && global_target_points > 0.5;
 
     // Compute maximum point displacement across all points (globally reduced).
-    let local_max_disp = if local_can_ramp {
+    let local_max_disp = if global_can_ramp {
         bufs.old_points
             .iter()
             .zip(target_points.points.iter())
@@ -690,11 +700,17 @@ pub fn redeposit_and_preserve_intrinsic_ramped(
         .max(1);
 
     let local_can_interp_thermal = cfg.interpolate_thermal
+        && has_old_temps
         && target_thermal
             .as_ref()
-            .is_some_and(|th| th.temps.len() == bufs.old_temps.len() && !th.temps.is_empty());
-    let global_can_interp_thermal =
+            .is_some_and(|th| th.temps.len() == bufs.old_temps.len());
+    let all_ranks_can_interp_thermal =
         app_all_reduce_min(app, if local_can_interp_thermal { 1.0 } else { 0.0 }) > 0.5;
+    let local_target_temps = target_thermal
+        .as_ref()
+        .map_or(0.0, |th| th.temps.len() as f64);
+    let global_target_temps = app_all_reduce_sum(app, local_target_temps);
+    let global_can_interp_thermal = all_ranks_can_interp_thermal && global_target_temps > 0.5;
 
     let mut final_dep_stats = DepositionStats::default();
     let mut local_max_eps_delta = 0.0_f64;
