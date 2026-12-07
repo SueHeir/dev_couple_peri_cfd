@@ -675,3 +675,91 @@ fn viscous_plugin_tightens_dt_and_respects_fixed_dt() {
         "fixed_dt must be preserved: got={dt_fixed:.3e} expected={fixed:.3e}"
     );
 }
+
+#[test]
+fn subcell_closure_viscous_cfl_system_bounds_and_fixed_dt() {
+    let gas = IdealGas::air();
+    let p_inf = 101_325.0;
+    let t_inf = 300.0;
+    let rho_inf = p_inf / (gas.r_gas * t_inf);
+    let u_intr = gas.prim_to_cons(&PrimVar::new(rho_inf, 10.0, 0.0, 0.0, p_inf, t_inf));
+    let mesh_cfg = UniformMeshConfig {
+        nx: 8,
+        ny: 6,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [8.0e-4, 6.0e-4, 1.0e-4],
+        ..Default::default()
+    };
+
+    let eps_fn = |x: Vec3| -> f64 {
+        if x[0] < 3.0e-4 && x[1] < 3.0e-4 {
+            0.05
+        } else {
+            1.0
+        }
+    };
+
+    let make_bcs = || {
+        let mut bcs = BoundaryRegistry::default();
+        bcs.set(BoundarySide::XLo, Periodic);
+        bcs.set(BoundarySide::XHi, Periodic);
+        bcs.set(BoundarySide::YLo, Periodic);
+        bcs.set(BoundarySide::YHi, Periodic);
+        bcs.set(BoundarySide::ZLo, SlipWall);
+        bcs.set(BoundarySide::ZHi, SlipWall);
+        bcs
+    };
+
+    let run_case = |enable_precond: bool, fixed_dt: Option<f64>| -> f64 {
+        let mut app = App::new();
+        app.add_plugins(FieldDefaultPlugins {
+            mesh: mesh_cfg.clone(),
+        })
+        .add_plugins(IdealGasPlugin)
+        .add_plugins(CfdStatePlugin::new(move |x| u_intr * eps_fn(x)))
+        .add_plugins(PorosityPlugin::prescribed(eps_fn))
+        .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(make_bcs()))
+        .add_plugins(IntegratorPlugin::rk3())
+        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+            cfl: 0.35,
+            fixed_dt,
+            viscous: false,
+        }))
+        .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
+        .add_plugins(VolumeAveragedViscousPlugin::<UniformMesh>::new(
+            VolumeAveragedViscousConfig::with_subcell_closure(
+                InterfaceDiffusiveClosure::SUBCELL_DEFAULT,
+                enable_precond,
+            ),
+        ));
+        app.add_resource(Viscosity::Constant(4.0e-3));
+        app.prepare();
+        app.run();
+        let dt = app.get_resource_ref::<SolverState>().unwrap().dt;
+        dt
+    };
+
+    let dt_unprecond = run_case(false, None);
+    let dt_precond = run_case(true, None);
+    assert!(
+        dt_unprecond.is_finite() && dt_unprecond > 0.0,
+        "unpreconditioned subcell CFL dt must be finite and positive, got {dt_unprecond:.3e}"
+    );
+    assert!(
+        dt_precond.is_finite() && dt_precond > 0.0,
+        "preconditioned subcell CFL dt must be finite and positive, got {dt_precond:.3e}"
+    );
+    assert!(
+        dt_unprecond < 0.5 * dt_precond,
+        "unpreconditioned 1/eps solid-cell diffusion must tighten dt relative to preconditioned mode: dt_unprecond={dt_unprecond:.3e}, dt_precond={dt_precond:.3e}"
+    );
+
+    let fixed = 2.5e-9;
+    let dt_fixed = run_case(false, Some(fixed));
+    assert!(
+        (dt_fixed - fixed).abs() == 0.0,
+        "fixed_dt must be preserved under SUBCELL_DEFAULT: got={dt_fixed:.3e} expected={fixed:.3e}"
+    );
+}
