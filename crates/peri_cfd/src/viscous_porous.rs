@@ -61,6 +61,7 @@ use grass_scheduler::prelude::*;
 use grass_scheduler::{Res, ResMut};
 
 use crate::deposit::PorosityField;
+use crate::euler_porous::VolumeAveragedConfig;
 use crate::heat::POINT_IMPLICIT_LTNE_PRE_UPDATE_LABEL;
 
 /// Diffusive face-weighting closure `χ_f` for volume-averaged viscous stress
@@ -150,12 +151,19 @@ pub const SOLID_CELL_DIFFUSIVE_PRECOND_LABEL: &str = "peri_cfd::solid_cell_diffu
 
 /// Compute the diffusive face factor `χ_f` and whether this face straddles a
 /// solid isosurface (returning `Some(solid_is_lo)` when straddling).
+///
+/// `normal_proj` is the geometric staircase-projection factor
+/// `|n_axis| / (|n_x| + |n_y| + |n_z|) ∈ (0, 1]` derived from the local
+/// volume-fraction gradient normal `n̂ = ∇ε / |∇ε|`. It equals `1.0` for any
+/// axis-aligned wall and removes the `O(√2)`–`2×` staircase over-conduction
+/// bias on curved 2-D/3-D bodies (`Σ_axis n_axis² = 1`).
 #[inline]
-pub fn face_diffusive_weight(
+pub fn face_diffusive_weight_projected(
     eps_lo: f64,
     eps_hi: f64,
     lo_adj_solid: bool,
     hi_adj_solid: bool,
+    normal_proj: f64,
     closure: InterfaceDiffusiveClosure,
 ) -> (f64, Option<bool>) {
     let eps_arith = 0.5 * (eps_lo + eps_hi);
@@ -181,11 +189,11 @@ pub fn face_diffusive_weight(
             match (lo_solid, hi_solid) {
                 (true, false) => {
                     let d_frac = (eps_lo + eps_hi - 0.5).clamp(min_subcell_frac, 1.5);
-                    (1.0 / d_frac, Some(true))
+                    (normal_proj / d_frac, Some(true))
                 }
                 (false, true) => {
                     let d_frac = (eps_lo + eps_hi - 0.5).clamp(min_subcell_frac, 1.5);
-                    (1.0 / d_frac, Some(false))
+                    (normal_proj / d_frac, Some(false))
                 }
                 (true, true) => (eps_arith, None),
                 (false, false) => {
@@ -198,6 +206,19 @@ pub fn face_diffusive_weight(
             }
         }
     }
+}
+
+/// Compute the 1-D (axis-aligned, `normal_proj = 1.0`) diffusive face factor
+/// `χ_f` and whether this face straddles a solid isosurface.
+#[inline]
+pub fn face_diffusive_weight(
+    eps_lo: f64,
+    eps_hi: f64,
+    lo_adj_solid: bool,
+    hi_adj_solid: bool,
+    closure: InterfaceDiffusiveClosure,
+) -> (f64, Option<bool>) {
+    face_diffusive_weight_projected(eps_lo, eps_hi, lo_adj_solid, hi_adj_solid, 1.0, closure)
 }
 
 /// Evaluate the volume-averaged viscous stress, Fourier heat flux, and total
@@ -346,6 +367,64 @@ fn build_solid_adjacent_flags<M: StructuredMesh>(
     adj
 }
 
+/// Compute central cell-centered `∇ε` for every interior cell so straddling
+/// faces can evaluate the geometric normal-projection factor
+/// `|n_axis| / (|n_x| + |n_y| + |n_z|)`.
+fn build_eps_gradients<M: StructuredMesh>(
+    mesh: &M,
+    por: &PorosityField,
+    coord: &[Vec<f64>],
+    closure: InterfaceDiffusiveClosure,
+) -> Vec<[f64; 3]> {
+    let n_total = mesh.n_cells_total();
+    let mut grad = vec![[0.0f64; 3]; n_total];
+    if closure.phi_threshold().is_none() {
+        return grad;
+    }
+    let [ni, nj, nk] = mesh.dims();
+    let ng = mesh.n_ghost();
+    for k in 0..nk {
+        for j in 0..nj {
+            for i in 0..ni {
+                let raw = [i + ng, j + ng, k + ng];
+                let c = mesh.idx_raw(raw[0], raw[1], raw[2]);
+                let mut g = [0.0f64; 3];
+                for axis in 0..3 {
+                    let mut lo_raw = raw;
+                    let mut hi_raw = raw;
+                    lo_raw[axis] -= 1;
+                    hi_raw[axis] += 1;
+                    let c_lo = mesh.idx_raw(lo_raw[0], lo_raw[1], lo_raw[2]);
+                    let c_hi = mesh.idx_raw(hi_raw[0], hi_raw[1], hi_raw[2]);
+                    let span = coord[axis][raw[axis] + 1] - coord[axis][raw[axis] - 1];
+                    g[axis] = (por.eps[c_hi] - por.eps[c_lo]) / span;
+                }
+                grad[c] = g;
+            }
+        }
+    }
+    grad
+}
+
+/// Evaluate `|n_axis| / (|n_x| + |n_y| + |n_z|)` on the canonical face `(c_lo, c_hi)`
+/// from the averaged cell gradients `0.5 * (grad[c_lo] + grad[c_hi])`.
+#[inline]
+fn face_normal_proj(grad_eps: &[[f64; 3]], c_lo: usize, c_hi: usize, axis: usize) -> f64 {
+    let gx = (0.5 * (grad_eps[c_lo][0] + grad_eps[c_hi][0])).abs();
+    let gy = (0.5 * (grad_eps[c_lo][1] + grad_eps[c_hi][1])).abs();
+    let gz = (0.5 * (grad_eps[c_lo][2] + grad_eps[c_hi][2])).abs();
+    let l1 = gx + gy + gz;
+    if l1 <= 1e-14 {
+        return 1.0;
+    }
+    let ga = match axis {
+        0 => gx,
+        1 => gy,
+        _ => gz,
+    };
+    (ga / l1).clamp(0.1, 1.0)
+}
+
 /// Accumulate conservative volume-averaged viscous stress, shear work, and
 /// Fourier heat conduction fluxes into `state.rhs`.
 pub fn assemble_volume_averaged_viscous_pr<M: StructuredMesh>(
@@ -360,6 +439,7 @@ pub fn assemble_volume_averaged_viscous_pr<M: StructuredMesh>(
     let cells = volume_averaged_viscous_cell_states_pr(mesh, &state.u, por, gas, visc, pr, closure);
     let adj_solid = build_solid_adjacent_flags(mesh, por, closure);
     let coord = axis_centre_coords(mesh);
+    let grad_eps = build_eps_gradients(mesh, por, &coord, closure);
     let [ni, nj, nk] = mesh.dims();
     let ng = mesh.n_ghost();
 
@@ -386,18 +466,23 @@ pub fn assemble_volume_averaged_viscous_pr<M: StructuredMesh>(
                     let h_lo = coord[axis][r] - coord[axis][r - 1];
                     let h_hi = coord[axis][r + 1] - coord[axis][r];
 
-                    let (chi_lo, solid_lo) = face_diffusive_weight(
+                    let np_lo = face_normal_proj(&grad_eps, c_lo, c, axis);
+                    let np_hi = face_normal_proj(&grad_eps, c, c_hi, axis);
+
+                    let (chi_lo, solid_lo) = face_diffusive_weight_projected(
                         por.eps[c_lo],
                         eps_c,
                         adj_solid[c_lo],
                         adj_c,
+                        np_lo,
                         closure,
                     );
-                    let (chi_hi, solid_hi) = face_diffusive_weight(
+                    let (chi_hi, solid_hi) = face_diffusive_weight_projected(
                         eps_c,
                         por.eps[c_hi],
                         adj_c,
                         adj_solid[c_hi],
+                        np_hi,
                         closure,
                     );
 
@@ -472,23 +557,21 @@ pub fn volume_averaged_viscous_cfl_system<M: StructuredMesh>(
     }
     let state = reg.expect::<CfdState>("CfdState not registered");
     let por = reg.expect::<PorosityField>("PorosityField not registered");
+    let adj_solid = build_solid_adjacent_flags(&*mesh, &por, visc_cfg.closure);
+    let coord = axis_centre_coords(&*mesh);
+    let grad_eps = build_eps_gradients(&*mesh, &por, &coord, visc_cfg.closure);
     let pr = prandtl.as_deref().copied().unwrap_or(Prandtl::AIR);
     let cp = gas.gamma * gas.r_gas / (gas.gamma - 1.0);
     let [ni, nj, nk] = mesh.dims();
     let ng = mesh.n_ghost();
 
     let mut max_rate = 0.0f64;
-    let max_chi = match visc_cfg.closure {
-        InterfaceDiffusiveClosure::InterfaceAwareSubcell {
-            min_subcell_frac, ..
-        } => (1.0 / min_subcell_frac).max(2.0),
-        _ => 1.0,
-    };
 
     for k in 0..nk {
         for j in 0..nj {
             for i in 0..ni {
-                let c = mesh.idx_raw(i + ng, j + ng, k + ng);
+                let raw = [i + ng, j + ng, k + ng];
+                let c = mesh.idx_raw(raw[0], raw[1], raw[2]);
                 let eps = por.eps[c].max(1e-12);
                 let u_intr = state.u[c] * (1.0 / eps);
                 if u_intr.rho <= 0.0 || !u_intr.rho.is_finite() {
@@ -509,13 +592,40 @@ pub fn volume_averaged_viscous_cfl_system<M: StructuredMesh>(
                 let nu_max = nu_mom.max(nu_th);
 
                 let is_solid = 1.0 - eps >= visc_cfg.closure.phi_threshold().unwrap_or(0.5);
-                let eps_factor = if visc_cfg.enable_solid_cell_precond && is_solid {
-                    1.0
+                let diff_rate = if visc_cfg.enable_solid_cell_precond && (is_solid || adj_solid[c]) {
+                    2.0 * nu_max * (1.0 / (hx * hx) + 1.0 / (hy * hy) + 1.0 / (hz * hz))
                 } else {
-                    max_chi / eps
+                    let hs = [hx, hy, hz];
+                    let mut geom_diff = 0.0f64;
+                    for (axis, &h) in hs.iter().enumerate() {
+                        let mut lo_raw = raw;
+                        let mut hi_raw = raw;
+                        lo_raw[axis] -= 1;
+                        hi_raw[axis] += 1;
+                        let c_lo = mesh.idx_raw(lo_raw[0], lo_raw[1], lo_raw[2]);
+                        let c_hi = mesh.idx_raw(hi_raw[0], hi_raw[1], hi_raw[2]);
+                        let np_lo = face_normal_proj(&grad_eps, c_lo, c, axis);
+                        let np_hi = face_normal_proj(&grad_eps, c, c_hi, axis);
+                        let (chi_lo, _) = face_diffusive_weight_projected(
+                            por.eps[c_lo],
+                            eps,
+                            adj_solid[c_lo],
+                            adj_solid[c],
+                            np_lo,
+                            visc_cfg.closure,
+                        );
+                        let (chi_hi, _) = face_diffusive_weight_projected(
+                            eps,
+                            por.eps[c_hi],
+                            adj_solid[c],
+                            adj_solid[c_hi],
+                            np_hi,
+                            visc_cfg.closure,
+                        );
+                        geom_diff += (chi_lo + chi_hi) / (h * h);
+                    }
+                    (nu_max / eps) * geom_diff
                 };
-                let diff_rate =
-                    2.0 * eps_factor * nu_max * (1.0 / (hx * hx) + 1.0 / (hy * hy) + 1.0 / (hz * hz));
 
                 let rate = inv_rate + diff_rate;
                 if rate > max_rate {
@@ -547,6 +657,7 @@ pub fn solid_cell_diffusive_precond_system<M: StructuredMesh>(
     prandtl: Option<Res<Prandtl>>,
     solver: Res<SolverState>,
     cfg: Res<VolumeAveragedViscousConfig>,
+    euler_cfg: Option<Res<VolumeAveragedConfig>>,
 ) {
     if !cfg.enable_solid_cell_precond {
         return;
@@ -564,6 +675,7 @@ pub fn solid_cell_diffusive_precond_system<M: StructuredMesh>(
     let [ni, nj, nk] = mesh.dims();
     let ng = mesh.n_ghost();
     let phi_th = cfg.closure.phi_threshold().unwrap_or(0.5);
+    let imp_th = euler_cfg.and_then(|c| c.impermeable_phi_threshold);
 
     for k in 0..nk {
         for j in 0..nj {
@@ -572,7 +684,8 @@ pub fn solid_cell_diffusive_precond_system<M: StructuredMesh>(
                 let raw = [i + ng, j + ng, k + ng];
                 let c = mesh.idx_raw(raw[0], raw[1], raw[2]);
                 let eps = por.eps[c].max(1e-12);
-                if 1.0 - eps < phi_th {
+                let is_solid = 1.0 - eps >= phi_th;
+                if !is_solid && !adj_solid[c] {
                     continue;
                 }
                 let u_intr = state.u[c] * (1.0 / eps);
@@ -583,8 +696,58 @@ pub fn solid_cell_diffusive_precond_system<M: StructuredMesh>(
                 let mu = visc.mu(p.t.max(1e-6));
                 let kappa = thermal_conductivity_pr(mu, gas.gamma, gas.r_gas, pr);
 
+                if !is_solid {
+                    // Interface-adjacent gas cell with `chi_f > 1` or `eps < 1`:
+                    // apply diagonal point-implicit diffusive preconditioning only
+                    // for the excess diffusive rate above the bulk pure-gas CFL
+                    // (preserves exact `rhs == 0` steady state).
+                    let mut geom_sum = 0.0f64;
+                    let mut geom_bulk = 0.0f64;
+                    for axis in 0..3 {
+                        let mut lo_raw = raw;
+                        let mut hi_raw = raw;
+                        lo_raw[axis] -= 1;
+                        hi_raw[axis] += 1;
+                        let c_lo = mesh.idx_raw(lo_raw[0], lo_raw[1], lo_raw[2]);
+                        let c_hi = mesh.idx_raw(hi_raw[0], hi_raw[1], hi_raw[2]);
+                        let r = raw[axis];
+                        let h_lo = coord[axis][r] - coord[axis][r - 1];
+                        let h_hi = coord[axis][r + 1] - coord[axis][r];
+                        let w = mesh.spacing(axis, interior[axis]);
+                        let (chi_lo, _) = face_diffusive_weight(
+                            por.eps[c_lo],
+                            eps,
+                            adj_solid[c_lo],
+                            adj_solid[c],
+                            cfg.closure,
+                        );
+                        let (chi_hi, _) = face_diffusive_weight(
+                            eps,
+                            por.eps[c_hi],
+                            adj_solid[c],
+                            adj_solid[c_hi],
+                            cfg.closure,
+                        );
+                        geom_sum += (chi_lo / h_lo + chi_hi / h_hi) / w;
+                        geom_bulk += (1.0 / h_lo + 1.0 / h_hi) / w;
+                    }
+                    let excess = (geom_sum / eps - geom_bulk).max(0.0);
+                    if excess > 0.0 {
+                        let alpha_mom = dt * (4.0 / 3.0) * mu * excess / p.rho;
+                        let alpha_th = dt * kappa * excess / (p.rho * cv);
+                        let s_m = 1.0 / (1.0 + alpha_mom);
+                        let s_t = 1.0 / (1.0 + alpha_th);
+                        state.rhs[c].rho_u *= s_m;
+                        state.rhs[c].rho_v *= s_m;
+                        state.rhs[c].rho_w *= s_m;
+                        state.rhs[c].rho_e *= s_t;
+                    }
+                    continue;
+                }
+
                 let mut geom_sum = 0.0f64;
-                let mut max_face_weight = 1.0f64;
+                let mut max_inv_eps_f = eps;
+                let mut max_diff_weight = 1.0f64;
                 for axis in 0..3 {
                     let mut lo_raw = raw;
                     let mut hi_raw = raw;
@@ -610,22 +773,32 @@ pub fn solid_cell_diffusive_precond_system<M: StructuredMesh>(
                         adj_solid[c_hi],
                         cfg.closure,
                     );
-                    let eps_f_lo = 0.5 * (por.eps[c_lo] + eps);
-                    let eps_f_hi = 0.5 * (eps + por.eps[c_hi]);
-                    max_face_weight = max_face_weight
-                        .max(chi_lo)
-                        .max(chi_hi)
-                        .max(eps_f_lo)
-                        .max(eps_f_hi);
+                    max_diff_weight = max_diff_weight.max(chi_lo).max(chi_hi);
+                    // Only faces that carry inviscid mass/energy flux into this
+                    // solid cell constrain the inviscid capacitance ratio `s_cap`.
+                    // When impermeable-face inviscid reflection is enabled, faces
+                    // straddling `imp_th` have zero mass/energy flux (`F_ρ = F_ρE = 0`).
+                    let lo_straddles_imp = imp_th.is_some_and(|th| 1.0 - por.eps[c_lo] < th);
+                    let hi_straddles_imp = imp_th.is_some_and(|th| 1.0 - por.eps[c_hi] < th);
+                    if !lo_straddles_imp {
+                        max_inv_eps_f = max_inv_eps_f.max(0.5 * (por.eps[c_lo] + eps));
+                    }
+                    if !hi_straddles_imp {
+                        max_inv_eps_f = max_inv_eps_f.max(0.5 * (eps + por.eps[c_hi]));
+                    }
                     geom_sum += (chi_lo / h_lo + chi_hi / h_hi) / w;
                 }
 
-                // Local capacitance scaling for inviscid + diffusive stability in
-                // low-void-fraction solid cells: face fluxes carry O(max_face_weight)
-                // while cell capacitance scales with `eps`, so scaling the full
-                // residual vector by `s_cap` preserves the exact steady state
-                // (`rhs == 0`) while keeping the local CFL <= global CFL.
-                let s_cap = (eps / max_face_weight).clamp(1.0e-6, 1.0);
+                // Local capacitance scaling for inviscid stability in low-void-fraction
+                // solid cells: when impermeable inviscid reflection seals off gas-solid
+                // faces, `max_inv_eps_f ≈ eps` so `s_cap ≈ 1.0` (avoiding 400× artificial
+                // slowdown of solid-cell relaxation), while `alpha_mom` and `alpha_th`
+                // provide unconditional point-implicit diffusive stabilization.
+                let s_cap = if imp_th.is_some() {
+                    (eps / max_inv_eps_f).clamp(1.0e-6, 1.0)
+                } else {
+                    (eps / max_inv_eps_f.max(max_diff_weight)).clamp(1.0e-6, 1.0)
+                };
                 let alpha_mom = dt * s_cap * (4.0 / 3.0) * mu * geom_sum / (eps * p.rho);
                 let alpha_th = dt * s_cap * kappa * geom_sum / (eps * p.rho * cv);
 
@@ -648,10 +821,18 @@ pub fn solid_cell_diffusive_precond_system<M: StructuredMesh>(
                     let relax = (0.5 * rho_bulk) / (-dt * rhs_new.rho);
                     rhs_new = rhs_new * relax;
                 }
-                let e_bulk = state.u[c].rho_e;
-                if dt * rhs_new.rho_e < -0.5 * e_bulk {
-                    let relax = (0.5 * e_bulk) / (-dt * rhs_new.rho_e);
+                let e_int_bulk = (state.u[c].rho_e - state.u[c].kinetic_energy()).max(0.0);
+                if dt * rhs_new.rho_e < -0.5 * e_int_bulk {
+                    let relax = (0.5 * e_int_bulk) / (-dt * rhs_new.rho_e);
                     rhs_new = rhs_new * relax;
+                }
+                // Guard against momentum update consuming remaining internal energy.
+                let u_trial = state.u[c] + rhs_new * dt;
+                if u_trial.rho > 0.0 {
+                    let e_int_trial = u_trial.rho_e - u_trial.kinetic_energy();
+                    if e_int_trial < 0.25 * e_int_bulk {
+                        rhs_new = rhs_new * 0.25;
+                    }
                 }
 
                 state.rhs[c] = rhs_new;
@@ -1008,5 +1189,187 @@ mod tests {
                 "kernel={kernel:?}: sharpened drag conservation err = {m_err:.3e}"
             );
         }
+    }
+
+    #[test]
+    fn impermeable_inviscid_reflection_blocks_mass_and_enthalpy_and_preserves_quiescent_state() {
+        use crate::euler_porous::{
+            impermeable_straddling_flux, volume_averaged_flux_system, VolumeAveragedConfig,
+        };
+        use cfd_riemann::Hllc;
+
+        let gas = IdealGas::air();
+        let hllc = Hllc;
+        let p_inf = 1000.0;
+        let t_inf = 200.0;
+        let rho_inf = p_inf / (gas.r_gas * t_inf);
+        let a_inf = (gas.gamma * gas.r_gas * t_inf).sqrt();
+        let u_m5 = gas.prim_to_cons(&PrimVar::new(rho_inf, 5.0 * a_inf, 0.0, 0.0, p_inf, t_inf));
+        let u_sol = gas.prim_to_cons(&PrimVar::new(
+            p_inf / (gas.r_gas * 300.0),
+            0.0,
+            0.0,
+            0.0,
+            p_inf,
+            300.0,
+        ));
+
+        // Gas on left (eps=1.0), impermeable solid on right (eps=0.005):
+        // Mach 5 normal impact must yield zero mass/energy flux and reflected p_* > p_inf.
+        let (fn_gs, ef_gs) = impermeable_straddling_flux(
+            1.0,
+            0.005,
+            u_m5,
+            u_sol,
+            &gas,
+            &hllc,
+            [1.0, 0.0, 0.0],
+            0.5,
+        )
+        .expect("straddling face");
+        assert_eq!(ef_gs, 1.0);
+        assert_eq!(fn_gs.rho, 0.0);
+        assert_eq!(fn_gs.rho_e, 0.0);
+        assert!(
+            fn_gs.rho_u > 10.0 * p_inf,
+            "Mach 5 reflected pressure must far exceed p_inf, got {}",
+            fn_gs.rho_u
+        );
+
+        // Symmetric orientation: solid on left, gas on right moving left (-5 a_inf).
+        let u_m5_neg =
+            gas.prim_to_cons(&PrimVar::new(rho_inf, -5.0 * a_inf, 0.0, 0.0, p_inf, t_inf));
+        let (fn_sg, ef_sg) = impermeable_straddling_flux(
+            0.005,
+            0.875,
+            u_sol,
+            u_m5_neg,
+            &gas,
+            &hllc,
+            [1.0, 0.0, 0.0],
+            0.5,
+        )
+        .expect("straddling face");
+        assert_eq!(ef_sg, 0.875);
+        assert_eq!(fn_sg.rho, 0.0);
+        assert_eq!(fn_sg.rho_e, 0.0);
+        assert!(
+            (fn_sg.rho_u - 0.875 * fn_gs.rho_u).abs() / fn_gs.rho_u < 1e-12,
+            "orientation symmetry failed: {} vs {}",
+            fn_sg.rho_u,
+            0.875 * fn_gs.rho_u
+        );
+
+        // Non-straddling faces return None.
+        assert!(impermeable_straddling_flux(
+            0.9,
+            0.8,
+            u_m5,
+            u_m5,
+            &gas,
+            &hllc,
+            [1.0, 0.0, 0.0],
+            0.5
+        )
+        .is_none());
+        assert!(impermeable_straddling_flux(
+            0.1,
+            0.005,
+            u_sol,
+            u_sol,
+            &gas,
+            &hllc,
+            [1.0, 0.0, 0.0],
+            0.5
+        )
+        .is_none());
+
+        // Quiescent uniform-pressure preservation across a sharp & diffuse slab.
+        let mesh = UniformMesh::from_config(&UniformMeshConfig {
+            nx: 8,
+            ny: 1,
+            nz: 1,
+            bounds_lo: [0.0, 0.0, 0.0],
+            bounds_hi: [0.08, 0.01, 0.01],
+            ng: 1,
+            ..Default::default()
+        });
+        let p0 = 101_325.0;
+        let t0 = 300.0;
+        let rho0 = p0 / (gas.r_gas * t0);
+        let u0 = gas.prim_to_cons(&PrimVar::new(rho0, 0.0, 0.0, 0.0, p0, t0));
+        let mut por = PorosityField::default();
+        por.reset_pure_gas(mesh.n_cells_total());
+        let ng = mesh.n_ghost();
+        for i in 0..8 {
+            let c = mesh.idx_raw(i + ng, ng, ng);
+            let eps = match i {
+                0..=2 => 0.005,
+                3 => 0.25,
+                4 => 0.75,
+                _ => 1.0,
+            };
+            por.eps[c] = eps;
+            por.phi[c] = 1.0 - eps;
+        }
+        // Zero-gradient ghost copy for porosity.
+        for side_i in [0usize, 9] {
+            let src = if side_i == 0 { 1 } else { 8 };
+            let cg = mesh.idx_raw(side_i, ng, ng);
+            let ci = mesh.idx_raw(src, ng, ng);
+            por.eps[cg] = por.eps[ci];
+            por.phi[cg] = por.phi[ci];
+        }
+
+        let mut app = App::new();
+        app.add_resource(mesh);
+        let mut reg = FieldRegistry::default();
+        let n = app
+            .get_resource_ref::<UniformMesh>()
+            .unwrap()
+            .n_cells_total();
+        let mut u_vec = vec![ConsVar::ZERO; n];
+        for c in 0..n {
+            u_vec[c] = u0 * por.eps[c];
+        }
+        reg.register(CfdState {
+            u: u_vec,
+            rhs: vec![ConsVar::ZERO; n],
+            u0: vec![ConsVar::ZERO; n],
+        });
+        reg.register(por);
+        app.add_resource(reg);
+        app.add_resource(cfd_eos::EosResource(std::sync::Arc::new(gas)));
+        app.add_resource(cfd_solver::RiemannFluxResource(std::sync::Arc::new(Hllc)));
+        app.add_resource(VolumeAveragedConfig {
+            enable_nozzle_term: true,
+            enable_compaction_work: false,
+            impermeable_phi_threshold: Some(0.5),
+        });
+        app.add_update_system(
+            volume_averaged_flux_system::<UniformMesh>,
+            MeshScheduleSet::Flux,
+        );
+        app.prepare();
+        app.run();
+
+        let mesh_r = app.get_resource_ref::<UniformMesh>().unwrap();
+        let reg_r = app.get_resource_ref::<FieldRegistry>().unwrap();
+        let st = reg_r.expect::<CfdState>("CfdState");
+        let mut max_rhs = 0.0f64;
+        for i in 0..8 {
+            let c = mesh_r.idx_raw(i + ng, ng, ng);
+            let r = st.rhs[c];
+            max_rhs = max_rhs
+                .max(r.rho.abs())
+                .max(r.rho_u.abs())
+                .max(r.rho_v.abs())
+                .max(r.rho_w.abs())
+                .max(r.rho_e.abs());
+        }
+        assert!(
+            max_rhs < 1e-9,
+            "quiescent uniform-pressure state must be preserved to round-off, max_rhs = {max_rhs:.3e}"
+        );
     }
 }

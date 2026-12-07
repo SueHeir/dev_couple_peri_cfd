@@ -659,6 +659,102 @@ pub fn assemble_darcy_forchheimer_exchange_global_sharpened(
         Vec::new()
     };
 
+    // When stencil sharpening (`phi_threshold > 0`) redirects boundary-point
+    // weights onto solid-dominated cells, multiple points can concentrate
+    // `Σ_p (w̃_{p,c} * v_bulk_p / V_c) > 1` onto a single corner solid cell `c`.
+    // Tracking each cell's cumulative sharpened overlap factor `alpha_cell[c]`
+    // and passing `m_g_eff = m_g_pred / alpha_p` to the point-implicit solve
+    // prevents overshoot (`(-1.5)^n` sign-flip blow-up) while preserving both
+    // exact steady states (`dt` cancels identically) and machine-precision
+    // momentum conservation.
+    let alpha_cell = if use_point_implicit && phi_threshold > 0.0 {
+        let mut ac = vec![0.0f64; state.rhs.len()];
+        for p in points.iter() {
+            let sx = axis_stencil(
+                p.pos[0],
+                global.bounds_lo[0],
+                global.bounds_hi[0],
+                global.dims[0],
+                porosity_cfg.wrap.periodic[0],
+                porosity_cfg.kernel,
+            );
+            let sy = axis_stencil(
+                p.pos[1],
+                global.bounds_lo[1],
+                global.bounds_hi[1],
+                global.dims[1],
+                porosity_cfg.wrap.periodic[1],
+                porosity_cfg.kernel,
+            );
+            let sz = axis_stencil(
+                p.pos[2],
+                global.bounds_lo[2],
+                global.bounds_hi[2],
+                global.dims[2],
+                porosity_cfg.wrap.periodic[2],
+                porosity_cfg.kernel,
+            );
+            let mut sc = [(0usize, 0.0f64); 27];
+            let mut ns = 0usize;
+            let mut ws = 0.0f64;
+            for &(gi, wx) in sx.as_slice() {
+                if gi < offset[0] || gi >= offset[0] + local_dims[0] {
+                    continue;
+                }
+                let li = gi - offset[0];
+                for &(gj, wy) in sy.as_slice() {
+                    if gj < offset[1] || gj >= offset[1] + local_dims[1] {
+                        continue;
+                    }
+                    let lj = gj - offset[1];
+                    let wxy = wx * wy;
+                    for &(gk, wz) in sz.as_slice() {
+                        if gk < offset[2] || gk >= offset[2] + local_dims[2] {
+                            continue;
+                        }
+                        let lk = gk - offset[2];
+                        let w = wxy * wz;
+                        let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
+                        sc[ns] = (c, w);
+                        ns += 1;
+                        if 1.0 - porosity.eps[c] >= phi_threshold {
+                            ws += w;
+                        }
+                    }
+                }
+            }
+            if ns == 0 {
+                continue;
+            }
+            if ws > 1.0e-14 {
+                let inv_ws = 1.0 / ws;
+                for entry in &mut sc[..ns] {
+                    if 1.0 - porosity.eps[entry.0] >= phi_threshold {
+                        entry.1 *= inv_ws;
+                    } else {
+                        entry.1 = 0.0;
+                    }
+                }
+            }
+            let mut eps_p = 0.0;
+            for &(c, w) in &sc[..ns] {
+                if w > 0.0 {
+                    eps_p += w * porosity.eps[c];
+                }
+            }
+            let phi_p = (1.0 - eps_p).max(drag_cfg.phi_min);
+            let v_bulk = p.volume / phi_p;
+            for &(c, w) in &sc[..ns] {
+                if w > 0.0 {
+                    ac[c] += w * v_bulk / mesh.cell_volume(c);
+                }
+            }
+        }
+        ac
+    } else {
+        Vec::new()
+    };
+
     out_forces.clear();
     out_forces.reserve(points.len());
 
@@ -782,6 +878,19 @@ pub fn assemble_darcy_forchheimer_exchange_global_sharpened(
         let phi_p = (1.0 - eps).max(drag_cfg.phi_min);
         let v_bulk = p.volume / phi_p;
         let f_drag = if use_point_implicit {
+            let mut m_g_eff = m_g_pred;
+            if !alpha_cell.is_empty() {
+                let mut ap = 1.0f64;
+                let mut m_min = m_g_pred;
+                for &(c, w) in &stencil_cells[..n_stencil] {
+                    if w > 0.0 {
+                        ap = ap.max(alpha_cell[c]);
+                        let mc = (state.u[c].rho + dt * state.rhs[c].rho).max(1e-30);
+                        m_min = m_min.min(mc);
+                    }
+                }
+                m_g_eff = m_min / ap;
+            }
             let u_rel_pred = [
                 u_g_pred[0] - p.vel[0],
                 u_g_pred[1] - p.vel[1],
@@ -792,7 +901,7 @@ pub fn assemble_darcy_forchheimer_exchange_global_sharpened(
                 eps,
                 rho,
                 drag_cfg.viscosity,
-                m_g_pred,
+                m_g_eff,
                 u_rel_pred,
                 dt,
             );

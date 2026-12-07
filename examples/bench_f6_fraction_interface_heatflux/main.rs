@@ -435,6 +435,14 @@ fn run_couette_fraction(
     app.add_update_system(cfd_energy_source_system::<UniformMesh>, MeshScheduleSet::PostFlux);
     app.add_plugins(PointImplicitLtnePlugin::<UniformMesh>::new());
     app.prepare();
+    if let Some(phi_th) = closure.phi_threshold() {
+        app.get_mut_resource(TypeId::of::<VolumeAveragedConfig>())
+            .unwrap()
+            .borrow_mut()
+            .downcast_mut::<VolumeAveragedConfig>()
+            .unwrap()
+            .impermeable_phi_threshold = Some(phi_th);
+    }
 
     {
         let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
@@ -445,7 +453,7 @@ fn run_couette_fraction(
     }
 
     let mut prev_t = Vec::new();
-    let max_steps = 900_000usize;
+    let max_steps = if ny_gas >= 64 { 2_500_000usize } else { 900_000usize };
     let mut steps = 0usize;
     for s in 1..=max_steps {
         app.run();
@@ -701,7 +709,13 @@ fn run_flat_plate_sharp_ref(nx: usize, ny_gas: usize) {
     app.prepare();
 
     let mut prev_t = Vec::new();
-    let max_steps = 120_000usize;
+    let max_steps = if ny_gas >= 72 {
+        360_000usize
+    } else if ny_gas >= 48 {
+        200_000usize
+    } else {
+        120_000usize
+    };
     let mut steps = 0usize;
     for s in 1..=max_steps {
         app.run();
@@ -931,6 +945,14 @@ fn run_flat_plate_fraction(
     app.add_update_system(cfd_energy_source_system::<UniformMesh>, MeshScheduleSet::PostFlux);
     app.add_plugins(PointImplicitLtnePlugin::<UniformMesh>::new());
     app.prepare();
+    if let Some(phi_th) = closure.phi_threshold() {
+        app.get_mut_resource(TypeId::of::<VolumeAveragedConfig>())
+            .unwrap()
+            .borrow_mut()
+            .downcast_mut::<VolumeAveragedConfig>()
+            .unwrap()
+            .impermeable_phi_threshold = Some(phi_th);
+    }
 
     {
         let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
@@ -941,7 +963,13 @@ fn run_flat_plate_fraction(
     }
 
     let mut prev_t = Vec::new();
-    let max_steps = 120_000usize;
+    let max_steps = if ny_gas >= 72 {
+        360_000usize
+    } else if ny_gas >= 48 {
+        200_000usize
+    } else {
+        120_000usize
+    };
     let mut steps = 0usize;
     for s in 1..=max_steps {
         app.run();
@@ -1104,7 +1132,7 @@ fn run_cylinder_ibm_ref(nx: usize, ny: usize) {
     app.prepare();
 
     let mut prev_t = Vec::new();
-    let max_steps = 60_000usize;
+    let max_steps = if nx >= 120 { 160_000usize } else { 60_000usize };
     let mut steps = 0usize;
     for s in 1..=max_steps {
         app.run();
@@ -1155,12 +1183,43 @@ fn run_cylinder_ibm_ref(nx: usize, ny: usize) {
             }
         }
     }
-    let q_stag = if stag_arc > 0.0 {
-        q_stag_sum / stag_arc
+    let euclid_stag_arc = CYL_R * 25.0_f64.to_radians() * lz;
+    let q_stag = if euclid_stag_arc > 0.0 {
+        q_stag_sum / euclid_stag_arc
     } else {
         0.0
     };
     let r_over_dx = CYL_R / dx;
+    if std::env::var("BENCH_F6_DIAG").is_ok() {
+        let mut t_f_stag = 0.0;
+        let mut t_s_stag = 0.0;
+        let mut p_f_stag = 0.0;
+        let mut i_stag = 0;
+        for i in 0..nx {
+            let c = mesh.idx_raw(i + ng, ng, ng);
+            if mask.solid[c] {
+                let cf = mesh.idx_raw(i + ng - 1, ng, ng);
+                let pf = gas.cons_to_prim(&state.u[cf]);
+                let ps = gas.cons_to_prim(&state.u[c]);
+                t_f_stag = pf.t;
+                t_s_stag = ps.t;
+                p_f_stag = pf.p;
+                i_stag = i;
+                break;
+            }
+        }
+        eprintln!(
+            "[DIAG_REF] i_stag={i_stag} T_fluid={t_f_stag:.2} T_solid={t_s_stag:.2} p_fluid={p_f_stag:.1} stag_arc={:.4e} euclid_arc={:.4e} Q_span={q_per_span:.4e}",
+            stag_arc,
+            CYL_R * 25.0_f64.to_radians() * lz
+        );
+        for ii in (i_stag.saturating_sub(8))..=(i_stag + 1).min(nx - 1) {
+            let c = mesh.idx_raw(ii + ng, ng, ng);
+            let pf = gas.cons_to_prim(&state.u[c]);
+            eprintln!("  REF  i={ii:2} x={:+.4} solid={} rho={:.4} u={:7.1} p={:8.1} T={:7.2}",
+                mesh.cell_centroid(c)[0], mask.solid[c], pf.rho, pf.u, pf.p, pf.t);
+        }
+    }
 
     println!(
         "CYLINDER_REF,{nx},{ny},{r_over_dx:.1},{q_stag:.6e},{q_fr:.6e},{q_per_span:.6e},{steps},{:.2}",
@@ -1279,6 +1338,9 @@ fn run_cylinder_fraction(
         if 1.0 - eps >= 0.5 {
             let rho = CYL_P_INF / (R_GAS_AIR * CYL_T_WALL);
             gas.prim_to_cons(&PrimVar::new(rho, 0.0, 0.0, 0.0, CYL_P_INF, CYL_T_WALL)) * eps
+        } else if 1.0 - eps > 0.0 {
+            let rho = CYL_P_INF / (R_GAS_AIR * CYL_T_INF);
+            gas.prim_to_cons(&PrimVar::new(rho, 0.0, 0.0, 0.0, CYL_P_INF, CYL_T_INF)) * eps
         } else {
             u_inf_cons * eps
         }
@@ -1346,6 +1408,14 @@ fn run_cylinder_fraction(
     app.add_update_system(cfd_energy_source_system::<UniformMesh>, MeshScheduleSet::PostFlux);
     app.add_plugins(PointImplicitLtnePlugin::<UniformMesh>::new());
     app.prepare();
+    if let Some(phi_th) = closure.phi_threshold() {
+        app.get_mut_resource(TypeId::of::<VolumeAveragedConfig>())
+            .unwrap()
+            .borrow_mut()
+            .downcast_mut::<VolumeAveragedConfig>()
+            .unwrap()
+            .impermeable_phi_threshold = Some(phi_th);
+    }
 
     {
         let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
@@ -1356,11 +1426,40 @@ fn run_cylinder_fraction(
     }
 
     let mut prev_t = Vec::new();
-    let max_steps = 60_000usize;
+    let max_steps = if nx >= 120 { 160_000usize } else { 60_000usize };
     let mut steps = 0usize;
+    let debug_nan = std::env::var("BENCH_F6_DEBUG_NAN").is_ok();
     for s in 1..=max_steps {
         app.run();
         steps = s;
+        if debug_nan {
+            let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+            let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
+            let state = reg.expect::<CfdState>("CfdState");
+            let por = reg.expect::<PorosityField>("PorosityField");
+            let solver = app.get_resource_ref::<SolverState>().unwrap();
+            let ng_ = mesh.n_ghost();
+            let mut bad = None;
+            'scan: for j in 0..ny {
+                for i in 0..nx {
+                    let c = mesh.idx_raw(i + ng_, j + ng_, ng_);
+                    let eps = por.eps[c];
+                    let ui = state.u[c] * (1.0 / eps);
+                    let p = gas.cons_to_prim(&ui);
+                    if !p.t.is_finite() || !p.rho.is_finite() || p.rho <= 0.0 || p.p <= 0.0 {
+                        bad = Some((i, j, eps, p, state.rhs[c]));
+                        break 'scan;
+                    }
+                }
+            }
+            if let Some((i, j, eps, p, rhs)) = bad {
+                eprintln!(
+                    "[DEBUG_NAN] step={s} dt={:.3e} cell=({i},{j}) eps={eps:.4} rho={:.3e} u={:.3e} v={:.3e} p={:.3e} T={:.3e} rhs=({:.2e},{:.2e},{:.2e},{:.2e})",
+                    solver.dt, p.rho, p.u, p.v, p.p, p.t, rhs.rho, rhs.rho_u, rhs.rho_v, rhs.rho_e
+                );
+                break;
+            }
+        }
         if s % 500 == 0 {
             let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
             let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
@@ -1391,6 +1490,96 @@ fn run_cylinder_fraction(
     let stag_arc_area = CYL_R * theta_max * lz;
     let q_stag = q_stag_watts / stag_arc_area;
     let r_over_dx = CYL_R / dx;
+    if std::env::var("BENCH_F6_DIAG").is_ok() {
+        let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+        let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
+        let state = reg.expect::<CfdState>("CfdState");
+        let por = reg.expect::<PorosityField>("PorosityField");
+        let ng_ = mesh.n_ghost();
+        let mut q_solid_cells = 0.0;
+        let mut q_gas_cells = 0.0;
+        let mut i_stag = 0;
+        let mut t_f_stag = 0.0;
+        let mut t_s_stag = 0.0;
+        let mut p_f_stag = 0.0;
+        let mut eps_f_stag = 0.0;
+        for j in 0..ny {
+            for i in 0..nx {
+                let c = mesh.idx_raw(i + ng_, j + ng_, ng_);
+                let q_c = -cfd_src.s_e[c] * mesh.cell_volume(c) / lz;
+                if 1.0 - por.eps[c] >= 0.5 {
+                    q_solid_cells += q_c;
+                } else {
+                    q_gas_cells += q_c;
+                }
+            }
+        }
+        for i in 0..nx {
+            let c = mesh.idx_raw(i + ng_, ng_, ng_);
+            if 1.0 - por.eps[c] >= 0.5 {
+                let cf = mesh.idx_raw(i + ng_ - 1, ng_, ng_);
+                let pf = gas.cons_to_prim(&(state.u[cf] * (1.0 / por.eps[cf])));
+                let ps = gas.cons_to_prim(&(state.u[c] * (1.0 / por.eps[c])));
+                t_f_stag = pf.t;
+                t_s_stag = ps.t;
+                p_f_stag = pf.p;
+                eps_f_stag = por.eps[cf];
+                i_stag = i;
+                break;
+            }
+        }
+        let mut q_front = 0.0;
+        let mut q_mid = 0.0;
+        let mut q_back = 0.0;
+        for (k, p) in pts.points.iter().enumerate() {
+            let th = p.pos[1].atan2(-p.pos[0]).to_degrees();
+            if th <= 45.0 {
+                q_front += heat_out.q_watts[k] / lz;
+            } else if th <= 90.0 {
+                q_mid += heat_out.q_watts[k] / lz;
+            } else {
+                q_back += heat_out.q_watts[k] / lz;
+            }
+        }
+        let mut q_cond_faces = 0.0;
+        let mut chi_sum = 0.0;
+        let mut n_strad = 0usize;
+        let phi_th = closure.phi_threshold().unwrap_or(0.5);
+        for j in 0..ny {
+            for i in 0..nx {
+                let c = mesh.idx_raw(i + ng_, j + ng_, ng_);
+                if 1.0 - por.eps[c] < phi_th {
+                    continue;
+                }
+                let ts = gas.cons_to_prim(&(state.u[c] * (1.0 / por.eps[c]))).t;
+                for (nbr, h, area) in [
+                    (mesh.idx_raw(i + ng_ - 1, j + ng_, ng_), dx, dy * lz),
+                    (mesh.idx_raw(i + ng_ + 1, j + ng_, ng_), dx, dy * lz),
+                    (mesh.idx_raw(i + ng_, j + ng_ - 1, ng_), dy, dx * lz),
+                    (mesh.idx_raw(i + ng_, j + ng_ + 1, ng_), dy, dx * lz),
+                ] {
+                    if 1.0 - por.eps[nbr] < phi_th {
+                        let tf = gas.cons_to_prim(&(state.u[nbr] * (1.0 / por.eps[nbr]))).t;
+                        let (chi, _) = face_diffusive_weight(por.eps[c], por.eps[nbr], false, true, closure);
+                        q_cond_faces += chi * k_g * (tf - ts) / h * area / lz;
+                        chi_sum += chi;
+                        n_strad += 1;
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "[DIAG_FRAC {}] i_stag={i_stag} eps_f={eps_f_stag:.4} T_fluid={t_f_stag:.2} T_solid={t_s_stag:.2} p_fluid={p_f_stag:.1} Q_solid={q_solid_cells:.4e} Q_gas={q_gas_cells:.4e} Q_span={q_per_span:.4e} (front={q_front:.3e} mid={q_mid:.3e} back={q_back:.3e}) Q_cond_faces={q_cond_faces:.4e} mean_chi={:.2}",
+            kernel_name(kernel),
+            chi_sum / n_strad.max(1) as f64
+        );
+        for ii in (i_stag.saturating_sub(8))..=(i_stag + 1).min(nx - 1) {
+            let c = mesh.idx_raw(ii + ng_, ng_, ng_);
+            let pf = gas.cons_to_prim(&(state.u[c] * (1.0 / por.eps[c])));
+            eprintln!("  FRAC i={ii:2} x={:+.4} eps={:.4} rho={:.4} u={:7.1} p={:8.1} T={:7.2}",
+                mesh.cell_centroid(c)[0], por.eps[c], pf.rho, pf.u, pf.p, pf.t);
+        }
+    }
 
     println!(
         "CYLINDER_FRAC,{nx},{ny},{r_over_dx:.1},{},{closure_label},{q_stag:.6e},{q_fr:.6e},{q_per_span:.6e},{cons_err:.3e},{steps},{:.2}",
@@ -1553,6 +1742,14 @@ fn run_energy_conservation() {
             );
             app.add_update_system(cfd_energy_source_system::<UniformMesh>, MeshScheduleSet::PostFlux);
             app.prepare();
+            if let Some(phi_th) = closure.phi_threshold() {
+                app.get_mut_resource(TypeId::of::<VolumeAveragedConfig>())
+                    .unwrap()
+                    .borrow_mut()
+                    .downcast_mut::<VolumeAveragedConfig>()
+                    .unwrap()
+                    .impermeable_phi_threshold = Some(phi_th);
+            }
 
             {
                 let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
