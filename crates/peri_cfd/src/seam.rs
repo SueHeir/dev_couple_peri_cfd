@@ -788,6 +788,189 @@ mod mpi_routing {
         len
     }
 
+    /// Core allocation-free sparse forward exchange of `stride` `f64`s per owned
+    /// PD point along a cached CSR neighborhood routing plan.
+    #[allow(clippy::too_many_arguments)]
+    fn forward_exchange_slices(
+        num_ranks: usize,
+        local_rank: usize,
+        send_counts: &[usize],
+        send_displs: &[usize],
+        send_point_indices: &[usize],
+        recv_counts: &[usize],
+        send_flat: &mut Vec<f64>,
+        comm: &dyn CommBackend,
+        stride: usize,
+        owned_values: &[f64],
+        routed_out: &mut [f64],
+    ) {
+        if stride == 0 {
+            return;
+        }
+        let size = num_ranks.max(1);
+        let rank = local_rank;
+        let n_routed = routed_out.len() / stride;
+
+        if size <= 1 {
+            if n_routed > 0 {
+                routed_out.copy_from_slice(&owned_values[..n_routed * stride]);
+            }
+            return;
+        }
+
+        // Pack remote sends contiguously into `send_flat`.
+        let total_remote_send: usize = send_counts
+            .iter()
+            .enumerate()
+            .filter(|&(r, _)| r != rank)
+            .map(|(_, &c)| c)
+            .sum();
+        send_flat.resize(total_remote_send * stride, 0.0);
+        let mut cursor = 0usize;
+        for r in 0..size {
+            if r == rank {
+                continue;
+            }
+            let d = send_displs[r];
+            let c = send_counts[r];
+            for j in 0..c {
+                let k = send_point_indices[d + j];
+                let src_off = k * stride;
+                send_flat[cursor..cursor + stride]
+                    .copy_from_slice(&owned_values[src_off..src_off + stride]);
+                cursor += stride;
+            }
+        }
+
+        // Copy self-overlapping points directly and post sparse peer ops.
+        let mut ops = Vec::with_capacity(size.saturating_sub(1));
+        let mut routed_rest = routed_out;
+        let mut send_cursor = 0usize;
+        for r in 0..size {
+            let rc = recv_counts[r];
+            let (seg, tail) = routed_rest.split_at_mut(rc * stride);
+            routed_rest = tail;
+            if r == rank {
+                let d = send_displs[rank];
+                let c = send_counts[rank];
+                debug_assert_eq!(c, rc);
+                for j in 0..c {
+                    let k = send_point_indices[d + j];
+                    let src_off = k * stride;
+                    seg[j * stride..(j + 1) * stride]
+                        .copy_from_slice(&owned_values[src_off..src_off + stride]);
+                }
+                continue;
+            }
+            let sc = send_counts[r];
+            let send_slice = if sc > 0 {
+                let s = &send_flat[send_cursor..send_cursor + sc * stride];
+                send_cursor += sc * stride;
+                s
+            } else {
+                &[]
+            };
+            if sc > 0 || rc > 0 {
+                ops.push(SendRecvOp {
+                    dest: if sc > 0 { r as i32 } else { -1 },
+                    send_buf: send_slice,
+                    source: if rc > 0 { r as i32 } else { -1 },
+                    recv_buf: seg,
+                });
+            }
+        }
+        if !ops.is_empty() {
+            comm.sendrecv_batch_f64_into(&mut ops);
+        }
+    }
+
+    /// Core allocation-free sparse reverse scatter-reduce of `stride` `f64`s
+    /// per routed point back to owning PD ranks in deterministic CFD-rank order.
+    #[allow(clippy::too_many_arguments)]
+    fn reverse_reduce_slices(
+        num_ranks: usize,
+        local_rank: usize,
+        local_count: usize,
+        send_counts: &[usize],
+        send_displs: &[usize],
+        send_point_indices: &[usize],
+        recv_counts: &[usize],
+        recv_displs: &[usize],
+        recv_flat: &mut Vec<f64>,
+        comm: &dyn CommBackend,
+        stride: usize,
+        routed_partials: &[f64],
+        owned_reduced_out: &mut [f64],
+    ) {
+        if stride == 0 {
+            return;
+        }
+        let size = num_ranks.max(1);
+        let rank = local_rank;
+        owned_reduced_out.fill(0.0);
+
+        if size <= 1 {
+            let n = local_count * stride;
+            if n > 0 {
+                owned_reduced_out.copy_from_slice(&routed_partials[..n]);
+            }
+            return;
+        }
+
+        let total_send = send_point_indices.len();
+        recv_flat.resize(total_send * stride, 0.0);
+        {
+            let mut ops = Vec::with_capacity(size.saturating_sub(1));
+            let mut recv_rest = recv_flat.as_mut_slice();
+            for r in 0..size {
+                let sc = send_counts[r];
+                let rc = recv_counts[r];
+                let (seg, tail) = recv_rest.split_at_mut(sc * stride);
+                recv_rest = tail;
+                let partial_off = recv_displs[r] * stride;
+                if r == rank {
+                    debug_assert_eq!(sc, rc);
+                    if rc > 0 {
+                        seg.copy_from_slice(
+                            &routed_partials[partial_off..partial_off + rc * stride],
+                        );
+                    }
+                    continue;
+                }
+                let send_slice = if rc > 0 {
+                    &routed_partials[partial_off..partial_off + rc * stride]
+                } else {
+                    &[]
+                };
+                if rc > 0 || sc > 0 {
+                    ops.push(SendRecvOp {
+                        dest: if rc > 0 { r as i32 } else { -1 },
+                        send_buf: send_slice,
+                        source: if sc > 0 { r as i32 } else { -1 },
+                        recv_buf: seg,
+                    });
+                }
+            }
+            if !ops.is_empty() {
+                comm.sendrecv_batch_f64_into(&mut ops);
+            }
+        }
+
+        // Sum contributions from overlapping CFD ranks in deterministic rank order.
+        for r in 0..size {
+            let d = send_displs[r];
+            let c = send_counts[r];
+            for j in 0..c {
+                let k = send_point_indices[d + j];
+                let src_off = (d + j) * stride;
+                let dst_off = k * stride;
+                for m in 0..stride {
+                    owned_reduced_out[dst_off + m] += recv_flat[src_off + m];
+                }
+            }
+        }
+    }
+
     /// Reusable Structure-of-Arrays (SoA) cross-rank exchange buffers for
     /// MPI-routed PD ↔ CFD coupling using bounding-box-filtered neighborhood
     /// halo routing.
@@ -907,7 +1090,7 @@ mod mpi_routing {
         /// so subsequent point syncs use bounding-box-filtered neighborhood
         /// halo routing.
         #[inline]
-        pub(crate) fn configure_subdomain(
+        pub fn configure_subdomain(
             &mut self,
             mesh: &UniformMesh,
             global: GlobalUniformGrid,
@@ -929,10 +1112,132 @@ mod mpi_routing {
             &self.global_points
         }
 
+        /// Read-only slice of PD points routed to this rank's CFD subdomain
+        /// (identical to [`Self::global_points`]).
+        #[inline]
+        pub fn routed_points(&self) -> &[PeriPoint] {
+            &self.global_points
+        }
+
+        /// Number of PD points routed to this rank's CFD subdomain.
+        #[inline]
+        pub fn routed_point_count(&self) -> usize {
+            self.global_points.len()
+        }
+
+        /// Read-only slice of local PD points owned by this rank as of the last
+        /// [`Self::sync_points`] call.
+        #[inline]
+        pub fn local_points(&self) -> &[PeriPoint] {
+            &self.local_points
+        }
+
+        /// Number of local PD points owned by this rank.
+        #[inline]
+        pub fn local_point_count(&self) -> usize {
+            self.local_count
+        }
+
         /// Index range in the global point ordering owned by this rank.
         #[inline]
         pub fn local_range(&self) -> Range<usize> {
             self.local_offset..(self.local_offset + self.local_count)
+        }
+
+        /// Whether [`Self::sync_points`] has populated the routing plan at
+        /// least once.
+        #[inline]
+        pub fn is_points_synced(&self) -> bool {
+            self.points_synced
+        }
+
+        /// Whether CFD subdomain bounding-box routing has been configured via
+        /// [`Self::configure_subdomain`].
+        #[inline]
+        pub fn is_subdomain_configured(&self) -> bool {
+            self.subdomain_configured
+        }
+
+        /// Porosity deposition/interpolation configuration used to build the
+        /// current bounding-box routing plan, if configured.
+        #[inline]
+        pub fn routed_porosity_config(&self) -> Option<PorosityConfig> {
+            self.routed_cfg
+        }
+
+        /// Cached per-rank CFD cell bounding boxes `[i0, i1, j0, j1, k0, k1]`
+        /// (half-open global cell index ranges). Empty when subdomain routing
+        /// has not been built for multi-rank execution.
+        #[inline]
+        pub fn rank_boxes(&self) -> &[[usize; 6]] {
+            &self.rank_boxes
+        }
+
+        /// CSR forward-routing counts: `send_counts()[r]` is the number of
+        /// owned PD points on this rank routed to CFD rank `r`.
+        #[inline]
+        pub fn send_counts(&self) -> &[usize] {
+            &self.send_counts
+        }
+
+        /// CSR forward-routing displacements into [`Self::send_point_indices`]
+        /// for each target CFD rank.
+        #[inline]
+        pub fn send_displs(&self) -> &[usize] {
+            &self.send_displs
+        }
+
+        /// Flat CSR array of local owned PD point indices routed to each target
+        /// CFD rank, indexed by [`Self::send_displs`] and [`Self::send_counts`].
+        #[inline]
+        pub fn send_point_indices(&self) -> &[usize] {
+            &self.send_point_indices
+        }
+
+        /// Read-only slice of owned local PD point indices routed to target CFD
+        /// rank `rank` (empty if `rank` is out of bounds or receives no points).
+        #[inline]
+        pub fn send_indices_for_rank(&self, rank: usize) -> &[usize] {
+            if rank >= self.send_counts.len() {
+                return &[];
+            }
+            let d = self.send_displs[rank];
+            let c = self.send_counts[rank];
+            &self.send_point_indices[d..d + c]
+        }
+
+        /// CSR receive counts: `recv_counts()[r]` is the number of routed PD
+        /// points in [`Self::routed_points`] arriving from owning PD rank `r`.
+        #[inline]
+        pub fn recv_counts(&self) -> &[usize] {
+            &self.recv_counts
+        }
+
+        /// CSR receive displacements into [`Self::routed_points`] for each
+        /// owning PD rank.
+        #[inline]
+        pub fn recv_displs(&self) -> &[usize] {
+            &self.recv_displs
+        }
+
+        /// Index range within [`Self::routed_points`] (and within any
+        /// stride-`k` routed SoA slice) corresponding to points owned by PD
+        /// rank `rank` (returns `0..0` if `rank` is out of bounds).
+        #[inline]
+        pub fn routed_range_for_rank(&self, rank: usize) -> Range<usize> {
+            if rank >= self.recv_counts.len() {
+                return 0..0;
+            }
+            let d = self.recv_displs[rank];
+            d..(d + self.recv_counts[rank])
+        }
+
+        /// Read-only slice of [`Self::routed_points`] originating from owning
+        /// PD rank `rank` (empty if `rank` is out of bounds or sends no points).
+        #[inline]
+        pub fn routed_points_from_rank(&self, rank: usize) -> &[PeriPoint] {
+            let range = self.routed_range_for_rank(rank);
+            &self.global_points[range]
         }
 
         /// Exchange per-rank CFD cell bounding boxes `[i0, i1, j0, j1, k0, k1]`
@@ -1204,8 +1509,10 @@ mod mpi_routing {
             n_out
         }
 
-        /// Ensure the cached sparse routing plan matches `(mesh, global, cfg)`.
-        fn ensure_routing_matches(
+        /// Ensure the cached sparse routing plan matches `(mesh, global, cfg)`,
+        /// re-syncing cached owned points if the mesh decomposition or stencil
+        /// configuration changed.
+        pub fn ensure_routing_matches(
             &mut self,
             mesh: &UniformMesh,
             global: GlobalUniformGrid,
@@ -1234,161 +1541,166 @@ mod mpi_routing {
         }
 
         /// Sparse forward exchange of `stride` `f64`s per owned PD point from
-        /// `self.owned_closure_flat` (length `local_count * stride`) to
-        /// `self.routed_closure_flat` (length `n_routed * stride`) along the
-        /// cached neighborhood routing plan.
-        fn forward_exchange_closure(&mut self, comm: &dyn CommBackend, stride: usize) {
-            let size = self.num_ranks.max(1);
-            let rank = self.local_rank;
-            let n_routed = self.global_points.len();
-            self.routed_closure_flat.resize(n_routed * stride, 0.0);
-
-            if size <= 1 {
-                if n_routed > 0 {
-                    self.routed_closure_flat
-                        .copy_from_slice(&self.owned_closure_flat[..n_routed * stride]);
-                }
-                return;
+        /// `owned_values` (length `self.local_point_count() * stride`) into
+        /// `routed_out` (length `self.routed_point_count() * stride`) along the
+        /// cached CSR neighborhood routing plan.
+        ///
+        /// Reuses internal flat SoA staging buffers with zero per-step heap
+        /// allocations once sized.
+        ///
+        /// # Panics
+        ///
+        /// Panics if `owned_values.len() != self.local_point_count() * stride`,
+        /// `routed_out.len() != self.routed_point_count() * stride`, or the
+        /// communicator size does not match the rank count recorded at the last
+        /// [`Self::sync_points`].
+        pub fn forward_exchange_closure(
+            &mut self,
+            comm: &dyn CommBackend,
+            stride: usize,
+            owned_values: &[f64],
+            routed_out: &mut [f64],
+        ) {
+            assert_eq!(
+                owned_values.len(),
+                self.local_count * stride,
+                "owned_values length ({}) must equal local_point_count ({}) * stride ({stride})",
+                owned_values.len(),
+                self.local_count,
+            );
+            assert_eq!(
+                routed_out.len(),
+                self.global_points.len() * stride,
+                "routed_out length ({}) must equal routed_point_count ({}) * stride ({stride})",
+                routed_out.len(),
+                self.global_points.len(),
+            );
+            if self.points_synced {
+                assert_eq!(
+                    comm.size().max(1) as usize,
+                    self.num_ranks,
+                    "communicator size ({}) must match synced rank count ({})",
+                    comm.size().max(1),
+                    self.num_ranks,
+                );
             }
-
-            // Pack remote sends contiguously into `send_flat`.
-            let total_remote_send: usize = self
-                .send_counts
-                .iter()
-                .enumerate()
-                .filter(|&(r, _)| r != rank)
-                .map(|(_, &c)| c)
-                .sum();
-            self.send_flat.resize(total_remote_send * stride, 0.0);
-            let mut cursor = 0usize;
-            for r in 0..size {
-                if r == rank {
-                    continue;
-                }
-                let d = self.send_displs[r];
-                let c = self.send_counts[r];
-                for j in 0..c {
-                    let k = self.send_point_indices[d + j];
-                    let src_off = k * stride;
-                    self.send_flat[cursor..cursor + stride]
-                        .copy_from_slice(&self.owned_closure_flat[src_off..src_off + stride]);
-                    cursor += stride;
-                }
-            }
-
-            // Copy self-overlapping points directly and post sparse peer ops.
-            let mut ops = Vec::with_capacity(size.saturating_sub(1));
-            let mut routed_rest = self.routed_closure_flat.as_mut_slice();
-            let mut send_cursor = 0usize;
-            for r in 0..size {
-                let rc = self.recv_counts[r];
-                let (seg, tail) = routed_rest.split_at_mut(rc * stride);
-                routed_rest = tail;
-                if r == rank {
-                    let d = self.send_displs[rank];
-                    let c = self.send_counts[rank];
-                    debug_assert_eq!(c, rc);
-                    for j in 0..c {
-                        let k = self.send_point_indices[d + j];
-                        let src_off = k * stride;
-                        seg[j * stride..(j + 1) * stride]
-                            .copy_from_slice(&self.owned_closure_flat[src_off..src_off + stride]);
-                    }
-                    continue;
-                }
-                let sc = self.send_counts[r];
-                let send_slice = if sc > 0 {
-                    let s = &self.send_flat[send_cursor..send_cursor + sc * stride];
-                    send_cursor += sc * stride;
-                    s
-                } else {
-                    &[]
-                };
-                if sc > 0 || rc > 0 {
-                    ops.push(SendRecvOp {
-                        dest: if sc > 0 { r as i32 } else { -1 },
-                        send_buf: send_slice,
-                        source: if rc > 0 { r as i32 } else { -1 },
-                        recv_buf: seg,
-                    });
-                }
-            }
-            if !ops.is_empty() {
-                comm.sendrecv_batch_f64_into(&mut ops);
-            }
+            forward_exchange_slices(
+                self.num_ranks,
+                self.local_rank,
+                &self.send_counts,
+                &self.send_displs,
+                &self.send_point_indices,
+                &self.recv_counts,
+                &mut self.send_flat,
+                comm,
+                stride,
+                owned_values,
+                routed_out,
+            );
         }
 
         /// Sparse reverse scatter-reduce of `stride` `f64`s per routed point
-        /// from `self.partial_soa` (CFD side, length `n_routed * stride`) back
-        /// to owning PD ranks in `self.owned_reduced_soa` (length
-        /// `local_count * stride`), summed in deterministic CFD-rank order.
-        fn reverse_reduce_f64(&mut self, comm: &dyn CommBackend, stride: usize) {
-            let size = self.num_ranks.max(1);
-            let rank = self.local_rank;
+        /// from `routed_partials` (CFD side, length
+        /// `self.routed_point_count() * stride`) back to owning PD ranks in
+        /// `owned_reduced_out` (length `self.local_point_count() * stride`),
+        /// summed in deterministic CFD-rank order.
+        ///
+        /// Reuses internal flat SoA receive buffers with zero per-step heap
+        /// allocations once sized.
+        ///
+        /// # Panics
+        ///
+        /// Panics if `routed_partials.len() != self.routed_point_count() * stride`,
+        /// `owned_reduced_out.len() != self.local_point_count() * stride`, or
+        /// the communicator size does not match the rank count recorded at the
+        /// last [`Self::sync_points`].
+        pub fn reverse_reduce_f64(
+            &mut self,
+            comm: &dyn CommBackend,
+            stride: usize,
+            routed_partials: &[f64],
+            owned_reduced_out: &mut [f64],
+        ) {
+            assert_eq!(
+                routed_partials.len(),
+                self.global_points.len() * stride,
+                "routed_partials length ({}) must equal routed_point_count ({}) * stride ({stride})",
+                routed_partials.len(),
+                self.global_points.len(),
+            );
+            assert_eq!(
+                owned_reduced_out.len(),
+                self.local_count * stride,
+                "owned_reduced_out length ({}) must equal local_point_count ({}) * stride ({stride})",
+                owned_reduced_out.len(),
+                self.local_count,
+            );
+            if self.points_synced {
+                assert_eq!(
+                    comm.size().max(1) as usize,
+                    self.num_ranks,
+                    "communicator size ({}) must match synced rank count ({})",
+                    comm.size().max(1),
+                    self.num_ranks,
+                );
+            }
+            reverse_reduce_slices(
+                self.num_ranks,
+                self.local_rank,
+                self.local_count,
+                &self.send_counts,
+                &self.send_displs,
+                &self.send_point_indices,
+                &self.recv_counts,
+                &self.recv_displs,
+                &mut self.recv_flat,
+                comm,
+                stride,
+                routed_partials,
+                owned_reduced_out,
+            );
+        }
+
+        /// Internal forward exchange operating on `self.owned_closure_flat` ->
+        /// `self.routed_closure_flat`.
+        fn forward_exchange_closure_internal(&mut self, comm: &dyn CommBackend, stride: usize) {
+            let n_routed = self.global_points.len();
+            self.routed_closure_flat.resize(n_routed * stride, 0.0);
+            forward_exchange_slices(
+                self.num_ranks,
+                self.local_rank,
+                &self.send_counts,
+                &self.send_displs,
+                &self.send_point_indices,
+                &self.recv_counts,
+                &mut self.send_flat,
+                comm,
+                stride,
+                &self.owned_closure_flat[..self.local_count * stride],
+                &mut self.routed_closure_flat[..n_routed * stride],
+            );
+        }
+
+        /// Internal reverse reduction operating on `self.partial_soa` ->
+        /// `self.owned_reduced_soa`.
+        fn reverse_reduce_f64_internal(&mut self, comm: &dyn CommBackend, stride: usize) {
+            let n_routed = self.global_points.len();
             self.owned_reduced_soa.resize(self.local_count * stride, 0.0);
-            self.owned_reduced_soa.fill(0.0);
-
-            if size <= 1 {
-                let n = self.local_count * stride;
-                if n > 0 {
-                    self.owned_reduced_soa
-                        .copy_from_slice(&self.partial_soa[..n]);
-                }
-                return;
-            }
-
-            let total_send = self.send_point_indices.len();
-            self.recv_flat.resize(total_send * stride, 0.0);
-            {
-                let mut ops = Vec::with_capacity(size.saturating_sub(1));
-                let mut recv_rest = self.recv_flat.as_mut_slice();
-                for r in 0..size {
-                    let sc = self.send_counts[r];
-                    let rc = self.recv_counts[r];
-                    let (seg, tail) = recv_rest.split_at_mut(sc * stride);
-                    recv_rest = tail;
-                    let partial_off = self.recv_displs[r] * stride;
-                    if r == rank {
-                        debug_assert_eq!(sc, rc);
-                        if rc > 0 {
-                            seg.copy_from_slice(
-                                &self.partial_soa[partial_off..partial_off + rc * stride],
-                            );
-                        }
-                        continue;
-                    }
-                    let send_slice = if rc > 0 {
-                        &self.partial_soa[partial_off..partial_off + rc * stride]
-                    } else {
-                        &[]
-                    };
-                    if rc > 0 || sc > 0 {
-                        ops.push(SendRecvOp {
-                            dest: if rc > 0 { r as i32 } else { -1 },
-                            send_buf: send_slice,
-                            source: if sc > 0 { r as i32 } else { -1 },
-                            recv_buf: seg,
-                        });
-                    }
-                }
-                if !ops.is_empty() {
-                    comm.sendrecv_batch_f64_into(&mut ops);
-                }
-            }
-
-            // Sum contributions from overlapping CFD ranks in deterministic rank order.
-            for r in 0..size {
-                let d = self.send_displs[r];
-                let c = self.send_counts[r];
-                for j in 0..c {
-                    let k = self.send_point_indices[d + j];
-                    let src_off = (d + j) * stride;
-                    let dst_off = k * stride;
-                    for m in 0..stride {
-                        self.owned_reduced_soa[dst_off + m] += self.recv_flat[src_off + m];
-                    }
-                }
-            }
+            reverse_reduce_slices(
+                self.num_ranks,
+                self.local_rank,
+                self.local_count,
+                &self.send_counts,
+                &self.send_displs,
+                &self.send_point_indices,
+                &self.recv_counts,
+                &self.recv_displs,
+                &mut self.recv_flat,
+                comm,
+                stride,
+                &self.partial_soa[..n_routed * stride],
+                &mut self.owned_reduced_soa[..self.local_count * stride],
+            );
         }
 
         /// Synchronize each rank's local exported PD points into this rank's
@@ -1550,10 +1862,10 @@ mod mpi_routing {
             }
 
             // Temporarily size `global_points` length target via `n_routed` for
-            // `forward_exchange_closure`.
+            // `forward_exchange_closure_internal`.
             self.global_points.clear();
             self.global_points.resize(n_routed, PeriPoint::default());
-            self.forward_exchange_closure(comm, POINT_STRIDE);
+            self.forward_exchange_closure_internal(comm, POINT_STRIDE);
 
             for (k, dst) in self.global_points.iter_mut().enumerate() {
                 let b = k * POINT_STRIDE;
@@ -1645,7 +1957,7 @@ mod mpi_routing {
                 self.owned_closure_flat[2 * k] = mdot_local[k];
                 self.owned_closure_flat[2 * k + 1] = edot_local[k];
             }
-            self.forward_exchange_closure(comm, 2);
+            self.forward_exchange_closure_internal(comm, 2);
             let n_routed = self.global_points.len();
             self.global_mdot.resize(n_routed, 0.0);
             self.global_edot.resize(n_routed, 0.0);
@@ -1803,7 +2115,7 @@ mod mpi_routing {
             bufs.partial_soa[b..b + GAS_STATE_STRIDE].copy_from_slice(&acc);
         }
 
-        bufs.reverse_reduce_f64(comm, GAS_STATE_STRIDE);
+        bufs.reverse_reduce_f64_internal(comm, GAS_STATE_STRIDE);
 
         out.clear();
         out.reserve(bufs.local_count);
@@ -1943,7 +2255,7 @@ mod mpi_routing {
         }
 
         // Pass 2: sparse reverse reduction to owning PD ranks.
-        bufs.reverse_reduce_f64(comm, DRAG_GATHER_STRIDE);
+        bufs.reverse_reduce_f64_internal(comm, DRAG_GATHER_STRIDE);
 
         // Pass 3: evaluate nonlinear Darcy–Forchheimer closure once per owned PD point.
         out_forces.clear();
@@ -2027,7 +2339,7 @@ mod mpi_routing {
         }
 
         // Pass 4: sparse forward exchange of `(f_drag, drag_work)` to overlapping CFD ranks.
-        bufs.forward_exchange_closure(comm, DRAG_SCATTER_STRIDE);
+        bufs.forward_exchange_closure_internal(comm, DRAG_SCATTER_STRIDE);
 
         // Pass 5: scatter equal-and-opposite drag sink onto owned CFD cells.
         if use_point_implicit {
@@ -2326,7 +2638,7 @@ mod mpi_routing {
         }
 
         // Pass 2: sparse reverse reduction to owning PD ranks.
-        bufs.reverse_reduce_f64(comm, HEAT_GATHER_STRIDE);
+        bufs.reverse_reduce_f64_internal(comm, HEAT_GATHER_STRIDE);
 
         // Pass 3: evaluate nonlinear Nusselt correlation once per owned PD point.
         out_heat.point_indices.clear();
@@ -2367,7 +2679,7 @@ mod mpi_routing {
         }
 
         // Pass 4: sparse forward exchange of `q_w` to overlapping CFD ranks.
-        bufs.forward_exchange_closure(comm, 1);
+        bufs.forward_exchange_closure_internal(comm, 1);
 
         // Pass 5: scatter `-q_w * w / V_c` onto owned CFD cells.
         for idx in 0..n_routed {
@@ -2611,3 +2923,151 @@ pub use mpi_routing::{
     deposit_solid_fraction_mpi, interpolate_gas_to_points_mpi_into, sync_mpi_thermal_system,
     MpiCouplingBuffers,
 };
+
+#[cfg(all(test, feature = "mpi-routing"))]
+mod mpi_routing_unit_tests {
+    use field_core::{UniformMesh, UniformMeshConfig};
+    use grass_mpi::SingleProcessComm;
+
+    use crate::deposit::{
+        BoundaryWrap, DepositionKernel, GlobalUniformGrid, PeriPoint, PorosityConfig,
+    };
+
+    use super::MpiCouplingBuffers;
+
+    fn sample_points() -> Vec<PeriPoint> {
+        vec![
+            PeriPoint {
+                id: 10,
+                pos: [0.15, 0.25, 0.35],
+                vel: [1.0, -0.5, 0.25],
+                volume: 1e-4,
+            },
+            PeriPoint {
+                id: 20,
+                pos: [0.55, 0.45, 0.65],
+                vel: [-0.2, 0.8, 0.1],
+                volume: 2e-4,
+            },
+            PeriPoint {
+                id: 30,
+                pos: [0.85, 0.75, 0.15],
+                vel: [0.3, 0.4, -0.9],
+                volume: 1.5e-4,
+            },
+        ]
+    }
+
+    #[test]
+    fn public_routing_metadata_and_exchanges_serial() {
+        let comm = SingleProcessComm::new();
+        let cfg_mesh = UniformMeshConfig {
+            nx: 8,
+            ny: 6,
+            nz: 4,
+            ng: 2,
+            bounds_lo: [0.0, 0.0, 0.0],
+            bounds_hi: [1.0, 1.0, 1.0],
+            ..Default::default()
+        };
+        let mesh = UniformMesh::from_config(&cfg_mesh);
+        let global = GlobalUniformGrid {
+            dims: [cfg_mesh.nx, cfg_mesh.ny, cfg_mesh.nz],
+            bounds_lo: cfg_mesh.bounds_lo,
+            bounds_hi: cfg_mesh.bounds_hi,
+        };
+        let pcfg = PorosityConfig {
+            kernel: DepositionKernel::Trilinear,
+            wrap: BoundaryWrap::NONE,
+            eps_min: 1e-6,
+        };
+
+        let mut bufs = MpiCouplingBuffers::default();
+        assert!(!bufs.is_points_synced());
+        assert!(!bufs.is_subdomain_configured());
+        assert!(bufs.routed_porosity_config().is_none());
+        assert_eq!(bufs.routed_point_count(), 0);
+        assert_eq!(bufs.local_point_count(), 0);
+        assert!(bufs.send_indices_for_rank(0).is_empty());
+        assert_eq!(bufs.routed_range_for_rank(0), 0..0);
+        assert!(bufs.routed_points_from_rank(0).is_empty());
+
+        let pts = sample_points();
+        bufs.configure_subdomain(&mesh, global, pcfg);
+        assert!(bufs.is_subdomain_configured());
+        let cfg_got = bufs.routed_porosity_config().expect("routed config set");
+        assert_eq!(cfg_got.kernel, pcfg.kernel);
+        assert_eq!(cfg_got.wrap, pcfg.wrap);
+
+        bufs.sync_points(&comm, &pts);
+        assert!(bufs.is_points_synced());
+        assert_eq!(bufs.local_point_count(), pts.len());
+        assert_eq!(bufs.routed_point_count(), pts.len());
+        assert_eq!(bufs.local_points().len(), pts.len());
+        assert_eq!(bufs.routed_points().len(), pts.len());
+        assert_eq!(bufs.send_counts(), &[pts.len()]);
+        assert_eq!(bufs.send_displs(), &[0]);
+        assert_eq!(bufs.send_point_indices(), &[0, 1, 2]);
+        assert_eq!(bufs.send_indices_for_rank(0), &[0, 1, 2]);
+        assert!(bufs.send_indices_for_rank(1).is_empty());
+        assert_eq!(bufs.recv_counts(), &[pts.len()]);
+        assert_eq!(bufs.recv_displs(), &[0]);
+        assert_eq!(bufs.routed_range_for_rank(0), 0..pts.len());
+        assert_eq!(bufs.routed_range_for_rank(1), 0..0);
+        assert_eq!(bufs.routed_points_from_rank(0).len(), pts.len());
+        assert!(bufs.routed_points_from_rank(1).is_empty());
+
+        // Forward exchange (stride 3)
+        let owned = [1.5, -2.0, 3.25, 4.0, 5.5, -6.75, 7.25, 8.0, 9.5];
+        let mut routed = vec![-999.0; pts.len() * 3];
+        bufs.forward_exchange_closure(&comm, 3, &owned, &mut routed);
+        assert_eq!(routed, owned);
+
+        // Reverse reduce (stride 2)
+        let partials = [10.0, -1.0, 20.0, -2.0, 30.0, -3.0];
+        let mut reduced = vec![999.0; pts.len() * 2];
+        bufs.reverse_reduce_f64(&comm, 2, &partials, &mut reduced);
+        assert_eq!(reduced, partials);
+
+        // Zero-stride no-op
+        bufs.forward_exchange_closure(&comm, 0, &[], &mut []);
+        bufs.reverse_reduce_f64(&comm, 0, &[], &mut []);
+    }
+
+    #[test]
+    fn public_routing_empty_points_serial() {
+        let comm = SingleProcessComm::new();
+        let mut bufs = MpiCouplingBuffers::default();
+        bufs.sync_points(&comm, &[]);
+        assert!(bufs.is_points_synced());
+        assert_eq!(bufs.local_point_count(), 0);
+        assert_eq!(bufs.routed_point_count(), 0);
+        assert!(bufs.send_indices_for_rank(0).is_empty());
+        assert_eq!(bufs.routed_range_for_rank(0), 0..0);
+
+        bufs.forward_exchange_closure(&comm, 4, &[], &mut []);
+        bufs.reverse_reduce_f64(&comm, 4, &[], &mut []);
+    }
+
+    #[test]
+    #[should_panic(expected = "owned_values length")]
+    fn forward_exchange_rejects_mismatched_owned_len() {
+        let comm = SingleProcessComm::new();
+        let mut bufs = MpiCouplingBuffers::default();
+        let pts = sample_points();
+        bufs.sync_points(&comm, &pts);
+        let mut routed = vec![0.0; pts.len() * 2];
+        bufs.forward_exchange_closure(&comm, 2, &[0.0; 3], &mut routed);
+    }
+
+    #[test]
+    #[should_panic(expected = "routed_partials length")]
+    fn reverse_reduce_rejects_mismatched_partials_len() {
+        let comm = SingleProcessComm::new();
+        let mut bufs = MpiCouplingBuffers::default();
+        let pts = sample_points();
+        bufs.sync_points(&comm, &pts);
+        let mut reduced = vec![0.0; pts.len() * 2];
+        bufs.reverse_reduce_f64(&comm, 2, &[0.0; 3], &mut reduced);
+    }
+}
