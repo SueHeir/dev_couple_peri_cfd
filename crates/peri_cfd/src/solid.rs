@@ -24,13 +24,19 @@ use peri_state::{
     state_based_force, state_dilatation, PeriStateAtom, RefBond, StateConfig, StateWorkspace,
     SurfaceCorrection, WeightedVolumeMode, BOND_INTACT,
 };
+use peri_thermal::boundary::correction_factors as thermal_correction_factors;
+use peri_thermal::kernel::micro_conductivity;
+use peri_thermal::{
+    thermal_heat_rate, thermal_integrate, PeriThermalAtom, PeriThermalState, ThermalConfig,
+};
 use soil_core::{
-    Atom, AtomDataRegistry, BondEntry, BondStore, BoundaryType, Domain, ParticleSimScheduleSet,
-    Real,
+    Atom, AtomDataRegistry, BondEntry, BondStore, BoundaryType, CommBuffers, CommConfig,
+    CommResource, CommTopology, Domain, ParticleSimScheduleSet, Real, RunConfig, SingleProcessComm,
 };
 use soil_verlet::VelocityVerletPlugin;
 
 use crate::deposit::PeriPoint;
+use crate::heat::{apply_interphase_heat_source_system, InterphaseHeatTransfer};
 use crate::seam::{add_interphase_forces_system, push_peri_points, PeriSolidFraction};
 
 /// Material, discretization, and domain specification for a compressible
@@ -653,6 +659,230 @@ pub fn build_state_peri_subapp(
 
     // Silence unused import warning when add_interphase_forces_system is used by callers.
     let _ = add_interphase_forces_system;
+
+    app
+}
+
+/// Build an in-process `PeriNs` sub-App combining compressible state-based LPS
+/// mechanics (`peri_state` + [`VelocityVerletPlugin`] + [`ClampCollar`]) with
+/// nonlocal peridynamic heat conduction (`peri_thermal`) on the shared
+/// `PeriAtom` + `BondStore` particle set.
+///
+/// ## Volume & property convention
+/// - `points[i].volume` MUST be the **bulk** peridynamic cell volume `V_bulk = Δx^d`
+///   \[m³\], as required by `peri_state`.
+/// - [`PeriSolidFraction`] is registered with `spec.phi0` on free points and
+///   `0.0` on clamped collar points so [`crate::heat::export_peri_points_thermal`]
+///   exports physical solid volume `V_solid = φ_0 V_bulk` to `CfdNs` and
+///   [`crate::heat::apply_interphase_heat_source_system`] scales `q_dot_solid`
+///   by `φ_0` into bulk power density `Q̇_{gs,i} / V_bulk` for `peri_thermal`.
+/// - `thermal_cfg.conductivity` should be the effective bulk conductivity
+///   `k_eff = φ_0 k_s` [W/(m·K)] and `thermal_cfg.heat_capacity` (when `Some`)
+///   should be the effective bulk volumetric heat capacity `φ_0 ρ_s c_s`
+///   [J/(m³_bulk·K)], so `Σ_i (φ_0 ρ_s c_s) V_bulk T_i = Σ_i (ρ_s c_s) V_solid T_i`
+///   closes discrete solid energy conservation to machine round-off.
+#[allow(clippy::unnecessary_cast)]
+pub fn build_thermo_mechanical_peri_subapp(
+    points: &[PeriPoint],
+    spec: &StateSolidSpec,
+    clamp: ClampCollar,
+    mut thermal_cfg: ThermalConfig,
+) -> App {
+    if thermal_cfg.dt.is_none() {
+        thermal_cfg.dt = Some(spec.dt);
+    }
+
+    let mut app = App::new();
+    let mut atoms = Atom::new();
+    atoms.dt = spec.dt as Real;
+    let registry = AtomDataRegistry::default();
+    app.add_resource(atoms);
+    app.add_resource(registry);
+    soil_core::register_atom_data!(&mut app, PeriAtom::new());
+    soil_core::register_atom_data!(&mut app, BondStore::new());
+    soil_core::register_atom_data!(&mut app, PeriStateAtom::new());
+    soil_core::register_atom_data!(&mut app, PeriThermalAtom::new());
+
+    let k_bulk = spec.bulk_modulus();
+    let mu_shear = spec.shear_modulus();
+    let k_bb = 2.0 * spec.youngs_mod / 3.0;
+    let c_bb = 18.0 * k_bb / (std::f64::consts::PI * spec.horizon.powi(4));
+    let table = PeriMaterialTable {
+        horizon: spec.horizon,
+        materials: vec![PeriMaterial {
+            name: "thermo_mech_porous_lps".to_string(),
+            density: spec.bulk_density,
+            youngs_mod: spec.youngs_mod,
+            poisson_ratio: spec.poisson_ratio,
+            bulk_modulus: k_bulk,
+            shear_modulus: mu_shear,
+            micromodulus: c_bb,
+            critical_stretch: f64::INFINITY,
+        }],
+        ..Default::default()
+    };
+    let size = [
+        spec.box_hi[0] - spec.box_lo[0],
+        spec.box_hi[1] - spec.box_lo[1],
+        spec.box_hi[2] - spec.box_lo[2],
+    ];
+    let domain = Domain {
+        boundaries_low: spec.box_lo,
+        boundaries_high: spec.box_hi,
+        sub_domain_low: spec.box_lo,
+        sub_domain_high: spec.box_hi,
+        sub_length: size,
+        volume: size[0] * size[1] * size[2],
+        size,
+        boundary_type: [
+            if spec.periodic[0] {
+                BoundaryType::Periodic
+            } else {
+                BoundaryType::Fixed
+            },
+            if spec.periodic[1] {
+                BoundaryType::Periodic
+            } else {
+                BoundaryType::Fixed
+            },
+            if spec.periodic[2] {
+                BoundaryType::Periodic
+            } else {
+                BoundaryType::Fixed
+            },
+        ],
+        shrink_wrap_padding: 0.0,
+        bounds_changed: false,
+        ghost_cutoff: 0.0,
+        tilt: [0.0; 3],
+        ..Domain::default()
+    };
+
+    // Populate atoms, mechanical families, and thermal columns synchronously.
+    {
+        let atoms_cell = app.resource_cell(TypeId::of::<Atom>()).unwrap();
+        let reg_cell = app.resource_cell(TypeId::of::<AtomDataRegistry>()).unwrap();
+        let mut atoms_ref = atoms_cell.borrow_mut();
+        let reg_ref = reg_cell.borrow();
+        let atoms_mut = atoms_ref.downcast_mut::<Atom>().unwrap();
+        let reg_imm = reg_ref.downcast_ref::<AtomDataRegistry>().unwrap();
+        push_peri_points(atoms_mut, reg_imm, points, spec.bulk_density);
+        init_state_families_serial(atoms_mut, reg_imm, &table, &spec.state_cfg, &domain);
+
+        let n = points.len();
+        let rc = thermal_cfg.volumetric_heat_capacity(spec.bulk_density);
+        let k0 = thermal_cfg.conductivity_at(thermal_cfg.initial_temperature);
+        let pflags = domain.periodic_flags();
+        let box_size = domain.size;
+        let kappa_unit = micro_conductivity(1.0, spec.horizon, thermal_cfg.dim);
+
+        let pd = reg_imm.expect::<PeriAtom>("build_thermo_mechanical_peri_subapp");
+        let bs = reg_imm.expect::<BondStore>("build_thermo_mechanical_peri_subapp");
+        let mut th = reg_imm.expect_mut::<PeriThermalAtom>("build_thermo_mechanical_peri_subapp");
+
+        let mut tag_to_idx = std::collections::HashMap::with_capacity(n);
+        for i in 0..n {
+            tag_to_idx.insert(atoms_mut.tag[i], i);
+        }
+
+        let mut geom: Vec<([f64; 3], f64)> = Vec::with_capacity(64);
+        for i in 0..n {
+            th.temperature[i] = thermal_cfg.initial_temperature;
+            th.conductivity[i] = k0;
+            th.heat_capacity[i] = rc;
+            th.heat_source[i] = 0.0;
+            th.heat_rate[i] = 0.0;
+            th.surface_correction[i] = [1.0, 1.0, 1.0];
+            th.eigenstrain[i] = thermal_cfg.eigenstrain;
+            th.inelastic_theta[i] = 0.0;
+
+            if thermal_cfg.surface_correction && spec.horizon > 0.0 {
+                geom.clear();
+                let pos_i = pd.ref_pos[i];
+                for bond in &bs.bonds[i] {
+                    if let Some(&j) = tag_to_idx.get(&bond.partner_tag) {
+                        let mut xi = [
+                            pd.ref_pos[j][0] - pos_i[0],
+                            pd.ref_pos[j][1] - pos_i[1],
+                            pd.ref_pos[j][2] - pos_i[2],
+                        ];
+                        for a in 0..3 {
+                            if pflags[a] && box_size[a] > 0.0 {
+                                xi[a] -= (xi[a] / box_size[a]).round() * box_size[a];
+                            }
+                        }
+                        geom.push((xi, pd.volume[j]));
+                    }
+                }
+                if !geom.is_empty() {
+                    th.surface_correction[i] = thermal_correction_factors(1.0, kappa_unit, &geom);
+                }
+            }
+        }
+        for layer in &thermal_cfg.fixed_layers {
+            layer.apply(&pd.ref_pos[..n], &mut th.temperature[..n]);
+        }
+    }
+
+    let mut per_point_phi0 = Vec::with_capacity(points.len());
+    for i in 0..points.len() {
+        let is_clamped = clamp.clamped.get(i).copied().unwrap_or(false);
+        per_point_phi0.push(if is_clamped { 0.0 } else { spec.phi0 });
+    }
+
+    app.add_resource(table);
+    app.add_resource(spec.state_cfg);
+    app.add_resource(StateWorkspace::default());
+    app.add_resource(domain);
+    app.add_resource(RunConfig::default());
+    app.add_resource(CommResource(Box::new(SingleProcessComm::new())));
+    app.add_resource(CommConfig::default());
+    app.add_resource(CommTopology {
+        swap_directions: [[-1, -1, -1], [-1, -1, -1]],
+        periodic_swap: [[0.0; 3], [0.0; 3]],
+        swap_data: Vec::new(),
+        maxneed: [0, 0, 0],
+    });
+    app.add_resource(CommBuffers::default());
+    app.add_resource(PeriThermalState {
+        families_initialized: true,
+        ..Default::default()
+    });
+    app.add_resource(InterphaseHeatTransfer::default());
+    app.add_resource(thermal_cfg);
+    app.add_resource(PeriSolidFraction::per_point(spec.phi0, per_point_phi0));
+    app.add_resource(clamp);
+
+    // Mechanical (peri_state + VelocityVerlet + ClampCollar) systems
+    app.add_plugins(VelocityVerletPlugin::new());
+    app.add_update_system(
+        zero_forces_system,
+        ParticleSimScheduleSet::PostInitialIntegration,
+    );
+    app.add_update_system(state_dilatation, ParticleSimScheduleSet::PreForce);
+    app.add_update_system(state_based_force, ParticleSimScheduleSet::Force);
+    app.add_update_system(
+        apply_body_and_fluid_forces_system.label(SOLID_EXT_FORCE_LABEL),
+        ParticleSimScheduleSet::PostForce,
+    );
+    app.add_update_system(
+        clamp_and_damp_post_force_system
+            .after(SOLID_EXT_FORCE_LABEL)
+            .label(SOLID_CLAMP_FORCE_LABEL),
+        ParticleSimScheduleSet::PostForce,
+    );
+    app.add_update_system(
+        clamp_and_quench_post_integration_system,
+        ParticleSimScheduleSet::PostFinalIntegration,
+    );
+
+    // Thermal (peri_thermal + LTNE heat source) systems
+    app.add_update_system(
+        apply_interphase_heat_source_system,
+        ParticleSimScheduleSet::PreForce,
+    );
+    app.add_update_system(thermal_heat_rate, ParticleSimScheduleSet::Force);
+    app.add_update_system(thermal_integrate, ParticleSimScheduleSet::FinalIntegration);
 
     app
 }

@@ -141,8 +141,8 @@ pub mod prelude {
     };
     pub use crate::solid::{
         apply_body_and_fluid_forces_system, build_state_peri_subapp,
-        clamp_and_damp_post_force_system, clamp_and_quench_post_integration_system,
-        init_state_families_serial, ClampCollar, StateSolidSpec, SOLID_CLAMP_FORCE_LABEL,
-        SOLID_EXT_FORCE_LABEL,
+        build_thermo_mechanical_peri_subapp, clamp_and_damp_post_force_system,
+        clamp_and_quench_post_integration_system, init_state_families_serial, ClampCollar,
+        StateSolidSpec, SOLID_CLAMP_FORCE_LABEL, SOLID_EXT_FORCE_LABEL,
     };
 }

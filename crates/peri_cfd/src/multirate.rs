@@ -39,10 +39,13 @@
 
 use std::any::TypeId;
 
+use cfd_eos::EosResource;
 use cfd_solver::{RiemannFluxResource, SolverState};
 use cfd_state::{CfdState, ConsVar};
-use field_core::{FieldRegistry, FvMesh, MeshScheduleSet, UniformMesh};
+use field_core::{FieldRegistry, FvMesh, MeshScheduleSet, StructuredMesh, UniformMesh, UniformMeshConfig};
 use grass_app::prelude::*;
+#[cfg(feature = "mpi-routing")]
+use grass_mpi::CommResource;
 use grass_multi::{MultiAppExt, MultiRes, MultiResMut, SubApps};
 use grass_scheduler::prelude::*;
 use grass_scheduler::{Res, ResMut};
@@ -66,7 +69,7 @@ use crate::heat::{
     total_solid_energy, BackPlaneFlux, CfdEnergySourceField, HeatExchangeConfig,
     HeatTransferCorrelation, InterphaseHeatTransfer, PeriPointThermal, PointImplicitLtnePlugin,
 };
-use crate::interp::InterpolatedGasField;
+use crate::interp::{cell_intrinsic_pressure, InterpolatedGasField};
 use crate::mpi_util::CommHandle;
 use crate::point_source::{
     deposit_point_mass_energy_rates_global, PointMassEnergySourceField,
@@ -80,8 +83,8 @@ use crate::quasi_steady::{
 };
 #[cfg(feature = "mpi-routing")]
 use crate::seam::{
-    compute_heat_exchange_mpi_system, darcy_forchheimer_source_mpi_system, sync_mpi_thermal_system,
-    MpiCouplingBuffers,
+    compute_heat_exchange_mpi_system, darcy_forchheimer_source_mpi_system,
+    deposit_point_mass_energy_rates_mpi, sync_mpi_thermal_system, MpiCouplingBuffers,
 };
 use crate::seam::{
     deposit_points_system, export_peri_points, import_gas_state, import_interphase_forces,
@@ -278,20 +281,80 @@ pub fn export_peri_point_mass_sources(
 /// onto `PointMassEnergySourceField` using the exact [`PorosityConfig`]
 /// deposition stencil (`axis_stencil`).
 ///
-/// When `src` is empty, zeroes `out` without allocating.
+/// Under `feature = "mpi-routing"`, routes local per-point rates across ranks
+/// via [`deposit_point_mass_energy_rates_mpi`] so all ranks participate in the
+/// collective exchange even if a rank owns zero local PD points.
+/// When `src` is empty in serial mode, zeroes `out` without allocating.
+#[allow(clippy::too_many_arguments)]
 pub fn deposit_point_mass_sources_system(
     mesh: Res<UniformMesh>,
     points: Res<PeriPointSet>,
     por_cfg: Res<PorosityConfig>,
     src: Res<PeriPointMassSource>,
     mut out: ResMut<PointMassEnergySourceField>,
+    solver: Option<Res<SolverState>>,
+    mesh_cfg: Option<Res<UniformMeshConfig>>,
+    #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
+    #[cfg(feature = "mpi-routing")] mut mpi_bufs: Option<ResMut<MpiCouplingBuffers>>,
 ) {
-    if src.is_empty() || points.points.is_empty() {
+    // Hold deposited point mass/energy sources fixed across RK stages of a step
+    // (mirrors `sync_mpi_thermal_system` and `compute_heat_exchange_mpi_system`).
+    if let Some(s) = solver.as_deref() {
+        if s.rk_stage != cfd_solver::RkStage::First && out.s_mass.len() == mesh.n_cells_total() {
+            return;
+        }
+    }
+
+    let global = match mesh_cfg.as_deref() {
+        Some(c) => GlobalUniformGrid::from_mesh_config(c),
+        None => GlobalUniformGrid::from_serial_mesh(&mesh),
+    };
+    let n = points.points.len().min(src.len());
+
+    #[cfg(feature = "mpi-routing")]
+    {
+        if let (Some(comm_res), Some(bufs)) = (comm.as_deref(), mpi_bufs.as_deref_mut()) {
+            if comm_res.size() > 1 {
+                let global_active = comm_res.0.all_reduce_sum_f64(n as f64);
+                if global_active == 0.0 {
+                    out.reset(mesh.n_cells_total());
+                    return;
+                }
+                let n_pts = points.points.len();
+                let mut mdot_pad;
+                let mut edot_pad;
+                let (mdot_slice, edot_slice): (&[f64], &[f64]) =
+                    if src.mdot.len() >= n_pts && src.edot.len() >= n_pts {
+                        (&src.mdot[..n_pts], &src.edot[..n_pts])
+                    } else {
+                        mdot_pad = vec![0.0; n_pts];
+                        edot_pad = vec![0.0; n_pts];
+                        for i in 0..n {
+                            mdot_pad[i] = src.mdot[i];
+                            edot_pad[i] = src.edot[i];
+                        }
+                        (&mdot_pad, &edot_pad)
+                    };
+                let _ = deposit_point_mass_energy_rates_mpi(
+                    &mesh,
+                    &global,
+                    &points.points,
+                    mdot_slice,
+                    edot_slice,
+                    *por_cfg,
+                    comm_res.0.as_ref(),
+                    bufs,
+                    &mut out,
+                );
+                return;
+            }
+        }
+    }
+
+    if n == 0 {
         out.reset(mesh.n_cells_total());
         return;
     }
-    let global = GlobalUniformGrid::from_serial_mesh(&mesh);
-    let n = points.points.len().min(src.len());
     deposit_point_mass_energy_rates_global(
         &mesh,
         &global,
@@ -605,6 +668,10 @@ pub struct MultirateConservationTracker {
     /// Cumulative point energy source `Σ Δt Ė_{src}` \[J\].
     cum_energy_src_j: f64,
     cum_energy_src_comp: f64,
+    /// Cumulative compaction work done by the deforming solid on the gas
+    /// `Σ Δt (-Σ_{c ∈ CV} V_c p_c ∂ε/∂t)` \[J\].
+    cum_compaction_work_j: f64,
+    cum_compaction_work_comp: f64,
 }
 
 impl MultirateConservationTracker {
@@ -619,7 +686,8 @@ impl MultirateConservationTracker {
         }
     }
 
-    /// Record one completed multirate exchange interval of duration `dt_exch` \[s\].
+    /// Record one completed multirate exchange interval of duration `dt_exch` \[s\]
+    /// with zero compaction work (stationary skeleton).
     #[allow(clippy::too_many_arguments)]
     pub fn record_exchange(
         &mut self,
@@ -631,14 +699,43 @@ impl MultirateConservationTracker {
         mdot_src_kg_s: f64,
         edot_src_watts: f64,
     ) {
+        self.record_exchange_with_work(
+            cv_snap,
+            solid_energy_j,
+            dt_exch,
+            q_gs_watts,
+            q_solid_bc_watts,
+            mdot_src_kg_s,
+            edot_src_watts,
+            0.0,
+        );
+    }
+
+    /// Record one completed multirate exchange interval of duration `dt_exch` \[s\],
+    /// including optional compaction work rate `compaction_work_watts = -Σ_{c ∈ CV} V_c p_c ∂ε/∂t`
+    /// \[W\] done by a deforming skeleton on the gas phase.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_exchange_with_work(
+        &mut self,
+        cv_snap: OpenChannelCvFluxes,
+        solid_energy_j: f64,
+        dt_exch: f64,
+        q_gs_watts: f64,
+        q_solid_bc_watts: f64,
+        mdot_src_kg_s: f64,
+        edot_src_watts: f64,
+        compaction_work_watts: f64,
+    ) {
         let dm_src = dt_exch * mdot_src_kg_s;
         let de_src = dt_exch * edot_src_watts;
         let dq_gs = dt_exch * q_gs_watts;
         let dq_bc = dt_exch * q_solid_bc_watts;
+        let dw_comp = dt_exch * compaction_work_watts;
 
-        // Gas CV receives mass source `dm_src` and net energy source `de_src - dq_gs`.
+        // Gas CV receives mass source `dm_src` and net energy source
+        // `de_src - dq_gs + dw_comp`.
         self.cv
-            .record_step(cv_snap, dt_exch, dm_src, de_src - dq_gs);
+            .record_step(cv_snap, dt_exch, dm_src, de_src - dq_gs + dw_comp);
 
         neumaier_add(&mut self.cum_q_gs_j, &mut self.cum_q_gs_comp, dq_gs);
         neumaier_add(
@@ -651,6 +748,11 @@ impl MultirateConservationTracker {
             &mut self.cum_energy_src_j,
             &mut self.cum_energy_src_comp,
             de_src,
+        );
+        neumaier_add(
+            &mut self.cum_compaction_work_j,
+            &mut self.cum_compaction_work_comp,
+            dw_comp,
         );
         self.latest_solid_energy_j = solid_energy_j;
     }
@@ -683,6 +785,13 @@ impl MultirateConservationTracker {
     #[inline]
     pub fn cum_energy_source_j(&self) -> f64 {
         self.cum_energy_src_j + self.cum_energy_src_comp
+    }
+
+    /// Cumulative compaction work done by the deforming solid on the gas
+    /// `Σ Δt (-Σ_{c ∈ CV} V_c p_c ∂ε/∂t)` \[J\].
+    #[inline]
+    pub fn cum_compaction_work_j(&self) -> f64 {
+        self.cum_compaction_work_j + self.cum_compaction_work_comp
     }
 
     /// Global gas CV mass conservation residual
@@ -737,7 +846,8 @@ impl MultirateConservationTracker {
             + self.initial_solid_energy_j.abs()
             + self.cv.total_energy_flux_in()
             + self.cum_energy_source_j().abs()
-            + self.cum_solid_bc_heat_j().abs())
+            + self.cum_solid_bc_heat_j().abs()
+            + self.cum_compaction_work_j().abs())
         .max(1.0e-30);
         self.coupled_energy_balance_residual_j().abs() / scale
     }
@@ -953,7 +1063,9 @@ pub fn couple_peri_cfd_multirate(
         #[cfg(feature = "mpi-routing")]
         {
             cfd.add_update_system(
-                sync_mpi_thermal_system.before("peri_cfd_heat_exchange"),
+                sync_mpi_thermal_system
+                    .label("peri_cfd_sync_thermal")
+                    .before("peri_cfd_heat_exchange"),
                 MeshScheduleSet::PreFlux,
             );
             if spec.point_implicit_ltne {
@@ -994,6 +1106,16 @@ pub fn couple_peri_cfd_multirate(
     if spec.mass_source {
         cfd.add_resource(PeriPointMassSource::default());
         cfd.add_plugins(PointMassEnergySourcePlugin::<UniformMesh>::new());
+        #[cfg(feature = "mpi-routing")]
+        if spec.heat.is_some() {
+            cfd.add_update_system(
+                deposit_point_mass_sources_system.before("peri_cfd_sync_thermal"),
+                MeshScheduleSet::PreFlux,
+            );
+        } else {
+            cfd.add_update_system(deposit_point_mass_sources_system, MeshScheduleSet::PreFlux);
+        }
+        #[cfg(not(feature = "mpi-routing"))]
         cfd.add_update_system(deposit_point_mass_sources_system, MeshScheduleSet::PreFlux);
     }
 
@@ -1113,6 +1235,7 @@ pub fn relax_initial_gas_equilibrium(
     let mut init_qs = *qs_cfg;
     init_qs.mode = PorousFlowAdvanceMode::QuasiSteady;
     init_qs.sync_physical_clock = false;
+    init_qs.zero_porosity_rate = true;
 
     if let Some(cell) = parent.resource_cell(TypeId::of::<QuasiSteadyConfig>()) {
         let mut b = cell.borrow_mut();
@@ -1206,6 +1329,12 @@ pub struct MultirateStepReport {
     pub axial_force_x: f64,
     /// Total solid thermal energy at `t_end` \[J\].
     pub solid_energy_j: f64,
+    /// Compaction work rate `-Σ_{c ∈ CV} V_c p_c (∂ε/∂t)_c` \[W\] done by the
+    /// deforming solid on the gas phase (`0.0` when `zero_porosity_rate = true`).
+    pub compaction_work_watts: f64,
+    /// Global maximum `|∂ε/∂t|` [1/s] across owned CFD cells (`0.0` when
+    /// `zero_porosity_rate = true`).
+    pub max_abs_deps_dt: f64,
     /// Open-channel gas CV fluxes sampled at `t_end` (when configured).
     pub gas_cv: Option<OpenChannelCvFluxes>,
 }
@@ -1226,6 +1355,7 @@ pub struct MultirateDriver {
     pub total_cfd_substeps: usize,
     /// Cumulative solid sub-steps across all exchanges.
     pub total_solid_substeps: usize,
+    comm: CommHandle,
     snapshot: MultirateSolidSnapshot,
     cv_spec: Option<(GlobalUniformGrid, OpenChannelCvSpec)>,
     /// Global mass & energy conservation tracker (populated when an open-channel
@@ -1239,7 +1369,21 @@ pub struct MultirateDriver {
 
 impl MultirateDriver {
     /// Create a new multirate driver starting at `t = 0.0`.
+    ///
+    /// Attaches to `MPI_COMM_WORLD` when built with `--features mpi-routing`,
+    /// or uses a single-rank serial handle otherwise.
     pub fn new(config: MultirateConfig) -> Self {
+        Self::new_with_comm(config, CommHandle::new())
+    }
+
+    /// Create a new multirate driver with an explicit single-rank serial
+    /// communicator (never touches MPI state even under `--features mpi-routing`).
+    pub fn new_serial(config: MultirateConfig) -> Self {
+        Self::new_with_comm(config, CommHandle::serial())
+    }
+
+    /// Create a new multirate driver using the provided [`CommHandle`].
+    pub fn new_with_comm(config: MultirateConfig, comm: CommHandle) -> Self {
         let dt0 = config.policy.initial_dt_exch();
         assert!(
             dt0.is_finite() && dt0 > 0.0,
@@ -1257,6 +1401,7 @@ impl MultirateDriver {
             exchange_count: 0,
             total_cfd_substeps: 0,
             total_solid_substeps: 0,
+            comm,
             snapshot: MultirateSolidSnapshot::default(),
             cv_spec: None,
             conservation: None,
@@ -1264,6 +1409,18 @@ impl MultirateDriver {
             scratch_phi: Vec::new(),
             scratch_mdot: Vec::new(),
         }
+    }
+
+    /// Replace the communicator handle used for global reductions.
+    pub fn with_comm(mut self, comm: CommHandle) -> Self {
+        self.comm = comm;
+        self
+    }
+
+    /// Borrow the driver's communicator handle.
+    #[inline]
+    pub fn comm(&self) -> &CommHandle {
+        &self.comm
     }
 
     /// Attach an open-channel control volume for global mass & energy
@@ -1312,8 +1469,8 @@ impl MultirateDriver {
         });
     }
 
-    fn measure_solid_energy(parent: &App) -> f64 {
-        try_inspect_subapp_resource::<Atom, f64>(parent, "peri", |atoms| {
+    fn measure_solid_energy(&self, parent: &App) -> f64 {
+        let local = try_inspect_subapp_resource::<Atom, f64>(parent, "peri", |atoms| {
             let n = atoms.nlocal() as usize;
             try_inspect_subapp_resource::<AtomDataRegistry, f64>(parent, "peri", |reg| {
                 let Some(pd) = reg.get::<PeriAtom>() else {
@@ -1346,24 +1503,133 @@ impl MultirateDriver {
             })
             .unwrap_or(0.0)
         })
-        .unwrap_or(0.0)
+        .unwrap_or(0.0);
+        self.comm.all_reduce_sum(local)
+    }
+
+    fn measure_porosity_rate_diagnostics(&self, parent: &App) -> (f64, f64) {
+        let (w_local, max_local) =
+            try_inspect_subapp_resource::<UniformMesh, (f64, f64)>(parent, "cfd", |mesh| {
+                try_inspect_subapp_resource::<FieldRegistry, (f64, f64)>(parent, "cfd", |reg| {
+                    let Some(por) = reg.get::<PorosityField>() else {
+                        return (0.0, 0.0);
+                    };
+                    if por.deps_dt.len() < mesh.n_cells_total() {
+                        return (0.0, 0.0);
+                    }
+                    let state = reg.get::<CfdState>();
+                    let ng = mesh.n_ghost();
+                    let [lni, lnj, lnk] = mesh.dims();
+                    let offset = self
+                        .cv_spec
+                        .as_ref()
+                        .map(|(grid, _)| grid.local_offset(mesh))
+                        .unwrap_or([0, 0, 0]);
+                    let mut w_sum = 0.0_f64;
+                    let mut w_comp = 0.0_f64;
+                    let mut max_abs = 0.0_f64;
+
+                    let compute_work = |eos: &dyn cfd_eos::Eos,
+                                        st: &CfdState,
+                                        w_sum: &mut f64,
+                                        w_comp: &mut f64,
+                                        max_abs: &mut f64| {
+                        for k in 0..lnk {
+                            for j in 0..lnj {
+                                for i in 0..lni {
+                                    let c = mesh.idx_raw(i + ng, j + ng, k + ng);
+                                    let rate = por.deps_dt[c];
+                                    *max_abs = (*max_abs).max(rate.abs());
+                                    if rate == 0.0 {
+                                        continue;
+                                    }
+                                    let in_cv = match self.cv_spec {
+                                        Some((_, ref spec)) => {
+                                            let gidx = match spec.axis {
+                                                0 => offset[0] + i,
+                                                1 => offset[1] + j,
+                                                _ => offset[2] + k,
+                                            };
+                                            gidx >= spec.i_up && gidx < spec.i_dn
+                                        }
+                                        None => true,
+                                    };
+                                    if in_cv {
+                                        let p = cell_intrinsic_pressure(st, &por, eos, c);
+                                        neumaier_add(
+                                            w_sum,
+                                            w_comp,
+                                            -mesh.cell_volume(c) * p * rate,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    };
+
+                    if let Some(ref st) = state {
+                        let used_eos = try_inspect_subapp_resource::<EosResource, bool>(
+                            parent,
+                            "cfd",
+                            |eos| {
+                                compute_work(&*eos.0, st, &mut w_sum, &mut w_comp, &mut max_abs);
+                                true
+                            },
+                        )
+                        .unwrap_or(false);
+                        if !used_eos {
+                            for k in 0..lnk {
+                                for j in 0..lnj {
+                                    for i in 0..lni {
+                                        let c = mesh.idx_raw(i + ng, j + ng, k + ng);
+                                        max_abs = max_abs.max(por.deps_dt[c].abs());
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for k in 0..lnk {
+                            for j in 0..lnj {
+                                for i in 0..lni {
+                                    let c = mesh.idx_raw(i + ng, j + ng, k + ng);
+                                    max_abs = max_abs.max(por.deps_dt[c].abs());
+                                }
+                            }
+                        }
+                    }
+
+                    (w_sum + w_comp, max_abs)
+                })
+                .unwrap_or((0.0, 0.0))
+            })
+            .unwrap_or((0.0, 0.0));
+        (
+            self.comm.all_reduce_sum(w_local),
+            self.comm.all_reduce_max(max_local),
+        )
     }
 
     fn measure_cv(
+        &self,
         parent: &App,
         global_grid: &GlobalUniformGrid,
         spec: &OpenChannelCvSpec,
     ) -> OpenChannelCvFluxes {
-        let comm = CommHandle::serial();
         let has_muscl =
             try_inspect_subapp_resource::<RiemannFluxResource, bool>(parent, "cfd", |_| true)
                 .unwrap_or(false)
                 && try_inspect_subapp_resource::<IntrinsicLimiter, bool>(parent, "cfd", |_| true)
                     .unwrap_or(false);
         if has_muscl {
-            measure_subapp_open_channel_cv_fluxes_muscl(&comm, parent, "cfd", global_grid, spec)
+            measure_subapp_open_channel_cv_fluxes_muscl(
+                &self.comm,
+                parent,
+                "cfd",
+                global_grid,
+                spec,
+            )
         } else {
-            measure_subapp_open_channel_cv_fluxes(&comm, parent, "cfd", global_grid, spec)
+            measure_subapp_open_channel_cv_fluxes(&self.comm, parent, "cfd", global_grid, spec)
         }
     }
 
@@ -1377,9 +1643,9 @@ impl MultirateDriver {
                 .capture(&self.scratch_temps, &self.scratch_phi, &self.scratch_mdot);
         }
         if self.conservation.is_none() {
-            if let Some((ref grid, ref spec)) = self.cv_spec {
-                let cv0 = Self::measure_cv(parent, grid, spec);
-                let es0 = Self::measure_solid_energy(parent);
+            if let Some((grid, spec)) = self.cv_spec {
+                let cv0 = self.measure_cv(parent, &grid, &spec);
+                let es0 = self.measure_solid_energy(parent);
                 self.conservation = Some(MultirateConservationTracker::new(cv0, es0));
             }
         }
@@ -1414,10 +1680,11 @@ impl MultirateDriver {
             .get_resource_ref::<QuasiSteadyDriverState>()
             .and_then(|s| s.last_report)
             .unwrap_or_default();
-        let q_solid_bc_watts = parent
+        let q_solid_bc_watts_local = parent
             .get_resource_ref::<MultirateStepControl>()
             .map(|c| c.last_solid_bc_watts)
             .unwrap_or(0.0);
+        let q_solid_bc_watts = self.comm.all_reduce_sum(q_solid_bc_watts_local);
 
         let q_gs_watts = try_inspect_subapp_resource::<InterphaseHeatTransfer, f64>(
             parent,
@@ -1425,27 +1692,30 @@ impl MultirateDriver {
             |h| h.total_q_watts,
         )
         .unwrap_or(0.0);
-        let (mdot_src_kg_s, edot_src_watts) =
+        let (mdot_local, edot_local) =
             try_inspect_subapp_resource::<PointMassEnergySourceField, (f64, f64)>(
                 parent,
                 "cfd",
                 |s| (s.total_mdot_kg_s, s.total_e_watts),
             )
             .unwrap_or((0.0, 0.0));
+        let mdot_src_kg_s = self.comm.all_reduce_sum(mdot_local);
+        let edot_src_watts = self.comm.all_reduce_sum(edot_local);
+
         let axial_force_x =
             try_inspect_subapp_resource::<InterphaseForceField, f64>(parent, "cfd", |f| {
                 f.total_pd_drag_force[0] + f.total_pd_pgrad_force[0]
             })
             .unwrap_or(0.0);
-        let solid_energy_j = Self::measure_solid_energy(parent);
+        let solid_energy_j = self.measure_solid_energy(parent);
+        let (compaction_work_watts, max_abs_deps_dt) = self.measure_porosity_rate_diagnostics(parent);
 
         let gas_cv = self
             .cv_spec
-            .as_ref()
-            .map(|(grid, spec)| Self::measure_cv(parent, grid, spec));
+            .map(|(grid, spec)| self.measure_cv(parent, &grid, &spec));
 
         if let (Some(tracker), Some(cv_snap)) = (self.conservation.as_mut(), gas_cv) {
-            tracker.record_exchange(
+            tracker.record_exchange_with_work(
                 cv_snap,
                 solid_energy_j,
                 dt_exch,
@@ -1453,6 +1723,7 @@ impl MultirateDriver {
                 q_solid_bc_watts,
                 mdot_src_kg_s,
                 edot_src_watts,
+                compaction_work_watts,
             );
         }
 
@@ -1469,6 +1740,17 @@ impl MultirateDriver {
             &self.scratch_mdot,
             floor,
         );
+        // Globally reduce solid-state change rates across MPI ranks so every
+        // rank computes the exact same adaptive exchange interval.
+        if self.comm.size() > 1 {
+            let inv_dt = 1.0 / dt_exch.max(1.0e-30);
+            rates.max_delta_temp_k = self.comm.all_reduce_max(rates.max_delta_temp_k);
+            rates.max_rel_delta_temp = self.comm.all_reduce_max(rates.max_rel_delta_temp);
+            rates.max_temp_rate_k_s = rates.max_delta_temp_k * inv_dt;
+            rates.max_delta_phi = self.comm.all_reduce_max(rates.max_delta_phi);
+            rates.max_phi_rate_s = rates.max_delta_phi * inv_dt;
+            rates.max_rel_delta_mdot = self.comm.all_reduce_max(rates.max_rel_delta_mdot);
+        }
         // Before exchange 1, `PorosityField` on `CfdNs` may still hold its
         // pre-deposition default (`PorosityPlugin::pure_gas()`), so ignore the
         // one-time initial deposition jump in `max_delta_phi`.
@@ -1512,6 +1794,8 @@ impl MultirateDriver {
             edot_src_watts,
             axial_force_x,
             solid_energy_j,
+            compaction_work_watts,
+            max_abs_deps_dt,
             gas_cv,
         }
     }

@@ -30,7 +30,7 @@
 
 use std::time::Instant;
 
-use cfd_boundary::{BoundaryRegistry, Periodic, StructuredBoundaryPlugin};
+use cfd_boundary::{BoundaryRegistry, Periodic, SlipWall, StructuredBoundaryPlugin};
 use cfd_eos::{Eos, IdealGas};
 use cfd_riemann::Hllc;
 use cfd_solver::{CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin};
@@ -45,6 +45,7 @@ use grass_scheduler::prelude::*;
 use grass_scheduler::{Res, ResMut};
 use peri_atom::PeriAtom;
 use peri_cfd::prelude::*;
+use peri_state::{StateConfig, SurfaceCorrection, WeightedVolumeMode};
 use peri_thermal::kernel::Dim;
 use peri_thermal::{PeriThermalAtom, ThermalConfig};
 use soil_core::{Atom, AtomDataRegistry, BoundaryType, Domain, ParticleSimScheduleSet};
@@ -485,7 +486,7 @@ fn run_multirate_run(
         seed_cfd_state(&parent, u0);
     }
 
-    let mut driver = MultirateDriver::new(MultirateConfig {
+    let mut driver = MultirateDriver::new_serial(MultirateConfig {
         policy,
         dt_solid_max,
         quasi_steady: qs_cfg,
@@ -605,7 +606,836 @@ fn run_multirate_run(
     )
 }
 
+// ─── Gate 6: 2-D & 3-D deforming thermo-mechanical porous skeletons ──────────
+
+struct DeformRunSummary {
+    ux_free: Vec<f64>,
+    ts_free: Vec<f64>,
+    max_ux: f64,
+    max_phi: f64,
+    peak_deps_dt: f64,
+    peak_w_comp: f64,
+    cum_w_comp_j: f64,
+    ts_mean_final: f64,
+    exchanges: usize,
+    cfd_substeps: usize,
+    solid_substeps: usize,
+    wall_secs: f64,
+    rel_mass_err: f64,
+    rel_solid_e_err: f64,
+    rel_coupled_e_err: f64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_deforming_thermo_mechanical_sweep(
+    case_label: &str,
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    t_end: f64,
+    policy: ExchangeIntervalPolicy,
+    zero_porosity_rate: bool,
+    emit_history: bool,
+) -> DeformRunSummary {
+    let lx = 0.24;
+    let dx = lx / nx as f64;
+    let dy = if ny > 1 { dx } else { 1.0 };
+    let dz = if nz > 1 { dx } else { 1.0 };
+    let ly = ny as f64 * dy;
+    let lz = nz as f64 * dz;
+    let v_bulk = dx * dy * dz;
+
+    let slab_i0 = nx / 4;
+    let slab_i1 = (3 * nx) / 4;
+    let clamp_layers = 2usize;
+    let phi0 = PHI;
+    let eps0 = 1.0 - phi0;
+    let cp = cp_air();
+    let t_in_def = 550.0;
+    let dp_drive_def = 1500.0;
+    let t0 = t_in_def + 0.5 * U_IN_NOM * U_IN_NOM / cp;
+    let p0 = P_OUT * (t0 / t_in_def).powf(GAMMA / (GAMMA - 1.0)) + dp_drive_def;
+    let rho_in = P_OUT / (R_GAS * t_in_def);
+
+    let mut points = Vec::new();
+    let mut clamped = Vec::new();
+    let mut id = 1u64;
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in slab_i0..(slab_i1 + clamp_layers) {
+                points.push(PeriPoint {
+                    id,
+                    pos: [
+                        (i as f64 + 0.5) * dx,
+                        (j as f64 + 0.5) * dy,
+                        (k as f64 + 0.5) * dz,
+                    ],
+                    vel: [0.0; 3],
+                    volume: v_bulk,
+                });
+                clamped.push(i >= slab_i1);
+                id += 1;
+            }
+        }
+    }
+
+    let dim = if nz > 1 {
+        Dim::Three
+    } else if ny > 1 {
+        Dim::Two
+    } else {
+        Dim::One
+    };
+    let horizon = 2.01 * dx;
+    let dt_solid_max = 2.0e-4;
+    let spec_solid = StateSolidSpec {
+        youngs_mod: 15_000.0,
+        poisson_ratio: 0.20,
+        bulk_density: phi0 * RHO_S,
+        phi0,
+        horizon,
+        state_cfg: StateConfig {
+            weighted_volume: WeightedVolumeMode::Discrete,
+            surface_correction: SurfaceCorrection::Directional,
+            ..Default::default()
+        },
+        box_lo: [0.0, 0.0, 0.0],
+        box_hi: [lx, ly, lz],
+        periodic: [false, ny > 1, nz > 1],
+        dt: dt_solid_max,
+    };
+
+    let mut collar = ClampCollar::new(clamped);
+    collar.damping = 40.0;
+    collar.uniaxial_x_only = false;
+
+    let th_cfg = ThermalConfig {
+        dim,
+        conductivity: phi0 * K_SOLID,
+        heat_capacity: Some(phi0 * RHO_S_CS),
+        initial_temperature: T_S0,
+        surface_correction: true,
+        dt: Some(dt_solid_max),
+        fixed_layers: Vec::new(),
+        ..Default::default()
+    };
+    let peri = build_thermo_mechanical_peri_subapp(&points, &spec_solid, collar, th_cfg);
+
+    let x0 = slab_i0 as f64 * dx;
+    let x1 = slab_i1 as f64 * dx;
+    let mesh_cfg = UniformMeshConfig {
+        nx,
+        ny,
+        nz,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [lx, ly, lz],
+        ..Default::default()
+    };
+    let mut bcs = BoundaryRegistry::default();
+    bcs.set(
+        BoundarySide::XLo,
+        CharacteristicSubsonicInflow::isentropic(p0, t0, GAMMA, R_GAS),
+    );
+    bcs.set(
+        BoundarySide::XHi,
+        CharacteristicPressureOutlet::new(P_OUT, R_GAS, 0.25),
+    );
+    bcs.set(BoundarySide::YLo, Periodic);
+    bcs.set(BoundarySide::YHi, Periodic);
+    bcs.set(BoundarySide::ZLo, Periodic);
+    bcs.set(BoundarySide::ZHi, Periodic);
+
+    let mut cfd = App::new();
+    cfd.add_plugins(FieldDefaultPlugins { mesh: mesh_cfg })
+        .add_plugins(CfdStatePlugin::new(move |x: Vec3| {
+            let eos = IdealGas::air();
+            let e = if x[0] >= x0 && x[0] <= x1 { eps0 } else { 1.0 };
+            eos.prim_to_cons(&PrimVar::new(rho_in, U_IN_NOM / e, 0.0, 0.0, P_OUT, t_in_def)) * e
+        }))
+        .add_plugins(IdealGasPlugin)
+        .add_plugins(PorosityPlugin::pure_gas())
+        .add_plugins(StructuredBoundaryPlugin::<UniformMesh>::new(bcs))
+        .add_plugins(IntegratorPlugin::rk3())
+        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+            cfl: 0.4,
+            fixed_dt: None,
+            viscous: false,
+        }))
+        .add_plugins(VolumeAveragedMusclPlugin::<UniformMesh>::new(
+            Hllc,
+            IntrinsicLimiter::VanAlbada,
+        ));
+
+    let mut qs_cfg = default_qs_cfg();
+    qs_cfg.zero_porosity_rate = zero_porosity_rate;
+
+    let spec = MultirateExchangeSpec {
+        porosity: PorosityConfig {
+            kernel: DepositionKernel::QuadraticBSpline,
+            wrap: BoundaryWrap {
+                periodic: [false, ny > 1, nz > 1],
+            },
+            eps_min: 1e-6,
+        },
+        drag: Some(make_drag_cfg()),
+        heat: Some(make_heat_corr()),
+        point_implicit_ltne: true,
+        mass_source: false,
+    };
+
+    let mut parent = couple_peri_cfd_multirate(peri, cfd, spec, Some(make_perm()), qs_cfg);
+    let init_rep = relax_initial_gas_equilibrium(&mut parent, &qs_cfg);
+    assert!(
+        init_rep.converged && !init_rep.diverged,
+        "deforming case {case_label} initial gas relaxation failed: {:?}",
+        init_rep
+    );
+
+    let global_grid = GlobalUniformGrid {
+        dims: [nx, ny, nz],
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [lx, ly, lz],
+    };
+    let mut driver = MultirateDriver::new_serial(MultirateConfig {
+        policy,
+        dt_solid_max,
+        quasi_steady: qs_cfg,
+    })
+    .with_open_channel_cv(global_grid, OpenChannelCvSpec::x_span(2, nx - 2));
+
+    let mut peak_deps_dt = 0.0_f64;
+    let mut peak_w_comp = 0.0_f64;
+    let t_wall = Instant::now();
+    let tol = 1e-12 * t_end.abs().max(1.0);
+    while driver.total_solid_time() + tol < t_end {
+        let rep = driver.step(&mut parent, t_end);
+        assert!(
+            rep.cfd_report.converged && !rep.cfd_report.diverged,
+            "deforming case {case_label} exchange {} failed: {:?}",
+            rep.exchange_index,
+            rep.cfd_report
+        );
+        peak_deps_dt = peak_deps_dt.max(rep.max_abs_deps_dt);
+        peak_w_comp = peak_w_comp.max(rep.compaction_work_watts.abs());
+
+        if emit_history {
+            let (max_ux_now, ts_mean_now) =
+                inspect_subapp_resource::<Atom, (f64, f64)>(&parent, "peri", |atoms| {
+                    inspect_subapp_resource::<AtomDataRegistry, (f64, f64)>(
+                        &parent,
+                        "peri",
+                        |reg| {
+                            let pd = reg.expect::<PeriAtom>("PeriAtom");
+                            let th = reg.expect::<PeriThermalAtom>("PeriThermalAtom");
+                            let n = atoms.nlocal() as usize;
+                            let mut max_u = 0.0_f64;
+                            let mut sum_t = 0.0_f64;
+                            let mut n_free = 0usize;
+                            for i in 0..n {
+                                if pd.ref_pos[i][0] < x1 {
+                                    let ux = atoms.pos[i][0] as f64 - pd.ref_pos[i][0];
+                                    max_u = max_u.max(ux);
+                                    sum_t += th.temperature[i];
+                                    n_free += 1;
+                                }
+                            }
+                            (max_u, sum_t / n_free.max(1) as f64)
+                        },
+                    )
+                });
+            let (max_phi_now, dp_now) =
+                inspect_subapp_resource::<UniformMesh, (f64, f64)>(&parent, "cfd", |mesh| {
+                    inspect_subapp_resource::<FieldRegistry, (f64, f64)>(&parent, "cfd", |reg| {
+                        let st = reg.expect::<CfdState>("CfdState");
+                        let por = reg.expect::<PorosityField>("PorosityField");
+                        let eos = IdealGas::air();
+                        let ng = mesh.n_ghost();
+                        let mut mphi = 0.0_f64;
+                        for k in 0..nz {
+                            for j in 0..ny {
+                                for i in 0..nx {
+                                    let c = mesh.idx_raw(i + ng, j + ng, k + ng);
+                                    mphi = mphi.max(1.0 - por.eps[c]);
+                                }
+                            }
+                        }
+                        let c_up = mesh.idx_raw(slab_i0 - 2 + ng, ng, ng);
+                        let c_dn = mesh.idx_raw(slab_i1 + clamp_layers + 1 + ng, ng, ng);
+                        let dp = cell_intrinsic_pressure(&st, &por, &eos, c_up)
+                            - cell_intrinsic_pressure(&st, &por, &eos, c_dn);
+                        (mphi, dp)
+                    })
+                });
+            let cons = driver.conservation.unwrap();
+            println!(
+                "DEFORM_HISTORY,{case_label},{},{:.6},{:.6},{},{},{:.6e},{:.6},{:.6e},{:.6e},{:.6},{:.6},{:.6e},{:.6e}",
+                rep.exchange_index,
+                rep.t_end,
+                rep.dt_exch,
+                rep.solid_substeps,
+                rep.cfd_report.substeps,
+                max_ux_now,
+                max_phi_now,
+                rep.max_abs_deps_dt,
+                rep.compaction_work_watts,
+                ts_mean_now,
+                dp_now,
+                cons.rel_mass_balance_error(),
+                cons.rel_coupled_energy_balance_error(),
+            );
+        }
+    }
+    let wall_secs = t_wall.elapsed().as_secs_f64();
+
+    let (ux_free, ts_free, max_ux, ts_mean_final) =
+        inspect_subapp_resource::<Atom, (Vec<f64>, Vec<f64>, f64, f64)>(&parent, "peri", |atoms| {
+            inspect_subapp_resource::<AtomDataRegistry, (Vec<f64>, Vec<f64>, f64, f64)>(
+                &parent,
+                "peri",
+                |reg| {
+                    let pd = reg.expect::<PeriAtom>("PeriAtom");
+                    let th = reg.expect::<PeriThermalAtom>("PeriThermalAtom");
+                    let n = atoms.nlocal() as usize;
+                    let mut uxs = Vec::new();
+                    let mut tss = Vec::new();
+                    let mut max_u = 0.0_f64;
+                    let mut sum_t = 0.0_f64;
+                    for i in 0..n {
+                        if pd.ref_pos[i][0] < x1 {
+                            let ux = atoms.pos[i][0] as f64 - pd.ref_pos[i][0];
+                            uxs.push(ux);
+                            tss.push(th.temperature[i]);
+                            max_u = max_u.max(ux);
+                            sum_t += th.temperature[i];
+                        }
+                    }
+                    let mean_t = sum_t / tss.len().max(1) as f64;
+                    (uxs, tss, max_u, mean_t)
+                },
+            )
+        });
+    let max_phi = inspect_subapp_resource::<UniformMesh, f64>(&parent, "cfd", |mesh| {
+        inspect_subapp_resource::<FieldRegistry, f64>(&parent, "cfd", |reg| {
+            let por = reg.expect::<PorosityField>("PorosityField");
+            let ng = mesh.n_ghost();
+            let mut mphi = 0.0_f64;
+            for k in 0..nz {
+                for j in 0..ny {
+                    for i in 0..nx {
+                        let c = mesh.idx_raw(i + ng, j + ng, k + ng);
+                        mphi = mphi.max(1.0 - por.eps[c]);
+                    }
+                }
+            }
+            mphi
+        })
+    });
+
+    let cons = driver.conservation.unwrap();
+    DeformRunSummary {
+        ux_free,
+        ts_free,
+        max_ux,
+        max_phi,
+        peak_deps_dt,
+        peak_w_comp,
+        cum_w_comp_j: cons.cum_compaction_work_j(),
+        ts_mean_final,
+        exchanges: driver.exchange_count,
+        cfd_substeps: driver.total_cfd_substeps,
+        solid_substeps: driver.total_solid_substeps,
+        wall_secs,
+        rel_mass_err: cons.rel_mass_balance_error(),
+        rel_solid_e_err: cons.rel_solid_energy_balance_error(),
+        rel_coupled_e_err: cons.rel_coupled_energy_balance_error(),
+    }
+}
+
+fn run_gate6_deforming_skeletons() {
+    let adapt_def = AdaptiveExchangeConfig {
+        dt_exch_init: 0.04,
+        dt_exch_min: 0.02,
+        dt_exch_max: 0.25,
+        max_temp_change_k: 4.0,
+        max_rel_temp_change: 0.0,
+        max_phi_change: 2.0e-3,
+        max_rel_mass_source_change: 0.0,
+        mass_source_floor: 1e-12,
+        safety_factor: 0.9,
+        growth_exponent: 0.85,
+        min_shrink_factor: 0.5,
+        max_grow_factor: 1.5,
+    };
+
+    // 1. 2-D deforming thermo-mechanical porous slab with live deps_dt != 0.
+    let s2d = run_deforming_thermo_mechanical_sweep(
+        "2d_live",
+        24,
+        6,
+        1,
+        1.2,
+        ExchangeIntervalPolicy::Adaptive(adapt_def),
+        false,
+        true,
+    );
+    println!(
+        "DEFORM_SUMMARY,2d_live,24,6,1,1.2000,{},{},{},{:.6},{:.6e},{:.6},{:.6e},{:.6e},{:.6e},{:.6},{:.6e},{:.6e},{:.6e}",
+        s2d.exchanges,
+        s2d.cfd_substeps,
+        s2d.solid_substeps,
+        s2d.wall_secs,
+        s2d.max_ux,
+        s2d.max_phi,
+        s2d.peak_deps_dt,
+        s2d.peak_w_comp,
+        s2d.cum_w_comp_j,
+        s2d.ts_mean_final,
+        s2d.rel_mass_err,
+        s2d.rel_solid_e_err,
+        s2d.rel_coupled_e_err,
+    );
+
+    // 2. 2-D zero-rate negative control (`zero_porosity_rate = true`).
+    let s2d_zero = run_deforming_thermo_mechanical_sweep(
+        "2d_zero_rate",
+        24,
+        6,
+        1,
+        1.2,
+        ExchangeIntervalPolicy::Adaptive(adapt_def),
+        true,
+        false,
+    );
+    println!(
+        "DEFORM_SUMMARY,2d_zero_rate,24,6,1,1.2000,{},{},{},{:.6},{:.6e},{:.6},{:.6e},{:.6e},{:.6e},{:.6},{:.6e},{:.6e},{:.6e}",
+        s2d_zero.exchanges,
+        s2d_zero.cfd_substeps,
+        s2d_zero.solid_substeps,
+        s2d_zero.wall_secs,
+        s2d_zero.max_ux,
+        s2d_zero.max_phi,
+        s2d_zero.peak_deps_dt,
+        s2d_zero.peak_w_comp,
+        s2d_zero.cum_w_comp_j,
+        s2d_zero.ts_mean_final,
+        s2d_zero.rel_mass_err,
+        s2d_zero.rel_solid_e_err,
+        s2d_zero.rel_coupled_e_err,
+    );
+
+    // 3. 3-D deforming thermo-mechanical porous block with live deps_dt != 0.
+    let s3d = run_deforming_thermo_mechanical_sweep(
+        "3d_live",
+        16,
+        4,
+        4,
+        0.6,
+        ExchangeIntervalPolicy::Adaptive(adapt_def),
+        false,
+        true,
+    );
+    println!(
+        "DEFORM_SUMMARY,3d_live,16,4,4,0.6000,{},{},{},{:.6},{:.6e},{:.6},{:.6e},{:.6e},{:.6e},{:.6},{:.6e},{:.6e},{:.6e}",
+        s3d.exchanges,
+        s3d.cfd_substeps,
+        s3d.solid_substeps,
+        s3d.wall_secs,
+        s3d.max_ux,
+        s3d.max_phi,
+        s3d.peak_deps_dt,
+        s3d.peak_w_comp,
+        s3d.cum_w_comp_j,
+        s3d.ts_mean_final,
+        s3d.rel_mass_err,
+        s3d.rel_solid_e_err,
+        s3d.rel_coupled_e_err,
+    );
+
+    // 4. 2-D deforming exchange-interval halving convergence (live deps_dt != 0).
+    let conv_dts = [0.16_f64, 0.08, 0.04, 0.02];
+    let mut conv_out = Vec::with_capacity(conv_dts.len());
+    for &dt_exch in &conv_dts {
+        let s = run_deforming_thermo_mechanical_sweep(
+            "2d_conv",
+            16,
+            4,
+            1,
+            0.32,
+            ExchangeIntervalPolicy::Fixed { dt_exch },
+            false,
+            false,
+        );
+        conv_out.push((dt_exch, s));
+    }
+    let ref_s = &conv_out.last().unwrap().1;
+    for (dt_exch, s) in &conv_out {
+        let err_ux = l2_rel_diff(&s.ux_free, &ref_s.ux_free);
+        let err_dts = l2_rel_delta_diff(&s.ts_free, &ref_s.ts_free, T_S0);
+        println!(
+            "DEFORM_CONV,2d_live,{:.6},{},{},{:.6},{:.6e},{:.6e},{:.6e}",
+            dt_exch,
+            s.exchanges,
+            s.cfd_substeps,
+            s.wall_secs,
+            err_ux,
+            err_dts,
+            s.peak_deps_dt,
+        );
+    }
+}
+
+// ─── Gate 7: 1/2/4-rank MPI (`--features mpi-routing`) invariance ────────────
+
+#[cfg(feature = "mpi-routing")]
+fn run_gate7_mpi_invariance(host: &str) {
+    let comm = CommHandle::new();
+    let [px, py, pz] = match comm.size() {
+        1 => [1, 1, 1],
+        2 => [2, 1, 1],
+        4 => [2, 2, 1],
+        other => panic!("--mode mpi supports 1, 2, or 4 ranks; got {other}"),
+    };
+
+    if comm.is_root() {
+        println!(
+            "MPI_META,host={},arch={},np={},decomp={}x{}x{}",
+            host,
+            std::env::consts::ARCH,
+            comm.size(),
+            px,
+            py,
+            pz
+        );
+    }
+
+    let nx = 24usize;
+    let ny = 8usize;
+    let nz = 1usize;
+    let lx = LX;
+    let dx = lx / nx as f64;
+    let dy = dx;
+    let ly = ny as f64 * dy;
+    let lz = 1.0;
+
+    let slab_i0 = 6usize;
+    let slab_i1 = 18usize;
+    let x_slab_lo = slab_i0 as f64 * dx;
+    let x_slab_hi = slab_i1 as f64 * dx;
+    let (p0, t0) = inflow_stagnation();
+    let rho_in = P_OUT / (R_GAS * T_IN);
+    let horizon = 2.01 * dx;
+    let bin_size = horizon * 1.15;
+    let dt_solid_max = 0.05;
+
+    // Asymmetric SOIL domain x-bounds intentionally misalign SOIL and CFD x-cuts.
+    let soil_x_lo = x_slab_lo - 1.5 * dx;
+    let soil_x_hi = x_slab_hi + 2.5 * dx;
+    let toml_cfg = format!(
+        r#"
+[comm]
+processors_x = {px}
+processors_y = {py}
+processors_z = {pz}
+
+[domain]
+x_low = {soil_x_lo:.16e}
+x_high = {soil_x_hi:.16e}
+y_low = 0.0
+y_high = {ly:.16e}
+z_low = 0.0
+z_high = {dx:.16e}
+boundary_x = "fixed"
+boundary_y = "periodic"
+boundary_z = "fixed"
+
+[neighbor]
+skin_fraction = 1.1
+bin_size = {bin_size:.16e}
+every = 1
+sort_every = 0
+
+[dev_soil_peri]
+horizon = {horizon:.16e}
+
+[[dev_soil_peri.materials]]
+name = "generic_porous"
+youngs_mod = 1.0e9
+density = {RHO_S:.16e}
+
+[[dev_soil_peri.lattice]]
+material = "generic_porous"
+min = [{x_slab_lo:.16e}, 0.0, 0.0]
+max = [{x_slab_hi:.16e}, {ly:.16e}, {dx:.16e}]
+spacing = {dx:.16e}
+dim = 2
+
+[peri_thermal]
+dim = 2
+conductivity = {K_SOLID:.16e}
+heat_capacity = {RHO_S_CS:.16e}
+initial_temperature = {T_S0:.16e}
+surface_correction = true
+dt = {dt_solid_max:.16e}
+
+[run]
+steps = 1000000
+dt = {dt_solid_max:.16e}
+thermo = 1000000
+"#
+    );
+
+    let mut peri = build_peri_thermal_plugin_subapp(&toml_cfg, PHI, None, None);
+    peri.add_resource(PeriPointMassSource::default());
+    peri.add_update_system(
+        update_generic_mass_source_system,
+        ParticleSimScheduleSet::PostFinalIntegration,
+    );
+
+    let mesh_cfg = UniformMeshConfig {
+        nx,
+        ny,
+        nz,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [lx, ly, lz],
+        ..Default::default()
+    };
+    let mut bcs = BoundaryRegistry::default();
+    bcs.set(
+        BoundarySide::XLo,
+        CharacteristicSubsonicInflow::isentropic(p0, t0, GAMMA, R_GAS),
+    );
+    bcs.set(
+        BoundarySide::XHi,
+        CharacteristicPressureOutlet::new(P_OUT, R_GAS, 0.25),
+    );
+    bcs.set(BoundarySide::YLo, SlipWall);
+    bcs.set(BoundarySide::YHi, SlipWall);
+    bcs.set(BoundarySide::ZLo, SlipWall);
+    bcs.set(BoundarySide::ZHi, SlipWall);
+
+    let mut cfd = App::new();
+    cfd.add_plugins(FieldDefaultPlugins {
+        mesh: mesh_cfg.clone(),
+    })
+    .add_plugins(CfdStatePlugin::new(move |x: Vec3| {
+        let eos = IdealGas::air();
+        let e = if x[0] >= x_slab_lo && x[0] <= x_slab_hi {
+            EPS_SLAB
+        } else {
+            1.0
+        };
+        eos.prim_to_cons(&PrimVar::new(rho_in, U_IN_NOM / e, 0.0, 0.0, P_OUT, T_IN)) * e
+    }))
+    .add_plugins(IdealGasPlugin)
+    .add_plugins(PorosityPlugin::pure_gas())
+    .add_plugins(StructuredBoundaryPlugin::<UniformMesh>::new(bcs))
+    .add_plugins(IntegratorPlugin::rk3())
+    .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+        cfl: 0.4,
+        fixed_dt: None,
+        viscous: false,
+    }))
+    .add_plugins(VolumeAveragedMusclPlugin::<UniformMesh>::new(
+        Hllc,
+        IntrinsicLimiter::VanAlbada,
+    ));
+
+    let mut qs_cfg = default_qs_cfg();
+    qs_cfg.rel_residual_tol = 1e-7;
+    qs_cfg.abs_residual_tol = 1e-9;
+    qs_cfg.state_change_tol = 1e-8;
+
+    let spec = MultirateExchangeSpec {
+        porosity: make_porosity_cfg(),
+        drag: Some(make_drag_cfg()),
+        heat: Some(make_heat_corr()),
+        point_implicit_ltne: true,
+        mass_source: true,
+    };
+    let mut parent = couple_peri_cfd_multirate(peri, cfd, spec, Some(make_perm()), qs_cfg);
+    let init_rep = relax_initial_gas_equilibrium(&mut parent, &qs_cfg);
+    assert!(init_rep.converged && !init_rep.diverged);
+
+    let global_grid = GlobalUniformGrid::from_mesh_config(&mesh_cfg);
+    let adapt_cfg = AdaptiveExchangeConfig {
+        dt_exch_init: 0.25,
+        dt_exch_min: 0.10,
+        dt_exch_max: 2.0,
+        max_temp_change_k: 6.0,
+        max_rel_temp_change: 0.0,
+        max_phi_change: 1e-3,
+        max_rel_mass_source_change: 0.12,
+        mass_source_floor: 1e-9,
+        safety_factor: 0.9,
+        growth_exponent: 0.85,
+        min_shrink_factor: 0.5,
+        max_grow_factor: 1.5,
+    };
+    let np = comm.size();
+    let is_root = comm.is_root();
+    let mut driver = MultirateDriver::new_with_comm(
+        MultirateConfig {
+            policy: ExchangeIntervalPolicy::Adaptive(adapt_cfg),
+            dt_solid_max,
+            quasi_steady: qs_cfg,
+        },
+        comm,
+    )
+    .with_open_channel_cv(global_grid, OpenChannelCvSpec::x_span(2, nx - 2));
+
+    let t_end = 5.0;
+    let mut dt_min_seen = f64::INFINITY;
+    let mut dt_max_seen = 0.0_f64;
+    let t_wall = Instant::now();
+    driver.advance_to(&mut parent, t_end, |rep| {
+        assert!(
+            rep.cfd_report.converged && !rep.cfd_report.diverged,
+            "MPI multirate exchange {} failed on np={np}: {:?}",
+            rep.exchange_index,
+            rep.cfd_report
+        );
+        dt_min_seen = dt_min_seen.min(rep.dt_exch);
+        dt_max_seen = dt_max_seen.max(rep.dt_exch);
+        if is_root {
+            println!(
+                "MPI_HISTORY,{},{},{:.6},{:.6},{},{}",
+                np,
+                rep.exchange_index,
+                rep.t_end,
+                rep.dt_exch,
+                rep.solid_substeps,
+                rep.cfd_report.substeps,
+            );
+        }
+    });
+    let wall_secs = t_wall.elapsed().as_secs_f64();
+
+    // Gather y-averaged axial T_g(x), T_s(x), slab dp, and y-spread.
+    let comm_ref = driver.comm();
+    let eos = IdealGas::air();
+    let mut tg_local = vec![0.0_f64; nx];
+    let mut p_up_local = 0.0_f64;
+    let mut p_dn_local = 0.0_f64;
+    let mut tg_cells = vec![Vec::<f64>::new(); nx];
+    inspect_subapp_resource::<UniformMesh, ()>(&parent, "cfd", |mesh| {
+        inspect_subapp_resource::<FieldRegistry, ()>(&parent, "cfd", |reg| {
+            let st = reg.expect::<CfdState>("CfdState");
+            let por = reg.expect::<PorosityField>("PorosityField");
+            let ng = mesh.n_ghost();
+            let [lni, lnj, _] = mesh.dims();
+            let offset = global_grid.local_offset(mesh);
+            for lj in 0..lnj {
+                for li in 0..lni {
+                    let gi = offset[0] + li;
+                    let c = mesh.idx_raw(li + ng, lj + ng, ng);
+                    let pr = eos.cons_to_prim(&(st.u[c] * (1.0 / por.eps[c])));
+                    tg_local[gi] += pr.t / ny as f64;
+                    tg_cells[gi].push(pr.t);
+                    if gi == slab_i0 - 2 {
+                        p_up_local += pr.p / ny as f64;
+                    }
+                    if gi == slab_i1 + 2 {
+                        p_dn_local += pr.p / ny as f64;
+                    }
+                }
+            }
+        });
+    });
+
+    let n_slab = slab_i1 - slab_i0;
+    let mut ts_local = vec![0.0_f64; n_slab];
+    let mut ts_cells = vec![Vec::<f64>::new(); n_slab];
+    inspect_subapp_resource::<Atom, ()>(&parent, "peri", |atoms| {
+        inspect_subapp_resource::<AtomDataRegistry, ()>(&parent, "peri", |reg| {
+            let nlocal = atoms.nlocal() as usize;
+            let pd = reg.expect::<PeriAtom>("PeriAtom");
+            let th = reg.expect::<PeriThermalAtom>("PeriThermalAtom");
+            for i in 0..nlocal {
+                let gi = ((pd.ref_pos[i][0] - x_slab_lo) / dx).floor() as isize;
+                if gi >= 0 && (gi as usize) < n_slab {
+                    let k = gi as usize;
+                    ts_local[k] += th.temperature[i] / ny as f64;
+                    ts_cells[k].push(th.temperature[i]);
+                }
+            }
+        });
+    });
+
+    let mut tg_x = vec![0.0_f64; nx];
+    for i in 0..nx {
+        tg_x[i] = comm_ref.all_reduce_sum(tg_local[i]);
+    }
+    let mut ts_x = vec![0.0_f64; n_slab];
+    for k in 0..n_slab {
+        ts_x[k] = comm_ref.all_reduce_sum(ts_local[k]);
+    }
+    let dp = comm_ref.all_reduce_sum(p_up_local) - comm_ref.all_reduce_sum(p_dn_local);
+
+    let mut y_spread_local = 0.0_f64;
+    for i in 0..nx {
+        for &v in &tg_cells[i] {
+            y_spread_local = y_spread_local.max((v - tg_x[i]).abs());
+        }
+    }
+    for k in 0..n_slab {
+        for &v in &ts_cells[k] {
+            y_spread_local = y_spread_local.max((v - ts_x[k]).abs());
+        }
+    }
+    let y_spread = comm_ref.all_reduce_max(y_spread_local);
+    let ts_mean = ts_x.iter().sum::<f64>() / n_slab as f64;
+    let tg_out = tg_x[slab_i1 + 1];
+    let cons = driver.conservation.unwrap();
+
+    if is_root {
+        for k in 0..n_slab {
+            let x = (slab_i0 + k) as f64 * dx + 0.5 * dx;
+            println!(
+                "MPI_PROFILE,{},{},{:.6},{:.10},{:.10}",
+                np,
+                k,
+                x,
+                ts_x[k],
+                tg_x[slab_i0 + k]
+            );
+        }
+        println!(
+            "MPI_MULTIRATE,{},{}x{}x{},{:.4},{},{},{},{:.6},{:.6},{:.6},{:.10},{:.10},{:.10},{:.6e},{:.6e},{:.6e},{:.6e},{:.6e}",
+            np,
+            px,
+            py,
+            pz,
+            t_end,
+            driver.exchange_count,
+            driver.total_cfd_substeps,
+            driver.total_solid_substeps,
+            wall_secs,
+            dt_min_seen,
+            dt_max_seen,
+            ts_mean,
+            tg_out,
+            dp,
+            y_spread,
+            cons.cum_mass_source_kg(),
+            cons.rel_mass_balance_error(),
+            cons.rel_solid_energy_balance_error(),
+            cons.rel_coupled_energy_balance_error(),
+        );
+    }
+
+    CommHandle::new().finalize();
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let mode = args
+        .windows(2)
+        .find(|w| w[0] == "--mode")
+        .map(|w| w[1].as_str())
+        .unwrap_or("all");
+
     let host = std::env::var("MAC_RUN_HOST")
         .or_else(|_| std::env::var("HOSTNAME"))
         .ok()
@@ -620,6 +1450,19 @@ fn main() {
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or_else(|| "unknown".to_string());
+
+    if mode == "mpi" {
+        #[cfg(feature = "mpi-routing")]
+        {
+            run_gate7_mpi_invariance(&host);
+            return;
+        }
+        #[cfg(not(feature = "mpi-routing"))]
+        {
+            panic!("--mode mpi requires building with --features mpi-routing");
+        }
+    }
+
     println!(
         "META,host={},arch={},nx={},n_pts={},phi={},t_s0={},t_in={}",
         host,
@@ -630,6 +1473,11 @@ fn main() {
         T_S0,
         T_IN
     );
+
+    if mode == "deform" {
+        run_gate6_deforming_skeletons();
+        return;
+    }
 
     // Compute exact quasi-steady t=0 gas state once via the reusable library
     // helper so Gate 1 compares identical physical initial states.
@@ -857,4 +1705,8 @@ fn main() {
         exp_proj_wall_50s,
         speedup_50s_proj,
     );
+
+    if mode == "all" {
+        run_gate6_deforming_skeletons();
+    }
 }
