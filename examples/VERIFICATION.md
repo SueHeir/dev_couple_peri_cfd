@@ -351,23 +351,25 @@ Rung F4+.
 
 ---
 
-## Multirate Coupling Schedule — Long-Duration Porous-Slab Heating (`t_end = 50 s`)
+## Multirate Coupling Schedule — Long-Duration Heating, 2-D/3-D Deforming Skeletons & 1/2/4-Rank MPI (`t_end = 50 s`)
 
 [`bench_multirate_long_duration`](bench_multirate_long_duration/README.md) (run
-in `--release` mode on **`elizabeth-hpc`**, `x86_64-unknown-linux-gnu`;
-`mac-run` returned exit 75 on both Macs due to slot-claim failure) verifies the
-generic multirate coupling driver (`crates/peri_cfd/src/multirate.rs`) combining
-low-Mach Weiss–Smith preconditioned `DualTime(Bdf1)` CFD solves,
-`PointImplicitLtnePlugin`, characteristic inflow/outlet BCs, Darcy–Forchheimer
-drag, `peri_thermal` nonlocal solid conduction, temperature-dependent point gas
-mass/energy sources (`PeriPointMassSource`), and an adaptive exchange-interval
-controller driven by solid-state change rates:
+in `--release` mode on **`Elizabeths-Mac-Mini`** and **`Elizabeths-Mac-Mini-2`**,
+`aarch64-apple-darwin`) verifies the generic multirate coupling driver
+(`crates/peri_cfd/src/multirate.rs`) across seven gates: 1-D short-window
+explicit RK3 equivalence, exchange-interval halving convergence, `50 s`
+long-duration heating, global mass/energy conservation, wall-clock speed-up,
+2-D & 3-D deforming thermo-mechanical porous skeletons (`peri_state` +
+`peri_thermal` with live `∂ε/∂t ≠ 0` and `-p ∂ε/∂t` compaction work), and
+1/2/4-rank MPI (`--features mpi-routing`) adaptive multirate invariance:
 
 | Benchmark | Evidence tier | Measured result | Pass band | Status |
 |---|---|---|---|---|
-| [`bench_multirate_long_duration`](bench_multirate_long_duration/README.md) | Short-window explicit RK3 equivalence + exchange-interval halving convergence + 50 s global mass/energy conservation + wall-clock speed-up + coarse neg. ctrl | Short (`t = 0.05 s`, vs 10,000-step RK3): `ΔT_s` L2 `8.971e-4`, `T_g` L2 `3.316e-4`, `Δp` err `7.211e-5` (`10.44×` / `15.41×` short-window speed-up); halving (`t = 10 s`, `Δt_exch ∈ {2, 1, 0.5, 0.25, 0.125} s`): strictly monotone, order `1.384`, adaptive `T_s` L2 `2.912e-5`, neg. ctrl (`5.0 s`) `61.8%`; 50 s adaptive demo: `117` exchanges (`Δt_exch ∈ [0.025, 2.500] s`), `T_s: 300 → 599.99 K`, `0.3399 kg` gas released, global mass err `3.790e-6`, solid energy err `2.464e-16`, coupled energy err `3.188e-6`, `7.124 s` wall vs `2545.4 s` proj. RK3 (**`357.3×`** speed-up) | Short `ΔT_s ≤ 2%`, `T_g ≤ 0.5%`, `Δp ≤ 1%`; monotone order `≥ 0.85`; adaptive `T_s ≤ 1%`; neg. ctrl `≥ 1.5%`; `t_end ≥ 40 s`; mass & coupled energy `≤ 1e-4`, solid energy `≤ 1e-12` | **PASS** |
+| [`bench_multirate_long_duration`](bench_multirate_long_duration/README.md) | 7-gate suite: RK3 equivalence + halving + 50 s conservation + speed-up + 2-D/3-D deforming (`deps_dt != 0`) + 1/2/4-rank MPI invariance | Short (`0.05 s`, vs 10k RK3): `ΔT_s` L2 `8.971e-4`, `T_g` L2 `3.316e-4`, `Δp` err `7.211e-5` (`9.84×`/`15.80×`); halving (`10 s`): monotone, order `1.384`, adaptive `T_s` L2 `2.912e-5`, neg. ctrl `61.8%`; `50 s` adaptive (`117` exch, `2.230 s` wall vs `818.8 s` proj. RK3, **`367.1×`**): mass `3.790e-6`, solid E `3.696e-16`, coupled E `3.188e-6`; Gate 6 2-D (`24×6×1`, `1.2 s`): `u_x = 2.871 mm`, `peak |∂ε/∂t| = 0.799 s⁻¹`, `peak |W_comp| = 0.779 W`, `T_s = 398.53 K`, mass `3.40e-6`, solid E `5.50e-17`, coupled E `1.32e-6` (neg. ctrl `0.0`); Gate 6 3-D (`16×4×4`, `0.6 s`): `u_x = 5.910 mm`, `peak |∂ε/∂t| = 1.803 s⁻¹`, `T_s = 355.01 K`, mass `5.50e-6`, solid E `3.48e-16`, coupled E `1.05e-6`; 2-D halving monotone (`u_x`: `4.60e-3 → 1.81e-3 → 1.03e-3`, `ΔT_s`: `3.89e-2 → 1.63e-2 → 5.35e-3`); Gate 7 1/2/4-rank MPI (`24×8×1`, `5 s`, `49` exch, exact `Δt_exch`): `np=2` `ΔT_s = 4.28e-8 K`, `ΔT_g = 2.80e-8 K`, `ddp = 4.61e-12`; `np=4` `ΔT_s = 9.65e-8 K`, `ΔT_g = 8.04e-8 K`, `ddp = 1.09e-11`, `y`-spread `5.21e-9 K`, mass `≤ 2.88e-9`, solid E `≤ 9.62e-17`, coupled E `≤ 9.70e-10` | Short `≤ 2%/0.5%/1%`; order `≥ 0.85`; `t_end ≥ 40 s`; deforming `u_x ≥ 1 mm`, `|∂ε/∂t| ≥ 1e-3`, coupled E `≤ 1e-3`; MPI `|ΔT| ≤ 1e-6 K`, `ddp ≤ 1e-7`, `y`-spread `≤ 1e-5 K`, mass `≤ 1e-4`, solid E `≤ 1e-12` | **PASS** |
 
-- **Companion integration suite** (`crates/peri_cfd/tests/multirate_tests.rs`, 4 tests passing): verifies adaptive controller shrink/grow/clamp math, allocation-free SoA solid-state snapshot measurement, exact algebraic conservation tracker closure, and end-to-end coupled fraction + drag + LTNE heat + point mass-source exchange.
+- **Companion integration suites:**
+  - `crates/peri_cfd/tests/multirate_tests.rs` (9 tests passing): adaptive controller math, allocation-free SoA snapshots, algebraic conservation tracker, `relax_initial_gas_equilibrium` + `seed_cfd_state`, macro-step `PorosityRateTracker` locking, and 2-D & 3-D deforming thermo-mechanical (`peri_state` + `peri_thermal`, live `∂ε/∂t ≠ 0`) multirate runs.
+  - `crates/peri_cfd/tests/multirate_mpi_tests.rs` (passing at `np = 1, 2, 4` under `--features mpi-routing`): 2-D adaptive multirate slab with misaligned SOIL/CFD x-cuts and all four exchange channels (including `PeriPointMassSource` MPI routing) matching the serial oracle across `1×1×1`, `2×1×1`, and `2×2×1`.
 
 ![Multirate exchange-interval halving convergence](bench_multirate_long_duration/plots/exchange_interval_convergence.png)
 
@@ -375,12 +377,18 @@ controller driven by solid-state change rates:
 
 ![Global conservation and wall-clock speed-up](bench_multirate_long_duration/plots/conservation_and_speedup.png)
 
+![2-D and 3-D deforming thermo-mechanical porous skeletons](bench_multirate_long_duration/plots/deforming_thermo_mechanical_2d_3d.png)
+
+![1/2/4-rank MPI adaptive multirate invariance](bench_multirate_long_duration/plots/mpi_multirate_invariance.png)
+
 **Honest read:** proves short-window equivalence to fully time-accurate explicit
 RK3, monotone exchange-interval halving convergence, `O(10⁻⁶)` global mass and
-coupled energy conservation (solid energy to `2.46e-16`), and `357×` projected
-`50 s` wall-clock speed-up (`10.4×–15.4×` measured head-to-head on `0.05 s`) on
-a generic 1-D stationary-skeleton porous slab with all four exchange channels
-active. Limitations: 1-D stationary skeleton (`∂ε/∂t = 0`), `50 s` explicit RK3
-baseline projected from measured `10,000`-step per-step cost on the same host,
-and runs executed on `elizabeth-hpc` (`x86_64`) because `mac-run` returned exit
-75 on both Macs.
+coupled energy conservation (solid energy to `3.70e-16`), and `367×` projected
+`50 s` wall-clock speed-up on `Elizabeths-Mac-Mini` (`aarch64`), extends to
+2-D and 3-D deforming thermo-mechanical porous skeletons (`peri_state` +
+`peri_thermal`) with live `∂ε/∂t ≠ 0` and `-p ∂ε/∂t` compaction work, and
+proves 1/2/4-rank MPI (`--features mpi-routing`) invariance to `O(10⁻⁸ K)`.
+Limitations: the `50 s` explicit RK3 baseline is projected from measured
+`10,000`-step per-step cost on the same host, and `build_thermo_mechanical_peri_subapp`
+is currently serial (multi-rank MPI `peri_state` + `peri_thermal` remains
+future work once `peri_state` MPI bond-family plugins are wired into `PeriNs`).

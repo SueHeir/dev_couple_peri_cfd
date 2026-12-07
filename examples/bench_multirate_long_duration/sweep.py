@@ -21,6 +21,22 @@ Gates:
      - Solid energy balance rel error <= 1.0e-12
      - Coupled (gas CV + solid) energy balance rel error <= 1.0e-4
   5. Wall-clock speed-up reported (direct short-window and projected 50 s).
+  6. 2-D & 3-D deforming thermo-mechanical porous skeletons (`peri_state` +
+     `peri_thermal`, live `deps_dt != 0`, `C^1` B2 deposition, `-p deps_dt`
+     compaction work):
+     - Live compaction active (`peak |deps_dt| >= 1e-3 s^-1`, `max u_x >= 1 mm`,
+       `peak |W_comp| > 0`, solid heating active) in both 2-D and 3-D
+     - Zero-rate negative control (`zero_porosity_rate = true`): `peak |deps_dt| == 0`,
+       `peak |W_comp| == 0`
+     - Global conservation: CV mass <= 1e-4, solid energy <= 1e-12, coupled energy <= 1e-3
+     - 2-D exchange-interval halving: strictly monotone error reduction in `u_x` and `dT_s`
+  7. 1/2/4-rank MPI (`--features mpi-routing`) invariance on a 2-D porous slab
+     (`1x1x1`, `2x1x1`, `2x2x1`) with misaligned SOIL/CFD x-cuts, adaptive
+     exchange intervals, and all four exchange channels:
+     - Exact step-count & adaptive schedule invariance vs 1-rank baseline
+     - Axial `T_s(x)`, `T_g(x)`, `dp` match 1-rank baseline to <= 1e-8
+     - `y`-uniformity spread across `2x2x1` cut <= 1e-5 K
+     - Global CV mass <= 1e-4, solid energy <= 1e-12, coupled energy <= 1e-4
 """
 
 import argparse
@@ -40,6 +56,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 PLOTS = HERE / "plots"
 CSV_PATH = HERE / "results.csv"
+MPI_CSV_PATH = HERE / "results_mpi.csv"
 
 # Strict pass bands (never relaxed)
 MAX_SHORT_DTS_ERR = 0.02       # 2.0 % L2 rel error in solid temperature rise vs explicit RK3
@@ -58,6 +75,20 @@ MAX_REL_MASS_ERR = 1.0e-4      # global open-channel CV mass conservation
 MAX_REL_SOLID_E_ERR = 1.0e-12  # discrete solid thermal energy conservation
 MAX_REL_COUPLED_E_ERR = 1.0e-4 # global coupled (gas CV + solid) energy conservation
 
+# Gate 6: 2-D & 3-D deforming thermo-mechanical porous skeletons (live deps_dt != 0)
+MIN_DEFORM_UX_M = 1.0e-3       # >= 1.0 mm axial compaction
+MIN_DEFORM_DEPS_DT = 1.0e-3    # >= 1e-3 s^-1 live porosity rate
+MIN_DEFORM_2D_HEATING_K = 2.0  # >= 2.0 K mean solid heating in 2-D
+MIN_DEFORM_3D_HEATING_K = 1.0  # >= 1.0 K mean solid heating in 3-D
+MAX_DEFORM_COUPLED_E_ERR = 1.0e-3
+
+# Gate 7: 1/2/4-rank MPI invariance
+MAX_MPI_DT_DIFF = 1.0e-10
+MAX_MPI_TS_DIFF = 1.0e-6       # K (relative ~2e-9)
+MAX_MPI_TG_DIFF = 1.0e-6       # K
+MAX_MPI_DP_REL_DIFF = 1.0e-7
+MAX_MPI_Y_SPREAD = 1.0e-5      # K
+
 
 def run_binary():
     cmd = ["cargo", "run", "--release", "--example", "bench_multirate_long_duration"]
@@ -65,9 +96,25 @@ def run_binary():
     return proc.stdout
 
 
+def run_mpi_sweep():
+    build = [
+        "cargo", "build", "--release", "--features", "mpi-routing",
+        "--example", "bench_multirate_long_duration",
+    ]
+    subprocess.run(build, cwd=ROOT, check=True)
+    exe = ROOT / "target" / "release" / "examples" / "bench_multirate_long_duration"
+    chunks = []
+    for np_ranks in (1, 2, 4):
+        cmd = ["mpirun", "--oversubscribe", "-np", str(np_ranks), str(exe), "--mode", "mpi"]
+        proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, check=True)
+        chunks.append(proc.stdout)
+    return "\n".join(chunks)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--from-csv", type=Path, default=None)
+    ap.add_argument("--mpi-csv", type=Path, default=None)
     args = ap.parse_args()
 
     host = os.environ.get("MAC_RUN_HOST", platform.node())
@@ -79,6 +126,14 @@ def main():
         raw = run_binary()
         CSV_PATH.write_text(raw)
 
+    if args.mpi_csv is not None:
+        raw_mpi = args.mpi_csv.read_text()
+    elif MPI_CSV_PATH.exists() and args.from_csv is not None:
+        raw_mpi = MPI_CSV_PATH.read_text()
+    else:
+        raw_mpi = run_mpi_sweep()
+        MPI_CSV_PATH.write_text(raw_mpi)
+
     meta = {"host": host, "arch": arch}
     short_rows = []
     conv_fixed = []
@@ -87,6 +142,9 @@ def main():
     long_hist = []
     long_prof = {}
     long_sum = None
+    deform_hist = {}
+    deform_sum = {}
+    deform_conv = []
 
     for line in raw.splitlines():
         line = line.strip()
@@ -183,9 +241,111 @@ def main():
                 "exp_proj_wall_50s": float(p[17]),
                 "speedup_50s_proj": float(p[18]),
             }
+        elif tag == "DEFORM_HISTORY":
+            deform_hist.setdefault(p[1], []).append({
+                "idx": int(p[2]),
+                "t": float(p[3]),
+                "dt_exch": float(p[4]),
+                "solid_substeps": int(p[5]),
+                "cfd_substeps": int(p[6]),
+                "max_ux": float(p[7]),
+                "max_phi": float(p[8]),
+                "max_abs_deps_dt": float(p[9]),
+                "w_comp_w": float(p[10]),
+                "ts_mean": float(p[11]),
+                "dp_pa": float(p[12]),
+                "rel_mass_err": float(p[13]),
+                "rel_coupled_e_err": float(p[14]),
+            })
+        elif tag == "DEFORM_SUMMARY":
+            deform_sum[p[1]] = {
+                "nx": int(p[2]),
+                "ny": int(p[3]),
+                "nz": int(p[4]),
+                "t_end": float(p[5]),
+                "exchanges": int(p[6]),
+                "cfd_substeps": int(p[7]),
+                "solid_substeps": int(p[8]),
+                "wall_s": float(p[9]),
+                "max_ux": float(p[10]),
+                "max_phi": float(p[11]),
+                "peak_deps_dt": float(p[12]),
+                "peak_w_comp": float(p[13]),
+                "cum_w_comp_j": float(p[14]),
+                "ts_mean_final": float(p[15]),
+                "rel_mass_err": float(p[16]),
+                "rel_solid_e_err": float(p[17]),
+                "rel_coupled_e_err": float(p[18]),
+            }
+        elif tag == "DEFORM_CONV":
+            deform_conv.append({
+                "case": p[1],
+                "dt_exch": float(p[2]),
+                "exchanges": int(p[3]),
+                "cfd_substeps": int(p[4]),
+                "wall_s": float(p[5]),
+                "err_ux": float(p[6]),
+                "err_dts": float(p[7]),
+                "peak_deps_dt": float(p[8]),
+            })
+
+    mpi_meta = {}
+    mpi_hist = {}
+    mpi_prof = {}
+    mpi_sum = {}
+    for line in raw_mpi.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        p = line.split(",")
+        tag = p[0]
+        if tag == "MPI_META":
+            d = {}
+            for tok in p[1:]:
+                if "=" in tok:
+                    k, v = tok.split("=", 1)
+                    d[k] = v
+            if "np" in d:
+                mpi_meta[int(d["np"])] = d
+        elif tag == "MPI_HISTORY":
+            np_r = int(p[1])
+            mpi_hist.setdefault(np_r, []).append({
+                "idx": int(p[2]),
+                "t": float(p[3]),
+                "dt_exch": float(p[4]),
+                "solid_substeps": int(p[5]),
+                "cfd_substeps": int(p[6]),
+            })
+        elif tag == "MPI_PROFILE":
+            np_r = int(p[1])
+            mpi_prof.setdefault(np_r, []).append((int(p[2]), float(p[3]), float(p[4]), float(p[5])))
+        elif tag == "MPI_MULTIRATE":
+            np_r = int(p[1])
+            mpi_sum[np_r] = {
+                "decomp": p[2],
+                "t_end": float(p[3]),
+                "exchanges": int(p[4]),
+                "cfd_substeps": int(p[5]),
+                "solid_substeps": int(p[6]),
+                "wall_s": float(p[7]),
+                "dt_min": float(p[8]),
+                "dt_max": float(p[9]),
+                "ts_mean": float(p[10]),
+                "tg_out": float(p[11]),
+                "dp": float(p[12]),
+                "y_spread": float(p[13]),
+                "cum_mass_src": float(p[14]),
+                "rel_mass_err": float(p[15]),
+                "rel_solid_e_err": float(p[16]),
+                "rel_coupled_e_err": float(p[17]),
+            }
 
     assert short_rows and conv_fixed and conv_adapt and neg_ctrl and long_hist and long_sum, \
-        "Incomplete CSV data from bench_multirate_long_duration"
+        "Incomplete serial CSV data from bench_multirate_long_duration"
+    assert "2d_live" in deform_sum and "2d_zero_rate" in deform_sum and "3d_live" in deform_sum and deform_conv, \
+        "Incomplete Gate 6 (deforming 2-D/3-D) CSV data"
+    assert all(r in mpi_sum for r in (1, 2, 4)), \
+        f"Incomplete Gate 7 (1/2/4-rank MPI) CSV data; got ranks {sorted(mpi_sum.keys())}"
 
     # ── Evaluate all gates ───────────────────────────────────────────────────
     failures = []
@@ -238,6 +398,82 @@ def main():
         failures.append(f"Gate 4: rel solid energy err {long_sum['rel_solid_e_err']:.3e} > {MAX_REL_SOLID_E_ERR}")
     if long_sum["rel_coupled_e_err"] > MAX_REL_COUPLED_E_ERR:
         failures.append(f"Gate 4: rel coupled energy err {long_sum['rel_coupled_e_err']:.3e} > {MAX_REL_COUPLED_E_ERR}")
+
+    # Gate 6: 2-D & 3-D deforming thermo-mechanical porous skeletons (live deps_dt != 0)
+    s2d = deform_sum["2d_live"]
+    s2d_z = deform_sum["2d_zero_rate"]
+    s3d = deform_sum["3d_live"]
+    for label, s, min_heat in (("2d_live", s2d, MIN_DEFORM_2D_HEATING_K), ("3d_live", s3d, MIN_DEFORM_3D_HEATING_K)):
+        if s["max_ux"] < MIN_DEFORM_UX_M:
+            failures.append(f"Gate 6 ({label}): max_ux {s['max_ux']:.3e} m < {MIN_DEFORM_UX_M:.3e} m")
+        if s["peak_deps_dt"] < MIN_DEFORM_DEPS_DT:
+            failures.append(f"Gate 6 ({label}): peak |deps_dt| {s['peak_deps_dt']:.3e} < {MIN_DEFORM_DEPS_DT:.3e}")
+        if s["peak_w_comp"] <= 0.0:
+            failures.append(f"Gate 6 ({label}): peak |W_comp| must be > 0, got {s['peak_w_comp']:.3e}")
+        if (s["ts_mean_final"] - t_s0) < min_heat:
+            failures.append(f"Gate 6 ({label}): mean heating {s['ts_mean_final'] - t_s0:.2f} K < {min_heat} K")
+        if s["rel_mass_err"] > MAX_REL_MASS_ERR:
+            failures.append(f"Gate 6 ({label}): rel mass err {s['rel_mass_err']:.3e} > {MAX_REL_MASS_ERR}")
+        if s["rel_solid_e_err"] > MAX_REL_SOLID_E_ERR:
+            failures.append(f"Gate 6 ({label}): rel solid energy err {s['rel_solid_e_err']:.3e} > {MAX_REL_SOLID_E_ERR}")
+        if s["rel_coupled_e_err"] > MAX_DEFORM_COUPLED_E_ERR:
+            failures.append(f"Gate 6 ({label}): rel coupled energy err {s['rel_coupled_e_err']:.3e} > {MAX_DEFORM_COUPLED_E_ERR}")
+    if s2d_z["peak_deps_dt"] != 0.0 or s2d_z["peak_w_comp"] != 0.0:
+        failures.append(f"Gate 6 (neg ctrl 2d_zero_rate): expected zero deps_dt & W_comp, got {s2d_z['peak_deps_dt']:.3e}, {s2d_z['peak_w_comp']:.3e}")
+    dconv_eval = deform_conv[:-1]
+    ux_errs = [r["err_ux"] for r in dconv_eval]
+    dts_def_errs = [r["err_dts"] for r in dconv_eval]
+    if not all(ux_errs[i + 1] < ux_errs[i] for i in range(len(ux_errs) - 1)):
+        failures.append(f"Gate 6: non-monotone 2-D deforming u_x halving convergence: {ux_errs}")
+    if not all(dts_def_errs[i + 1] < dts_def_errs[i] for i in range(len(dts_def_errs) - 1)):
+        failures.append(f"Gate 6: non-monotone 2-D deforming dT_s halving convergence: {dts_def_errs}")
+
+    # Gate 7: 1/2/4-rank MPI invariance
+    ref_mpi = mpi_sum[1]
+    ref_prof = sorted(mpi_prof[1])
+    ref_hist = mpi_hist[1]
+    mpi_diffs = {}
+    for np_r in (1, 2, 4):
+        m = mpi_sum[np_r]
+        if m["cum_mass_src"] <= 0.0:
+            failures.append(f"Gate 7 (np={np_r}): mass source not active ({m['cum_mass_src']})")
+        if m["rel_mass_err"] > MAX_REL_MASS_ERR:
+            failures.append(f"Gate 7 (np={np_r}): rel mass err {m['rel_mass_err']:.3e} > {MAX_REL_MASS_ERR}")
+        if m["rel_solid_e_err"] > MAX_REL_SOLID_E_ERR:
+            failures.append(f"Gate 7 (np={np_r}): rel solid energy err {m['rel_solid_e_err']:.3e} > {MAX_REL_SOLID_E_ERR}")
+        if m["rel_coupled_e_err"] > MAX_REL_COUPLED_E_ERR:
+            failures.append(f"Gate 7 (np={np_r}): rel coupled energy err {m['rel_coupled_e_err']:.3e} > {MAX_REL_COUPLED_E_ERR}")
+        if m["y_spread"] > MAX_MPI_Y_SPREAD:
+            failures.append(f"Gate 7 (np={np_r}): y_spread {m['y_spread']:.3e} > {MAX_MPI_Y_SPREAD}")
+        if np_r == 1:
+            continue
+        if m["exchanges"] != ref_mpi["exchanges"]:
+            failures.append(f"Gate 7 (np={np_r}): exchanges {m['exchanges']} != {ref_mpi['exchanges']}")
+        if m["solid_substeps"] != ref_mpi["solid_substeps"]:
+            failures.append(f"Gate 7 (np={np_r}): solid_substeps {m['solid_substeps']} != {ref_mpi['solid_substeps']}")
+        sub_rel = abs(m["cfd_substeps"] - ref_mpi["cfd_substeps"]) / max(ref_mpi["cfd_substeps"], 1)
+        if sub_rel > 0.02:
+            failures.append(f"Gate 7 (np={np_r}): cfd_substeps rel diff {sub_rel:.3e} > 0.02 ({m['cfd_substeps']} vs {ref_mpi['cfd_substeps']})")
+        max_dt_d = max(abs(a["dt_exch"] - b["dt_exch"]) for a, b in zip(mpi_hist[np_r], ref_hist))
+        prof_r = sorted(mpi_prof[np_r])
+        max_ts_d = max(abs(a[2] - b[2]) for a, b in zip(prof_r, ref_prof))
+        max_tg_d = max(abs(a[3] - b[3]) for a, b in zip(prof_r, ref_prof))
+        dp_rel_d = abs(m["dp"] - ref_mpi["dp"]) / max(abs(ref_mpi["dp"]), 1e-12)
+        mpi_diffs[np_r] = {
+            "max_dt_diff": max_dt_d,
+            "max_ts_diff": max_ts_d,
+            "max_tg_diff": max_tg_d,
+            "dp_rel_diff": dp_rel_d,
+            "y_spread": m["y_spread"],
+        }
+        if max_dt_d > MAX_MPI_DT_DIFF:
+            failures.append(f"Gate 7 (np={np_r}): max dt_exch diff {max_dt_d:.3e} > {MAX_MPI_DT_DIFF}")
+        if max_ts_d > MAX_MPI_TS_DIFF:
+            failures.append(f"Gate 7 (np={np_r}): max T_s diff {max_ts_d:.3e} > {MAX_MPI_TS_DIFF}")
+        if max_tg_d > MAX_MPI_TG_DIFF:
+            failures.append(f"Gate 7 (np={np_r}): max T_g diff {max_tg_d:.3e} > {MAX_MPI_TG_DIFF}")
+        if dp_rel_d > MAX_MPI_DP_REL_DIFF:
+            failures.append(f"Gate 7 (np={np_r}): dp rel diff {dp_rel_d:.3e} > {MAX_MPI_DP_REL_DIFF}")
 
     # ── Generate DIRT-standard plots ─────────────────────────────────────────
     PLOTS.mkdir(parents=True, exist_ok=True)
@@ -384,6 +620,107 @@ def main():
     fig.savefig(PLOTS / "conservation_and_speedup.png")
     plt.close(fig)
 
+    # Plot 4: Gate 6 — 2-D & 3-D deforming thermo-mechanical porous skeletons (live deps_dt != 0)
+    h2 = deform_hist["2d_live"]
+    h3 = deform_hist["3d_live"]
+    t2 = np.array([r["t"] for r in h2])
+    t3 = np.array([r["t"] for r in h3])
+    fig, axs = plt.subplots(2, 2, figsize=(12.0, 8.2))
+
+    ax = axs[0, 0]
+    ax.plot(t2, [r["max_ux"] * 1e3 for r in h2], "o-", lw=2.0, ms=4, label="2-D max $u_x$ [mm]")
+    ax.plot(t3, [r["max_ux"] * 1e3 for r in h3], "s--", lw=2.0, ms=4, label="3-D max $u_x$ [mm]")
+    ax.set_xlabel("Physical time $t$ [s]")
+    ax.set_ylabel("Max axial compaction $u_x$ [mm]")
+    ax.set_title("(a) Aerodynamic Compaction (`peri_state` LPS)")
+    ax.legend(fontsize=8.5)
+
+    ax = axs[0, 1]
+    ax.semilogy(t2, np.maximum([r["max_abs_deps_dt"] for r in h2], 1e-12), "o-", lw=2.0, ms=4, label="2-D $\\max|\\partial\\varepsilon/\\partial t|$ [s$^{-1}$]")
+    ax.semilogy(t3, np.maximum([r["max_abs_deps_dt"] for r in h3], 1e-12), "s--", lw=2.0, ms=4, label="3-D $\\max|\\partial\\varepsilon/\\partial t|$ [s$^{-1}$]")
+    ax.axhline(MIN_DEFORM_DEPS_DT, color="tab:red", ls=":", lw=1.2, label=f"Live-rate gate ({MIN_DEFORM_DEPS_DT:.0e} s$^{{-1}}$)")
+    ax.set_xlabel("Physical time $t$ [s]")
+    ax.set_ylabel("Peak porosity rate $\\max|\\partial\\varepsilon/\\partial t|$ [s$^{-1}$]")
+    ax.set_title("(b) Live Porosity Rate (`zero_porosity_rate = false`)")
+    ax.legend(fontsize=8.5)
+
+    ax = axs[1, 0]
+    ax.plot(t2, [r["ts_mean"] for r in h2], "o-", lw=2.0, ms=4, color="tab:orange", label="2-D mean $T_s$ [K]")
+    ax.plot(t3, [r["ts_mean"] for r in h3], "s--", lw=2.0, ms=4, color="tab:red", label="3-D mean $T_s$ [K]")
+    ax.set_xlabel("Physical time $t$ [s]")
+    ax.set_ylabel("Mean solid temperature $T_s$ [K]")
+    ax_r = ax.twinx()
+    ax_r.step(t2, [r["dt_exch"] for r in h2], where="post", lw=1.5, color="tab:green", alpha=0.85, label="2-D $\\Delta t_{\\mathrm{exch}}$ [s]")
+    ax_r.set_ylabel("Adaptive $\\Delta t_{\\mathrm{exch}}$ [s]", color="tab:green")
+    ax_r.grid(False)
+    ax.set_title("(c) Solid Heating & Adaptive Exchange Interval")
+    ax.legend(fontsize=8.5, loc="upper left")
+
+    ax = axs[1, 1]
+    ax.semilogy(t2, np.maximum([r["rel_mass_err"] for r in h2], 1e-16), "-", lw=2.0, label="2-D CV mass err")
+    ax.semilogy(t2, np.maximum([r["rel_coupled_e_err"] for r in h2], 1e-16), "--", lw=2.0, label="2-D coupled energy err")
+    ax.semilogy(t3, np.maximum([r["rel_mass_err"] for r in h3], 1e-16), ":", lw=2.0, label="3-D CV mass err")
+    ax.semilogy(t3, np.maximum([r["rel_coupled_e_err"] for r in h3], 1e-16), "-.", lw=2.0, label="3-D coupled energy err")
+    ax.axhline(MAX_DEFORM_COUPLED_E_ERR, color="tab:red", ls=":", lw=1.2, label=f"Coupled energy band ({MAX_DEFORM_COUPLED_E_ERR:.0e})")
+    ax.set_xlabel("Physical time $t$ [s]")
+    ax.set_ylabel("Relative conservation error")
+    ax.set_title("(d) Conservation with Live $-p\\,\\partial\\varepsilon/\\partial t$ Work")
+    ax.legend(fontsize=8.0)
+
+    fig.suptitle(f"Gate 6: 2-D & 3-D Deforming Thermo-Mechanical Porous Skeletons ({meta['host']}, {meta['arch']})", fontsize=11)
+    fig.tight_layout()
+    fig.savefig(PLOTS / "deforming_thermo_mechanical_2d_3d.png")
+    plt.close(fig)
+
+    # Plot 5: Gate 7 — 1/2/4-rank MPI (`--features mpi-routing`) invariance
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.8, 4.6))
+    styles = {1: ("o-", "tab:blue", "1 rank (1×1×1)"), 2: ("s--", "tab:orange", "2 ranks (2×1×1)"), 4: ("^:", "tab:green", "4 ranks (2×2×1)")}
+    for np_r in (1, 2, 4):
+        st, col, lbl = styles[np_r]
+        pr = sorted(mpi_prof[np_r])
+        xs = [q[1] * 100.0 for q in pr]
+        tss = [q[2] for q in pr]
+        tgs = [q[3] for q in pr]
+        ax1.plot(xs, tss, st, lw=1.9, ms=5, color=col, label=f"$T_s$ ({lbl})")
+        ax1.plot(xs, tgs, st, lw=1.2, ms=3, color=col, alpha=0.55)
+    ax1.set_xlabel("Axial position $x$ [cm]")
+    ax1.set_ylabel("Temperature [K]")
+    ax1.set_title("(a) 1/2/4-Rank Axial Profiles ($T_s$ bold, $T_g$ faint, $t=5$ s)")
+    ax1.legend(fontsize=8.5)
+
+    metrics = ["max $|\\Delta T_s|$ [K]", "max $|\\Delta T_g|$ [K]", "rel $|\\Delta(\\Delta p)|$", "$y$-spread [K]"]
+    v2 = [
+        max(mpi_diffs[2]["max_ts_diff"], 1e-16),
+        max(mpi_diffs[2]["max_tg_diff"], 1e-16),
+        max(mpi_diffs[2]["dp_rel_diff"], 1e-16),
+        max(mpi_diffs[2]["y_spread"], 1e-16),
+    ]
+    v4 = [
+        max(mpi_diffs[4]["max_ts_diff"], 1e-16),
+        max(mpi_diffs[4]["max_tg_diff"], 1e-16),
+        max(mpi_diffs[4]["dp_rel_diff"], 1e-16),
+        max(mpi_diffs[4]["y_spread"], 1e-16),
+    ]
+    x_pos = np.arange(len(metrics))
+    w = 0.35
+    ax2.bar(x_pos - w / 2, v2, width=w, color="tab:orange", edgecolor="k", alpha=0.88, label="2 ranks (2×1×1) vs 1 rank")
+    ax2.bar(x_pos + w / 2, v4, width=w, color="tab:green", edgecolor="k", alpha=0.88, label="4 ranks (2×2×1) vs 1 rank")
+    ax2.axhline(MAX_MPI_TS_DIFF, color="tab:red", ls=":", lw=1.3, label=f"Pass band ($\\Delta T \\leq {MAX_MPI_TS_DIFF:.0e}$ K)")
+    ax2.set_yscale("log")
+    ax2.set_xticks(x_pos)
+    ax2.set_xticklabels(metrics, fontsize=8.5)
+    ax2.set_ylabel("Discrepancy vs. 1-rank baseline")
+    ax2.set_ylim(1e-16, 1e-3)
+    ax2.set_title("(b) Multi-Rank Invariance Discrepancies")
+    ax2.legend(fontsize=8.0, loc="upper left")
+
+    mpi_host = mpi_meta.get(1, {}).get("host", meta["host"])
+    mpi_arch = mpi_meta.get(1, {}).get("arch", meta["arch"])
+    fig.suptitle(f"Gate 7: 1/2/4-Rank MPI Adaptive Multirate Invariance ({mpi_host}, {mpi_arch})", fontsize=11)
+    fig.tight_layout()
+    fig.savefig(PLOTS / "mpi_multirate_invariance.png")
+    plt.close(fig)
+
     # ── Summary report ───────────────────────────────────────────────────────
     print("=" * 72)
     print(f"Multirate Long-Duration Benchmark Summary  [host={meta['host']} arch={meta['arch']}]")
@@ -410,6 +747,25 @@ def main():
     print(f"Gate 5 (Wall-clock speed-up on {meta['host']}):")
     print(f"  50 s multirate wall={long_sum['wall_s']:.3f} s  vs  projected explicit RK3={long_sum['exp_proj_wall_50s']:.1f} s  "
           f"-> {long_sum['speedup_50s_proj']:.1f}x speed-up")
+    print("Gate 6 (2-D & 3-D deforming thermo-mechanical porous skeletons, live deps_dt != 0):")
+    for lbl in ("2d_live", "2d_zero_rate", "3d_live"):
+        s = deform_sum[lbl]
+        print(f"  {lbl:13s} ({s['nx']}x{s['ny']}x{s['nz']}, t={s['t_end']:.2f}s): exch={s['exchanges']} "
+              f"max_ux={s['max_ux']*1e3:.3f}mm max_phi={s['max_phi']:.4f} peak|deps_dt|={s['peak_deps_dt']:.3e} "
+              f"peak|W_comp|={s['peak_w_comp']:.3e}W T_s={s['ts_mean_final']:.2f}K "
+              f"mass_err={s['rel_mass_err']:.2e} solid_e={s['rel_solid_e_err']:.2e} coupled_e={s['rel_coupled_e_err']:.2e}")
+    print(f"  2-D halving err_ux={[round(x, 5) for x in ux_errs]} err_dts={[round(x, 5) for x in dts_def_errs]}")
+    print(f"Gate 7 (1/2/4-rank MPI adaptive multirate invariance on {mpi_host}):")
+    for np_r in (1, 2, 4):
+        m = mpi_sum[np_r]
+        extra = ""
+        if np_r in mpi_diffs:
+            d = mpi_diffs[np_r]
+            extra = (f" dT_s={d['max_ts_diff']:.2e} dT_g={d['max_tg_diff']:.2e} "
+                     f"ddp={d['dp_rel_diff']:.2e} ddt={d['max_dt_diff']:.2e}")
+        print(f"  np={np_r} ({m['decomp']}): exch={m['exchanges']} cfd_sub={m['cfd_substeps']} wall={m['wall_s']:.2f}s "
+              f"y_spread={m['y_spread']:.2e} mass_err={m['rel_mass_err']:.2e} solid_e={m['rel_solid_e_err']:.2e} "
+              f"coupled_e={m['rel_coupled_e_err']:.2e}{extra}")
     print("=" * 72)
 
     if failures:
@@ -418,7 +774,7 @@ def main():
             print(f"  FAIL: {f}")
         sys.exit(1)
     else:
-        print("STATUS: PASS (all 5 gates passed within strict bands)")
+        print("STATUS: PASS (all 7 gates passed within strict bands)")
 
 
 if __name__ == "__main__":

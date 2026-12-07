@@ -64,7 +64,7 @@ use crate::interp::InterpolatedGasField;
 use crate::quasi_steady::{LowMachPrecond, QuasiSteadySoaBuffers, DUAL_TIME_PRE_UPDATE_LABEL};
 use crate::seam::{
     deposit_points_system, import_gas_state, interpolate_gas_system, push_peri_points, CfdNs,
-    CouplePhase, PeriNs,
+    CouplePhase, PeriNs, PeriSolidFraction,
 };
 
 // ─── Interphase heat-transfer correlations ───────────────────────────────────
@@ -232,6 +232,14 @@ pub struct InterphaseHeatTransfer {
     pub q_watts: Vec<f64>,
     /// Compensated sum `Σ_p Q̇_{gs,p}` \[W\] over all coupled points.
     pub total_q_watts: f64,
+    /// Whether the most recently imported `q_dot_solid` payload has already
+    /// been written into `PeriThermalAtom.heat_source` on `PeriNs`.
+    ///
+    /// Reset to `false` by [`import_heat_exchange`] and set to `true` after
+    /// [`apply_interphase_heat_source_system`] writes it on substep 1 of a
+    /// multirate solid advance so subsequent solid substeps preserve each
+    /// atom's migrated/permuted `heat_source` column under MPI.
+    pub applied: bool,
 }
 
 /// Per-cell volumetric gas energy source `S_{E,c}` [W/m³_bulk] deposited on
@@ -745,6 +753,7 @@ pub fn build_peri_thermal_subapp(
     };
     app.add_resource(th_state);
     app.add_resource(InterphaseHeatTransfer::default());
+    app.add_resource(PeriSolidFraction::default());
 
     // Populate points and thermal columns synchronously before first parent tick.
     {
@@ -935,6 +944,10 @@ pub fn build_peri_thermal_plugin_subapp(
         app.add_update_system(record_back_plane_flux, ParticleSimScheduleSet::PostForce);
     }
 
+    if app.get_resource_ref::<PeriSolidFraction>().is_none() {
+        app.add_resource(PeriSolidFraction::default());
+    }
+
     app
 }
 
@@ -956,6 +969,7 @@ pub fn export_peri_points_thermal(
     atoms: MultiRes<Atom, PeriNs>,
     reg: MultiRes<AtomDataRegistry, PeriNs>,
     thermal_cfg: MultiRes<ThermalConfig, PeriNs>,
+    solid_frac: MultiRes<PeriSolidFraction, PeriNs>,
     mut out_pts: MultiResMut<PeriPointSet, CfdNs>,
     mut out_th: MultiResMut<PeriPointThermal, CfdNs>,
 ) {
@@ -990,7 +1004,7 @@ pub fn export_peri_points_thermal(
                 atoms.vel[i][1] as f64,
                 atoms.vel[i][2] as f64,
             ],
-            volume: peri.volume[i],
+            volume: solid_frac.for_point(i) * peri.volume[i],
         });
         out_th.point_indices.push(i);
         out_th.temps.push(th.temperature[i]);
@@ -1411,15 +1425,25 @@ pub fn import_heat_exchange(
     dst.q_watts.clear();
     dst.q_watts.extend_from_slice(&src.q_watts);
     dst.total_q_watts = src.total_q_watts;
+    dst.applied = false;
 }
 
-/// PD sub-App `PreForce` system: write imported interphase heat sources into
-/// `PeriThermalAtom.heat_source` (zeroing any uncoupled / fictitious points).
+/// PD sub-App `PreForce` / `PreInitialIntegration` system: write imported
+/// interphase heat sources into `PeriThermalAtom.heat_source` (zeroing any
+/// uncoupled / fictitious points).
+///
+/// Applies each imported payload once (before any `comm_exchange` or
+/// `sort_atoms_by_bin` permutation on substep 1 of a multirate advance) so
+/// subsequent solid substeps retain the atom-aligned `heat_source` column.
 pub fn apply_interphase_heat_source_system(
     atoms: Res<Atom>,
     reg: Res<AtomDataRegistry>,
-    heat: Res<InterphaseHeatTransfer>,
+    mut heat: ResMut<InterphaseHeatTransfer>,
+    solid_frac: Option<Res<PeriSolidFraction>>,
 ) {
+    if heat.applied {
+        return;
+    }
     let nlocal = atoms.nlocal() as usize;
     let mut th = reg.expect_mut::<PeriThermalAtom>("PeriThermalAtom not registered");
     for s in th.heat_source[..nlocal].iter_mut() {
@@ -1427,9 +1451,11 @@ pub fn apply_interphase_heat_source_system(
     }
     for (&idx, &q_dot) in heat.point_indices.iter().zip(heat.q_dot_solid.iter()) {
         if idx < nlocal {
-            th.heat_source[idx] = q_dot;
+            let phi = solid_frac.as_ref().map_or(1.0, |sf| sf.for_point(idx));
+            th.heat_source[idx] = phi * q_dot;
         }
     }
+    heat.applied = true;
 }
 
 /// Assemble a `grass_multi` parent [`App`] for two-temperature (LTNE) coupled
@@ -1450,6 +1476,9 @@ pub fn couple_peri_cfd_thermal(
     peri_ticks_per_step: usize,
 ) -> App {
     peri.add_resource(InterpolatedGasField::default());
+    if peri.get_resource_ref::<PeriSolidFraction>().is_none() {
+        peri.add_resource(PeriSolidFraction::default());
+    }
     if peri.get_resource_ref::<InterphaseHeatTransfer>().is_none() {
         peri.add_resource(InterphaseHeatTransfer::default());
     }
@@ -1900,6 +1929,7 @@ thermo = 100
             q_dot_solid: vec![q_dot_solid; n_pts],
             q_watts: vec![0.0; n_pts],
             total_q_watts: 0.0,
+            applied: false,
         });
         app.prepare();
 

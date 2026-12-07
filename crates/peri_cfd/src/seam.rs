@@ -297,6 +297,12 @@ pub struct PorosityRateTracker {
     pub fallback_dt: Option<f64>,
     /// Whether an initial snapshot has been recorded.
     pub initialized: bool,
+    /// When `Some(dt_macro)`, lock snapshot rotation to once per macroscopic
+    /// multirate/dual-time exchange interval so `por.deps_dt = (ε_curr - ε_prev) / dt_macro`
+    /// stays constant across all pseudo-time substeps of the exchange.
+    pub macro_step_dt: Option<f64>,
+    /// Whether the active macroscopic step has already rotated its snapshot.
+    pub macro_step_recorded: bool,
 }
 
 impl PorosityRateTracker {
@@ -314,6 +320,24 @@ impl PorosityRateTracker {
         self.last_time = 0.0;
         self.step_dt = 0.0;
         self.initialized = false;
+        self.macro_step_dt = None;
+        self.macro_step_recorded = false;
+    }
+
+    /// Begin a macroscopic multirate/dual-time exchange interval of duration
+    /// `dt_macro` \[s\]. The first `deposit_points_system` call in this interval
+    /// rotates `eps_prev <- eps_curr` and computes
+    /// `deps_dt = (eps_curr - eps_prev) / dt_macro`, holding it fixed across
+    /// all subsequent pseudo-time substeps until [`Self::end_macro_step`].
+    pub fn begin_macro_step(&mut self, dt_macro: f64) {
+        self.macro_step_dt = if dt_macro > 0.0 { Some(dt_macro) } else { None };
+        self.macro_step_recorded = false;
+    }
+
+    /// End the active macroscopic multirate/dual-time exchange interval.
+    pub fn end_macro_step(&mut self) {
+        self.macro_step_dt = None;
+        self.macro_step_recorded = false;
     }
 
     /// Record the freshly deposited `por.eps` snapshot and populate
@@ -335,8 +359,23 @@ impl PorosityRateTracker {
             self.last_time = current_time;
             self.step_dt = 0.0;
             self.initialized = true;
+            if self.macro_step_dt.is_some() {
+                self.macro_step_recorded = true;
+            }
             por.deps_dt.resize(n, 0.0);
             por.deps_dt.fill(0.0);
+            return;
+        }
+
+        if let Some(dt_macro) = self.macro_step_dt {
+            if is_new_step && !self.macro_step_recorded {
+                std::mem::swap(&mut self.eps_prev, &mut self.eps_curr);
+                self.eps_curr.copy_from_slice(&por.eps);
+                self.last_time = current_time;
+                self.step_dt = dt_macro;
+                self.macro_step_recorded = true;
+            }
+            por.update_deps_dt(&self.eps_prev, self.step_dt);
             return;
         }
 

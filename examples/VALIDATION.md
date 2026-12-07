@@ -187,25 +187,34 @@ history). Finite solid conduction is validated separately in
 
 ---
 
-## Multirate Long-Duration Heating (`bench_multirate_long_duration`)
+## Multirate Long-Duration Heating, 2-D/3-D Deforming Skeletons & MPI (`bench_multirate_long_duration`)
 
 [`bench_multirate_long_duration`](bench_multirate_long_duration/README.md)
 demonstrates generic multirate coupling (`crates/peri_cfd/src/multirate.rs`) for
-heating a porous solid slab (`φ = 0.14`, `T_s0 = 300 K`) in hot compressible
-flow (`T_in = 600 K`, characteristic inflow/outlet BCs, Darcy–Forchheimer drag,
-`WakaoKaguei` LTNE heat transfer with `PointImplicitLtnePlugin`, `peri_thermal`
-conduction, and temperature-dependent point gas mass/energy release) for
-`t_end = 50.0 s ≥ 40 s` of solid time (`elizabeth-hpc`, `x86_64`):
+(1) `50 s` porous-slab heating (`φ = 0.14`, `T_s0 = 300 K`, `T_in = 600 K`,
+characteristic BCs, Darcy–Forchheimer drag, `WakaoKaguei` LTNE with
+`PointImplicitLtnePlugin`, `peri_thermal` conduction, and generic point gas
+mass/energy release), (2) 2-D (`24×6×1`) and 3-D (`16×4×4`) deforming
+thermo-mechanical porous skeletons (`peri_state` + `peri_thermal` with live
+`∂ε/∂t ≠ 0` and `-p ∂ε/∂t` compaction work), and (3) 1/2/4-rank MPI
+(`--features mpi-routing`) adaptive multirate invariance (`1×1×1`, `2×1×1`,
+`2×2×1` with misaligned SOIL/CFD x-cuts). Sweeps ran in `--release` mode on
+**`Elizabeths-Mac-Mini`** / **`Elizabeths-Mac-Mini-2`** (`aarch64-apple-darwin`):
 
 | Benchmark | Evidence tier | Measured result | Pass band | Status |
 |---|---|---|---|---|
-| [`bench_multirate_long_duration`](bench_multirate_long_duration/README.md) | Coupled time-accurate RK3 equivalence + halving convergence + 50 s global conservation | Short-window (`0.05 s`) vs explicit RK3: `ΔT_s` L2 `0.090%`, `T_g` L2 `0.033%`, `Δp` err `0.007%`; halving order `1.384` (monotone); `50 s` adaptive (`117` exchanges, `7.12 s` wall, **`357.3×`** projected speed-up): mass err `3.79e-6`, coupled energy err `3.19e-6`, solid energy err `2.46e-16` | Short `≤ 2% / 0.5% / 1%`; order `≥ 0.85`; `t_end ≥ 40 s`; mass & coupled energy `≤ 1e-4`, solid `≤ 1e-12` | **PASS** |
+| [`bench_multirate_long_duration`](bench_multirate_long_duration/README.md) | Short-window RK3 equivalence + halving convergence + 50 s global conservation + 2-D/3-D deforming (`deps_dt != 0`) + 1/2/4-rank MPI invariance | 1-D `50 s` adaptive (`117` exch, `2.23 s` wall, **`367.1×`** proj. speed-up): mass `3.79e-6`, coupled E `3.19e-6`, solid E `3.70e-16`; 2-D/3-D deforming (`live ∂ε/∂t ≠ 0`): `u_x = 2.87 / 5.91 mm`, `peak |∂ε/∂t| = 0.80 / 1.80 s⁻¹`, mass `3.40e-6 / 5.50e-6`, coupled E `1.32e-6 / 1.05e-6`, solid E `5.50e-17 / 3.48e-16`, monotone 2-D halving; 1/2/4-rank MPI (`49` exch, exact `Δt_exch` match): `max |ΔT_s| = 9.65e-8 K`, `max |ΔT_g| = 8.04e-8 K`, `ddp = 1.09e-11`, `y`-spread `5.21e-9 K`, mass `≤ 2.88e-9`, coupled E `≤ 9.70e-10` | Short `≤ 2% / 0.5% / 1%`; order `≥ 0.85`; `t_end ≥ 40 s`; deforming `u_x ≥ 1 mm`, `|∂ε/∂t| ≥ 1e-3`, coupled E `≤ 1e-3`; MPI `|ΔT| ≤ 1e-6 K`, `ddp ≤ 1e-7`, `y`-spread `≤ 1e-5 K`, mass `≤ 1e-4`, solid E `≤ 1e-12` | **PASS** |
 
 ![Generic 50 s multirate porous-slab heating](bench_multirate_long_duration/plots/long_duration_heating_50s.png)
 
+![2-D and 3-D deforming thermo-mechanical porous skeletons](bench_multirate_long_duration/plots/deforming_thermo_mechanical_2d_3d.png)
+
+![1/2/4-rank MPI adaptive multirate invariance](bench_multirate_long_duration/plots/mpi_multirate_invariance.png)
+
 **Honest read:** validates multirate coupling fidelity against fully
-time-accurate explicit RK3 on a short window and verifies global mass/energy
-conservation over a `50 s` heating transient with active drag, LTNE heat
-transfer, solid conduction, and gas mass release. See
-[`VERIFICATION.md`](VERIFICATION.md) for the full convergence and speed-up
-ledger.
+time-accurate explicit RK3 on a short window, verifies global mass/energy
+conservation over a `50 s` heating transient, demonstrates live `∂ε/∂t ≠ 0`
+compaction-work closure on 2-D and 3-D `peri_state` + `peri_thermal` skeletons,
+and proves 1/2/4-rank MPI adaptive multirate invariance to `O(10⁻⁸ K)`. See
+[`VERIFICATION.md`](VERIFICATION.md) for the full convergence, deforming, and
+MPI ledger.

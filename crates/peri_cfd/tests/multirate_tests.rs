@@ -31,8 +31,11 @@ use field_core::{
     UniformMeshConfig, Vec3,
 };
 use grass_app::prelude::*;
+use peri_atom::PeriAtom;
 use peri_cfd::prelude::*;
+use peri_state::{StateConfig, SurfaceCorrection, WeightedVolumeMode};
 use peri_thermal::kernel::Dim;
+use soil_core::Atom;
 use peri_thermal::{PeriThermalAtom, ThermalConfig};
 use soil_core::{AtomDataRegistry, BoundaryType, Domain};
 
@@ -662,4 +665,350 @@ fn seed_cfd_state_panics_on_length_mismatch() {
     let parent = build_test_coupled_slab(16, 4, 12, qs_cfg);
     let wrong = vec![ConsVar::new(0.0, 0.0, 0.0, 0.0, 0.0); 3];
     seed_cfd_state(&parent, &wrong);
+}
+
+#[test]
+fn porosity_rate_tracker_locks_macro_deps_dt_across_pseudo_substeps() {
+    let mut tr = PorosityRateTracker::default();
+    let mut por = PorosityField::default();
+    por.reset_pure_gas(4);
+    por.eps = vec![0.86, 0.86, 0.86, 0.86];
+
+    // Step 0: initialize snapshot -> deps_dt = 0.
+    tr.record_and_update(&mut por, 0.0, true);
+    assert!(por.deps_dt.iter().all(|&r| r == 0.0));
+
+    // Macro step 1 of dt = 0.2 s where porosity compacts from 0.86 -> 0.84.
+    tr.begin_macro_step(0.2);
+    por.eps = vec![0.84, 0.84, 0.84, 0.84];
+    for pseudo_step in 0..10 {
+        tr.record_and_update(&mut por, 0.0 + 1e-5 * pseudo_step as f64, true);
+        for &r in &por.deps_dt {
+            assert!(
+                (r - (-0.1)).abs() < 1e-14,
+                "pseudo_step {pseudo_step}: expected locked deps_dt = -0.1, got {r}"
+            );
+        }
+    }
+    tr.end_macro_step();
+}
+
+/// Helper building a 2-D or 3-D deforming thermo-mechanical porous skeleton
+/// (`peri_state` + `peri_thermal`) coupled to compressible Euler via
+/// `couple_peri_cfd_multirate` with live `deps_dt != 0`.
+fn run_deforming_thermo_mechanical_case(
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    t_end: f64,
+    dt_exch: f64,
+) -> (f64, f64, f64, f64, f64, f64, f64) {
+    let lx = 0.24;
+    let dx = lx / nx as f64;
+    let dy = if ny > 1 { dx } else { 1.0 };
+    let dz = if nz > 1 { dx } else { 1.0 };
+    let ly = ny as f64 * dy;
+    let lz = nz as f64 * dz;
+    let v_bulk = dx * dy * dz;
+
+    let slab_i0 = nx / 4;
+    let slab_i1 = (3 * nx) / 4;
+    let clamp_layers = 2usize; // downstream clamped support collar
+    let phi0 = 0.14;
+    let eps0 = 1.0 - phi0;
+    let gamma = 1.4;
+    let cp = gamma * R_GAS / (gamma - 1.0);
+    let p_out = 101_325.0;
+    let t_s0 = 300.0;
+    let t_in = 550.0;
+    let u_in = 5.0;
+    let dp_drive = 1500.0;
+    let t0 = t_in + 0.5 * u_in * u_in / cp;
+    let p0 = p_out * (t0 / t_in).powf(gamma / (gamma - 1.0)) + dp_drive;
+    let rho_in = p_out / (R_GAS * t_in);
+
+    let mut points = Vec::new();
+    let mut clamped = Vec::new();
+    let mut id = 1u64;
+    for k in 0..nz {
+        for j in 0..ny {
+            for i in slab_i0..(slab_i1 + clamp_layers) {
+                points.push(PeriPoint {
+                    id,
+                    pos: [
+                        (i as f64 + 0.5) * dx,
+                        (j as f64 + 0.5) * dy,
+                        (k as f64 + 0.5) * dz,
+                    ],
+                    vel: [0.0; 3],
+                    volume: v_bulk,
+                });
+                clamped.push(i >= slab_i1);
+                id += 1;
+            }
+        }
+    }
+
+    let dim = if nz > 1 {
+        Dim::Three
+    } else if ny > 1 {
+        Dim::Two
+    } else {
+        Dim::One
+    };
+    let horizon = 2.01 * dx;
+    let spec_solid = StateSolidSpec {
+        youngs_mod: 15_000.0,
+        poisson_ratio: 0.20,
+        bulk_density: phi0 * 1200.0,
+        phi0,
+        horizon,
+        state_cfg: StateConfig {
+            weighted_volume: WeightedVolumeMode::Discrete,
+            surface_correction: SurfaceCorrection::Directional,
+            ..Default::default()
+        },
+        box_lo: [0.0, 0.0, 0.0],
+        box_hi: [lx, ly, lz],
+        periodic: [false, ny > 1, nz > 1],
+        dt: 2.0e-4,
+    };
+
+    let mut collar = ClampCollar::new(clamped);
+    collar.damping = 40.0;
+    collar.uniaxial_x_only = false;
+
+    let th_cfg = ThermalConfig {
+        dim,
+        conductivity: phi0 * 10.0,
+        heat_capacity: Some(phi0 * 1.5e6),
+        initial_temperature: t_s0,
+        surface_correction: true,
+        dt: Some(spec_solid.dt),
+        fixed_layers: Vec::new(),
+        ..Default::default()
+    };
+    let peri = build_thermo_mechanical_peri_subapp(&points, &spec_solid, collar, th_cfg);
+
+    let x0 = slab_i0 as f64 * dx;
+    let x1 = slab_i1 as f64 * dx;
+    let mesh_cfg = UniformMeshConfig {
+        nx,
+        ny,
+        nz,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [lx, ly, lz],
+        ..Default::default()
+    };
+    let mut bcs = BoundaryRegistry::default();
+    bcs.set(
+        BoundarySide::XLo,
+        CharacteristicSubsonicInflow::isentropic(p0, t0, gamma, R_GAS),
+    );
+    bcs.set(
+        BoundarySide::XHi,
+        CharacteristicPressureOutlet::new(p_out, R_GAS, 0.25),
+    );
+    bcs.set(BoundarySide::YLo, Periodic);
+    bcs.set(BoundarySide::YHi, Periodic);
+    bcs.set(BoundarySide::ZLo, Periodic);
+    bcs.set(BoundarySide::ZHi, Periodic);
+
+    let mut cfd = App::new();
+    cfd.add_plugins(FieldDefaultPlugins { mesh: mesh_cfg })
+        .add_plugins(CfdStatePlugin::new(move |x: Vec3| {
+            let eos = IdealGas::air();
+            let e = if x[0] >= x0 && x[0] <= x1 { eps0 } else { 1.0 };
+            eos.prim_to_cons(&PrimVar::new(rho_in, u_in / e, 0.0, 0.0, p_out, t_in)) * e
+        }))
+        .add_plugins(IdealGasPlugin)
+        .add_plugins(PorosityPlugin::pure_gas())
+        .add_plugins(StructuredBoundaryPlugin::<UniformMesh>::new(bcs))
+        .add_plugins(IntegratorPlugin::rk3())
+        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+            cfl: 0.4,
+            fixed_dt: None,
+            viscous: false,
+        }))
+        .add_plugins(VolumeAveragedMusclPlugin::<UniformMesh>::new(
+            Hllc,
+            IntrinsicLimiter::VanAlbada,
+        ));
+
+    let qs_cfg = QuasiSteadyConfig {
+        mode: PorousFlowAdvanceMode::DualTime {
+            order: DualTimeOrder::Bdf1,
+            point_implicit_scale: true,
+        },
+        preconditioning: LowMachPrecond::WeissSmith(WeissSmithPrecondConfig::default()),
+        max_substeps: 6_000,
+        min_substeps: 10,
+        check_interval: 20,
+        consecutive_checks: 2,
+        rel_residual_tol: 1e-6,
+        abs_residual_tol: 1e-8,
+        state_change_tol: 1e-7,
+        sync_physical_clock: true,
+        zero_porosity_rate: false,
+    };
+
+    let spec = MultirateExchangeSpec {
+        porosity: PorosityConfig {
+            kernel: DepositionKernel::QuadraticBSpline,
+            wrap: BoundaryWrap {
+                periodic: [false, ny > 1, nz > 1],
+            },
+            eps_min: 1e-6,
+        },
+        drag: Some(DragConfig {
+            viscosity: 2.0e-5,
+            include_pressure_grad: true,
+            include_drag_work: true,
+            stage_weights: StageWeightScheme::TvdRk3,
+            phi_min: 1e-12,
+            integration: DragIntegration::PointImplicit,
+        }),
+        heat: Some(HeatTransferCorrelation::WakaoKaguei {
+            d_p: 4.0e-3,
+            mu_g: 2.0e-5,
+            k_g: 0.032,
+            pr: 0.71,
+        }),
+        point_implicit_ltne: true,
+        mass_source: false,
+    };
+    let perm = PointPermeability::uniform(PermeabilityLaw::Constant {
+        permeability: 1.0e-7,
+        forchheimer: 50.0,
+    });
+
+    let mut parent = couple_peri_cfd_multirate(peri, cfd, spec, Some(perm), qs_cfg);
+    let init_rep = relax_initial_gas_equilibrium(&mut parent, &qs_cfg);
+    assert!(init_rep.converged && !init_rep.diverged);
+
+    let global_grid = GlobalUniformGrid {
+        dims: [nx, ny, nz],
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [lx, ly, lz],
+    };
+    let mut driver = MultirateDriver::new_serial(MultirateConfig {
+        policy: ExchangeIntervalPolicy::Fixed { dt_exch },
+        dt_solid_max: spec_solid.dt,
+        quasi_steady: qs_cfg,
+    })
+    .with_open_channel_cv(global_grid, OpenChannelCvSpec::x_span(2, nx - 2));
+
+    let mut peak_deps_dt = 0.0_f64;
+    let mut peak_w_comp = 0.0_f64;
+    driver.advance_to(&mut parent, t_end, |rep| {
+        assert!(
+            rep.cfd_report.converged && !rep.cfd_report.diverged,
+            "deforming exchange {} failed: {:?}",
+            rep.exchange_index,
+            rep.cfd_report
+        );
+        peak_deps_dt = peak_deps_dt.max(rep.max_abs_deps_dt);
+        peak_w_comp = peak_w_comp.max(rep.compaction_work_watts.abs());
+    });
+
+    // Measure axial displacement & heating of free points.
+    let (max_ux, mean_dts) = inspect_subapp_resource::<Atom, (f64, f64)>(&parent, "peri", |atoms| {
+        inspect_subapp_resource::<AtomDataRegistry, (f64, f64)>(&parent, "peri", |reg| {
+            let pd = reg.expect::<PeriAtom>("PeriAtom");
+            let th = reg.expect::<PeriThermalAtom>("PeriThermalAtom");
+            let n = atoms.nlocal() as usize;
+            let mut max_u = 0.0_f64;
+            let mut sum_dt = 0.0_f64;
+            let mut n_free = 0usize;
+            for i in 0..n {
+                let ux = atoms.pos[i][0] as f64 - pd.ref_pos[i][0];
+                max_u = max_u.max(ux);
+                if pd.ref_pos[i][0] < x1 {
+                    sum_dt += th.temperature[i] - t_s0;
+                    n_free += 1;
+                }
+            }
+            (max_u, sum_dt / n_free.max(1) as f64)
+        })
+    });
+
+    let cons = driver.conservation.unwrap();
+    (
+        peak_deps_dt,
+        peak_w_comp,
+        max_ux,
+        mean_dts,
+        cons.rel_mass_balance_error(),
+        cons.rel_solid_energy_balance_error(),
+        cons.rel_coupled_energy_balance_error(),
+    )
+}
+
+#[test]
+fn thermo_mechanical_2d_deforming_multirate_live_deps_dt() {
+    let (peak_deps_dt, peak_w_comp, max_ux, mean_dts, mass_err, solid_e_err, coupled_e_err) =
+        run_deforming_thermo_mechanical_case(16, 4, 1, 0.20, 0.04);
+    assert!(
+        peak_deps_dt > 1e-4,
+        "expected live deps_dt != 0 during 2-D compaction, got {peak_deps_dt:.3e}"
+    );
+    assert!(
+        peak_w_comp > 0.0,
+        "expected nonzero compaction work rate, got {peak_w_comp:.3e}"
+    );
+    assert!(
+        max_ux > 1e-4,
+        "expected positive downstream compaction displacement, got {max_ux:.3e} m"
+    );
+    assert!(
+        mean_dts > 0.5,
+        "expected solid heating during 2-D coupled run, got {mean_dts:.3e} K"
+    );
+    assert!(
+        mass_err < 1e-4,
+        "2-D deforming mass balance error too large: {mass_err:.3e}"
+    );
+    assert!(
+        solid_e_err < 1e-12,
+        "2-D deforming solid energy balance error too large: {solid_e_err:.3e}"
+    );
+    assert!(
+        coupled_e_err < 1e-3,
+        "2-D deforming coupled energy balance error too large: {coupled_e_err:.3e}"
+    );
+}
+
+#[test]
+fn thermo_mechanical_3d_deforming_multirate_live_deps_dt() {
+    let (peak_deps_dt, peak_w_comp, max_ux, mean_dts, mass_err, solid_e_err, coupled_e_err) =
+        run_deforming_thermo_mechanical_case(16, 4, 4, 0.16, 0.04);
+    assert!(
+        peak_deps_dt > 1e-4,
+        "expected live deps_dt != 0 during 3-D compaction, got {peak_deps_dt:.3e}"
+    );
+    assert!(
+        peak_w_comp > 0.0,
+        "expected nonzero 3-D compaction work rate, got {peak_w_comp:.3e}"
+    );
+    assert!(
+        max_ux > 1e-4,
+        "expected positive 3-D downstream compaction displacement, got {max_ux:.3e} m"
+    );
+    assert!(
+        mean_dts > 0.5,
+        "expected solid heating during 3-D coupled run, got {mean_dts:.3e} K"
+    );
+    assert!(
+        mass_err < 1e-4,
+        "3-D deforming mass balance error too large: {mass_err:.3e}"
+    );
+    assert!(
+        solid_e_err < 1e-12,
+        "3-D deforming solid energy balance error too large: {solid_e_err:.3e}"
+    );
+    assert!(
+        coupled_e_err < 1e-3,
+        "3-D deforming coupled energy balance error too large: {coupled_e_err:.3e}"
+    );
 }

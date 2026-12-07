@@ -56,6 +56,31 @@ driven by solid-state change rates (`|ΔT_s|`, `|Δφ|`, `|Δṁ|`).
 5. **Wall-clock speed-up:**
    - Direct head-to-head short-window speed-up and projected `50 s` speed-up
      from measured explicit RK3 per-step cost on the same host.
+6. **2-D & 3-D deforming thermo-mechanical porous skeletons (`peri_state` +
+   `peri_thermal`, live `∂ε/∂t ≠ 0`, `C¹` B2 deposition):**
+   - Compressible LPS skeleton (`E = 15 kPa`, `ν = 0.20`, finite bulk modulus
+     `K = 8.33 kPa`, downstream clamped support collar) coupled to compressible
+     flow (`Δp_drive = 1500 Pa`, `T_in = 550 K`) with `zero_porosity_rate = false`
+     so `PorosityRateTracker` holds the macroscopic porosity rate
+     `∂ε/∂t = (ε^n - ε^{n-1}) / Δt_exch` live across all dual-time pseudo-steps
+     and `-p ∂ε/∂t` compaction work is tracked in `MultirateConservationTracker`.
+   - Pass bands (both 2-D `24×6×1` and 3-D `16×4×4`): `max u_x ≥ 1.0 mm`,
+     `peak |∂ε/∂t| ≥ 1e-3 s⁻¹`, `peak |W_comp| > 0`, solid heating
+     `≥ 2.0 K` (2-D) / `≥ 1.0 K` (3-D), CV mass `≤ 1e-4`, solid energy
+     `≤ 1e-12`, coupled energy `≤ 1e-3`; zero-rate negative control
+     (`zero_porosity_rate = true`) yields `peak |∂ε/∂t| = 0`, `peak |W_comp| = 0`;
+     2-D exchange-interval halving (`Δt_exch ∈ {0.16, 0.08, 0.04, 0.02} s`)
+     reduces both `u_x` and `ΔT_s` errors strictly monotonically.
+7. **1/2/4-rank MPI (`--features mpi-routing`) invariance (`1×1×1`, `2×1×1`,
+   `2×2×1`):**
+   - 2-D porous slab (`24×8×1`, `t_end = 5.0 s`) with intentionally misaligned
+     SOIL/CFD x-cuts, adaptive exchange intervals, and all four exchange
+     channels active (including `PeriPointMassSource` MPI routing).
+   - Pass bands (`np ∈ {2, 4}` vs. `np = 1`): identical `exchanges` and
+     `solid_substeps`, `max |Δt_exch| ≤ 1e-10 s`, `cfd_substeps` within `2%`,
+     `max |ΔT_s| ≤ 1e-6 K`, `max |ΔT_g| ≤ 1e-6 K`, `|Δ(Δp)| / |Δp| ≤ 1e-7`,
+     `y`-spread `≤ 1e-5 K`, CV mass `≤ 1e-4`, solid energy `≤ 1e-12`, coupled
+     energy `≤ 1e-4`.
 
 ## Plots
 
@@ -65,11 +90,28 @@ driven by solid-state change rates (`|ΔT_s|`, `|Δφ|`, `|Δṁ|`).
 
 ![Global conservation and wall-clock speed-up](plots/conservation_and_speedup.png)
 
+![2-D and 3-D deforming thermo-mechanical porous skeletons](plots/deforming_thermo_mechanical_2d_3d.png)
+
+![1/2/4-rank MPI adaptive multirate invariance](plots/mpi_multirate_invariance.png)
+
 ## How to run
 
 ```bash
+# Serial Gates 1-6 (1-D long duration + 2-D/3-D deforming skeletons)
 cargo run --release --example bench_multirate_long_duration > examples/bench_multirate_long_duration/results.csv
-python3 examples/bench_multirate_long_duration/sweep.py --from-csv examples/bench_multirate_long_duration/results.csv
+
+# 1/2/4-rank MPI Gate 7 (--features mpi-routing)
+cargo build --release --features mpi-routing --example bench_multirate_long_duration
+rm -f examples/bench_multirate_long_duration/results_mpi.csv
+for np in 1 2 4; do
+  mpirun --oversubscribe -np $np target/release/examples/bench_multirate_long_duration --mode mpi \
+    >> examples/bench_multirate_long_duration/results_mpi.csv
+done
+
+# Gate evaluation & DIRT-standard plots
+python3 examples/bench_multirate_long_duration/sweep.py \
+  --from-csv examples/bench_multirate_long_duration/results.csv \
+  --mpi-csv examples/bench_multirate_long_duration/results_mpi.csv
 ```
 
 ## Honest read
@@ -78,14 +120,20 @@ python3 examples/bench_multirate_long_duration/sweep.py --from-csv examples/benc
   Darcy–Forchheimer drag + pressure gradient, LTNE heat transfer with
   `PointImplicitLtnePlugin` + `peri_thermal` conduction, and
   temperature-dependent point gas mass & energy sources) with non-reflecting
-  characteristic BCs, proves equivalence to fully time-accurate explicit RK3
-  on a short window, verifies monotone exchange-interval halving convergence,
+  characteristic BCs; proves equivalence to fully time-accurate explicit RK3
+  on a short window; verifies monotone exchange-interval halving convergence;
   closes global mass and coupled gas+solid energy conservation to `O(10⁻⁶)`
-  (solid energy to `10⁻¹⁶`) over a `50 s` transient, and delivers `> 300×`
-  wall-clock speed-up.
-- **Limitations:** 1-D stationary-skeleton porous slab (`∂ε/∂t = 0`); deforming
-  thermo-mechanical skeletons with live `peri_state` compaction and multi-D
-  multirate MPI sweeps are deferred to follow-up work. The `50 s` explicit RK3
-  wall-clock baseline is projected from the measured `10,000`-step short-window
-  per-step cost on the same host (`elizabeth-hpc`, `x86_64`) because running
-  `10⁷` explicit RK3 steps directly would take ~46 minutes.
+  (solid energy to `10⁻¹⁶`) over a `50 s` transient with `367×` projected
+  wall-clock speed-up on `Elizabeths-Mac-Mini` (`aarch64`); extends to 2-D and
+  3-D deforming thermo-mechanical porous skeletons (`peri_state` +
+  `peri_thermal`) with live `∂ε/∂t ≠ 0` and `-p ∂ε/∂t` compaction-work
+  accounting; and verifies 1/2/4-rank MPI (`--features mpi-routing`) invariance
+  to `O(10⁻⁸ K)` in `T_s`/`T_g` and `O(10⁻¹¹)` in `Δp` with exact adaptive
+  `Δt_exch` trajectory agreement across ranks.
+- **Limitations:** The `50 s` explicit RK3 wall-clock baseline is projected
+  from the measured `10,000`-step short-window per-step cost on the same host
+  (`Elizabeths-Mac-Mini`, `aarch64`). The 2-D/3-D deforming `peri_state` +
+  `peri_thermal` sub-App builder (`build_thermo_mechanical_peri_subapp`) is
+  currently serial (in-process `PeriNs`); combining live `peri_state`
+  deformation with multi-rank SOIL MPI decomposition is a natural next step
+  once `peri_state` MPI bond-family plugins are wired into `PeriNs`.

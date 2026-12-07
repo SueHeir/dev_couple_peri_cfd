@@ -1730,7 +1730,10 @@ fn advance_host<H: CfdAdvanceHost>(
         .with_res::<UniformMesh, usize>(|m| m.n_cells_total())
         .expect("UniformMesh not registered on CFD App");
 
-    // Optionally hold `deps_dt = 0.0` during fixed-solid pseudo-time relaxation.
+    // Optionally hold `deps_dt = 0.0` during fixed-solid pseudo-time relaxation;
+    // otherwise lock `PorosityRateTracker` to the macroscopic interval `dt_solid`
+    // so live `deps_dt = (ε_curr - ε_prev) / dt_solid` persists across all
+    // pseudo-time substeps of this exchange.
     if cfg.zero_porosity_rate {
         let _ = host.with_res::<FieldRegistry, ()>(|reg| {
             if let Some(mut por) = reg.get_mut::<PorosityField>() {
@@ -1743,6 +1746,10 @@ fn advance_host<H: CfdAdvanceHost>(
                     }
                 });
             }
+        });
+    } else if dt_solid > 0.0 {
+        let _ = host.with_res_mut::<PorosityRateTracker, ()>(|tr| {
+            tr.begin_macro_step(dt_solid);
         });
     }
 
@@ -1999,6 +2006,12 @@ fn advance_host<H: CfdAdvanceHost>(
                 }
             }
         }
+    }
+
+    if !cfg.zero_porosity_rate && dt_solid > 0.0 {
+        let _ = host.with_res_mut::<PorosityRateTracker, ()>(|tr| {
+            tr.end_macro_step();
+        });
     }
 
     // Disarm dual-time source and preconditioning outside the driver so any
@@ -2326,6 +2339,9 @@ pub fn couple_peri_cfd_thermal_quasi_steady(
     peri_ticks_per_step: usize,
 ) -> App {
     peri.add_resource(InterpolatedGasField::default());
+    if peri.get_resource_ref::<PeriSolidFraction>().is_none() {
+        peri.add_resource(PeriSolidFraction::default());
+    }
     if peri.get_resource_ref::<InterphaseHeatTransfer>().is_none() {
         peri.add_resource(InterphaseHeatTransfer::default());
     }
