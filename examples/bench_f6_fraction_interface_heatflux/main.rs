@@ -1029,6 +1029,13 @@ fn run_flat_plate_fraction(
 // CASE 3: Supersonic Mach 5 Viscous Cylinder Stagnation Heating
 // ═════════════════════════════════════════════════════════════════════════════
 
+fn cyl_t_wall() -> f64 {
+    std::env::var("BENCH_F6_CYL_TW")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(CYL_T_WALL)
+}
+
 fn cyl_freestream_and_fay_riddell() -> (f64, f64, f64, f64, f64) {
     let rho_inf = CYL_P_INF / (R_GAS_AIR * CYL_T_INF);
     let a_inf = (GAMMA * R_GAS_AIR * CYL_T_INF).sqrt();
@@ -1044,7 +1051,8 @@ fn cyl_freestream_and_fay_riddell() -> (f64, f64, f64, f64, f64) {
         * (1.0 + 0.5 * (GAMMA - 1.0) * m_behind_sq).powf(GAMMA / (GAMMA - 1.0));
     let t0 = CYL_T_INF * (1.0 + 0.5 * (GAMMA - 1.0) * m2);
     let rho_e = p02 / (R_GAS_AIR * t0);
-    let rho_w = p02 / (R_GAS_AIR * CYL_T_WALL);
+    let t_wall = cyl_t_wall();
+    let rho_w = p02 / (R_GAS_AIR * t_wall);
     let du_ds = (1.0 / CYL_R) * (2.0 * (p02 - CYL_P_INF) / rho_e).sqrt();
     let q_fr = 0.570
         * PR.powf(-0.6)
@@ -1052,7 +1060,7 @@ fn cyl_freestream_and_fay_riddell() -> (f64, f64, f64, f64, f64) {
         * (rho_w * mu).powf(0.1)
         * du_ds.sqrt()
         * cp
-        * (t0 - CYL_T_WALL);
+        * (t0 - t_wall);
     (rho_inf, u_inf, mu, q_fr, t0)
 }
 
@@ -1119,7 +1127,7 @@ fn run_cylinder_ibm_ref(nx: usize, ny: usize) {
             fixed_dt: None,
             viscous: true,
         }))
-        .add_plugins(IsothermalGhostCellIbmPlugin::new(CYL_T_WALL))
+        .add_plugins(IsothermalGhostCellIbmPlugin::new(cyl_t_wall()))
         .add_plugins(CylinderIbmPlugin::new(cyl, u_inf_cons));
     app.add_resource(visc);
     app.add_resource(pr);
@@ -1202,11 +1210,49 @@ fn run_cylinder_ibm_ref(nx: usize, ny: usize) {
                 break;
             }
         }
+        let solver = app.get_resource_ref::<SolverState>().unwrap();
         eprintln!(
-            "[DIAG_REF] i_stag={i_stag} T_fluid={t_f_stag:.2} T_solid={t_s_stag:.2} p_fluid={p_f_stag:.1} stag_arc={:.4e} euclid_arc={:.4e} Q_span={q_per_span:.4e}",
+            "[DIAG_REF] t={:.4e} dt={:.3e} i_stag={i_stag} T_fluid={t_f_stag:.2} T_solid={t_s_stag:.2} p_fluid={p_f_stag:.1} stag_arc={:.4e} euclid_arc={:.4e} Q_span={q_per_span:.4e}",
+            solver.time,
+            solver.dt,
             stag_arc,
             CYL_R * 25.0_f64.to_radians() * lz
         );
+        let mut q_bins = [0.0f64; 6]; // 0-30, 30-60, 60-90, 90-120, 120-150, 150-180
+        let mut t_bins = [0.0f64; 6];
+        let mut v_bins = [0.0f64; 6];
+        let mut n_bins = [0usize; 6];
+        for j in 0..ny {
+            for i in 0..nx {
+                let c = mesh.idx_raw(i + ng, j + ng, ng);
+                if !mask.solid[c] {
+                    continue;
+                }
+                let pos = mesh.cell_centroid(c);
+                let th_deg = pos[1].atan2(-pos[0]).to_degrees().clamp(0.0, 179.999);
+                let bin = (th_deg / 30.0) as usize;
+                let ps = gas.cons_to_prim(&state.u[c]);
+                for (nbr, dn, area, is_ylo_ghost) in [
+                    (mesh.idx_raw(i + ng - 1, j + ng, ng), dx, dy * lz, false),
+                    (mesh.idx_raw(i + ng + 1, j + ng, ng), dx, dy * lz, false),
+                    (mesh.idx_raw(i + ng, j + ng - 1, ng), dy, dx * lz, j == 0),
+                    (mesh.idx_raw(i + ng, j + ng + 1, ng), dy, dx * lz, false),
+                ] {
+                    if !is_ylo_ghost && !mask.solid[nbr] {
+                        let pf = gas.cons_to_prim(&state.u[nbr]);
+                        q_bins[bin] += k_g * (pf.t - ps.t) / dn * area / lz;
+                        t_bins[bin] += pf.t;
+                        v_bins[bin] += (pf.u * pf.u + pf.v * pf.v).sqrt();
+                        n_bins[bin] += 1;
+                    }
+                }
+            }
+        }
+        for b in 0..6 {
+            let tm = if n_bins[b] > 0 { t_bins[b] / n_bins[b] as f64 } else { 0.0 };
+            let vm = if n_bins[b] > 0 { v_bins[b] / n_bins[b] as f64 } else { 0.0 };
+            eprintln!("  REF  bin {:3}-{:3} deg: Q={:.3e} mean_T_f={:.1} mean_|u|={:.1} n_faces={}", b * 30, (b + 1) * 30, q_bins[b], tm, vm, n_bins[b]);
+        }
         for ii in (i_stag.saturating_sub(8))..=(i_stag + 1).min(nx - 1) {
             let c = mesh.idx_raw(ii + ng, ng, ng);
             let pf = gas.cons_to_prim(&state.u[c]);
@@ -1278,7 +1324,7 @@ fn run_cylinder_fraction(
                     vel: [0.0, 0.0, 0.0],
                     volume: (1.0 - eps_min) * v_sub,
                 });
-                solid_temps.push(CYL_T_WALL);
+                solid_temps.push(cyl_t_wall());
                 point_indices.push(id as usize);
                 id += 1;
             }
@@ -1329,9 +1375,10 @@ fn run_cylinder_fraction(
         let i = (((x[0] - x_lo) / dx).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
         let j = (((x[1] - y_lo) / dy).floor() as isize).clamp(0, (ny - 1) as isize) as usize;
         let eps = eps_grid[j * nx + i];
+        let t_w = cyl_t_wall();
         if 1.0 - eps >= 0.5 {
-            let rho = CYL_P_INF / (R_GAS_AIR * CYL_T_WALL);
-            gas.prim_to_cons(&PrimVar::new(rho, 0.0, 0.0, 0.0, CYL_P_INF, CYL_T_WALL)) * eps
+            let rho = CYL_P_INF / (R_GAS_AIR * t_w);
+            gas.prim_to_cons(&PrimVar::new(rho, 0.0, 0.0, 0.0, CYL_P_INF, t_w)) * eps
         } else if 1.0 - eps > 0.0 {
             let rho = CYL_P_INF / (R_GAS_AIR * CYL_T_INF);
             gas.prim_to_cons(&PrimVar::new(rho, 0.0, 0.0, 0.0, CYL_P_INF, CYL_T_INF)) * eps
@@ -1559,11 +1606,69 @@ fn run_cylinder_fraction(
                 }
             }
         }
+        let solver = app.get_resource_ref::<SolverState>().unwrap();
         eprintln!(
-            "[DIAG_FRAC {}] i_stag={i_stag} eps_f={eps_f_stag:.4} T_fluid={t_f_stag:.2} T_solid={t_s_stag:.2} p_fluid={p_f_stag:.1} Q_solid={q_solid_cells:.4e} Q_gas={q_gas_cells:.4e} Q_span={q_per_span:.4e} (front={q_front:.3e} mid={q_mid:.3e} back={q_back:.3e}) Q_cond_faces={q_cond_faces:.4e} mean_chi={:.2}",
+            "[DIAG_FRAC {}] t={:.4e} dt={:.3e} i_stag={i_stag} eps_f={eps_f_stag:.4} T_fluid={t_f_stag:.2} T_solid={t_s_stag:.2} p_fluid={p_f_stag:.1} Q_solid={q_solid_cells:.4e} Q_gas={q_gas_cells:.4e} Q_span={q_per_span:.4e} (front={q_front:.3e} mid={q_mid:.3e} back={q_back:.3e}) Q_cond_faces={q_cond_faces:.4e} mean_chi={:.2}",
             kernel_name(kernel),
+            solver.time,
+            solver.dt,
             chi_sum / n_strad.max(1) as f64
         );
+        let mut q_bins = [0.0f64; 6];
+        let mut t_bins = [0.0f64; 6];
+        let mut v_bins = [0.0f64; 6];
+        let mut n_bins = [0usize; 6];
+        for (k, p) in pts.points.iter().enumerate() {
+            let th_deg = p.pos[1].atan2(-p.pos[0]).to_degrees().clamp(0.0, 179.999);
+            let bin = (th_deg / 30.0) as usize;
+            q_bins[bin] += heat_out.q_watts[k] / lz;
+        }
+        for j in 0..ny {
+            for i in 0..nx {
+                let c = mesh.idx_raw(i + ng_, j + ng_, ng_);
+                if 1.0 - por.eps[c] < phi_th {
+                    continue;
+                }
+                let pos = mesh.cell_centroid(c);
+                let th_deg = pos[1].atan2(-pos[0]).to_degrees().clamp(0.0, 179.999);
+                let bin = (th_deg / 30.0) as usize;
+                for (nbr, is_ylo_ghost) in [
+                    (mesh.idx_raw(i + ng_ - 1, j + ng_, ng_), false),
+                    (mesh.idx_raw(i + ng_ + 1, j + ng_, ng_), false),
+                    (mesh.idx_raw(i + ng_, j + ng_ - 1, ng_), j == 0),
+                    (mesh.idx_raw(i + ng_, j + ng_ + 1, ng_), false),
+                ] {
+                    if !is_ylo_ghost && 1.0 - por.eps[nbr] < phi_th {
+                        let pf = gas.cons_to_prim(&(state.u[nbr] * (1.0 / por.eps[nbr])));
+                        t_bins[bin] += pf.t;
+                        v_bins[bin] += (pf.u * pf.u + pf.v * pf.v).sqrt();
+                        n_bins[bin] += 1;
+                    }
+                }
+            }
+        }
+        for b in 0..6 {
+            let tm = if n_bins[b] > 0 { t_bins[b] / n_bins[b] as f64 } else { 0.0 };
+            let vm = if n_bins[b] > 0 { v_bins[b] / n_bins[b] as f64 } else { 0.0 };
+            eprintln!("  FRAC bin {:3}-{:3} deg: Q={:.3e} mean_T_f={:.1} mean_|u|={:.1} n_faces={}", b * 30, (b + 1) * 30, q_bins[b], tm, vm, n_bins[b]);
+        }
+        let mut cell_qs = Vec::new();
+        for j in 0..ny {
+            for i in 0..nx {
+                let c = mesh.idx_raw(i + ng_, j + ng_, ng_);
+                let q_c = -cfd_src.s_e[c] * mesh.cell_volume(c) / lz;
+                if q_c.abs() > 1.0e3 {
+                    let pos = mesh.cell_centroid(c);
+                    let th = pos[1].atan2(-pos[0]).to_degrees();
+                    let pf = gas.cons_to_prim(&(state.u[c] * (1.0 / por.eps[c])));
+                    cell_qs.push((q_c.abs(), i, j, th, por.eps[c], pf.u, pf.v, pf.p, pf.t, q_c));
+                }
+            }
+        }
+        cell_qs.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+        for (_, i, j, th, eps, u, v, p, t, q_c) in cell_qs.iter().take(12) {
+            eprintln!("  TOPQ ({i:2},{j:2}) th={th:5.1} eps={eps:.4} u={u:7.2} v={v:7.2} p={p:8.1} T={t:7.2} q={q_c:+.3e}");
+        }
         for ii in (i_stag.saturating_sub(8))..=(i_stag + 1).min(nx - 1) {
             let c = mesh.idx_raw(ii + ng_, ng_, ng_);
             let pf = gas.cons_to_prim(&(state.u[c] * (1.0 / por.eps[c])));
