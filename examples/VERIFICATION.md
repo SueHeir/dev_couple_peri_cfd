@@ -348,3 +348,39 @@ boundary wrapping across MPI ranks remains deferred in `cfd_boundary` (CFD uses
 `SlipWall` in `y`/`z`, while SOIL thermal bonds and coupling stencils wrap
 periodically in `y`), and deforming thermo-mechanical MPI invariance belongs to
 Rung F4+.
+
+---
+
+## Multirate Coupling Schedule — Long-Duration Porous-Slab Heating (`t_end = 50 s`)
+
+[`bench_multirate_long_duration`](bench_multirate_long_duration/README.md) (run
+in `--release` mode on **`elizabeth-hpc`**, `x86_64-unknown-linux-gnu`;
+`mac-run` returned exit 75 on both Macs due to slot-claim failure) verifies the
+generic multirate coupling driver (`crates/peri_cfd/src/multirate.rs`) combining
+low-Mach Weiss–Smith preconditioned `DualTime(Bdf1)` CFD solves,
+`PointImplicitLtnePlugin`, characteristic inflow/outlet BCs, Darcy–Forchheimer
+drag, `peri_thermal` nonlocal solid conduction, temperature-dependent point gas
+mass/energy sources (`PeriPointMassSource`), and an adaptive exchange-interval
+controller driven by solid-state change rates:
+
+| Benchmark | Evidence tier | Measured result | Pass band | Status |
+|---|---|---|---|---|
+| [`bench_multirate_long_duration`](bench_multirate_long_duration/README.md) | Short-window explicit RK3 equivalence + exchange-interval halving convergence + 50 s global mass/energy conservation + wall-clock speed-up + coarse neg. ctrl | Short (`t = 0.05 s`, vs 10,000-step RK3): `ΔT_s` L2 `8.971e-4`, `T_g` L2 `3.316e-4`, `Δp` err `7.211e-5` (`10.44×` / `15.41×` short-window speed-up); halving (`t = 10 s`, `Δt_exch ∈ {2, 1, 0.5, 0.25, 0.125} s`): strictly monotone, order `1.384`, adaptive `T_s` L2 `2.912e-5`, neg. ctrl (`5.0 s`) `61.8%`; 50 s adaptive demo: `117` exchanges (`Δt_exch ∈ [0.025, 2.500] s`), `T_s: 300 → 599.99 K`, `0.3399 kg` gas released, global mass err `3.790e-6`, solid energy err `2.464e-16`, coupled energy err `3.188e-6`, `7.124 s` wall vs `2545.4 s` proj. RK3 (**`357.3×`** speed-up) | Short `ΔT_s ≤ 2%`, `T_g ≤ 0.5%`, `Δp ≤ 1%`; monotone order `≥ 0.85`; adaptive `T_s ≤ 1%`; neg. ctrl `≥ 1.5%`; `t_end ≥ 40 s`; mass & coupled energy `≤ 1e-4`, solid energy `≤ 1e-12` | **PASS** |
+
+- **Companion integration suite** (`crates/peri_cfd/tests/multirate_tests.rs`, 4 tests passing): verifies adaptive controller shrink/grow/clamp math, allocation-free SoA solid-state snapshot measurement, exact algebraic conservation tracker closure, and end-to-end coupled fraction + drag + LTNE heat + point mass-source exchange.
+
+![Multirate exchange-interval halving convergence](bench_multirate_long_duration/plots/exchange_interval_convergence.png)
+
+![Generic 50 s multirate porous-slab heating](bench_multirate_long_duration/plots/long_duration_heating_50s.png)
+
+![Global conservation and wall-clock speed-up](bench_multirate_long_duration/plots/conservation_and_speedup.png)
+
+**Honest read:** proves short-window equivalence to fully time-accurate explicit
+RK3, monotone exchange-interval halving convergence, `O(10⁻⁶)` global mass and
+coupled energy conservation (solid energy to `2.46e-16`), and `357×` projected
+`50 s` wall-clock speed-up (`10.4×–15.4×` measured head-to-head on `0.05 s`) on
+a generic 1-D stationary-skeleton porous slab with all four exchange channels
+active. Limitations: 1-D stationary skeleton (`∂ε/∂t = 0`), `50 s` explicit RK3
+baseline projected from measured `10,000`-step per-step cost on the same host,
+and runs executed on `elizabeth-hpc` (`x86_64`) because `mac-run` returned exit
+75 on both Macs.

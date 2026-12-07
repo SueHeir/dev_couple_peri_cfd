@@ -184,3 +184,28 @@ right at `z = 0`, so breakthrough L2 is gated on `z_out ≥ 0.25` and spatial
 convergence on `z_ref ∈ {1, 2, 3}` (while plotting the full `z ∈ [-1, z_max]`
 history). Finite solid conduction is validated separately in
 `bench_f3_throughflow_slab`.
+
+---
+
+## Multirate Long-Duration Heating (`bench_multirate_long_duration`)
+
+[`bench_multirate_long_duration`](bench_multirate_long_duration/README.md)
+demonstrates generic multirate coupling (`crates/peri_cfd/src/multirate.rs`) for
+heating a porous solid slab (`φ = 0.14`, `T_s0 = 300 K`) in hot compressible
+flow (`T_in = 600 K`, characteristic inflow/outlet BCs, Darcy–Forchheimer drag,
+`WakaoKaguei` LTNE heat transfer with `PointImplicitLtnePlugin`, `peri_thermal`
+conduction, and temperature-dependent point gas mass/energy release) for
+`t_end = 50.0 s ≥ 40 s` of solid time (`elizabeth-hpc`, `x86_64`):
+
+| Benchmark | Evidence tier | Measured result | Pass band | Status |
+|---|---|---|---|---|
+| [`bench_multirate_long_duration`](bench_multirate_long_duration/README.md) | Coupled time-accurate RK3 equivalence + halving convergence + 50 s global conservation | Short-window (`0.05 s`) vs explicit RK3: `ΔT_s` L2 `0.090%`, `T_g` L2 `0.033%`, `Δp` err `0.007%`; halving order `1.384` (monotone); `50 s` adaptive (`117` exchanges, `7.12 s` wall, **`357.3×`** projected speed-up): mass err `3.79e-6`, coupled energy err `3.19e-6`, solid energy err `2.46e-16` | Short `≤ 2% / 0.5% / 1%`; order `≥ 0.85`; `t_end ≥ 40 s`; mass & coupled energy `≤ 1e-4`, solid `≤ 1e-12` | **PASS** |
+
+![Generic 50 s multirate porous-slab heating](bench_multirate_long_duration/plots/long_duration_heating_50s.png)
+
+**Honest read:** validates multirate coupling fidelity against fully
+time-accurate explicit RK3 on a short window and verifies global mass/energy
+conservation over a `50 s` heating transient with active drag, LTNE heat
+transfer, solid conduction, and gas mass release. See
+[`VERIFICATION.md`](VERIFICATION.md) for the full convergence and speed-up
+ledger.
