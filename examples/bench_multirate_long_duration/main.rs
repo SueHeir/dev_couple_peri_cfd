@@ -452,14 +452,7 @@ fn run_explicit_rk3_short_window(t_end: f64, u_init: &[cfd_state::ConsVar]) -> S
     }
 }
 
-fn run_multirate_run(
-    t_end: f64,
-    policy: ExchangeIntervalPolicy,
-    dt_solid_max: f64,
-    u_init: Option<&[cfd_state::ConsVar]>,
-    emit_history: bool,
-    profile_times: &[f64],
-) -> (
+type MultirateRunResult = (
     Vec<f64>,
     Vec<f64>,
     f64,
@@ -471,7 +464,16 @@ fn run_multirate_run(
     f64,
     f64,
     f64,
-) {
+);
+
+fn run_multirate_run(
+    t_end: f64,
+    policy: ExchangeIntervalPolicy,
+    dt_solid_max: f64,
+    u_init: Option<&[cfd_state::ConsVar]>,
+    emit_history: bool,
+    profile_times: &[f64],
+) -> MultirateRunResult {
     let peri = build_peri_app(dt_solid_max, true);
     let cfd = build_cfd_app(None);
     let qs_cfg = default_qs_cfg();
@@ -836,7 +838,7 @@ fn run_deforming_thermo_mechanical_sweep(
                             let mut n_free = 0usize;
                             for i in 0..n {
                                 if pd.ref_pos[i][0] < x1 {
-                                    let ux = atoms.pos[i][0] as f64 - pd.ref_pos[i][0];
+                                    let ux = atoms.pos[i][0] - pd.ref_pos[i][0];
                                     max_u = max_u.max(ux);
                                     sum_t += th.temperature[i];
                                     n_free += 1;
@@ -905,7 +907,7 @@ fn run_deforming_thermo_mechanical_sweep(
                     let mut sum_t = 0.0_f64;
                     for i in 0..n {
                         if pd.ref_pos[i][0] < x1 {
-                            let ux = atoms.pos[i][0] as f64 - pd.ref_pos[i][0];
+                            let ux = atoms.pos[i][0] - pd.ref_pos[i][0];
                             uxs.push(ux);
                             tss.push(th.temperature[i]);
                             max_u = max_u.max(ux);

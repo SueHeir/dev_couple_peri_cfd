@@ -282,7 +282,7 @@ pub fn export_peri_point_mass_sources(
 /// deposition stencil (`axis_stencil`).
 ///
 /// Under `feature = "mpi-routing"`, routes local per-point rates across ranks
-/// via [`deposit_point_mass_energy_rates_mpi`] so all ranks participate in the
+/// via `deposit_point_mass_energy_rates_mpi` so all ranks participate in the
 /// collective exchange even if a rank owns zero local PD points.
 /// When `src` is empty in serial mode, zeroes `out` without allocating.
 #[allow(clippy::too_many_arguments)]
@@ -329,10 +329,8 @@ pub fn deposit_point_mass_sources_system(
                     } else {
                         mdot_pad = vec![0.0; n_pts];
                         edot_pad = vec![0.0; n_pts];
-                        for i in 0..n {
-                            mdot_pad[i] = src.mdot[i];
-                            edot_pad[i] = src.edot[i];
-                        }
+                        mdot_pad[..n].copy_from_slice(&src.mdot[..n]);
+                        edot_pad[..n].copy_from_slice(&src.edot[..n]);
                         (&mdot_pad, &edot_pad)
                     };
                 let _ = deposit_point_mass_energy_rates_mpi(

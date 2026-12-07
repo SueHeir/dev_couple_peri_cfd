@@ -64,7 +64,7 @@ fn adaptive_controller_shrinks_grows_and_clamps() {
     };
     let dt_fast = compute_next_exchange_interval(0.2, &mut r_fast, &cfg);
     assert!((r_fast.indicator - 4.0).abs() < 1e-12);
-    assert!(dt_fast < 0.2 && dt_fast >= 0.1 - 1e-12);
+    assert!((0.1 - 1e-12..0.2).contains(&dt_fast));
 
     // Near steady state (tiny change) -> grow by max_grow_factor = 1.5.
     let mut r_slow = SolidChangeRates {
@@ -922,7 +922,7 @@ fn run_deforming_thermo_mechanical_case(
             let mut sum_dt = 0.0_f64;
             let mut n_free = 0usize;
             for i in 0..n {
-                let ux = atoms.pos[i][0] as f64 - pd.ref_pos[i][0];
+                let ux = atoms.pos[i][0] - pd.ref_pos[i][0];
                 max_u = max_u.max(ux);
                 if pd.ref_pos[i][0] < x1 {
                     sum_dt += th.temperature[i] - t_s0;
