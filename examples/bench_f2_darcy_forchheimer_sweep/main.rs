@@ -247,7 +247,7 @@ fn run_slab_case(
     let rho_avg = 0.5 * (p_up + p_dn) / (R_GAS * t_slab);
     let u_sup = mdot / rho_avg;
     let dp_analytic = compressible_darcy_forchheimer_dp(
-        analytic_law,
+        &analytic_law,
         eps,
         slab_len,
         mdot,
@@ -294,8 +294,8 @@ fn main() {
             slab_i0,
             slab_i1,
             phi_df,
-            PointPermeability::uniform(df_law),
-            df_law,
+            PointPermeability::uniform(df_law.clone()),
+            df_law.clone(),
             u_in,
             mu,
             p_out,
@@ -326,8 +326,8 @@ fn main() {
             slab_i0,
             slab_i1,
             phi_ergun,
-            PointPermeability::uniform(ergun_law),
-            ergun_law,
+            PointPermeability::uniform(ergun_law.clone()),
+            ergun_law.clone(),
             u_in,
             mu,
             p_out,
@@ -356,7 +356,11 @@ fn main() {
     };
     let mut graded_laws = Vec::with_capacity(n_pts);
     for idx in 0..n_pts {
-        graded_laws.push(if idx < half { law_a } else { law_b });
+        graded_laws.push(if idx < half {
+            law_a.clone()
+        } else {
+            law_b.clone()
+        });
     }
     let u_graded = 1.5;
     let res_g = run_slab_case(
@@ -365,7 +369,7 @@ fn main() {
         slab_i1,
         phi_df,
         PointPermeability::per_point(graded_laws),
-        law_a, // placeholder; compute exact 2-layer analytic below
+        law_a.clone(), // placeholder; compute exact 2-layer analytic below
         u_graded,
         mu,
         p_out,
@@ -416,8 +420,8 @@ fn main() {
             i0,
             i1,
             phi_df,
-            PointPermeability::uniform(df_law),
-            df_law,
+            PointPermeability::uniform(df_law.clone()),
+            df_law.clone(),
             2.0,
             mu,
             p_out,

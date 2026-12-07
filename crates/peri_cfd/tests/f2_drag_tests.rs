@@ -385,7 +385,7 @@ fn steady_slab_pressure_drop_and_static_load_with_negative_control() {
             cfd,
             porosity_cfg,
             drag_cfg,
-            PointPermeability::uniform(law),
+            PointPermeability::uniform(law.clone()),
             3,
         );
 
@@ -419,7 +419,7 @@ fn steady_slab_pressure_drop_and_static_load_with_negative_control() {
 
         let dp_sim = p_up - p_dn;
         let dp_analytic = compressible_darcy_forchheimer_dp(
-            law, eps, slab_len, mdot_slab, mu, t0, p_dn,
+            &law, eps, slab_len, mdot_slab, mu, t0, p_dn,
         );
         let dp_rel_err = (dp_sim - dp_analytic).abs() / dp_analytic;
         assert!(
@@ -476,7 +476,7 @@ fn point_implicit_quadratic_algebra_limits_and_steady_state() {
         },
     ];
 
-    for law in laws {
+    for law in &laws {
         // 1. dt = 0 reduces identically to explicit drag.
         let exp_beta = law.beta_df(eps, rho, mu, w0);
         let r0 = point_implicit_darcy_forchheimer(law, eps, rho, mu, m_g, u_rel, 0.0);
@@ -685,11 +685,11 @@ fn point_implicit_matches_explicit_rk3_in_non_stiff_regime() {
     let dt = 2.0e-6; // dt / tau ~ 3e-3
     let steps = 100;
     let t_end = dt * steps as f64;
-    let u_exact = darcy_forchheimer_relaxation_analytic(law, eps, rho0, mu, u0, t_end);
+    let u_exact = darcy_forchheimer_relaxation_analytic(&law, eps, rho0, mu, u0, t_end);
 
     let (ok_exp, u_exp, _) = run_uniform_relaxation(
         phi,
-        law,
+        law.clone(),
         u0,
         dt,
         steps,
@@ -747,7 +747,7 @@ fn point_implicit_stiff_drag_stability_at_high_phi_and_speed() {
     // Negative control: Explicit RK3 must blow up in this stiff regime.
     let (ok_exp, u_exp, _) = run_uniform_relaxation(
         phi,
-        law,
+        law.clone(),
         u0,
         dt,
         steps,
@@ -772,7 +772,7 @@ fn point_implicit_stiff_drag_stability_at_high_phi_and_speed() {
     ] {
         let (ok, u_end, p_min) = run_uniform_relaxation(
             phi,
-            law,
+            law.clone(),
             u0,
             dt,
             steps,
@@ -847,7 +847,7 @@ fn point_implicit_stiff_slab_steady_pressure_drop() {
     };
     let mut bcs = BoundaryRegistry::default();
     let g_target = rho_in * u_in;
-    let dp_est = compressible_darcy_forchheimer_dp(law, eps, slab_len, g_target, mu, t0, p_out);
+    let dp_est = compressible_darcy_forchheimer_dp(&law, eps, slab_len, g_target, mu, t0, p_out);
     let p_in = p_out + dp_est;
     bcs.set(BoundarySide::XLo, PressureInlet { p: p_in, t: t0 });
     bcs.set(BoundarySide::XHi, PressureOutlet { p: p_out });
@@ -909,7 +909,7 @@ fn point_implicit_stiff_slab_steady_pressure_drop() {
         cfd,
         porosity_cfg,
         drag_cfg,
-        PointPermeability::uniform(law),
+        PointPermeability::uniform(law.clone()),
         3,
     );
 

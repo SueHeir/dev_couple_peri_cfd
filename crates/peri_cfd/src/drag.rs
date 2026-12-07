@@ -47,6 +47,10 @@
 //! on uniform periodic meshes, `Σ_c V_c p_c (∇_h ε)_c + Σ_p (-V_p ∇_h p_p) = 0`
 //! also holds to round-off, conserving total gas + solid momentum identically.
 
+use std::borrow::Borrow;
+use std::fmt;
+use std::sync::Arc;
+
 use cfd_boundary::BoundaryCondition;
 use cfd_eos::{Eos, EosResource};
 use cfd_solver::{RkStage, SolverState};
@@ -61,8 +65,541 @@ use crate::deposit::{
 use crate::interp::cell_pressure_gradient;
 use crate::seam::R_GAS;
 
+/// Interpolation mode for [`TabulatedPermeability`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TabulatedInterpolation {
+    /// Fritsch–Carlson / Fritsch–Butland piecewise-monotone cubic Hermite
+    /// (PCHIP) interpolation in `ln(K)` (and `ln(β_F)` when all tabulated
+    /// `β_F > 0`, falling back to linear-space PCHIP on `β_F` if any
+    /// `β_F == 0`).
+    ///
+    /// Preserves strict positivity of `K`, non-negativity of `β_F`, `C¹`
+    /// smoothness across interior knots, and piecewise monotonicity without
+    /// overshoot across multi-decade permeability curves.
+    #[default]
+    MonotoneCubicLog,
+    /// Fritsch–Carlson / Fritsch–Butland piecewise-monotone cubic Hermite
+    /// (PCHIP) interpolation directly in linear `(K, β_F)` space.
+    MonotoneCubicLinear,
+    /// Piecewise-linear interpolation directly in `(K, β_F)` space (`C⁰`,
+    /// zero transcendental evaluations).
+    PiecewiseLinear,
+}
+
+/// Validation errors returned when constructing a [`TabulatedPermeability`].
+#[derive(Clone, Debug, PartialEq)]
+pub enum TabulatedPermeabilityError {
+    /// Input table has zero entries.
+    EmptyTable,
+    /// Column lengths (`phi`, `permeability`, `forchheimer`) do not match.
+    LengthMismatch {
+        /// Length of `phi` column.
+        phi_len: usize,
+        /// Length of `permeability` column.
+        permeability_len: usize,
+        /// Length of `forchheimer` column.
+        forchheimer_len: usize,
+    },
+    /// A solid-fraction knot is non-finite or outside `[0, 1]`.
+    InvalidSolidFraction {
+        /// Offending knot index.
+        index: usize,
+        /// Offending solid-fraction value.
+        value: f64,
+    },
+    /// Solid-fraction knots are not strictly increasing (`phi[i] <= phi[i-1]`).
+    NonIncreasingSolidFraction {
+        /// Offending knot index (`>= 1`).
+        index: usize,
+        /// Previous solid-fraction knot `phi[index - 1]`.
+        prev: f64,
+        /// Current solid-fraction knot `phi[index]`.
+        curr: f64,
+    },
+    /// A permeability entry is non-finite or `<= 0`.
+    InvalidPermeability {
+        /// Offending knot index.
+        index: usize,
+        /// Offending permeability value.
+        value: f64,
+    },
+    /// A Forchheimer coefficient entry is non-finite or `< 0`.
+    InvalidForchheimer {
+        /// Offending knot index.
+        index: usize,
+        /// Offending Forchheimer value.
+        value: f64,
+    },
+}
+
+impl fmt::Display for TabulatedPermeabilityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::EmptyTable => write!(f, "tabulated permeability table must not be empty"),
+            Self::LengthMismatch {
+                phi_len,
+                permeability_len,
+                forchheimer_len,
+            } => write!(
+                f,
+                "tabulated permeability column length mismatch: phi={phi_len}, permeability={permeability_len}, forchheimer={forchheimer_len}"
+            ),
+            Self::InvalidSolidFraction { index, value } => write!(
+                f,
+                "invalid solid fraction at index {index}: {value} (must be finite and in [0, 1])"
+            ),
+            Self::NonIncreasingSolidFraction { index, prev, curr } => write!(
+                f,
+                "solid fraction knots must be strictly increasing: phi[{}]={prev} >= phi[{index}]={curr}",
+                index - 1
+            ),
+            Self::InvalidPermeability { index, value } => write!(
+                f,
+                "invalid permeability at index {index}: {value} (must be finite and > 0)"
+            ),
+            Self::InvalidForchheimer { index, value } => write!(
+                f,
+                "invalid Forchheimer coefficient at index {index}: {value} (must be finite and >= 0)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TabulatedPermeabilityError {}
+
+/// Compute Fritsch–Carlson / Fritsch–Butland piecewise-monotone cubic Hermite
+/// (PCHIP) nodal slopes `d_i` for strictly increasing knots `x` and values `y`.
+fn compute_pchip_slopes(x: &[f64], y: &[f64]) -> Vec<f64> {
+    let n = x.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![0.0];
+    }
+    if n == 2 {
+        let s = (y[1] - y[0]) / (x[1] - x[0]);
+        return vec![s, s];
+    }
+
+    let mut h = Vec::with_capacity(n - 1);
+    let mut delta = Vec::with_capacity(n - 1);
+    for i in 0..(n - 1) {
+        let hi = x[i + 1] - x[i];
+        h.push(hi);
+        delta.push((y[i + 1] - y[i]) / hi);
+    }
+
+    let mut d = vec![0.0; n];
+
+    // Interior knots: weighted harmonic mean (Fritsch & Butland 1984).
+    for i in 1..(n - 1) {
+        let dm = delta[i - 1];
+        let dp = delta[i];
+        if dm == 0.0 || dp == 0.0 || (dm > 0.0) != (dp > 0.0) {
+            d[i] = 0.0;
+        } else {
+            let w1 = 2.0 * h[i] + h[i - 1];
+            let w2 = h[i] + 2.0 * h[i - 1];
+            d[i] = (w1 + w2) / (w1 / dm + w2 / dp);
+        }
+    }
+
+    // Left endpoint: non-centered three-point shape-preserving slope, clamped
+    // to the Fritsch–Carlson monotonicity box [0, 3 * delta_0].
+    {
+        let h0 = h[0];
+        let h1 = h[1];
+        let d0_raw = ((2.0 * h0 + h1) * delta[0] - h0 * delta[1]) / (h0 + h1);
+        d[0] = clamp_endpoint_slope(d0_raw, delta[0]);
+    }
+
+    // Right endpoint: symmetric non-centered three-point shape-preserving slope.
+    {
+        let hn = h[n - 2];
+        let hnm1 = h[n - 3];
+        let dn_raw = ((2.0 * hn + hnm1) * delta[n - 2] - hn * delta[n - 3]) / (hn + hnm1);
+        d[n - 1] = clamp_endpoint_slope(dn_raw, delta[n - 2]);
+    }
+
+    d
+}
+
+#[inline]
+fn clamp_endpoint_slope(d_raw: f64, secant: f64) -> f64 {
+    if secant == 0.0 || (d_raw > 0.0) != (secant > 0.0) {
+        0.0
+    } else if d_raw.abs() > 3.0 * secant.abs() {
+        3.0 * secant
+    } else {
+        d_raw
+    }
+}
+
+/// Evaluate cubic Hermite polynomial on `[x0, x1]` with normalized coordinate
+/// `t = (x - x0) / h ∈ [0, 1]`, interval width `h = x1 - x0`, nodal values
+/// `(y0, y1)`, and nodal slopes `(d0, d1)`.
+#[inline]
+fn eval_hermite(t: f64, h: f64, y0: f64, y1: f64, d0: f64, d1: f64) -> f64 {
+    let om_t = 1.0 - t;
+    let t2 = t * t;
+    let h01 = t2 * (3.0 - 2.0 * t);
+    let h10 = t * om_t * om_t;
+    let h11 = -t2 * om_t;
+    y0 + h01 * (y1 - y0) + h * (h10 * d0 + h11 * d1)
+}
+
+/// Piecewise-monotone `(φ -> K, β_F)` lookup table stored in flat
+/// Structure-of-Arrays (SoA) columns for allocation-free CPU hot loops and
+/// direct upload to future GPU device buffers.
+///
+/// Solid volume fraction `φ = 1 - ε` is clamped to `[φ_min, φ_max]` outside
+/// the tabulated range (constant boundary clamping).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TabulatedPermeability {
+    phi: Vec<f64>,
+    permeability: Vec<f64>,
+    inv_k: Vec<f64>,
+    forchheimer: Vec<f64>,
+    ln_k: Vec<f64>,
+    d_k: Vec<f64>,
+    ln_beta_f: Vec<f64>,
+    d_beta_f: Vec<f64>,
+    mode: TabulatedInterpolation,
+    use_log_beta: bool,
+}
+
+impl TabulatedPermeability {
+    /// Validate and construct a piecewise-monotone tabulated permeability law
+    /// using the default [`TabulatedInterpolation::MonotoneCubicLog`] mode.
+    pub fn try_new(
+        phi: Vec<f64>,
+        permeability: Vec<f64>,
+        forchheimer: Vec<f64>,
+    ) -> Result<Self, TabulatedPermeabilityError> {
+        Self::try_new_with_mode(
+            phi,
+            permeability,
+            forchheimer,
+            TabulatedInterpolation::MonotoneCubicLog,
+        )
+    }
+
+    /// Construct a piecewise-monotone tabulated permeability law using
+    /// [`TabulatedInterpolation::MonotoneCubicLog`], panicking on invalid input.
+    pub fn new(phi: Vec<f64>, permeability: Vec<f64>, forchheimer: Vec<f64>) -> Self {
+        Self::try_new(phi, permeability, forchheimer).expect("invalid TabulatedPermeability")
+    }
+
+    /// Validate and construct a tabulated permeability law with an explicit
+    /// [`TabulatedInterpolation`] mode.
+    pub fn try_new_with_mode(
+        phi: Vec<f64>,
+        permeability: Vec<f64>,
+        forchheimer: Vec<f64>,
+        mode: TabulatedInterpolation,
+    ) -> Result<Self, TabulatedPermeabilityError> {
+        let n = phi.len();
+        if n == 0 {
+            return Err(TabulatedPermeabilityError::EmptyTable);
+        }
+        if permeability.len() != n || forchheimer.len() != n {
+            return Err(TabulatedPermeabilityError::LengthMismatch {
+                phi_len: n,
+                permeability_len: permeability.len(),
+                forchheimer_len: forchheimer.len(),
+            });
+        }
+        for i in 0..n {
+            let p = phi[i];
+            if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+                return Err(TabulatedPermeabilityError::InvalidSolidFraction {
+                    index: i,
+                    value: p,
+                });
+            }
+            if i > 0 && p <= phi[i - 1] {
+                return Err(TabulatedPermeabilityError::NonIncreasingSolidFraction {
+                    index: i,
+                    prev: phi[i - 1],
+                    curr: p,
+                });
+            }
+            let k = permeability[i];
+            if !k.is_finite() || k <= 0.0 {
+                return Err(TabulatedPermeabilityError::InvalidPermeability {
+                    index: i,
+                    value: k,
+                });
+            }
+            let b = forchheimer[i];
+            if !b.is_finite() || b < 0.0 {
+                return Err(TabulatedPermeabilityError::InvalidForchheimer {
+                    index: i,
+                    value: b,
+                });
+            }
+        }
+
+        let inv_k: Vec<f64> = permeability.iter().map(|&k| 1.0 / k).collect();
+        let (ln_k, d_k, ln_beta_f, d_beta_f, use_log_beta) = match mode {
+            TabulatedInterpolation::PiecewiseLinear => {
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), false)
+            }
+            TabulatedInterpolation::MonotoneCubicLinear => {
+                let d_k = compute_pchip_slopes(&phi, &permeability);
+                let d_beta = compute_pchip_slopes(&phi, &forchheimer);
+                (Vec::new(), d_k, Vec::new(), d_beta, false)
+            }
+            TabulatedInterpolation::MonotoneCubicLog => {
+                let ln_k: Vec<f64> = permeability.iter().map(|&k| k.ln()).collect();
+                let d_k = compute_pchip_slopes(&phi, &ln_k);
+                let all_beta_pos = forchheimer.iter().all(|&b| b > 0.0);
+                if all_beta_pos {
+                    let ln_beta: Vec<f64> = forchheimer.iter().map(|&b| b.ln()).collect();
+                    let d_beta = compute_pchip_slopes(&phi, &ln_beta);
+                    (ln_k, d_k, ln_beta, d_beta, true)
+                } else {
+                    let d_beta = compute_pchip_slopes(&phi, &forchheimer);
+                    (ln_k, d_k, Vec::new(), d_beta, false)
+                }
+            }
+        };
+
+        Ok(Self {
+            phi,
+            permeability,
+            inv_k,
+            forchheimer,
+            ln_k,
+            d_k,
+            ln_beta_f,
+            d_beta_f,
+            mode,
+            use_log_beta,
+        })
+    }
+
+    /// Construct a tabulated permeability law with an explicit
+    /// [`TabulatedInterpolation`] mode, panicking on invalid input.
+    pub fn new_with_mode(
+        phi: Vec<f64>,
+        permeability: Vec<f64>,
+        forchheimer: Vec<f64>,
+        mode: TabulatedInterpolation,
+    ) -> Self {
+        Self::try_new_with_mode(phi, permeability, forchheimer, mode)
+            .expect("invalid TabulatedPermeability")
+    }
+
+    /// Number of tabulated knots.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.phi.len()
+    }
+
+    /// Always `false` (tables are validated non-empty at construction).
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.phi.is_empty()
+    }
+
+    /// Active interpolation mode.
+    #[inline]
+    pub fn interpolation(&self) -> TabulatedInterpolation {
+        self.mode
+    }
+
+    /// SoA column of solid-fraction knots `φ_i ∈ [0, 1]`.
+    #[inline]
+    pub fn phi(&self) -> &[f64] {
+        &self.phi
+    }
+
+    /// SoA column of tabulated permeabilities `K_i` \[m²\].
+    #[inline]
+    pub fn permeability(&self) -> &[f64] {
+        &self.permeability
+    }
+
+    /// SoA column of precomputed inverse permeabilities `1 / K_i` [m⁻²].
+    #[inline]
+    pub fn inv_k(&self) -> &[f64] {
+        &self.inv_k
+    }
+
+    /// SoA column of tabulated Forchheimer coefficients `β_F,i` [m⁻¹].
+    #[inline]
+    pub fn forchheimer(&self) -> &[f64] {
+        &self.forchheimer
+    }
+
+    /// SoA column of precomputed `ln(K_i)` (non-empty in `MonotoneCubicLog` mode).
+    #[inline]
+    pub fn ln_k(&self) -> &[f64] {
+        &self.ln_k
+    }
+
+    /// SoA column of precomputed PCHIP slopes for `K` or `ln(K)`.
+    #[inline]
+    pub fn d_k(&self) -> &[f64] {
+        &self.d_k
+    }
+
+    /// SoA column of precomputed `ln(β_F,i)` (non-empty when `use_log_beta` is true).
+    #[inline]
+    pub fn ln_beta_f(&self) -> &[f64] {
+        &self.ln_beta_f
+    }
+
+    /// SoA column of precomputed PCHIP slopes for `β_F` or `ln(β_F)`.
+    #[inline]
+    pub fn d_beta_f(&self) -> &[f64] {
+        &self.d_beta_f
+    }
+
+    /// Whether `β_F` is interpolated in log-space.
+    #[inline]
+    pub fn uses_log_beta(&self) -> bool {
+        self.use_log_beta
+    }
+
+    /// Evaluate `(1 / K, β_F)` at solid volume fraction `φ = 1 - ε`, performing
+    /// zero heap allocations. Values outside `[φ_min, φ_max]` are clamped to
+    /// the corresponding boundary knot.
+    #[inline]
+    pub fn inv_k_and_beta_f_at_phi(&self, phi: f64) -> (f64, f64) {
+        let n = self.phi.len();
+        if n == 1 || !(phi > self.phi[0]) {
+            return (self.inv_k[0], self.forchheimer[0]);
+        }
+        if !(phi < self.phi[n - 1]) {
+            return (self.inv_k[n - 1], self.forchheimer[n - 1]);
+        }
+
+        let i = self.phi.partition_point(|&x| x <= phi) - 1;
+        if phi == self.phi[i] {
+            return (self.inv_k[i], self.forchheimer[i]);
+        }
+
+        let h = self.phi[i + 1] - self.phi[i];
+        let t = (phi - self.phi[i]) / h;
+        match self.mode {
+            TabulatedInterpolation::PiecewiseLinear => {
+                let k =
+                    self.permeability[i] + t * (self.permeability[i + 1] - self.permeability[i]);
+                let beta_f =
+                    self.forchheimer[i] + t * (self.forchheimer[i + 1] - self.forchheimer[i]);
+                (1.0 / k, beta_f)
+            }
+            TabulatedInterpolation::MonotoneCubicLinear => {
+                let k = eval_hermite(
+                    t,
+                    h,
+                    self.permeability[i],
+                    self.permeability[i + 1],
+                    self.d_k[i],
+                    self.d_k[i + 1],
+                );
+                let beta_f = eval_hermite(
+                    t,
+                    h,
+                    self.forchheimer[i],
+                    self.forchheimer[i + 1],
+                    self.d_beta_f[i],
+                    self.d_beta_f[i + 1],
+                );
+                (1.0 / k, beta_f.max(0.0))
+            }
+            TabulatedInterpolation::MonotoneCubicLog => {
+                let ln_k = eval_hermite(
+                    t,
+                    h,
+                    self.ln_k[i],
+                    self.ln_k[i + 1],
+                    self.d_k[i],
+                    self.d_k[i + 1],
+                );
+                let inv_k = (-ln_k).exp();
+                let beta_f = if self.use_log_beta {
+                    eval_hermite(
+                        t,
+                        h,
+                        self.ln_beta_f[i],
+                        self.ln_beta_f[i + 1],
+                        self.d_beta_f[i],
+                        self.d_beta_f[i + 1],
+                    )
+                    .exp()
+                } else {
+                    eval_hermite(
+                        t,
+                        h,
+                        self.forchheimer[i],
+                        self.forchheimer[i + 1],
+                        self.d_beta_f[i],
+                        self.d_beta_f[i + 1],
+                    )
+                    .max(0.0)
+                };
+                (inv_k, beta_f)
+            }
+        }
+    }
+
+    /// Evaluate `(K, β_F)` at solid volume fraction `φ`.
+    #[inline]
+    pub fn k_and_beta_f_at_phi(&self, phi: f64) -> (f64, f64) {
+        let (inv_k, beta_f) = self.inv_k_and_beta_f_at_phi(phi);
+        (1.0 / inv_k, beta_f)
+    }
+
+    /// Allocation-free SoA batch evaluation of `(1 / K, β_F)` over a slice of
+    /// local void fractions `eps`.
+    pub fn eval_inv_k_and_beta_f_soa(
+        &self,
+        eps: &[f64],
+        out_inv_k: &mut [f64],
+        out_beta_f: &mut [f64],
+    ) {
+        assert_eq!(eps.len(), out_inv_k.len(), "out_inv_k length mismatch");
+        assert_eq!(eps.len(), out_beta_f.len(), "out_beta_f length mismatch");
+        for i in 0..eps.len() {
+            let e = eps[i].clamp(1e-6, 1.0);
+            let phi = (1.0 - e).max(0.0);
+            let (ik, bf) = self.inv_k_and_beta_f_at_phi(phi);
+            out_inv_k[i] = ik;
+            out_beta_f[i] = bf;
+        }
+    }
+
+    /// Allocation-free SoA batch evaluation of `β_DF` over contiguous slices of
+    /// void fraction `eps`, intrinsic gas density `rho`, and relative speed
+    /// `rel_speed`.
+    pub fn eval_beta_df_soa(
+        &self,
+        eps: &[f64],
+        rho: &[f64],
+        mu: f64,
+        rel_speed: &[f64],
+        out_beta_df: &mut [f64],
+    ) {
+        let n = eps.len();
+        assert_eq!(rho.len(), n, "rho length mismatch");
+        assert_eq!(rel_speed.len(), n, "rel_speed length mismatch");
+        assert_eq!(out_beta_df.len(), n, "out_beta_df length mismatch");
+        for i in 0..n {
+            let e = eps[i].clamp(1e-6, 1.0);
+            let phi = (1.0 - e).max(0.0);
+            let (inv_k, beta_f) = self.inv_k_and_beta_f_at_phi(phi);
+            let e2 = e * e;
+            out_beta_df[i] = e2 * mu * inv_k + e2 * e * rho[i] * beta_f * rel_speed[i];
+        }
+    }
+}
+
 /// Per-point porous permeability and Forchheimer resistance law.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum PermeabilityLaw {
     /// Zero drag (`1/K = 0`, `β_F = 0`).
     #[default]
@@ -115,21 +652,81 @@ pub enum PermeabilityLaw {
         /// Dimensionless Ward Forchheimer coefficient `c_F` (`>= 0`, e.g. `0.05–0.55`).
         forchheimer_cf: f64,
     },
+    /// Generic piecewise-monotone `(φ -> K, β_F)` lookup table for non-Kozeny
+    /// LBM or experimental permeability and Forchheimer curves.
+    ///
+    /// Stored behind an [`Arc`] so per-point storage and cloning share the flat
+    /// SoA table with zero heap duplication and keep `PermeabilityLaw` compact.
+    Tabulated(Arc<TabulatedPermeability>),
 }
 
 impl PermeabilityLaw {
+    /// Construct a [`PermeabilityLaw::Tabulated`] variant using the default
+    /// [`TabulatedInterpolation::MonotoneCubicLog`] mode, panicking on invalid
+    /// table input.
+    pub fn tabulated(phi: Vec<f64>, permeability: Vec<f64>, forchheimer: Vec<f64>) -> Self {
+        Self::Tabulated(Arc::new(TabulatedPermeability::new(
+            phi,
+            permeability,
+            forchheimer,
+        )))
+    }
+
+    /// Fallible constructor for [`PermeabilityLaw::Tabulated`] using the
+    /// default [`TabulatedInterpolation::MonotoneCubicLog`] mode.
+    pub fn try_tabulated(
+        phi: Vec<f64>,
+        permeability: Vec<f64>,
+        forchheimer: Vec<f64>,
+    ) -> Result<Self, TabulatedPermeabilityError> {
+        Ok(Self::Tabulated(Arc::new(TabulatedPermeability::try_new(
+            phi,
+            permeability,
+            forchheimer,
+        )?)))
+    }
+
+    /// Construct a [`PermeabilityLaw::Tabulated`] variant with an explicit
+    /// [`TabulatedInterpolation`] mode, panicking on invalid table input.
+    pub fn tabulated_with_mode(
+        phi: Vec<f64>,
+        permeability: Vec<f64>,
+        forchheimer: Vec<f64>,
+        mode: TabulatedInterpolation,
+    ) -> Self {
+        Self::Tabulated(Arc::new(TabulatedPermeability::new_with_mode(
+            phi,
+            permeability,
+            forchheimer,
+            mode,
+        )))
+    }
+
+    /// Fallible constructor for [`PermeabilityLaw::Tabulated`] with an explicit
+    /// [`TabulatedInterpolation`] mode.
+    pub fn try_tabulated_with_mode(
+        phi: Vec<f64>,
+        permeability: Vec<f64>,
+        forchheimer: Vec<f64>,
+        mode: TabulatedInterpolation,
+    ) -> Result<Self, TabulatedPermeabilityError> {
+        Ok(Self::Tabulated(Arc::new(
+            TabulatedPermeability::try_new_with_mode(phi, permeability, forchheimer, mode)?,
+        )))
+    }
+
     /// Evaluate `(1 / K, β_F)` at local gas void fraction `ε`.
     #[inline]
     pub fn inv_k_and_beta_f(&self, eps: f64) -> (f64, f64) {
         let eps = eps.clamp(1e-6, 1.0);
         let phi = (1.0 - eps).max(0.0);
-        match *self {
+        match self {
             Self::Zero => (0.0, 0.0),
-            Self::Constant {
+            &Self::Constant {
                 permeability,
                 forchheimer,
             } => (1.0 / permeability, forchheimer),
-            Self::KozenyCarman {
+            &Self::KozenyCarman {
                 k_ref,
                 eps_ref,
                 forchheimer_ref,
@@ -141,19 +738,19 @@ impl PermeabilityLaw {
                 let beta_f = forchheimer_ref * (phi / phi_ref) * (eps_ref3 / eps3);
                 (inv_k, beta_f)
             }
-            Self::Ergun { diameter } => {
+            &Self::Ergun { diameter } => {
                 let eps3 = eps * eps * eps;
                 let inv_k = 150.0 * phi * phi / (eps3 * diameter * diameter);
                 let beta_f = 1.75 * phi / (eps3 * diameter);
                 (inv_k, beta_f)
             }
-            Self::MacDonald { diameter } => {
+            &Self::MacDonald { diameter } => {
                 let eps3 = eps * eps * eps;
                 let inv_k = 180.0 * phi * phi / (eps3 * diameter * diameter);
                 let beta_f = 1.8 * phi / (eps3 * diameter);
                 (inv_k, beta_f)
             }
-            Self::DaviesFibrous {
+            &Self::DaviesFibrous {
                 fiber_diameter,
                 forchheimer_cf,
             } => {
@@ -163,6 +760,28 @@ impl PermeabilityLaw {
                 let beta_f = forchheimer_cf * inv_k.sqrt();
                 (inv_k, beta_f)
             }
+            Self::Tabulated(table) => table.inv_k_and_beta_f_at_phi(phi),
+        }
+    }
+
+    /// Allocation-free SoA batch evaluation of `(1 / K, β_F)` over a slice of
+    /// local void fractions `eps`.
+    pub fn eval_inv_k_and_beta_f_soa(
+        &self,
+        eps: &[f64],
+        out_inv_k: &mut [f64],
+        out_beta_f: &mut [f64],
+    ) {
+        if let Self::Tabulated(table) = self {
+            table.eval_inv_k_and_beta_f_soa(eps, out_inv_k, out_beta_f);
+            return;
+        }
+        assert_eq!(eps.len(), out_inv_k.len(), "out_inv_k length mismatch");
+        assert_eq!(eps.len(), out_beta_f.len(), "out_beta_f length mismatch");
+        for i in 0..eps.len() {
+            let (ik, bf) = self.inv_k_and_beta_f(eps[i]);
+            out_inv_k[i] = ik;
+            out_beta_f[i] = bf;
         }
     }
 
@@ -256,10 +875,17 @@ impl PointPermeability {
         }
     }
 
+    /// Borrow the permeability law for point index `idx` with zero allocation
+    /// and zero reference-count overhead in hot loops.
+    #[inline]
+    pub fn law_ref(&self, idx: usize) -> &PermeabilityLaw {
+        self.laws.get(idx).unwrap_or(&self.default_law)
+    }
+
     /// Permeability law for point index `idx`.
     #[inline]
     pub fn law_for(&self, idx: usize) -> PermeabilityLaw {
-        self.laws.get(idx).copied().unwrap_or(self.default_law)
+        self.law_ref(idx).clone()
     }
 }
 
@@ -367,7 +993,7 @@ pub struct PointImplicitDrag {
 /// `dt / τ_drag -> ∞` (stiff equilibrium limit).
 #[inline]
 pub fn point_implicit_darcy_forchheimer(
-    law: PermeabilityLaw,
+    law: impl Borrow<PermeabilityLaw>,
     eps: f64,
     rho: f64,
     mu: f64,
@@ -376,7 +1002,7 @@ pub fn point_implicit_darcy_forchheimer(
     dt: f64,
 ) -> PointImplicitDrag {
     let eps = eps.clamp(1e-6, 1.0);
-    let (inv_k, beta_f) = law.inv_k_and_beta_f(eps);
+    let (inv_k, beta_f) = law.borrow().inv_k_and_beta_f(eps);
     let eps2 = eps * eps;
     let beta_d = eps2 * mu * inv_k;
     let beta_i = eps2 * eps * rho * beta_f;
@@ -719,7 +1345,7 @@ pub fn assemble_darcy_forchheimer_exchange_global_with_dt(
         }
 
         // 2. Evaluate per-point Darcy–Forchheimer drag + pressure-gradient force.
-        let law = permeability.law_for(idx);
+        let law = permeability.law_ref(idx);
         let phi_p = (1.0 - eps).max(drag_cfg.phi_min);
         let v_bulk = p.volume / phi_p;
         let f_drag = if use_point_implicit {
@@ -950,7 +1576,7 @@ impl BoundaryCondition for PressureInlet {
 /// ```
 /// by Newton iteration from the incompressible estimate.
 pub fn compressible_darcy_forchheimer_dp(
-    law: PermeabilityLaw,
+    law: impl Borrow<PermeabilityLaw>,
     eps: f64,
     length: f64,
     mass_flux: f64,
@@ -958,7 +1584,7 @@ pub fn compressible_darcy_forchheimer_dp(
     t0: f64,
     p_out: f64,
 ) -> f64 {
-    let (inv_k, beta_f) = law.inv_k_and_beta_f(eps);
+    let (inv_k, beta_f) = law.borrow().inv_k_and_beta_f(eps);
     let rhs = length * (mu * inv_k * mass_flux + beta_f * mass_flux.abs() * mass_flux);
     if rhs.abs() <= 1e-30 {
         return 0.0;
@@ -989,7 +1615,7 @@ pub fn compressible_darcy_forchheimer_dp(
 /// ```
 #[inline]
 pub fn darcy_forchheimer_relaxation_analytic(
-    law: PermeabilityLaw,
+    law: impl Borrow<PermeabilityLaw>,
     eps: f64,
     rho: f64,
     mu: f64,
@@ -1001,7 +1627,7 @@ pub fn darcy_forchheimer_relaxation_analytic(
     }
     let eps = eps.clamp(1e-6, 1.0);
     let m_g = (eps * rho).max(1e-30);
-    let (inv_k, beta_f) = law.inv_k_and_beta_f(eps);
+    let (inv_k, beta_f) = law.borrow().inv_k_and_beta_f(eps);
     let eps2 = eps * eps;
     let a1 = (eps2 * mu * inv_k) / m_g;
     let a2 = (eps2 * eps * rho * beta_f) / m_g;

@@ -251,7 +251,7 @@ fn quasi_steady_df_slab_accuracy_and_warm_start() {
     };
 
     let (mut parent, slab_i0, slab_i1, slab_len, _area) =
-        build_df_slab_parent(40, phi, law, u_in, p_out, t0, dt_solid, qs_cfg);
+        build_df_slab_parent(40, phi, law.clone(), u_in, p_out, t0, dt_solid, qs_cfg);
 
     // Cold-start macroscopic advance.
     parent.run();
@@ -324,7 +324,7 @@ fn dual_time_bdf1_and_bdf2_temporal_convergence_and_stiff_stability() {
     };
     let tau = law.relaxation_timescale(eps, rho0, mu, u0);
     let t_end = 1.0 * tau;
-    let u_exact = darcy_forchheimer_relaxation_analytic(law, eps, rho0, mu, u0, t_end);
+    let u_exact = darcy_forchheimer_relaxation_analytic(&law, eps, rho0, mu, u0, t_end);
 
     let run_dual_time = |order: DualTimeOrder, n_macro: usize, dt_override: Option<f64>| -> (bool, f64) {
         let nx = 4;
@@ -418,7 +418,7 @@ fn dual_time_bdf1_and_bdf2_temporal_convergence_and_stiff_stability() {
             cfd,
             porosity_cfg,
             drag_cfg,
-            PointPermeability::uniform(law),
+            PointPermeability::uniform(law.clone()),
             dt_solid,
             qs_cfg,
         );
@@ -767,7 +767,7 @@ fn weiss_smith_precond_cuts_cold_start_substeps_with_unchanged_steady_accuracy()
             zero_porosity_rate: true,
         };
         let (mut parent, slab_i0, slab_i1, slab_len, _area) =
-            build_df_slab_parent(40, phi, law, u_in, p_out, t0, dt_solid, qs_cfg);
+            build_df_slab_parent(40, phi, law.clone(), u_in, p_out, t0, dt_solid, qs_cfg);
         parent.run();
         let rep = parent
             .get_resource_ref::<QuasiSteadyDriverState>()
@@ -823,7 +823,7 @@ fn weiss_smith_precond_cuts_cold_start_substeps_with_unchanged_steady_accuracy()
         assert_eq!(ptrs_2, ptrs_1, "SoA precond buffers reallocated on step 2");
 
         let dp_analytic =
-            compressible_darcy_forchheimer_dp(law, eps, slab_len, mdot_mid, mu, t0, p_dn);
+            compressible_darcy_forchheimer_dp(&law, eps, slab_len, mdot_mid, mu, t0, p_dn);
         (rep, dp_sim, dp_analytic)
     };
 

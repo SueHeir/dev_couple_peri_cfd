@@ -392,7 +392,7 @@ fn mpi_cv_flux_conservation_all_checks() {
     let parent_mpi = build_porous_channel_parent(
         cfg_1d.clone(),
         local_pts.clone(),
-        law,
+        law.clone(),
         u_in,
         p_out,
         t0,
@@ -403,7 +403,7 @@ fn mpi_cv_flux_conservation_all_checks() {
     let parent_ser = build_porous_channel_parent(
         cfg_1d.clone(),
         pts.clone(),
-        law,
+        law.clone(),
         u_in,
         p_out,
         t0,
@@ -541,7 +541,7 @@ fn mpi_cv_flux_conservation_all_checks() {
     let parent_src_mpi = build_porous_channel_parent(
         cfg_1d.clone(),
         local_pts,
-        law,
+        law.clone(),
         u_in,
         p_out,
         t0,

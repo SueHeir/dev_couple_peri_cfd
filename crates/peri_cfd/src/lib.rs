@@ -57,7 +57,8 @@ pub mod prelude {
         darcy_forchheimer_relaxation_analytic, darcy_forchheimer_source_system,
         point_implicit_darcy_forchheimer, DarcyForchheimerPlugin, DragConfig, DragExchangeTotals,
         DragIntegration, InterphaseForceField, PermeabilityLaw, PointForce, PointImplicitDrag,
-        PointPermeability, PressureInlet, StageWeightScheme,
+        PointPermeability, PressureInlet, StageWeightScheme, TabulatedInterpolation,
+        TabulatedPermeability, TabulatedPermeabilityError,
     };
     pub use crate::euler_porous::{
         init_porosity_system, mms_source_system, porosity_boundary_system,
