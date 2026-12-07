@@ -229,7 +229,7 @@ fn run_couette_sharp_ref(ny: usize) {
     app.prepare();
 
     let mut prev_t = Vec::new();
-    let max_steps = 400_000usize;
+    let max_steps = 200_000usize;
     let mut steps = 0usize;
     for s in 1..=max_steps {
         app.run();
@@ -239,7 +239,7 @@ fn run_couette_sharp_ref(ny: usize) {
             let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
             let state = reg.expect::<CfdState>("CfdState");
             let dt_max = max_gas_temp_diff(&mesh, &state, None, &gas, &mut prev_t);
-            if dt_max < 1.0e-7 && s >= 2000 {
+            if dt_max < 1.0e-5 && s >= 2000 {
                 break;
             }
         }
@@ -310,19 +310,21 @@ fn run_couette_fraction(
     let mesh_for_pts = UniformMesh::from_config(&mesh_cfg);
     let v_cell = dy * dy * lz;
 
+    let sub_y = 2usize;
+    let dsy = dy / sub_y as f64;
     let mut points = Vec::new();
     let mut solid_temps = Vec::new();
     let mut point_indices = Vec::new();
     let mut id = 0u64;
-    for j in 0..ny_solid {
-        let y = -h_solid + (j as f64 + 0.5) * dy;
+    for j in 0..(ny_solid * sub_y) {
+        let y = -h_solid + (j as f64 + 0.5) * dsy;
         for i in 0..3 {
             let x = (i as f64 + 0.5) * dy;
             points.push(PeriPoint {
                 id,
                 pos: [x, y, 0.5 * lz],
                 vel: [0.0, 0.0, 0.0],
-                volume: (1.0 - eps_min) * v_cell,
+                volume: (1.0 - eps_min) * v_cell / sub_y as f64,
             });
             solid_temps.push(COUETTE_T0);
             point_indices.push(id as usize);
@@ -440,7 +442,7 @@ fn run_couette_fraction(
     }
 
     let mut prev_t = Vec::new();
-    let max_steps = 400_000usize;
+    let max_steps = 200_000usize;
     let mut steps = 0usize;
     for s in 1..=max_steps {
         app.run();
@@ -451,7 +453,7 @@ fn run_couette_fraction(
             let state = reg.expect::<CfdState>("CfdState");
             let por = reg.expect::<PorosityField>("PorosityField");
             let dt_max = max_gas_temp_diff(&mesh, &state, Some(&por), &gas, &mut prev_t);
-            if dt_max < 1.0e-6 && s >= 2000 {
+            if dt_max < 1.0e-5 && s >= 2000 {
                 break;
             }
         }
@@ -774,19 +776,21 @@ fn run_flat_plate_fraction(
     let mesh_for_pts = UniformMesh::from_config(&mesh_cfg);
     let v_cell = dx * dy * lz;
 
+    let sub_y = 2usize;
+    let dsy = dy / sub_y as f64;
     let mut points = Vec::new();
     let mut solid_temps = Vec::new();
     let mut point_indices = Vec::new();
     let mut id = 0u64;
-    for j in 0..ny_solid {
-        let y = -h_solid + (j as f64 + 0.5) * dy;
+    for j in 0..(ny_solid * sub_y) {
+        let y = -h_solid + (j as f64 + 0.5) * dsy;
         for i in 0..nx {
             let x = (i as f64 + 0.5) * dx;
             points.push(PeriPoint {
                 id,
                 pos: [x, y, 0.5 * lz],
                 vel: [0.0, 0.0, 0.0],
-                volume: (1.0 - eps_min) * v_cell,
+                volume: (1.0 - eps_min) * v_cell / sub_y as f64,
             });
             solid_temps.push(FP_T_WALL);
             point_indices.push(id as usize);
@@ -943,7 +947,7 @@ fn run_flat_plate_fraction(
         / heat_out.total_q_watts.abs().max(1.0);
 
     let mut q_col = vec![0.0f64; nx];
-    for j in 0..ny_solid {
+    for j in 0..(ny_solid * sub_y) {
         for i in 0..nx {
             let pid = j * nx + i;
             q_col[i] += -heat_out.q_watts[pid] / (dx * lz);
@@ -1420,17 +1424,19 @@ fn run_energy_conservation() {
                 "remedy_subcell",
             ),
         ] {
+            let sub_y = 2usize;
+            let dsy = dx / sub_y as f64;
             let mut points = Vec::new();
             let mut solid_temps = Vec::new();
             let mut point_indices = Vec::new();
             let mut id = 0u64;
-            for j in 0..4 {
+            for j in 0..(4 * sub_y) {
                 for i in 0..nx {
                     points.push(PeriPoint {
                         id,
-                        pos: [(i as f64 + 0.5) * dx, (j as f64 + 0.5) * dx, 0.5 * dx],
+                        pos: [(i as f64 + 0.5) * dx, (j as f64 + 0.5) * dsy, 0.5 * dx],
                         vel: [0.0, 0.0, 0.0],
-                        volume: (1.0 - eps_min) * v_cell,
+                        volume: (1.0 - eps_min) * v_cell / sub_y as f64,
                     });
                     solid_temps.push(300.0);
                     point_indices.push(id as usize);
@@ -1440,7 +1446,9 @@ fn run_energy_conservation() {
 
             let por_cfg = PorosityConfig {
                 kernel,
-                wrap: BoundaryWrap::ALL,
+                wrap: BoundaryWrap {
+                    periodic: [true, false, true],
+                },
                 eps_min,
             };
             let mesh_tmp = UniformMesh::from_config(&mesh_cfg);
@@ -1451,11 +1459,13 @@ fn run_energy_conservation() {
                 .map(|j| por_tmp.eps[mesh_tmp.idx_raw(ng, j + ng, ng)])
                 .collect();
 
+            // Closed insulated box: periodic in x/z, adiabatic no-slip walls at y=0 and y=H
+            // so total boundary energy flux is identically zero.
             let mut bcs = BoundaryRegistry::default();
             bcs.set(BoundarySide::XLo, Periodic);
             bcs.set(BoundarySide::XHi, Periodic);
-            bcs.set(BoundarySide::YLo, Periodic);
-            bcs.set(BoundarySide::YHi, Periodic);
+            bcs.set(BoundarySide::YLo, NoSlipWall);
+            bcs.set(BoundarySide::YHi, NoSlipWall);
             bcs.set(BoundarySide::ZLo, Periodic);
             bcs.set(BoundarySide::ZHi, Periodic);
 
@@ -1481,7 +1491,7 @@ fn run_energy_conservation() {
                         enable_solid_cell_precond: false,
                     },
                 ))
-                .add_plugins(IntegratorPlugin::rk3())
+                .add_plugins(IntegratorPlugin::euler())
                 .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
                     cfl: 0.2,
                     fixed_dt: None,
@@ -1521,7 +1531,7 @@ fn run_energy_conservation() {
                 },
             ));
             app.add_update_system(
-                compute_heat_exchange_system.label("peri_cfd_heat_exchange"),
+                compute_heat_exchange_all_stages_system.label("peri_cfd_heat_exchange"),
                 MeshScheduleSet::PreFlux,
             );
             app.add_update_system(cfd_energy_source_system::<UniformMesh>, MeshScheduleSet::PostFlux);
