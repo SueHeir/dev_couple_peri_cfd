@@ -750,7 +750,7 @@ fn run_flat_plate_sharp_ref(nx: usize, ny_gas: usize) {
         let nu_num = q_w * x / (k_g * (FP_T_WALL - FP_T_INF));
         let nu_bp = POHLHAUSEN_THETA_PRIME_0 * re_x.sqrt();
         let q_bp = nu_bp * k_g * (FP_T_WALL - FP_T_INF) / x;
-        if x >= 0.25 * FP_L && x <= 0.85 * FP_L {
+        if (0.25 * FP_L..=0.85 * FP_L).contains(&x) {
             l2_num += (nu_num - nu_bp).powi(2);
             l2_den += nu_bp.powi(2);
             q_mean_win += q_w;
@@ -987,9 +987,9 @@ fn run_flat_plate_fraction(
 
     let mut q_col = vec![0.0f64; nx];
     for j in 0..(ny_solid * sub_y) {
-        for i in 0..nx {
+        for (i, q_i) in q_col.iter_mut().enumerate().take(nx) {
             let pid = j * nx + i;
-            q_col[i] += -heat_out.q_watts[pid] / (dx * lz);
+            *q_i += -heat_out.q_watts[pid] / (dx * lz);
         }
     }
 
@@ -1004,7 +1004,7 @@ fn run_flat_plate_fraction(
         let nu_num = q_w * x / (k_g * (FP_T_WALL - FP_T_INF));
         let nu_bp = POHLHAUSEN_THETA_PRIME_0 * re_x.sqrt();
         let q_bp = nu_bp * k_g * (FP_T_WALL - FP_T_INF) / x;
-        if x >= 0.25 * FP_L && x <= 0.85 * FP_L {
+        if (0.25 * FP_L..=0.85 * FP_L).contains(&x) {
             l2_num += (nu_num - nu_bp).powi(2);
             l2_den += nu_bp.powi(2);
             q_mean_win += q_w;
