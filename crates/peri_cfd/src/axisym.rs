@@ -278,7 +278,9 @@ impl AxisymPorousSoaBuffers {
     }
 
     /// Populate `coord_x` and `coord_y` in place for all owned and ghost
-    /// indices along axes 0 (`x`) and 1 (`r`) with zero heap allocations.
+    /// indices along axes 0 (`x`) and 1 (`r`) directly from `mesh.cell_centroid`
+    /// with zero heap allocations, preserving partition-invariant ghost
+    /// coordinates across MPI rank cuts on both uniform and stretched meshes.
     pub fn populate_axis_coords<M: StructuredMesh>(&mut self, mesh: &M) {
         let [ni, nj, _] = mesh.dims();
         let ng = mesh.n_ghost();
@@ -291,24 +293,11 @@ impl AxisymPorousSoaBuffers {
             self.coord_y.resize(ny_tot, 0.0);
         }
 
-        for i in 0..ni {
-            self.coord_x[i + ng] = mesh.cell_centroid(mesh.idx(i, 0, 0))[0];
+        for (ir, cx) in self.coord_x.iter_mut().enumerate().take(nx_tot) {
+            *cx = mesh.cell_centroid(mesh.idx_raw(ir, ng, ng))[0];
         }
-        let dx_lo = mesh.spacing(0, 0);
-        let dx_hi = mesh.spacing(0, ni - 1);
-        for g in 1..=ng {
-            self.coord_x[ng - g] = self.coord_x[ng] - (g as f64) * dx_lo;
-            self.coord_x[ng + ni - 1 + g] = self.coord_x[ng + ni - 1] + (g as f64) * dx_hi;
-        }
-
-        for j in 0..nj {
-            self.coord_y[j + ng] = mesh.cell_centroid(mesh.idx(0, j, 0))[1];
-        }
-        let dy_lo = mesh.spacing(1, 0);
-        let dy_hi = mesh.spacing(1, nj - 1);
-        for g in 1..=ng {
-            self.coord_y[ng - g] = self.coord_y[ng] - (g as f64) * dy_lo;
-            self.coord_y[ng + nj - 1 + g] = self.coord_y[ng + nj - 1] + (g as f64) * dy_hi;
+        for (jr, cy) in self.coord_y.iter_mut().enumerate().take(ny_tot) {
+            *cy = mesh.cell_centroid(mesh.idx_raw(ng, jr, ng))[1];
         }
     }
 }

@@ -79,7 +79,7 @@ use grass_app::prelude::*;
 use grass_scheduler::{Res, ResMut};
 
 #[cfg(feature = "mpi-routing")]
-use grass_mpi::{CommBackend, CommResource};
+use grass_mpi::{CommBackend, CommResource, SendRecvOp};
 
 use crate::deposit::PorosityField;
 
@@ -418,6 +418,10 @@ pub struct PorousEulerSoaBuffers {
     ref_grad_x: Vec<f64>,
     ref_grad_y: Vec<f64>,
     ref_grad_z: Vec<f64>,
+    #[cfg(feature = "mpi-routing")]
+    halo_send_buf: Vec<f64>,
+    #[cfg(feature = "mpi-routing")]
+    halo_recv_buf: Vec<f64>,
 }
 
 impl PorousEulerSoaBuffers {
@@ -480,23 +484,58 @@ impl PorousEulerSoaBuffers {
                 self.ref_grad_z[f.other] -= eps_f * inv_vr * nhat[2];
             }
         });
+        let plan = mesh.halo_plan();
+        for copy in &plan.local_copies {
+            for (&src, &dst) in copy.src_cells.iter().zip(copy.dst_cells.iter()) {
+                self.ref_grad_x[dst] = self.ref_grad_x[src];
+                self.ref_grad_y[dst] = self.ref_grad_y[src];
+                self.ref_grad_z[dst] = self.ref_grad_z[src];
+            }
+        }
         #[cfg(feature = "mpi-routing")]
         if let Some(comm) = comm {
-            let plan = mesh.halo_plan();
-            if !plan.is_serial() {
+            if !plan.is_serial() && !plan.links.is_empty() {
+                const STRIDE: usize = 3;
+                let total_send: usize = plan.links.iter().map(|l| l.send_cells.len()).sum();
+                let total_recv: usize = plan.links.iter().map(|l| l.recv_cells.len()).sum();
+                self.halo_send_buf.resize(total_send * STRIDE, 0.0);
+                self.halo_recv_buf.resize(total_recv * STRIDE, 0.0);
+                let mut cursor = 0usize;
                 for link in &plan.links {
-                    let mut send = Vec::with_capacity(link.send_cells.len() * 3);
                     for &c in &link.send_cells {
-                        send.push(self.ref_grad_x[c]);
-                        send.push(self.ref_grad_y[c]);
-                        send.push(self.ref_grad_z[c]);
+                        self.halo_send_buf[cursor] = self.ref_grad_x[c];
+                        self.halo_send_buf[cursor + 1] = self.ref_grad_y[c];
+                        self.halo_send_buf[cursor + 2] = self.ref_grad_z[c];
+                        cursor += STRIDE;
                     }
-                    let recv = comm.sendrecv_f64(link.rank, &send, link.rank);
-                    debug_assert_eq!(recv.len(), link.recv_cells.len() * 3);
-                    for (k, &c) in link.recv_cells.iter().enumerate() {
-                        self.ref_grad_x[c] = recv[3 * k];
-                        self.ref_grad_y[c] = recv[3 * k + 1];
-                        self.ref_grad_z[c] = recv[3 * k + 2];
+                }
+                {
+                    let mut ops = Vec::with_capacity(plan.links.len());
+                    let mut send_rest = self.halo_send_buf.as_slice();
+                    let mut recv_rest = self.halo_recv_buf.as_mut_slice();
+                    for link in &plan.links {
+                        let s_len = link.send_cells.len() * STRIDE;
+                        let r_len = link.recv_cells.len() * STRIDE;
+                        let (s_seg, s_tail) = send_rest.split_at(s_len);
+                        let (r_seg, r_tail) = recv_rest.split_at_mut(r_len);
+                        send_rest = s_tail;
+                        recv_rest = r_tail;
+                        ops.push(SendRecvOp {
+                            dest: if s_len > 0 { link.rank } else { -1 },
+                            send_buf: s_seg,
+                            source: if r_len > 0 { link.rank } else { -1 },
+                            recv_buf: r_seg,
+                        });
+                    }
+                    comm.sendrecv_batch_f64_into(&mut ops);
+                }
+                let mut rcursor = 0usize;
+                for link in &plan.links {
+                    for &c in &link.recv_cells {
+                        self.ref_grad_x[c] = self.halo_recv_buf[rcursor];
+                        self.ref_grad_y[c] = self.halo_recv_buf[rcursor + 1];
+                        self.ref_grad_z[c] = self.halo_recv_buf[rcursor + 2];
+                        rcursor += STRIDE;
                     }
                 }
             }

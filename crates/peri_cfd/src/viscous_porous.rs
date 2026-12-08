@@ -48,13 +48,18 @@
 //!
 //! ## MPI note
 //!
-//! Because this operator delegates directly to
-//! [`cfd_solver::viscous_cell_states_pr`] and [`cfd_solver::viscous_face_flux`],
-//! it inherits `cfd_solver`'s exact ghost-cell gradient convention: normal
-//! velocity derivatives, Fourier heat conduction, discrete conservation, and
-//! the global CFL time step are rank-count invariant to machine precision,
-//! whereas non-constant tangential velocity gradients at MPI subdomain cuts use
-//! the one-sided owned-cell gradient (see [`cfd_solver::assemble_viscous`]).
+//! Under `--features mpi-routing`, when `grass_mpi::CommResource` is
+//! registered, [`volume_averaged_viscous_system`],
+//! [`volume_averaged_viscous_cfl_system`], and
+//! [`solid_cell_diffusive_precond_system`] halo-exchange owned-cell velocity
+//! gradients (and subcell interface geometry `∇ε` / `adj_solid`) across all
+//! MPI rank cuts and periodic `local_copies` using reusable flat scratch
+//! buffers, and read partition-invariant ghost cell centroids directly from
+//! `mesh.cell_centroid`. Normal and tangential velocity derivatives, Fourier
+//! heat conduction, discrete conservation, and the global CFL time step are
+//! therefore rank-count invariant to machine precision on both uniform and
+//! stretched meshes, for both `HaloTopology::FaceOnly` and `Full26` and both
+//! `ng = 1` and `ng >= 2`.
 
 use std::marker::PhantomData;
 
@@ -70,7 +75,7 @@ use grass_scheduler::prelude::*;
 use grass_scheduler::{Res, ResMut};
 
 #[cfg(feature = "mpi-routing")]
-use grass_mpi::CommResource;
+use grass_mpi::{CommBackend, CommResource, SendRecvOp};
 
 use crate::deposit::PorosityField;
 use crate::drag::PermeabilityLaw;
@@ -291,6 +296,10 @@ pub struct ViscousPorousSoaBuffers {
     coord_x: Vec<f64>,
     coord_y: Vec<f64>,
     coord_z: Vec<f64>,
+    #[cfg(feature = "mpi-routing")]
+    halo_send_buf: Vec<f64>,
+    #[cfg(feature = "mpi-routing")]
+    halo_recv_buf: Vec<f64>,
 }
 
 impl ViscousPorousSoaBuffers {
@@ -330,45 +339,181 @@ impl ViscousPorousSoaBuffers {
         }
     }
 
-    /// Populate per-axis cell-centre coordinates (owned + ghost) in place.
+    /// Populate per-axis cell-centre coordinates (owned + ghost) in place from
+    /// `mesh.cell_centroid`, preserving partition-invariant ghost coordinates
+    /// across MPI subdomain cuts on both uniform and stretched meshes.
     fn populate_axis_coords<M: StructuredMesh>(&mut self, mesh: &M) {
         let [ni, nj, nk] = mesh.dims();
         let ng = mesh.n_ghost();
-        self.ensure_size(
-            mesh.n_cells_total(),
-            ni + 2 * ng,
-            nj + 2 * ng,
-            nk + 2 * ng,
-        );
+        let nx_tot = ni + 2 * ng;
+        let ny_tot = nj + 2 * ng;
+        let nz_tot = nk + 2 * ng;
+        self.ensure_size(mesh.n_cells_total(), nx_tot, ny_tot, nz_tot);
 
-        for i in 0..ni {
-            self.coord_x[i + ng] = mesh.cell_centroid(mesh.idx(i, 0, 0))[0];
+        for (ir, cx) in self.coord_x.iter_mut().enumerate().take(nx_tot) {
+            *cx = mesh.cell_centroid(mesh.idx_raw(ir, ng, ng))[0];
         }
-        let dx_lo = mesh.spacing(0, 0);
-        let dx_hi = mesh.spacing(0, ni - 1);
-        for g in 1..=ng {
-            self.coord_x[ng - g] = self.coord_x[ng] - (g as f64) * dx_lo;
-            self.coord_x[ng + ni - 1 + g] = self.coord_x[ng + ni - 1] + (g as f64) * dx_hi;
+        for (jr, cy) in self.coord_y.iter_mut().enumerate().take(ny_tot) {
+            *cy = mesh.cell_centroid(mesh.idx_raw(ng, jr, ng))[1];
         }
+        for (kr, cz) in self.coord_z.iter_mut().enumerate().take(nz_tot) {
+            *cz = mesh.cell_centroid(mesh.idx_raw(ng, ng, kr))[2];
+        }
+    }
 
-        for j in 0..nj {
-            self.coord_y[j + ng] = mesh.cell_centroid(mesh.idx(0, j, 0))[1];
+    /// Halo-exchange owned-cell centred velocity gradients (`grad_{u,v,w}{x,y,z}`)
+    /// and `has_grad` across periodic local copies and (under `mpi-routing`)
+    /// MPI rank-cut halo links using reusable flat scratch buffers.
+    fn exchange_velocity_gradients<M: StructuredMesh>(
+        &mut self,
+        mesh: &M,
+        #[cfg(feature = "mpi-routing")] comm: Option<&dyn CommBackend>,
+    ) {
+        let plan = mesh.halo_plan();
+        for copy in &plan.local_copies {
+            for (&src, &dst) in copy.src_cells.iter().zip(copy.dst_cells.iter()) {
+                self.grad_ux[dst] = self.grad_ux[src];
+                self.grad_uy[dst] = self.grad_uy[src];
+                self.grad_uz[dst] = self.grad_uz[src];
+                self.grad_vx[dst] = self.grad_vx[src];
+                self.grad_vy[dst] = self.grad_vy[src];
+                self.grad_vz[dst] = self.grad_vz[src];
+                self.grad_wx[dst] = self.grad_wx[src];
+                self.grad_wy[dst] = self.grad_wy[src];
+                self.grad_wz[dst] = self.grad_wz[src];
+                self.has_grad[dst] = self.has_grad[src];
+            }
         }
-        let dy_lo = mesh.spacing(1, 0);
-        let dy_hi = mesh.spacing(1, nj - 1);
-        for g in 1..=ng {
-            self.coord_y[ng - g] = self.coord_y[ng] - (g as f64) * dy_lo;
-            self.coord_y[ng + nj - 1 + g] = self.coord_y[ng + nj - 1] + (g as f64) * dy_hi;
+        #[cfg(feature = "mpi-routing")]
+        if let Some(comm) = comm {
+            if !plan.is_serial() && !plan.links.is_empty() {
+                const STRIDE: usize = 10;
+                let total_send: usize = plan.links.iter().map(|l| l.send_cells.len()).sum();
+                let total_recv: usize = plan.links.iter().map(|l| l.recv_cells.len()).sum();
+                self.halo_send_buf.resize(total_send * STRIDE, 0.0);
+                self.halo_recv_buf.resize(total_recv * STRIDE, 0.0);
+                let mut cursor = 0usize;
+                for link in &plan.links {
+                    for &c in &link.send_cells {
+                        self.halo_send_buf[cursor] = self.grad_ux[c];
+                        self.halo_send_buf[cursor + 1] = self.grad_uy[c];
+                        self.halo_send_buf[cursor + 2] = self.grad_uz[c];
+                        self.halo_send_buf[cursor + 3] = self.grad_vx[c];
+                        self.halo_send_buf[cursor + 4] = self.grad_vy[c];
+                        self.halo_send_buf[cursor + 5] = self.grad_vz[c];
+                        self.halo_send_buf[cursor + 6] = self.grad_wx[c];
+                        self.halo_send_buf[cursor + 7] = self.grad_wy[c];
+                        self.halo_send_buf[cursor + 8] = self.grad_wz[c];
+                        self.halo_send_buf[cursor + 9] = f64::from(self.has_grad[c]);
+                        cursor += STRIDE;
+                    }
+                }
+                {
+                    let mut ops = Vec::with_capacity(plan.links.len());
+                    let mut send_rest = self.halo_send_buf.as_slice();
+                    let mut recv_rest = self.halo_recv_buf.as_mut_slice();
+                    for link in &plan.links {
+                        let s_len = link.send_cells.len() * STRIDE;
+                        let r_len = link.recv_cells.len() * STRIDE;
+                        let (s_seg, s_tail) = send_rest.split_at(s_len);
+                        let (r_seg, r_tail) = recv_rest.split_at_mut(r_len);
+                        send_rest = s_tail;
+                        recv_rest = r_tail;
+                        ops.push(SendRecvOp {
+                            dest: if s_len > 0 { link.rank } else { -1 },
+                            send_buf: s_seg,
+                            source: if r_len > 0 { link.rank } else { -1 },
+                            recv_buf: r_seg,
+                        });
+                    }
+                    comm.sendrecv_batch_f64_into(&mut ops);
+                }
+                let mut rcursor = 0usize;
+                for link in &plan.links {
+                    for &c in &link.recv_cells {
+                        self.grad_ux[c] = self.halo_recv_buf[rcursor];
+                        self.grad_uy[c] = self.halo_recv_buf[rcursor + 1];
+                        self.grad_uz[c] = self.halo_recv_buf[rcursor + 2];
+                        self.grad_vx[c] = self.halo_recv_buf[rcursor + 3];
+                        self.grad_vy[c] = self.halo_recv_buf[rcursor + 4];
+                        self.grad_vz[c] = self.halo_recv_buf[rcursor + 5];
+                        self.grad_wx[c] = self.halo_recv_buf[rcursor + 6];
+                        self.grad_wy[c] = self.halo_recv_buf[rcursor + 7];
+                        self.grad_wz[c] = self.halo_recv_buf[rcursor + 8];
+                        self.has_grad[c] = u8::from(self.halo_recv_buf[rcursor + 9] > 0.5);
+                        rcursor += STRIDE;
+                    }
+                }
+            }
         }
+    }
 
-        for k in 0..nk {
-            self.coord_z[k + ng] = mesh.cell_centroid(mesh.idx(0, 0, k))[2];
+    /// Halo-exchange owned-cell `grad_eps_{x,y,z}` and `adj_solid` across
+    /// periodic local copies and (under `mpi-routing`) MPI rank-cut halo links
+    /// using reusable flat scratch buffers.
+    fn exchange_interface_geometry<M: StructuredMesh>(
+        &mut self,
+        mesh: &M,
+        #[cfg(feature = "mpi-routing")] comm: Option<&dyn CommBackend>,
+    ) {
+        let plan = mesh.halo_plan();
+        for copy in &plan.local_copies {
+            for (&src, &dst) in copy.src_cells.iter().zip(copy.dst_cells.iter()) {
+                self.grad_eps_x[dst] = self.grad_eps_x[src];
+                self.grad_eps_y[dst] = self.grad_eps_y[src];
+                self.grad_eps_z[dst] = self.grad_eps_z[src];
+                self.adj_solid[dst] = self.adj_solid[src];
+            }
         }
-        let dz_lo = mesh.spacing(2, 0);
-        let dz_hi = mesh.spacing(2, nk - 1);
-        for g in 1..=ng {
-            self.coord_z[ng - g] = self.coord_z[ng] - (g as f64) * dz_lo;
-            self.coord_z[ng + nk - 1 + g] = self.coord_z[ng + nk - 1] + (g as f64) * dz_hi;
+        #[cfg(feature = "mpi-routing")]
+        if let Some(comm) = comm {
+            if !plan.is_serial() && !plan.links.is_empty() {
+                const STRIDE: usize = 4;
+                let total_send: usize = plan.links.iter().map(|l| l.send_cells.len()).sum();
+                let total_recv: usize = plan.links.iter().map(|l| l.recv_cells.len()).sum();
+                self.halo_send_buf.resize(total_send * STRIDE, 0.0);
+                self.halo_recv_buf.resize(total_recv * STRIDE, 0.0);
+                let mut cursor = 0usize;
+                for link in &plan.links {
+                    for &c in &link.send_cells {
+                        self.halo_send_buf[cursor] = self.grad_eps_x[c];
+                        self.halo_send_buf[cursor + 1] = self.grad_eps_y[c];
+                        self.halo_send_buf[cursor + 2] = self.grad_eps_z[c];
+                        self.halo_send_buf[cursor + 3] = f64::from(self.adj_solid[c]);
+                        cursor += STRIDE;
+                    }
+                }
+                {
+                    let mut ops = Vec::with_capacity(plan.links.len());
+                    let mut send_rest = self.halo_send_buf.as_slice();
+                    let mut recv_rest = self.halo_recv_buf.as_mut_slice();
+                    for link in &plan.links {
+                        let s_len = link.send_cells.len() * STRIDE;
+                        let r_len = link.recv_cells.len() * STRIDE;
+                        let (s_seg, s_tail) = send_rest.split_at(s_len);
+                        let (r_seg, r_tail) = recv_rest.split_at_mut(r_len);
+                        send_rest = s_tail;
+                        recv_rest = r_tail;
+                        ops.push(SendRecvOp {
+                            dest: if s_len > 0 { link.rank } else { -1 },
+                            send_buf: s_seg,
+                            source: if r_len > 0 { link.rank } else { -1 },
+                            recv_buf: r_seg,
+                        });
+                    }
+                    comm.sendrecv_batch_f64_into(&mut ops);
+                }
+                let mut rcursor = 0usize;
+                for link in &plan.links {
+                    for &c in &link.recv_cells {
+                        self.grad_eps_x[c] = self.halo_recv_buf[rcursor];
+                        self.grad_eps_y[c] = self.halo_recv_buf[rcursor + 1];
+                        self.grad_eps_z[c] = self.halo_recv_buf[rcursor + 2];
+                        self.adj_solid[c] = u8::from(self.halo_recv_buf[rcursor + 3] > 0.5);
+                        rcursor += STRIDE;
+                    }
+                }
+            }
         }
     }
 
@@ -564,12 +709,8 @@ impl<M: StructuredMesh> Plugin for VolumeAveragedViscousPlugin<M> {
     }
 }
 
-/// Allocation-free SoA core of [`assemble_volume_averaged_viscous`]: accumulate
-/// conservative volume-averaged viscous stress divergence, shear work, and
-/// Fourier heat conduction (`∇·(f_ε τ)`, `∇·(f_ε (τ·u - q))`) into `state.rhs`
-/// across all three coordinate axes of a [`StructuredMesh`] for any [`Eos`].
 #[allow(clippy::too_many_arguments)]
-pub fn assemble_volume_averaged_viscous_with_buffers<M: StructuredMesh, E: Eos + ?Sized>(
+fn assemble_volume_averaged_viscous_core<M: StructuredMesh, E: Eos + ?Sized>(
     mesh: &M,
     state: &mut CfdState,
     por: &PorosityField,
@@ -578,8 +719,14 @@ pub fn assemble_volume_averaged_viscous_with_buffers<M: StructuredMesh, E: Eos +
     pr: Prandtl,
     scaling: ViscousPorosityScaling,
     bufs: &mut ViscousPorousSoaBuffers,
+    #[cfg(feature = "mpi-routing")] comm: Option<&dyn CommBackend>,
 ) {
     bufs.populate_cell_states(mesh, &state.u, por, eos, visc, pr, None);
+    bufs.exchange_velocity_gradients(
+        mesh,
+        #[cfg(feature = "mpi-routing")]
+        comm,
+    );
     let [ni, nj, nk] = mesh.dims();
     let ng = mesh.n_ghost();
 
@@ -626,6 +773,35 @@ pub fn assemble_volume_averaged_viscous_with_buffers<M: StructuredMesh, E: Eos +
     }
 }
 
+/// Allocation-free SoA core of [`assemble_volume_averaged_viscous`]: accumulate
+/// conservative volume-averaged viscous stress divergence, shear work, and
+/// Fourier heat conduction (`∇·(f_ε τ)`, `∇·(f_ε (τ·u - q))`) into `state.rhs`
+/// across all three coordinate axes of a [`StructuredMesh`] for any [`Eos`].
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_volume_averaged_viscous_with_buffers<M: StructuredMesh, E: Eos + ?Sized>(
+    mesh: &M,
+    state: &mut CfdState,
+    por: &PorosityField,
+    eos: &E,
+    visc: &Viscosity,
+    pr: Prandtl,
+    scaling: ViscousPorosityScaling,
+    bufs: &mut ViscousPorousSoaBuffers,
+) {
+    assemble_volume_averaged_viscous_core(
+        mesh,
+        state,
+        por,
+        eos,
+        visc,
+        pr,
+        scaling,
+        bufs,
+        #[cfg(feature = "mpi-routing")]
+        None,
+    );
+}
+
 /// Plain-reference core of [`volume_averaged_viscous_system`]: accumulate
 /// conservative volume-averaged viscous stress divergence, shear work, and
 /// Fourier heat conduction (`∇·(f_ε τ)`, `∇·(f_ε (τ·u - q))`) into `state.rhs`
@@ -663,32 +839,37 @@ pub fn volume_averaged_viscous_system<M: StructuredMesh>(
     prandtl: Option<Res<Prandtl>>,
     vcfg: Res<VolumeAveragedViscousConfig>,
     mut bufs: Option<ResMut<ViscousPorousSoaBuffers>>,
+    #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
 ) {
     let por = reg.expect::<PorosityField>("PorosityField not registered");
     let mut state = reg.expect_mut::<CfdState>("CfdState not registered");
     let pr = prandtl.as_deref().copied().unwrap_or(Prandtl::AIR);
     let eos_ref: &dyn Eos = eos.0.as_ref();
-    if let Some(ref mut b) = bufs {
-        if let Some(closure) = vcfg.closure {
-            assemble_volume_averaged_viscous_pr_with_buffers(
-                &*mesh, &mut state, &por, eos_ref, &visc, pr, closure, b,
-            );
-        } else {
-            assemble_volume_averaged_viscous_with_buffers(
-                &*mesh,
-                &mut state,
-                &por,
-                eos_ref,
-                &visc,
-                pr,
-                vcfg.scaling,
-                b,
-            );
+    #[cfg(feature = "mpi-routing")]
+    let comm_ref = comm.as_deref().map(|c| c.0.as_ref());
+    let mut local_bufs;
+    let b: &mut ViscousPorousSoaBuffers = match bufs.as_deref_mut() {
+        Some(b) => b,
+        None => {
+            local_bufs = ViscousPorousSoaBuffers::default();
+            &mut local_bufs
         }
-    } else if let Some(closure) = vcfg.closure {
-        assemble_volume_averaged_viscous_pr(&*mesh, &mut state, &por, eos_ref, &visc, pr, closure);
+    };
+    if let Some(closure) = vcfg.closure {
+        assemble_volume_averaged_viscous_pr_core(
+            &*mesh,
+            &mut state,
+            &por,
+            eos_ref,
+            &visc,
+            pr,
+            closure,
+            b,
+            #[cfg(feature = "mpi-routing")]
+            comm_ref,
+        );
     } else {
-        assemble_volume_averaged_viscous(
+        assemble_volume_averaged_viscous_core(
             &*mesh,
             &mut state,
             &por,
@@ -696,6 +877,9 @@ pub fn volume_averaged_viscous_system<M: StructuredMesh>(
             &visc,
             pr,
             vcfg.scaling,
+            b,
+            #[cfg(feature = "mpi-routing")]
+            comm_ref,
         );
     }
 }
@@ -1163,11 +1347,8 @@ pub fn volume_averaged_viscous_cell_states_pr<M: StructuredMesh, E: Eos + ?Sized
     cells
 }
 
-/// Allocation-free SoA core of [`assemble_volume_averaged_viscous_pr`]:
-/// accumulate conservative volume-averaged viscous stress, shear work, and
-/// Fourier heat conduction fluxes into `state.rhs` for any [`Eos`].
 #[allow(clippy::too_many_arguments)]
-pub fn assemble_volume_averaged_viscous_pr_with_buffers<M: StructuredMesh, E: Eos + ?Sized>(
+fn assemble_volume_averaged_viscous_pr_core<M: StructuredMesh, E: Eos + ?Sized>(
     mesh: &M,
     state: &mut CfdState,
     por: &PorosityField,
@@ -1176,9 +1357,20 @@ pub fn assemble_volume_averaged_viscous_pr_with_buffers<M: StructuredMesh, E: Eo
     pr: Prandtl,
     closure: InterfaceDiffusiveClosure,
     bufs: &mut ViscousPorousSoaBuffers,
+    #[cfg(feature = "mpi-routing")] comm: Option<&dyn CommBackend>,
 ) {
     bufs.populate_cell_states(mesh, &state.u, por, eos, visc, pr, closure.phi_threshold());
+    bufs.exchange_velocity_gradients(
+        mesh,
+        #[cfg(feature = "mpi-routing")]
+        comm,
+    );
     bufs.populate_interface_geometry(mesh, por, closure);
+    bufs.exchange_interface_geometry(
+        mesh,
+        #[cfg(feature = "mpi-routing")]
+        comm,
+    );
     let [ni, nj, nk] = mesh.dims();
     let ng = mesh.n_ghost();
 
@@ -1248,6 +1440,34 @@ pub fn assemble_volume_averaged_viscous_pr_with_buffers<M: StructuredMesh, E: Eo
     }
 }
 
+/// Allocation-free SoA core of [`assemble_volume_averaged_viscous_pr`]:
+/// accumulate conservative volume-averaged viscous stress, shear work, and
+/// Fourier heat conduction fluxes into `state.rhs` for any [`Eos`].
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_volume_averaged_viscous_pr_with_buffers<M: StructuredMesh, E: Eos + ?Sized>(
+    mesh: &M,
+    state: &mut CfdState,
+    por: &PorosityField,
+    eos: &E,
+    visc: &Viscosity,
+    pr: Prandtl,
+    closure: InterfaceDiffusiveClosure,
+    bufs: &mut ViscousPorousSoaBuffers,
+) {
+    assemble_volume_averaged_viscous_pr_core(
+        mesh,
+        state,
+        por,
+        eos,
+        visc,
+        pr,
+        closure,
+        bufs,
+        #[cfg(feature = "mpi-routing")]
+        None,
+    );
+}
+
 /// Accumulate conservative volume-averaged viscous stress, shear work, and
 /// Fourier heat conduction fluxes into `state.rhs` for any [`Eos`].
 pub fn assemble_volume_averaged_viscous_pr<M: StructuredMesh, E: Eos + ?Sized>(
@@ -1309,6 +1529,11 @@ pub fn volume_averaged_viscous_cfl_system<M: StructuredMesh>(
     };
     b.populate_axis_coords(&*mesh);
     b.populate_interface_geometry(&*mesh, &por, closure);
+    b.exchange_interface_geometry(
+        &*mesh,
+        #[cfg(feature = "mpi-routing")]
+        comm.as_deref().map(|c| c.0.as_ref()),
+    );
     let pr = prandtl.as_deref().copied().unwrap_or(Prandtl::AIR);
     let eos_ref: &dyn Eos = eos.0.as_ref();
     let [ni, nj, nk] = mesh.dims();
@@ -1426,6 +1651,7 @@ pub fn solid_cell_diffusive_precond_system<M: StructuredMesh>(
     cfg: Res<VolumeAveragedViscousConfig>,
     euler_cfg: Option<Res<VolumeAveragedConfig>>,
     mut bufs: Option<ResMut<ViscousPorousSoaBuffers>>,
+    #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
 ) {
     if !cfg.enable_solid_cell_precond {
         return;
@@ -1449,6 +1675,11 @@ pub fn solid_cell_diffusive_precond_system<M: StructuredMesh>(
     };
     b.populate_axis_coords(&*mesh);
     b.populate_interface_geometry(&*mesh, &por, closure);
+    b.exchange_interface_geometry(
+        &*mesh,
+        #[cfg(feature = "mpi-routing")]
+        comm.as_deref().map(|c| c.0.as_ref()),
+    );
     let [ni, nj, nk] = mesh.dims();
     let ng = mesh.n_ghost();
     let phi_th = closure.phi_threshold().unwrap_or(0.5);

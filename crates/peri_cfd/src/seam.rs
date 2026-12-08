@@ -713,7 +713,7 @@ mod mpi_routing {
     use grass_scheduler::{Res, ResMut};
 
     use crate::deposit::{
-        axis_stencil, deposit_solid_fraction_global, DepositionStats, GlobalUniformGrid, PeriPoint,
+        deposit_solid_fraction_global, DepositionStats, GlobalUniformGrid, PeriPoint,
         PorosityConfig, PorosityField,
     };
     use crate::drag::{
@@ -2341,35 +2341,26 @@ mod mpi_routing {
             bufs.gamma_cell_scratch.fill(0.0);
             bufs.drag_rhs_scratch.resize(state.rhs.len(), [0.0; 4]);
             bufs.drag_rhs_scratch.fill([0.0; 4]);
-            let single_rank = comm.size() <= 1;
-
             for idx in 0..n_routed {
                 let p = bufs.global_points[idx];
                 let cb = idx * CELL_EXACT_SCATTER_STRIDE;
                 let v_bulk = bufs.routed_closure_flat[cb];
                 let packed = &bufs.routed_closure_flat[cb + 1..cb + CELL_EXACT_SCATTER_STRIDE];
-                let use_local_tabulated = single_rank && (packed[0] as u8) == 7;
-                let sx = axis_stencil(
+                let sx = global.axis_stencil(
+                    0,
                     p.pos[0],
-                    global.bounds_lo[0],
-                    global.bounds_hi[0],
-                    global.dims[0],
                     porosity_cfg.wrap.periodic[0],
                     porosity_cfg.kernel,
                 );
-                let sy = axis_stencil(
+                let sy = global.axis_stencil(
+                    1,
                     p.pos[1],
-                    global.bounds_lo[1],
-                    global.bounds_hi[1],
-                    global.dims[1],
                     porosity_cfg.wrap.periodic[1],
                     porosity_cfg.kernel,
                 );
-                let sz = axis_stencil(
+                let sz = global.axis_stencil(
+                    2,
                     p.pos[2],
-                    global.bounds_lo[2],
-                    global.bounds_hi[2],
-                    global.dims[2],
                     porosity_cfg.wrap.periodic[2],
                     porosity_cfg.kernel,
                 );
@@ -2405,23 +2396,14 @@ mod mpi_routing {
                             let uz =
                                 (state.u[c].rho_w + dt * state.rhs[c].rho_w) * inv_m - p.vel[2];
                             let speed = (ux * ux + uy * uy + uz * uz).sqrt();
-                            let beta = if use_local_tabulated {
-                                bufs.law_ref_for_local(idx, permeability).beta_df(
-                                    ec,
-                                    rho_c,
-                                    drag_cfg.viscosity,
-                                    speed,
-                                )
-                            } else {
-                                eval_packed_beta_df(
-                                    packed,
-                                    &permeability.default_law,
-                                    ec,
-                                    rho_c,
-                                    drag_cfg.viscosity,
-                                    speed,
-                                )
-                            };
+                            let beta = eval_packed_beta_df(
+                                packed,
+                                &permeability.default_law,
+                                ec,
+                                rho_c,
+                                drag_cfg.viscosity,
+                                speed,
+                            );
                             bufs.gamma_cell_scratch[c] +=
                                 w * (v_bulk / mesh.cell_volume(c)) * beta;
                         }
@@ -2438,28 +2420,21 @@ mod mpi_routing {
                 let cb = idx * CELL_EXACT_SCATTER_STRIDE;
                 let v_bulk = bufs.routed_closure_flat[cb];
                 let packed = &bufs.routed_closure_flat[cb + 1..cb + CELL_EXACT_SCATTER_STRIDE];
-                let use_local_tabulated = single_rank && (packed[0] as u8) == 7;
-                let sx = axis_stencil(
+                let sx = global.axis_stencil(
+                    0,
                     p.pos[0],
-                    global.bounds_lo[0],
-                    global.bounds_hi[0],
-                    global.dims[0],
                     porosity_cfg.wrap.periodic[0],
                     porosity_cfg.kernel,
                 );
-                let sy = axis_stencil(
+                let sy = global.axis_stencil(
+                    1,
                     p.pos[1],
-                    global.bounds_lo[1],
-                    global.bounds_hi[1],
-                    global.dims[1],
                     porosity_cfg.wrap.periodic[1],
                     porosity_cfg.kernel,
                 );
-                let sz = axis_stencil(
+                let sz = global.axis_stencil(
+                    2,
                     p.pos[2],
-                    global.bounds_lo[2],
-                    global.bounds_hi[2],
-                    global.dims[2],
                     porosity_cfg.wrap.periodic[2],
                     porosity_cfg.kernel,
                 );
@@ -2497,23 +2472,14 @@ mod mpi_routing {
                             let uz =
                                 (state.u[c].rho_w + dt * state.rhs[c].rho_w) * inv_m - p.vel[2];
                             let speed = (ux * ux + uy * uy + uz * uz).sqrt();
-                            let beta = if use_local_tabulated {
-                                bufs.law_ref_for_local(idx, permeability).beta_df(
-                                    ec,
-                                    rho_c,
-                                    drag_cfg.viscosity,
-                                    speed,
-                                )
-                            } else {
-                                eval_packed_beta_df(
-                                    packed,
-                                    &permeability.default_law,
-                                    ec,
-                                    rho_c,
-                                    drag_cfg.viscosity,
-                                    speed,
-                                )
-                            };
+                            let beta = eval_packed_beta_df(
+                                packed,
+                                &permeability.default_law,
+                                ec,
+                                rho_c,
+                                drag_cfg.viscosity,
+                                speed,
+                            );
                             let coeff = (w * v_bulk * beta)
                                 / (1.0 + dt * bufs.gamma_cell_scratch[c] * inv_m);
                             let fx = coeff * ux;
