@@ -306,8 +306,8 @@ fn mpi_peri_thermal_subcycled_and_solid_point_implicit_ltne_invariance() {
     let reg_s = serial.get_resource_ref::<AtomDataRegistry>().unwrap();
     let th_s = reg_s.expect::<PeriThermalAtom>("serial_oracle");
     let mut max_diff = 0.0_f64;
-    for i in 0..nx {
-        let diff = (ts_mpi[i] - th_s.temperature[i]).abs();
+    for (&t_mpi, &t_ser) in ts_mpi.iter().zip(th_s.temperature.iter()).take(nx) {
+        let diff = (t_mpi - t_ser).abs();
         max_diff = max_diff.max(diff);
     }
     assert!(
