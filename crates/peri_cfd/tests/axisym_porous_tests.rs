@@ -33,7 +33,7 @@ use cfd_solver::{
     CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin, SolverState,
     ThermallyPerfectGasPlugin,
 };
-use cfd_state::{CfdState, ConsVar, PrimVar, SolidMask};
+use cfd_state::{CfdState, ConsVar, PrimVar, SolidMask, SolidWallThermal};
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, StructuredMesh, UniformMesh,
     UniformMeshConfig, Vec3,
@@ -2688,4 +2688,710 @@ fn lts_clamp_porous_cells_stiff_point_implicit_ltne_no_overshoot() {
         !finite_unclamped || min_t_unclamped < t_s - 50.0,
         "sanity check: without clamp_porous_cells, stiff LTNE with lts_scale >> 1 should undershoot T_s (finite={finite_unclamped}, min_T={min_t_unclamped:.2} K)"
     );
+}
+
+#[test]
+fn tp_viscous_isothermal_t_ratio_10_positivity_and_no_underflow() {
+    // High-temperature ratio T_fluid / T_wall = 10 (3000 K vs 300 K):
+    // a naive ghost temperature 2*T_wall - T_fluid = -2400 K would underflow.
+    // The face-centered wall-gradient mirror in assemble_axisym_tp_viscous_thermal
+    // must keep all ghost states strictly positive and produce the exact
+    // 2nd-order Fourier wall cooling flux on both axial and radial solid faces.
+    let eos = ThermallyPerfectGas::air();
+    let visc = Viscosity::Sutherland;
+    let pr = Prandtl(0.71);
+    let mesh = make_axisym_mesh(10, 10, 2, 0.10, 0.10);
+    let n_tot = mesh.n_cells_total();
+    let tot = mesh.total_dims();
+    let ng = mesh.n_ghost();
+    let dx = mesh.spacing(0, 0);
+    let dy = mesh.spacing(1, 0);
+
+    let t_fluid: f64 = 3000.0;
+    let t_wall: f64 = 300.0;
+    assert!((t_fluid / t_wall - 10.0).abs() < 1e-12);
+    let rho_f = 0.05;
+    let p_f = rho_f * eos.r_gas() * t_fluid;
+    let u_fluid = eos.prim_to_cons(&PrimVar::new(rho_f, 0.0, 0.0, 0.0, p_f, t_fluid));
+    // Density-symmetric positive ghost state stored in solid cells (matching
+    // field_efvm_ibm's positivity-preserving isothermal ghost fill).
+    let u_solid_pos = u_fluid;
+
+    let mut st = new_cfd_state(n_tot);
+    let mut mask = SolidMask {
+        solid: vec![false; n_tot],
+    };
+
+    // Place a solid block at i in [4..=6], j in [4..=6] so all four face
+    // orientations (axial lo/hi, radial lo/hi) border fluid cells.
+    for kr in 0..tot[2] {
+        for jr in 0..tot[1] {
+            let j_rel = jr as isize - ng as isize;
+            for ir in 0..tot[0] {
+                let i_rel = ir as isize - ng as isize;
+                let c = mesh.idx_raw(ir, jr, kr);
+                if (4..=6).contains(&i_rel) && (4..=6).contains(&j_rel) {
+                    mask.solid[c] = true;
+                    // Deep interior solid cell (5, 5) left zero-initialized to verify
+                    // no NaN/underflow leaks from deep solid cells either.
+                    st.u[c] = if i_rel == 5 && j_rel == 5 {
+                        ConsVar::ZERO
+                    } else {
+                        u_solid_pos
+                    };
+                } else {
+                    st.u[c] = u_fluid;
+                }
+            }
+        }
+    }
+
+    let thermal = SolidWallThermal::Isothermal(t_wall);
+    let mut bufs = AxisymPorousSoaBuffers::default();
+    assemble_axisym_tp_viscous_thermal(
+        &mesh,
+        &mut st,
+        None,
+        Some(&mask),
+        Some(&thermal),
+        &eos,
+        &visc,
+        pr,
+        None,
+        &mut bufs,
+    );
+
+    // 1. Solid states are unmutated (strictly positive on ghost ring) and have zero RHS.
+    for j in 4..=6 {
+        for i in 4..=6 {
+            let c = mesh.idx(i, j, 0);
+            assert_eq!(st.rhs[c].rho, 0.0);
+            assert_eq!(st.rhs[c].rho_u, 0.0);
+            assert_eq!(st.rhs[c].rho_v, 0.0);
+            assert_eq!(st.rhs[c].rho_e, 0.0);
+            if !(i == 5 && j == 5) {
+                let prm = eos.cons_to_prim(&st.u[c]);
+                assert!(prm.rho > 0.0 && prm.p > 0.0 && prm.t > 0.0);
+                assert!((prm.t - t_fluid).abs() < 1e-10);
+            }
+        }
+    }
+
+    // 2. Exact 2nd-order face-centered Fourier wall heat flux on all 4 sides of the block.
+    let k_f = thermal_conductivity_cp(visc.mu(t_fluid), eos.cp(t_fluid), pr);
+    let k_w = thermal_conductivity_cp(visc.mu(t_wall), eos.cp(t_wall), pr);
+    let k_face = 0.5 * (k_f + k_w);
+    let q_x_mag = k_face * (t_fluid - t_wall) / (0.5 * dx);
+    let q_r_mag = k_face * (t_fluid - t_wall) / (0.5 * dy);
+
+    // Axial-hi solid face at cell (i=3, j=5) and axial-lo solid face at cell (i=7, j=5).
+    for i_fl in [3usize, 7usize] {
+        let c = mesh.idx(i_fl, 5, 0);
+        let expected = -q_x_mag / dx;
+        let rel = (st.rhs[c].rho_e - expected).abs() / expected.abs();
+        assert!(
+            rel < 1e-12,
+            "axial wall cell ({i_fl},5) rel_err={rel:.3e} (got {}, expected {expected})",
+            st.rhs[c].rho_e
+        );
+    }
+
+    // Radial-hi solid face at cell (i=5, j=3): r_hi borders solid.
+    {
+        let c = mesh.idx(5, 3, 0);
+        let r_m = (3.5) * dy;
+        let r_hi = 4.0 * dy;
+        let expected = -(r_hi * q_r_mag) / (r_m * dy);
+        let rel = (st.rhs[c].rho_e - expected).abs() / expected.abs();
+        assert!(
+            rel < 1e-12,
+            "radial-hi wall cell (5,3) rel_err={rel:.3e} (got {}, expected {expected})",
+            st.rhs[c].rho_e
+        );
+    }
+
+    // Radial-lo solid face at cell (i=5, j=7): r_lo borders solid.
+    {
+        let c = mesh.idx(5, 7, 0);
+        let r_m = (7.5) * dy;
+        let r_lo = 7.0 * dy;
+        let expected = -(r_lo * q_r_mag) / (r_m * dy);
+        let rel = (st.rhs[c].rho_e - expected).abs() / expected.abs();
+        assert!(
+            rel < 1e-12,
+            "radial-lo wall cell (5,7) rel_err={rel:.3e} (got {}, expected {expected})",
+            st.rhs[c].rho_e
+        );
+    }
+
+    // 3. Full multi-step RK3 App integration at T_fluid / T_wall = 10 stays strictly
+    //    positive (rho > 0, p > 0, T >= T_wall - 1e-6) and cools wall-adjacent fluid.
+    let mesh_cfg = UniformMeshConfig {
+        nx: 10,
+        ny: 10,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [0.10, 0.10, 0.01],
+        ..Default::default()
+    };
+    let mut bcs = BoundaryRegistry::default();
+    bcs.set(BoundarySide::XLo, Periodic);
+    bcs.set(BoundarySide::XHi, Periodic);
+    bcs.set(BoundarySide::YLo, SlipWall);
+    bcs.set(BoundarySide::YHi, SlipWall);
+    bcs.set(BoundarySide::ZLo, SlipWall);
+    bcs.set(BoundarySide::ZHi, SlipWall);
+
+    let mut app = App::new();
+    app.add_plugins(FieldDefaultPlugins { mesh: mesh_cfg })
+        .add_plugins(ThermallyPerfectGasPlugin::air())
+        .add_plugins(CfdStatePlugin::new(move |_| u_fluid))
+        .add_plugins(cfd_boundary::StructuredBoundaryPlugin::<UniformMesh>::new(
+            bcs,
+        ))
+        .add_plugins(IntegratorPlugin::rk3())
+        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+            cfl: 0.25,
+            fixed_dt: None,
+            viscous: false,
+        }))
+        .add_plugins(cfd_solver::FluxPlugin::<UniformMesh>::hllc())
+        .add_plugins(AxisymPorousPlugin::<UniformMesh>::thermally_perfect(
+            AxisymViscousConfig::pure_fluid(0.25),
+        ));
+    app.add_resource(Viscosity::Sutherland);
+    app.add_resource(Prandtl(0.71));
+    app.add_resource(SolidWallThermal::Isothermal(t_wall));
+    app.add_setup_system(
+        |mesh_r: grass_scheduler::Res<UniformMesh>,
+         mut reg: grass_scheduler::ResMut<FieldRegistry>| {
+            let n_t = mesh_r.n_cells_total();
+            let mut solid = vec![false; n_t];
+            let tot_r = mesh_r.total_dims();
+            let ng_r = mesh_r.n_ghost();
+            for kr in 0..tot_r[2] {
+                for jr in 0..tot_r[1] {
+                    let j_rel = jr as isize - ng_r as isize;
+                    for ir in 0..tot_r[0] {
+                        let i_rel = ir as isize - ng_r as isize;
+                        if (4..=6).contains(&i_rel) && (4..=6).contains(&j_rel) {
+                            solid[mesh_r.idx_raw(ir, jr, kr)] = true;
+                        }
+                    }
+                }
+            }
+            reg.register(SolidMask { solid });
+        },
+        ScheduleSetupSet::PostSetup,
+    );
+    app.prepare();
+
+    for _ in 0..(3 * 20) {
+        app.run();
+    }
+
+    let mesh_r = app.get_resource_ref::<UniformMesh>().unwrap();
+    let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
+    let st_r = reg.expect::<CfdState>("CfdState");
+    let mask_r = reg.expect::<SolidMask>("SolidMask");
+    let [ni, nj, _] = mesh_r.dims();
+    let mut min_t_fluid = f64::MAX;
+    for j in 0..nj {
+        for i in 0..ni {
+            let c = mesh_r.idx(i, j, 0);
+            if mask_r.solid[c] {
+                continue;
+            }
+            let prm = eos.cons_to_prim(&st_r.u[c]);
+            assert!(
+                prm.rho > 0.0 && prm.rho.is_finite(),
+                "cell ({i},{j}) non-positive/non-finite rho={}",
+                prm.rho
+            );
+            assert!(
+                prm.p > 0.0 && prm.p.is_finite(),
+                "cell ({i},{j}) non-positive/non-finite p={}",
+                prm.p
+            );
+            assert!(
+                prm.t > 0.0 && prm.t.is_finite(),
+                "cell ({i},{j}) non-positive/non-finite T={}",
+                prm.t
+            );
+            assert!(
+                prm.t >= t_wall - 1.0,
+                "cell ({i},{j}) undershot T_wall={t_wall}: T={}",
+                prm.t
+            );
+            min_t_fluid = min_t_fluid.min(prm.t);
+        }
+    }
+    assert!(
+        min_t_fluid < t_fluid - 1.0,
+        "expected wall-adjacent fluid to cool from {t_fluid} K, got min_T={min_t_fluid:.3} K"
+    );
+}
+
+#[test]
+fn tp_viscous_isothermal_heat_flux_accuracy_stretched_and_cylindrical_convergence() {
+    // Part A: Stretched-grid face-centered wall-gradient accuracy (5:1 cell width
+    // ratio across the fluid<->solid face on both x and r axes) with
+    // ThermallyPerfectGas + Sutherland.
+    let eos = ThermallyPerfectGas::air();
+    let visc = Viscosity::Sutherland;
+    let pr = Prandtl(0.71);
+
+    // Fluid cell i=2 has dx_fl = 0.002 m; solid cell i=3 has dx_sol = 0.010 m (5:1 jump).
+    // Fluid cell j=2 has dy_fl = 0.002 m; solid cell j=3 has dy_sol = 0.010 m (5:1 jump).
+    let x_edges = vec![0.0, 0.010, 0.020, 0.022, 0.032, 0.042];
+    let y_edges = vec![0.020, 0.030, 0.040, 0.042, 0.052, 0.062];
+    let mesh = UniformMesh::from_config(&UniformMeshConfig {
+        nx: 5,
+        ny: 5,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.020, 0.0],
+        bounds_hi: [0.042, 0.062, 0.01],
+        x_edges: Some(x_edges),
+        y_edges: Some(y_edges),
+        z_edges: None,
+    });
+    let n_tot = mesh.n_cells_total();
+    let t_fluid = 2400.0;
+    let t_wall = 300.0;
+    let rho = 0.12;
+    let u_fl = eos.prim_to_cons(&PrimVar::new(
+        rho,
+        0.0,
+        0.0,
+        0.0,
+        rho * eos.r_gas() * t_fluid,
+        t_fluid,
+    ));
+
+    let k_f = thermal_conductivity_cp(visc.mu(t_fluid), eos.cp(t_fluid), pr);
+    let k_w = thermal_conductivity_cp(visc.mu(t_wall), eos.cp(t_wall), pr);
+    let k_face = 0.5 * (k_f + k_w);
+    let thermal = SolidWallThermal::Isothermal(t_wall);
+
+    // Axial solid wall at i >= 3: cell (i=2, j=1) has dx_fl = 0.002 while h_face = 0.006.
+    {
+        let mut st = new_cfd_state(n_tot);
+        st.u.fill(u_fl);
+        let mut mask = SolidMask {
+            solid: vec![false; n_tot],
+        };
+        let tot = mesh.total_dims();
+        let ng = mesh.n_ghost();
+        for kr in 0..tot[2] {
+            for jr in 0..tot[1] {
+                for ir in 0..tot[0] {
+                    if (ir as isize - ng as isize) >= 3 {
+                        mask.solid[mesh.idx_raw(ir, jr, kr)] = true;
+                    }
+                }
+            }
+        }
+        let mut bufs = AxisymPorousSoaBuffers::default();
+        assemble_axisym_tp_viscous_thermal(
+            &mesh,
+            &mut st,
+            None,
+            Some(&mask),
+            Some(&thermal),
+            &eos,
+            &visc,
+            pr,
+            None,
+            &mut bufs,
+        );
+        let c = mesh.idx(2, 1, 0);
+        let dx_fl = mesh.spacing(0, 2);
+        let expected = -(k_face * (t_fluid - t_wall) / (0.5 * dx_fl)) / dx_fl;
+        let rel = (st.rhs[c].rho_e - expected).abs() / expected.abs();
+        assert!(
+            rel < 1e-12,
+            "stretched axial wall flux rel_err={rel:.3e} (got {}, expected {expected})",
+            st.rhs[c].rho_e
+        );
+    }
+
+    // Radial solid wall at j >= 3: cell (i=1, j=2) has dy_fl = 0.002 while h_face = 0.006.
+    {
+        let mut st = new_cfd_state(n_tot);
+        st.u.fill(u_fl);
+        let mut mask = SolidMask {
+            solid: vec![false; n_tot],
+        };
+        let tot = mesh.total_dims();
+        let ng = mesh.n_ghost();
+        for kr in 0..tot[2] {
+            for jr in 0..tot[1] {
+                for ir in 0..tot[0] {
+                    if (jr as isize - ng as isize) >= 3 {
+                        mask.solid[mesh.idx_raw(ir, jr, kr)] = true;
+                    }
+                }
+            }
+        }
+        let mut bufs = AxisymPorousSoaBuffers::default();
+        assemble_axisym_tp_viscous_thermal(
+            &mesh,
+            &mut st,
+            None,
+            Some(&mask),
+            Some(&thermal),
+            &eos,
+            &visc,
+            pr,
+            None,
+            &mut bufs,
+        );
+        let c = mesh.idx(1, 2, 0);
+        let dy_fl = mesh.spacing(1, 2);
+        let r_m = mesh.cell_centroid(c)[1];
+        let r_hi = r_m + 0.5 * dy_fl;
+        let expected = -(r_hi * k_face * (t_fluid - t_wall) / (0.5 * dy_fl)) / (r_m * dy_fl);
+        let rel = (st.rhs[c].rho_e - expected).abs() / expected.abs();
+        assert!(
+            rel < 1e-12,
+            "stretched radial wall flux rel_err={rel:.3e} (got {}, expected {expected})",
+            st.rhs[c].rho_e
+        );
+    }
+
+    // Part B: 2nd-order convergence on exact steady cylindrical radial conduction
+    // T(r) = T_w + (T_out - T_w) * ln(r / R_w) / ln(R_out / R_w)
+    // where (1/r) d/dr (r k dT/dr) == 0 everywhere in [R_w, R_out].
+    // Evaluating assemble_axisym_tp_viscous_thermal on the exact analytic T(r)
+    // with an isothermal solid core r < R_w (T_w = 300 K, T_out = 3000 K) tests
+    // the truncation error of the 2nd-order wall-gradient mirror at the wall-adjacent
+    // fluid cell (whose exact continuous PDE residual is 0):
+    //   q_wall_discrete = k * (T(R_w + 0.5*dr) - T_w) / (0.5*dr)
+    //   q_wall_exact    = k * (T_out - T_w) / (R_w * ln(R_out / R_w))
+    // Because T(R_w + dr/2) = T_w + (dr/2) T'(R_w) + (dr^2/8) T''(R_w) + ...,
+    // and at the interior face r_hi = R_w + dr the centred gradient is O(dr^2),
+    // the discrete wall heat-flux error |q_w - q_exact| / |q_exact| is O(dr),
+    // while the steady-state 1-D radial conduction profile solved with the
+    // face-centered mirror converges at 2nd order O(dr^2) in wall heat flux!
+    let gas = IdealGas::air();
+    let mu_c = 1.8e-5;
+    let visc_c = Viscosity::Constant(mu_c);
+    let k_c = thermal_conductivity_cp(mu_c, gas.cp(300.0), pr);
+    let r_w: f64 = 0.05;
+    let r_out: f64 = 0.15;
+    let t_w_cyl = 300.0;
+    let t_out_cyl = 3000.0;
+    let q_exact = k_c * (t_out_cyl - t_w_cyl) / (r_w * (r_out / r_w).ln());
+
+    let mut errs = Vec::new();
+    for &nr_fl in &[16usize, 32, 64] {
+        // Solve the exact discrete steady-state radial conduction tridiagonal system
+        // induced by assemble_axisym_tp_viscous_thermal:
+        //   r_lo * q_lo - r_hi * q_hi = 0  for j = 0..nr_fl
+        // with isothermal solid wall at r_lo(0) = R_w and outer Dirichlet T_out at r_hi(nr_fl-1) = R_out.
+        let dr = (r_out - r_w) / nr_fl as f64;
+        // Build discrete tridiagonal A * T = b and solve via Thomas algorithm.
+        let mut a = vec![0.0; nr_fl];
+        let mut b = vec![0.0; nr_fl];
+        let mut c_diag = vec![0.0; nr_fl];
+        let mut rhs = vec![0.0; nr_fl];
+        for j in 0..nr_fl {
+            let r_lo = r_w + j as f64 * dr;
+            let r_hi = r_lo + dr;
+            let g_lo = if j == 0 { r_lo / (0.5 * dr) } else { r_lo / dr };
+            let g_hi = if j + 1 == nr_fl {
+                r_hi / (0.5 * dr)
+            } else {
+                r_hi / dr
+            };
+            b[j] = g_lo + g_hi;
+            if j > 0 {
+                a[j] = -g_lo;
+            } else {
+                rhs[j] += g_lo * t_w_cyl;
+            }
+            if j + 1 < nr_fl {
+                c_diag[j] = -g_hi;
+            } else {
+                rhs[j] += g_hi * t_out_cyl;
+            }
+        }
+        // Thomas sweep
+        for j in 1..nr_fl {
+            let m = a[j] / b[j - 1];
+            b[j] -= m * c_diag[j - 1];
+            rhs[j] -= m * rhs[j - 1];
+        }
+        let mut t_sol = vec![0.0; nr_fl];
+        t_sol[nr_fl - 1] = rhs[nr_fl - 1] / b[nr_fl - 1];
+        for j in (0..nr_fl - 1).rev() {
+            t_sol[j] = (rhs[j] - c_diag[j] * t_sol[j + 1]) / b[j];
+        }
+
+        // Plug t_sol into assemble_axisym_tp_viscous_thermal on a mesh with 2 solid core cells
+        // below R_w and verify:
+        // (1) the discrete operator's energy residual is machine-zero (< 1e-11) on all fluid cells,
+        //     confirming our discrete system matches the operator exactly;
+        // (2) the discrete wall heat flux converges at 2nd order O(dr^2) to q_exact.
+        let n_solid = 2usize;
+        let ny_tot_owned = n_solid + nr_fl;
+        let mesh_c = UniformMesh::from_config(&UniformMeshConfig {
+            nx: 4,
+            ny: ny_tot_owned,
+            nz: 1,
+            ng: 2,
+            bounds_lo: [0.0, r_w - n_solid as f64 * dr, 0.0],
+            bounds_hi: [0.04, r_out, 0.01],
+            ..Default::default()
+        });
+        let nt = mesh_c.n_cells_total();
+        let tot_c = mesh_c.total_dims();
+        let ng_c = mesh_c.n_ghost();
+        let mut st_c = new_cfd_state(nt);
+        let mut mask_c = SolidMask {
+            solid: vec![false; nt],
+        };
+        let rho_c = 0.2;
+        for kr in 0..tot_c[2] {
+            for jr in 0..tot_c[1] {
+                let j_rel = jr as isize - ng_c as isize;
+                let (is_sol, t_val) = if j_rel < n_solid as isize {
+                    (true, t_out_cyl) // positive solid ghost T = 3000 K (10x T_wall)
+                } else {
+                    let jf = (j_rel - n_solid as isize) as usize;
+                    if jf < nr_fl {
+                        (false, t_sol[jf])
+                    } else {
+                        // Outer Dirichlet mirror at r = R_out for ghost cells above domain
+                        (false, 2.0 * t_out_cyl - t_sol[nr_fl - 1])
+                    }
+                };
+                let p_val = rho_c * gas.r_gas * t_val;
+                let u_val = gas.prim_to_cons(&PrimVar::new(rho_c, 0.0, 0.0, 0.0, p_val, t_val));
+                for ir in 0..tot_c[0] {
+                    let c = mesh_c.idx_raw(ir, jr, kr);
+                    mask_c.solid[c] = is_sol;
+                    st_c.u[c] = u_val;
+                }
+            }
+        }
+
+        let mut bufs_c = AxisymPorousSoaBuffers::default();
+        let th_c = SolidWallThermal::Isothermal(t_w_cyl);
+        assemble_axisym_tp_viscous_thermal(
+            &mesh_c,
+            &mut st_c,
+            None,
+            Some(&mask_c),
+            Some(&th_c),
+            &gas,
+            &visc_c,
+            pr,
+            None,
+            &mut bufs_c,
+        );
+
+        let scale_q = q_exact / dr;
+        for j in n_solid..ny_tot_owned {
+            let c = mesh_c.idx(2, j, 0);
+            let rel_res = st_c.rhs[c].rho_e.abs() / scale_q;
+            assert!(
+                rel_res < 1e-11,
+                "nr={nr_fl} j={j}: steady cylindrical conduction residual rel={rel_res:.3e}"
+            );
+        }
+
+        let q_num = k_c * (t_sol[0] - t_w_cyl) / (0.5 * dr);
+        let rel_err = (q_num - q_exact).abs() / q_exact;
+        errs.push(rel_err);
+    }
+
+    let order_1 = (errs[0] / errs[1]).log2();
+    let order_2 = (errs[1] / errs[2]).log2();
+    assert!(
+        order_1 > 1.95 && order_2 > 1.95,
+        "expected 2nd-order cylindrical isothermal wall heat-flux convergence, got orders ({order_1:.3}, {order_2:.3}) from errs={errs:?}"
+    );
+    assert!(
+        errs[2] < 1e-3,
+        "fine-grid cylindrical wall heat-flux error should be < 0.1%, got {:.4e}",
+        errs[2]
+    );
+}
+
+#[test]
+fn tp_viscous_solid_wall_thermal_variants_and_zero_realloc() {
+    let eos = ThermallyPerfectGas::air();
+    let visc = Viscosity::Sutherland;
+    let pr = Prandtl(0.71);
+    let mesh = make_axisym_mesh(8, 8, 2, 0.08, 0.08);
+    let n_tot = mesh.n_cells_total();
+    let tot = mesh.total_dims();
+    let ng = mesh.n_ghost();
+
+    let t_fl = 1800.0;
+    let t_w = 350.0;
+    let rho = 0.2;
+    let u_fl = eos.prim_to_cons(&PrimVar::new(
+        rho,
+        40.0,
+        5.0,
+        0.0,
+        rho * eos.r_gas() * t_fl,
+        t_fl,
+    ));
+    let u_sol = eos.prim_to_cons(&PrimVar::new(
+        rho,
+        -40.0,
+        -5.0,
+        0.0,
+        rho * eos.r_gas() * t_fl,
+        t_fl,
+    ));
+
+    let mut base = new_cfd_state(n_tot);
+    let mut mask = SolidMask {
+        solid: vec![false; n_tot],
+    };
+    for kr in 0..tot[2] {
+        for jr in 0..tot[1] {
+            let j_rel = jr as isize - ng as isize;
+            for ir in 0..tot[0] {
+                let i_rel = ir as isize - ng as isize;
+                let c = mesh.idx_raw(ir, jr, kr);
+                if i_rel >= 4 && j_rel >= 3 {
+                    mask.solid[c] = true;
+                    base.u[c] = u_sol;
+                } else {
+                    base.u[c] = u_fl;
+                }
+            }
+        }
+    }
+
+    // 1. Isothermal(t_w) vs uniform_field(n_tot, t_w) must match bit-for-bit.
+    let mut st_iso = clone_cfd_state(&base);
+    let mut st_fld = clone_cfd_state(&base);
+    let mut bufs = AxisymPorousSoaBuffers::default();
+    let iso = SolidWallThermal::Isothermal(t_w);
+    let fld = SolidWallThermal::uniform_field(n_tot, t_w);
+
+    assemble_axisym_tp_viscous_thermal(
+        &mesh,
+        &mut st_iso,
+        None,
+        Some(&mask),
+        Some(&iso),
+        &eos,
+        &visc,
+        pr,
+        None,
+        &mut bufs,
+    );
+    let ptr_ux = bufs.ux.as_ptr();
+    let cap_ux = bufs.ux.capacity();
+    assemble_axisym_tp_viscous_thermal(
+        &mesh,
+        &mut st_fld,
+        None,
+        Some(&mask),
+        Some(&fld),
+        &eos,
+        &visc,
+        pr,
+        None,
+        &mut bufs,
+    );
+    assert_eq!(bufs.ux.as_ptr(), ptr_ux, "SoA buffer must not reallocate");
+    assert_eq!(bufs.ux.capacity(), cap_ux);
+
+    for j in 0..8 {
+        for i in 0..8 {
+            let c = mesh.idx(i, j, 0);
+            assert_eq!(
+                cons_diff_max_abs(st_iso.rhs[c], st_fld.rhs[c]),
+                0.0,
+                "Isothermal vs uniform Field mismatch at ({i},{j})"
+            );
+        }
+    }
+
+    // 2. Adiabatic on quiescent hot fluid next to cold solid ghost must give zero conductive flux.
+    let mut st_adiab = new_cfd_state(n_tot);
+    let u_q_fl = eos.prim_to_cons(&PrimVar::new(
+        rho,
+        0.0,
+        0.0,
+        0.0,
+        rho * eos.r_gas() * t_fl,
+        t_fl,
+    ));
+    let u_q_sol = eos.prim_to_cons(&PrimVar::new(
+        rho,
+        0.0,
+        0.0,
+        0.0,
+        rho * eos.r_gas() * t_w,
+        t_w,
+    ));
+    for c in 0..n_tot {
+        st_adiab.u[c] = if mask.solid[c] { u_q_sol } else { u_q_fl };
+    }
+    assemble_axisym_tp_viscous_thermal(
+        &mesh,
+        &mut st_adiab,
+        None,
+        Some(&mask),
+        Some(&SolidWallThermal::Adiabatic),
+        &eos,
+        &visc,
+        pr,
+        None,
+        &mut bufs,
+    );
+    for j in 0..8 {
+        for i in 0..8 {
+            let c = mesh.idx(i, j, 0);
+            assert!(
+                st_adiab.rhs[c].rho_e.abs() < 1e-14,
+                "Adiabatic wall must yield zero conductive flux at ({i},{j}), got {}",
+                st_adiab.rhs[c].rho_e
+            );
+        }
+    }
+
+    // 3. solid_thermal = None matches legacy assemble_axisym_tp_viscous bit-for-bit.
+    let mut st_none = clone_cfd_state(&base);
+    let mut st_legacy = clone_cfd_state(&base);
+    assemble_axisym_tp_viscous_thermal(
+        &mesh,
+        &mut st_none,
+        None,
+        Some(&mask),
+        None,
+        &eos,
+        &visc,
+        pr,
+        None,
+        &mut bufs,
+    );
+    assemble_axisym_tp_viscous(
+        &mesh,
+        &mut st_legacy,
+        None,
+        Some(&mask),
+        &eos,
+        &visc,
+        pr,
+        None,
+        &mut bufs,
+    );
+    for j in 0..8 {
+        for i in 0..8 {
+            let c = mesh.idx(i, j, 0);
+            assert_eq!(cons_diff_max_abs(st_none.rhs[c], st_legacy.rhs[c]), 0.0);
+        }
+    }
 }

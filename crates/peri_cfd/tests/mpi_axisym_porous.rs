@@ -40,7 +40,7 @@ use cfd_solver::{
     CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin, SolverState,
     ThermallyPerfectGasPlugin,
 };
-use cfd_state::{CfdState, ConsVar, PrimVar, SolidMask};
+use cfd_state::{CfdState, ConsVar, PrimVar, SolidMask, SolidWallThermal};
 use field_core::{
     BoundarySide, CommPlugin, FieldRegistry, FieldRegistryPlugin, FvMesh, HaloPeriodicity,
     HaloTopology, StructuredMesh, UniformMesh, UniformMeshConfig, UniformMeshPlugin, Vec3,
@@ -1338,6 +1338,153 @@ fn run_axisym_lts_clamp_porous_mpi(comm: &CommHandle) {
     }
 }
 
+fn run_axisym_tp_viscous_isothermal_ibm_mpi(comm: &CommHandle) {
+    // 1/2/4-rank MPI invariance for SolidWallThermal::Isothermal at T_fluid / T_wall = 10
+    // (3000 K vs 300 K) with ThermallyPerfectGas::air() + Viscosity::Sutherland across
+    // an immersed solid block straddling both X and Y rank cuts, on both uniform and
+    // stretched meshes.
+    let lx = 0.16;
+    let r_lo = 0.04;
+    let r_hi = 0.16;
+    let lr = r_hi - r_lo;
+    let t_wall = 300.0;
+    let t_fluid_nom = 3000.0;
+
+    let uniform_cfg = UniformMeshConfig {
+        nx: 16,
+        ny: 12,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, r_lo, 0.0],
+        bounds_hi: [lx, r_hi, 0.01],
+        ..Default::default()
+    };
+
+    let x_edges = stretched_wall_edges_mpi(16, lx, 3.0);
+    let y_edges: Vec<f64> = stretched_wall_edges_mpi(12, lr, 3.0)
+        .into_iter()
+        .map(|y| r_lo + y)
+        .collect();
+    let stretched_cfg = UniformMeshConfig {
+        nx: 16,
+        ny: 12,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, r_lo, 0.0],
+        bounds_hi: [lx, r_hi, 0.01],
+        x_edges: Some(x_edges),
+        y_edges: Some(y_edges),
+        z_edges: None,
+    };
+
+    for (label, mesh_cfg) in [
+        ("axisym_tp_isothermal_ibm_t10_uniform", uniform_cfg),
+        ("axisym_tp_isothermal_ibm_t10_stretched", stretched_cfg),
+    ] {
+        let build_app = |use_mpi: bool| -> App {
+            let gas = ThermallyPerfectGas::air();
+            let init_fn = move |x: Vec3| -> ConsVar {
+                let p = 20_000.0;
+                let t = t_fluid_nom
+                    + 180.0 * (TAU * x[0] / lx).sin() * (TAU * (x[1] - r_lo) / lr).cos();
+                let rho = p / (gas.r_gas() * t);
+                let ux = 60.0 + 15.0 * (TAU * x[0] / lx).cos();
+                let ur = 12.0 * (TAU * (x[1] - r_lo) / lr).sin();
+                gas.prim_to_cons(&PrimVar::new(rho, ux, ur, 0.0, p, t))
+            };
+
+            let mut bcs = BoundaryRegistry::default();
+            bcs.set(BoundarySide::XLo, Periodic);
+            bcs.set(BoundarySide::XHi, Periodic);
+            bcs.set(BoundarySide::YLo, Periodic);
+            bcs.set(BoundarySide::YHi, Periodic);
+            bcs.set(BoundarySide::ZLo, SlipWall);
+            bcs.set(BoundarySide::ZHi, SlipWall);
+
+            let mesh_plugin = UniformMeshPlugin::new(mesh_cfg.clone())
+                .with_halo_topology(HaloTopology::Full26)
+                .with_halo_periodicity(HaloPeriodicity::on([true, true, false]));
+            let mut app = App::new();
+            if use_mpi {
+                app.add_plugins(CommPlugin)
+                    .add_plugins(FieldRegistryPlugin)
+                    .add_plugins(mesh_plugin);
+            } else {
+                app.add_plugins(SerialCommPlugin)
+                    .add_plugins(FieldRegistryPlugin)
+                    .add_plugins(mesh_plugin);
+            }
+
+            app.add_plugins(ThermallyPerfectGasPlugin::air())
+                .add_plugins(CfdStatePlugin::new(init_fn))
+                .add_plugins(cfd_boundary::StructuredBoundaryPlugin::<UniformMesh>::new(
+                    bcs,
+                ))
+                .add_plugins(IntegratorPlugin::rk3())
+                .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+                    cfl: 0.25,
+                    fixed_dt: None,
+                    viscous: false,
+                }))
+                .add_plugins(cfd_solver::FluxPlugin::<UniformMesh>::hllc())
+                .add_plugins(AxisymPorousPlugin::<UniformMesh>::thermally_perfect(
+                    AxisymViscousConfig::pure_fluid(0.25),
+                ));
+            app.add_resource(Viscosity::Sutherland);
+            app.add_resource(Prandtl(0.71));
+            app.add_resource(SolidWallThermal::Isothermal(t_wall));
+            app.add_setup_system(setup_block_solid_mask, ScheduleSetupSet::PostSetup);
+            app.prepare();
+            app
+        };
+
+        let mut mpi_app = build_app(true);
+        let mut ser_app = build_app(false);
+
+        for _ in 0..(3 * 4) {
+            mpi_app.run();
+            ser_app.run();
+        }
+
+        // Verify positivity (no underflow at T_fluid / T_wall = 10) on every owned fluid cell.
+        {
+            let eos = ThermallyPerfectGas::air();
+            let mesh = mpi_app.get_resource_ref::<UniformMesh>().unwrap();
+            let reg = mpi_app.get_resource_ref::<FieldRegistry>().unwrap();
+            let st = reg.expect::<CfdState>("CfdState");
+            let mask = reg.expect::<SolidMask>("SolidMask");
+            let [ni, nj, _] = mesh.dims();
+            let mut local_min_t = f64::MAX;
+            for j in 0..nj {
+                for i in 0..ni {
+                    let c = mesh.idx(i, j, 0);
+                    if mask.solid[c] {
+                        continue;
+                    }
+                    let prm = eos.cons_to_prim(&st.u[c]);
+                    assert!(
+                        prm.rho > 0.0 && prm.rho.is_finite()
+                            && prm.p > 0.0 && prm.p.is_finite()
+                            && prm.t > 0.0 && prm.t.is_finite(),
+                        "{label} rank {}/{}: non-positive/non-finite state at ({i},{j}): {:?}",
+                        comm.rank(),
+                        comm.size(),
+                        prm
+                    );
+                    local_min_t = local_min_t.min(prm.t);
+                }
+            }
+            let global_min_t = -comm.all_reduce_max(-local_min_t);
+            assert!(
+                global_min_t >= t_wall - 1.0 && global_min_t < t_fluid_nom - 1.0,
+                "{label}: expected positive wall cooling without underflow, got global_min_T={global_min_t:.3} K"
+            );
+        }
+
+        compare_mpi_vs_serial(comm, label, &mesh_cfg, &mpi_app, &ser_app, 1e-12, 1e-13);
+    }
+}
+
 #[test]
 fn mpi_axisym_porous_invariance() {
     let comm = CommHandle::new();
@@ -1348,6 +1495,7 @@ fn mpi_axisym_porous_invariance() {
     run_axisym_tp_viscous_porous_mpi(&comm, ViscousPorosityScaling::InterfaceAware);
     run_axisym_tp_viscous_porous_mpi(&comm, ViscousPorosityScaling::FaceEps);
     run_axisym_tp_viscous_pure_fluid_solid_mask_mpi(&comm);
+    run_axisym_tp_viscous_isothermal_ibm_mpi(&comm);
     run_axisym_lts_stretched_periodic_exact_mpi(&comm);
     run_axisym_lts_stretched_porous_steady_state_mpi(&comm);
     run_axisym_lts_impermeable_limit_mpi(&comm);
