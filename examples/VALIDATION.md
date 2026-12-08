@@ -236,7 +236,7 @@ in `--release` mode on **`mini-1` / `mini-2`** (`aarch64-apple-darwin`).
 
 | Benchmark | Evidence tier | Measured result | Pass band | Status |
 |---|---|---|---|---|
-| [`bench_f6_fraction_interface_heatflux`](bench_f6_fraction_interface_heatflux/README.md) (Couette, Flat Plate, Mach 5 Cylinder, Sutherland, Conjugate `peri_thermal`, Global Energy) | Analytical + cross-code (`dev_field_efvm` `IsothermalWall` / `IsothermalGhostCellIbmPlugin` / `GhostCellIbmPlugin` + `SolidWallThermal::Field` + `SolidWallInviscidFluxPlugin`) | **Global energy conservation:** `5.98e-16 – 9.96e-16` (constant-property) and `1.17e-15 – 1.67e-15` (Sutherland + active `peri_thermal`, **PASS**). **Couette (`Br = 2.261`):** `-0.0086%` / `-0.0087%` at `Ny = 64` (**PASS**). **Flat plate (`Re_L = 2000`):** `L3` (`144×72`) `-0.42%` vs BP / `+1.36%` vs sharp (**PASS**). **Mach 5 cylinder (constant-property `C3`, `120×72`):** `+5.80%` `q_stag` / `+5.05%` `Q_span` vs sharp IBM (**PASS**). **Sutherland (`Viscosity::Sutherland`, `Pr = 0.71`):** Couette (`300–900 K`) `-0.028%` at `Ny = 32`; Mach 5 cylinder (`μ` ratio `3.56×`, `C3` `120×72`) **`+4.32%` `q_stag` (`6.36e3` vs `6.10e3`) / `+3.87%` `Q_span` (`4.22e2` vs `4.06e2`)** vs sharp IBM (**PASS**). **Conjugate `peri_thermal` (`CONJUGATE_IMPERMEABLE`):** 1-D Sutherland Couette (`T_w^* = 691.07 K`, `Ny = 32`) `Trilinear` `-3.01%` `dT_w` / **`+1.06%` `q_w`**, `QuadraticBSpline` `-3.17%` `dT_w` / **`+0.99%` `q_w`** (**PASS**); 2-D Mach 5 cylinder (`C3` `120×72`, `k_s = 0.25`, `Trilinear`) **`+2.77%` `q_stag` (`3.394e3` vs `3.302e3`) / `+1.91%` `Q_span` (`280.50` vs `275.24`) / `-2.73%` `dT_w,stag` (`747.36` vs `759.94 K`)**, `cons_err = 0.000e0` (**PASS**) | Energy `≤ 1e-13`; Couette & 1-D CHT `≤ 5%` (`≤ 2%` fine); flat plate, cylinder & 2-D CHT `≤ 10%` | **PASS** (all 6 gates) |
+| [`bench_f6_fraction_interface_heatflux`](bench_f6_fraction_interface_heatflux/README.md) (Couette, Flat Plate, Mach 5 Cylinder, Sutherland, Conjugate `peri_thermal`, Global Energy) | Analytical + cross-code (`dev_field_efvm` `IsothermalWall` / `IsothermalGhostCellIbmPlugin` / `GhostCellIbmPlugin` + `SolidWallThermal::Field` + `SolidWallInviscidFluxPlugin`) | **Global energy conservation:** `5.98e-16 – 9.96e-16` (constant-property) and `1.17e-15 – 1.67e-15` (Sutherland + active `peri_thermal`, **PASS**). **Couette (`Br = 2.261`):** `-0.0086%` / `-0.0087%` at `Ny = 64` (**PASS**). **Flat plate (`Re_L = 2000`):** `L3` (`144×72`) `-0.42%` vs BP / `+1.36%` vs sharp (**PASS**). **Mach 5 cylinder (constant-property `C3`, `120×72`):** `+5.80%` `q_stag` / `+5.05%` `Q_span` vs sharp IBM (**PASS**). **Sutherland (`Viscosity::Sutherland`, `Pr = 0.71`):** Couette (`300–900 K`) `-0.028%` at `Ny = 32`; Mach 5 cylinder (`μ` ratio `3.56×`, `C3` `120×72`) **`+4.32%` `q_stag` (`6.36e3` vs `6.10e3`) / `+3.87%` `Q_span` (`4.22e2` vs `4.06e2`)** vs sharp IBM (**PASS**). **Conjugate `peri_thermal` (`CONJUGATE_IMPERMEABLE`, `SolidPointImplicitLtnePlugin`, `RadialFixedLayer::mirror` on `r = R_core`):** 1-D Sutherland Couette (`T_w^* = 691.07 K`, `Ny = 32`, `mini-2`) `Trilinear` `-3.18%` `dT_w` / **`+1.18%` `q_w`**, `QuadraticBSpline` `-3.34%` `dT_w` / **`+1.11%` `q_w`** (**PASS**); 2-D Mach 5 cylinder (`C3` `120×72`, `k_s = 0.25`, `Trilinear`, `mini-1`) **`+5.60%` `q_stag` (`3.487e3` vs `3.302e3`) / `+3.97%` `Q_span` (`286.16` vs `275.24`) / `-4.35%` `dT_w,stag` (`739.94` vs `759.94 K`)**, `solid_bal = 1.72%`, `cons_err = 0.000e0` (**PASS**) | Energy `≤ 1e-13`; Couette & 1-D CHT `≤ 5%` (`≤ 2%` fine); flat plate, cylinder & 2-D CHT `≤ 10%` | **PASS** (all 6 gates) |
 
 ![Couette volume-fraction interface diagnostics](bench_f6_fraction_interface_heatflux/plots/couette_diagnostics.png)
 
@@ -260,11 +260,13 @@ at `144×72`), global energy conservation (`≤ 9.96e-16` constant-property;
 cylinder `C1–C3` (`C3` `+5.80%` `q_stag` / `+5.05%` `Q_span`), variable-property
 Sutherland Couette (`-0.028%` at `Ny = 32`) & Mach 5 cylinder (`C3` `+4.32%`
 `q_stag` / `+3.87%` `Q_span`), and conjugate `peri_thermal` 1-D Sutherland
-Couette (`Ny = 32`: `+1.06%` / `+0.99%` `q_w`, `-3.01%` / `-3.17%` `dT_w`) &
-2-D Mach 5 cylinder (`C3` `+2.77%` `q_stag` / `+1.91%` `Q_span` / `-2.73%`
-`dT_w,stag`, `cons_err = 0.000e0`). Remaining honest weaknesses: `NearestCell`
-has higher curved-surface staircase error (`+13.5%` `Q_span` on `C2`) than
-smooth `Trilinear`/`QuadraticBSpline`; on `C2` (`80×48`), `Trilinear` conjugate
-`q_stag` shows a `+10.75%` staircase overshoot (`QuadraticBSpline` is `+8.21%`)
-before converging to `+2.77%` at `C3`; and explicit synchronous solid–gas LTNE
-coupling requires `dt_acc * h_sf / (ρ_s c_s) < 1`.
+Couette (`Ny = 32`, `mini-2`: `+1.18%` / `+1.11%` `q_w`, `-3.18%` / `-3.34%` `dT_w`) &
+2-D Mach 5 cylinder with `RadialFixedLayer::mirror` on `r = R_core` (`C3`, `mini-1`:
+`+5.60%` `q_stag` / `+3.97%` `Q_span` / `-4.35%` `dT_w,stag`, `solid_bal = 1.72%`,
+`cons_err = 0.000e0`). Remaining honest weaknesses: `NearestCell` has higher
+curved-surface staircase error (`+13.5%` `Q_span` on `C2`) than smooth
+`Trilinear`/`QuadraticBSpline`; and on coarse/intermediate cylinder grids
+(`C1` `50×30`, `C2` `80×48`), removing the `O(δ)` constant-core insulation bias
+via `RadialFixedLayer::mirror` exposes a `+10.27%`–`+12.97%` staircase overshoot
+on conjugate `q_stag` (`QuadraticBSpline` `C2` is `+10.28%`, `Q_span` is
+`+0.41%`–`+4.67%`) before converging cleanly inside `≤ 10%` at `C3` (`+5.60%`).

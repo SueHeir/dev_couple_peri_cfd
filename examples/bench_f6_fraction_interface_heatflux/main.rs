@@ -47,7 +47,7 @@ use grass_app::prelude::*;
 use grass_scheduler::prelude::*;
 use peri_atom::PeriAtom;
 use peri_cfd::prelude::*;
-use peri_thermal::boundary::{FixedLayer, Side};
+use peri_thermal::boundary::{FixedLayer, RadialFixedLayer, Side};
 use peri_thermal::kernel::Dim;
 use peri_thermal::{PeriThermalAtom, ThermalConfig};
 use soil_core::{AtomDataRegistry, BoundaryType, Domain};
@@ -3876,6 +3876,29 @@ fn run_conjugate_cyl_fraction(nx: usize, ny: usize, kernel: DepositionKernel) {
         ],
         ..Default::default()
     };
+    // Horizon-thick radial mirror-collar BC on `r = CONJ_CYL_R_CORE` for O(delta^2)
+    // isothermal core accuracy, plus constant clamping of the deep core
+    // (`r < CONJ_CYL_R_CORE - collar_depth`) that has no bonds to the shell.
+    let collar_depth = horizon + 0.1 * dsx.max(dsy);
+    let inner_core_r = (CONJ_CYL_R_CORE - collar_depth).max(0.0);
+    let mut radial_fixed_layers = vec![RadialFixedLayer::mirror(
+        2,
+        [0.0, 0.0, 0.0],
+        Side::Low,
+        CONJ_CYL_R_CORE,
+        collar_depth,
+        CONJ_CYL_T_CORE,
+    )];
+    if inner_core_r > 0.0 {
+        radial_fixed_layers.push(RadialFixedLayer::constant(
+            2,
+            [0.0, 0.0, 0.0],
+            Side::Low,
+            inner_core_r - 1.0e-12,
+            inner_core_r,
+            CONJ_CYL_T_CORE,
+        ));
+    }
     let th_cfg = ThermalConfig {
         dim: Dim::Two,
         conductivity: CONJ_CYL_KS,
@@ -3884,6 +3907,7 @@ fn run_conjugate_cyl_fraction(nx: usize, ny: usize, kernel: DepositionKernel) {
         surface_correction: true,
         dt: Some(1.0e-8),
         fixed_layers: Vec::new(),
+        radial_fixed_layers,
         ..Default::default()
     };
     let mut peri = build_peri_thermal_subapp(&points, rho_s, 1.0e-8, th_cfg, horizon, domain);
@@ -4071,13 +4095,7 @@ fn run_conjugate_cyl_fraction(nx: usize, ny: usize, kernel: DepositionKernel) {
                 &heat_snap,
                 dt_acc,
                 dt_pd_stable,
-                |ref_pos, temps| {
-                    for (pos, t) in ref_pos.iter().zip(temps.iter_mut()) {
-                        if pos[0] * pos[0] + pos[1] * pos[1] <= CONJ_CYL_R_CORE * CONJ_CYL_R_CORE {
-                            *t = CONJ_CYL_T_CORE;
-                        }
-                    }
-                },
+                |_, _| {},
             );
             dt_acc = 0.0;
             {
