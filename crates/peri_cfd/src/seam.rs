@@ -718,7 +718,7 @@ mod mpi_routing {
     };
     use crate::drag::{
         point_implicit_darcy_forchheimer, DragConfig, DragExchangeTotals, DragIntegration,
-        InterphaseForceField, PermeabilityLaw, PointForce, PointPermeability,
+        DragScratchBuffers, InterphaseForceField, PermeabilityLaw, PointForce, PointPermeability,
     };
     use crate::heat::{
         CfdEnergySourceField, HeatExchangeConfig, HeatTransferCorrelation, InterphaseHeatTransfer,
@@ -1165,6 +1165,7 @@ mod mpi_routing {
         drag_rhs_scratch: Vec<[f64; 4]>,
         gamma_cell_scratch: Vec<f64>,
         stage_forces_scratch: Vec<PointForce>,
+        pi_scratch: DragScratchBuffers,
     }
 
     impl MpiCouplingBuffers {
@@ -2592,6 +2593,21 @@ mod mpi_routing {
             };
         }
 
+        if use_point_implicit {
+            return assemble_coupled_point_implicit_drag_mpi(
+                mesh,
+                global,
+                state,
+                permeability,
+                porosity_cfg,
+                drag_cfg,
+                dt,
+                comm,
+                bufs,
+                out_forces,
+            );
+        }
+
         // Pass 3: evaluate nonlinear Darcy–Forchheimer closure once per owned PD point.
         out_forces.clear();
         out_forces.reserve(bufs.local_count);
@@ -2750,6 +2766,790 @@ mod mpi_routing {
         }
 
         let (cfd_drag_sink, pd_drag_force, pd_pgrad_force) = if comm.size() > 1 {
+            (
+                [
+                    comm.all_reduce_sum_f64(local_cfd_sink[0]),
+                    comm.all_reduce_sum_f64(local_cfd_sink[1]),
+                    comm.all_reduce_sum_f64(local_cfd_sink[2]),
+                ],
+                [
+                    comm.all_reduce_sum_f64(local_pd_drag_force[0]),
+                    comm.all_reduce_sum_f64(local_pd_drag_force[1]),
+                    comm.all_reduce_sum_f64(local_pd_drag_force[2]),
+                ],
+                [
+                    comm.all_reduce_sum_f64(local_pd_pgrad_force[0]),
+                    comm.all_reduce_sum_f64(local_pd_pgrad_force[1]),
+                    comm.all_reduce_sum_f64(local_pd_pgrad_force[2]),
+                ],
+            )
+        } else {
+            (local_cfd_sink, local_pd_drag_force, local_pd_pgrad_force)
+        };
+
+        DragExchangeTotals {
+            cfd_drag_sink,
+            pd_drag_force,
+            pd_pgrad_force,
+        }
+    }
+
+    /// Evaluate the coupled multi-cell point-implicit state across MPI ranks at
+    /// `du` (or `du_trial`), updating owner-side forces/tangents and cell-side
+    /// residuals and variational objective.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_coupled_pi_state_mpi(
+        bufs: &mut MpiCouplingBuffers,
+        pi: &mut DragScratchBuffers,
+        comm: &dyn CommBackend,
+        use_trial: bool,
+        dt: f64,
+    ) -> (f64, f64, f64) {
+        let n_routed = bufs.global_points.len();
+        let n_owned = bufs.local_count;
+        bufs.partial_soa.resize(n_routed * 3, 0.0);
+
+        let (du_x, du_y, du_z) = if use_trial {
+            (
+                pi.cell_du_trial_x.as_slice(),
+                pi.cell_du_trial_y.as_slice(),
+                pi.cell_du_trial_z.as_slice(),
+            )
+        } else {
+            (
+                pi.cell_du_x.as_slice(),
+                pi.cell_du_y.as_slice(),
+                pi.cell_du_z.as_slice(),
+            )
+        };
+        let u0_x = pi.cell_u0_x.as_slice();
+        let u0_y = pi.cell_u0_y.as_slice();
+        let u0_z = pi.cell_u0_z.as_slice();
+        let offsets = pi.stencil_offsets.as_slice();
+        let s_cells = pi.stencil_cells.as_slice();
+        let s_weights = pi.stencil_weights.as_slice();
+
+        // 1. Gather partial (W (u0 + du))_p for routed points.
+        for idx in 0..n_routed {
+            let s0 = offsets[idx];
+            let s1 = offsets[idx + 1];
+            let mut ugx = 0.0;
+            let mut ugy = 0.0;
+            let mut ugz = 0.0;
+            for s in s0..s1 {
+                let c = s_cells[s];
+                let w = s_weights[s];
+                ugx += w * (u0_x[c] + du_x[c]);
+                ugy += w * (u0_y[c] + du_y[c]);
+                ugz += w * (u0_z[c] + du_z[c]);
+            }
+            let b = idx * 3;
+            bufs.partial_soa[b] = ugx;
+            bufs.partial_soa[b + 1] = ugy;
+            bufs.partial_soa[b + 2] = ugz;
+        }
+        bufs.reverse_reduce_f64_internal(comm, 3);
+
+        // 2. Owner-side nonlinear force & tangent evaluation.
+        bufs.owned_closure_flat.resize(n_owned * 3, 0.0);
+        let mut j_pts_loc = 0.0f64;
+        for k in 0..n_owned {
+            let b = k * 3;
+            let ugx = bufs.owned_reduced_soa[b];
+            let ugy = bufs.owned_reduced_soa[b + 1];
+            let ugz = bufs.owned_reduced_soa[b + 2];
+            let rx = ugx - pi.pt_us_x[k];
+            let ry = ugy - pi.pt_us_y[k];
+            let rz = ugz - pi.pt_us_z[k];
+            let speed_sq = rx * rx + ry * ry + rz * rz;
+            let speed = speed_sq.sqrt();
+            let bd = pi.pt_beta_d[k];
+            let bi = pi.pt_beta_i[k];
+            let beta_sec = bd + bi * speed;
+            let fx = beta_sec * rx;
+            let fy = beta_sec * ry;
+            let fz = beta_sec * rz;
+
+            pi.pt_f_x[k] = fx;
+            pi.pt_f_y[k] = fy;
+            pi.pt_f_z[k] = fz;
+            pi.pt_beta_sec[k] = beta_sec;
+            pi.pt_beta_tan_extra[k] = bi * speed;
+            if speed > 1.0e-30 {
+                let inv_s = 1.0 / speed;
+                pi.pt_dir_x[k] = rx * inv_s;
+                pi.pt_dir_y[k] = ry * inv_s;
+                pi.pt_dir_z[k] = rz * inv_s;
+            } else {
+                pi.pt_dir_x[k] = 0.0;
+                pi.pt_dir_y[k] = 0.0;
+                pi.pt_dir_z[k] = 0.0;
+            }
+            j_pts_loc += 0.5 * bd * speed_sq + (1.0 / 3.0) * bi * speed_sq * speed;
+            bufs.owned_closure_flat[b] = fx;
+            bufs.owned_closure_flat[b + 1] = fy;
+            bufs.owned_closure_flat[b + 2] = fz;
+        }
+        bufs.forward_exchange_closure_internal(comm, 3);
+
+        // 3. Scatter W^T F onto local active cells and form residual.
+        let active = pi.active_cells.as_slice();
+        for &c in active {
+            pi.cell_wt_fx[c] = 0.0;
+            pi.cell_wt_fy[c] = 0.0;
+            pi.cell_wt_fz[c] = 0.0;
+        }
+        for idx in 0..n_routed {
+            let s0 = offsets[idx];
+            let s1 = offsets[idx + 1];
+            let rb = idx * 3;
+            let fx = bufs.routed_closure_flat[rb];
+            let fy = bufs.routed_closure_flat[rb + 1];
+            let fz = bufs.routed_closure_flat[rb + 2];
+            for s in s0..s1 {
+                let c = s_cells[s];
+                let w = s_weights[s];
+                pi.cell_wt_fx[c] += w * fx;
+                pi.cell_wt_fy[c] += w * fy;
+                pi.cell_wt_fz[c] += w * fz;
+            }
+        }
+
+        let inv_dt = 1.0 / dt;
+        let mut res_sq_loc = 0.0f64;
+        let mut rhs_sq_loc = 0.0f64;
+        let mut wtf_sq_loc = 0.0f64;
+        let mut j_cell_loc = 0.0f64;
+        for &c in active {
+            let dux = du_x[c];
+            let duy = du_y[c];
+            let duz = du_z[c];
+            let mv_over_dt = pi.cell_mv[c] * inv_dt;
+            let rfx = pi.cell_rhs_fx[c];
+            let rfy = pi.cell_rhs_fy[c];
+            let rfz = pi.cell_rhs_fz[c];
+            let wfx = pi.cell_wt_fx[c];
+            let wfy = pi.cell_wt_fy[c];
+            let wfz = pi.cell_wt_fz[c];
+            let rx = rfx - mv_over_dt * dux - wfx;
+            let ry = rfy - mv_over_dt * duy - wfy;
+            let rz = rfz - mv_over_dt * duz - wfz;
+            pi.cell_res_x[c] = rx;
+            pi.cell_res_y[c] = ry;
+            pi.cell_res_z[c] = rz;
+            res_sq_loc += rx * rx + ry * ry + rz * rz;
+            rhs_sq_loc += rfx * rfx + rfy * rfy + rfz * rfz;
+            wtf_sq_loc += wfx * wfx + wfy * wfy + wfz * wfz;
+            j_cell_loc += 0.5 * mv_over_dt * (dux * dux + duy * duy + duz * duz)
+                - (rfx * dux + rfy * duy + rfz * duz);
+        }
+
+        let j_loc = j_cell_loc + j_pts_loc;
+        let (res_sq, rhs_sq, wtf_sq, j_tot) = if comm.size() > 1 {
+            (
+                comm.all_reduce_sum_f64(res_sq_loc),
+                comm.all_reduce_sum_f64(rhs_sq_loc),
+                comm.all_reduce_sum_f64(wtf_sq_loc),
+                comm.all_reduce_sum_f64(j_loc),
+            )
+        } else {
+            (res_sq_loc, rhs_sq_loc, wtf_sq_loc, j_loc)
+        };
+        (res_sq.sqrt(), rhs_sq.max(wtf_sq).sqrt().max(1.0e-30), j_tot)
+    }
+
+    /// MPI-routed coupled multi-cell point-implicit Darcy–Forchheimer solver
+    /// matching the serial `assemble_coupled_point_implicit_drag` algorithm
+    /// 1-to-1 for exact MPI decomposition invariance.
+    #[allow(clippy::too_many_arguments)]
+    fn assemble_coupled_point_implicit_drag_mpi(
+        mesh: &UniformMesh,
+        global: &GlobalUniformGrid,
+        state: &mut CfdState,
+        permeability: &PointPermeability,
+        porosity_cfg: PorosityConfig,
+        drag_cfg: DragConfig,
+        dt: f64,
+        comm: &dyn CommBackend,
+        bufs: &mut MpiCouplingBuffers,
+        out_forces: &mut Vec<PointForce>,
+    ) -> DragExchangeTotals {
+        let local_dims = mesh.dims();
+        let ng = mesh.n_ghost();
+        let offset = global.local_offset(mesh);
+        let n_cells = state.rhs.len();
+        let n_routed = bufs.global_points.len();
+        let n_owned = bufs.local_count;
+        let multi_rank = comm.size() > 1;
+
+        let mut pi = std::mem::take(&mut bufs.pi_scratch);
+        pi.prepare_coupled_pi(n_cells, n_owned);
+        pi.stencil_offsets.reserve(n_routed + 1);
+
+        // Cache CSR stencil for routed points and collect local active cells.
+        pi.stencil_offsets.push(0);
+        for p in &bufs.global_points {
+            let sx = global.axis_stencil(
+                0,
+                p.pos[0],
+                porosity_cfg.wrap.periodic[0],
+                porosity_cfg.kernel,
+            );
+            let sy = global.axis_stencil(
+                1,
+                p.pos[1],
+                porosity_cfg.wrap.periodic[1],
+                porosity_cfg.kernel,
+            );
+            let sz = global.axis_stencil(
+                2,
+                p.pos[2],
+                porosity_cfg.wrap.periodic[2],
+                porosity_cfg.kernel,
+            );
+            for &(gi, wx) in sx.as_slice() {
+                if gi < offset[0] || gi >= offset[0] + local_dims[0] {
+                    continue;
+                }
+                let li = gi - offset[0];
+                for &(gj, wy) in sy.as_slice() {
+                    if gj < offset[1] || gj >= offset[1] + local_dims[1] {
+                        continue;
+                    }
+                    let lj = gj - offset[1];
+                    let wxy = wx * wy;
+                    for &(gk, wz) in sz.as_slice() {
+                        if gk < offset[2] || gk >= offset[2] + local_dims[2] {
+                            continue;
+                        }
+                        let lk = gk - offset[2];
+                        let w = wxy * wz;
+                        if w == 0.0 {
+                            continue;
+                        }
+                        let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
+                        pi.stencil_cells.push(c);
+                        pi.stencil_weights.push(w);
+                        if pi.cell_touched[c] == 0 {
+                            pi.cell_touched[c] = 1;
+                            pi.active_cells.push(c);
+                        }
+                    }
+                }
+            }
+            pi.stencil_offsets.push(pi.stencil_cells.len());
+        }
+
+        // Owner-side fixed parameters, pressure-gradient forces, and scalar PI initial guess.
+        out_forces.clear();
+        out_forces.reserve(n_owned);
+        bufs.owned_closure_flat.resize(n_owned * 3, 0.0);
+        let mut local_pd_pgrad_force = [0.0f64; 3];
+        let mut local_any_drag = false;
+
+        for k in 0..n_owned {
+            let p = bufs.local_points[k];
+            let b = k * DRAG_GATHER_STRIDE;
+            let s = &bufs.owned_reduced_soa[b..b + DRAG_GATHER_STRIDE];
+            let rho = s[0];
+            let eps = s[4];
+            let grad_p = [s[5], s[6], s[7]];
+            let m_g_pred = s[8];
+            let u_rel_pred = [s[9] - p.vel[0], s[10] - p.vel[1], s[11] - p.vel[2]];
+
+            let law = bufs.law_ref_for_local(k, permeability);
+            let phi_p = (1.0 - eps).max(drag_cfg.phi_min);
+            let v_bulk = p.volume / phi_p;
+            let eps_c = eps.clamp(1e-6, 1.0);
+            let (inv_k, beta_f) = law.inv_k_and_beta_f(eps_c);
+            let eps2 = eps_c * eps_c;
+            let bd = v_bulk * eps2 * drag_cfg.viscosity * inv_k;
+            let bi = v_bulk * eps2 * eps_c * rho * beta_f;
+            if bd > 0.0 || bi > 0.0 {
+                local_any_drag = true;
+            }
+            pi.pt_beta_d[k] = bd;
+            pi.pt_beta_i[k] = bi;
+            pi.pt_us_x[k] = p.vel[0];
+            pi.pt_us_y[k] = p.vel[1];
+            pi.pt_us_z[k] = p.vel[2];
+
+            let pi_sol = point_implicit_darcy_forchheimer(
+                law,
+                eps,
+                rho,
+                drag_cfg.viscosity,
+                m_g_pred,
+                u_rel_pred,
+                dt,
+            );
+            let ob = k * 3;
+            bufs.owned_closure_flat[ob] = v_bulk * pi_sol.force_density[0];
+            bufs.owned_closure_flat[ob + 1] = v_bulk * pi_sol.force_density[1];
+            bufs.owned_closure_flat[ob + 2] = v_bulk * pi_sol.force_density[2];
+
+            let f_pgrad = if drag_cfg.include_pressure_grad {
+                [
+                    -p.volume * grad_p[0],
+                    -p.volume * grad_p[1],
+                    -p.volume * grad_p[2],
+                ]
+            } else {
+                [0.0; 3]
+            };
+            local_pd_pgrad_force[0] += f_pgrad[0];
+            local_pd_pgrad_force[1] += f_pgrad[1];
+            local_pd_pgrad_force[2] += f_pgrad[2];
+            out_forces.push(PointForce {
+                drag: [0.0; 3],
+                pressure_grad: f_pgrad,
+            });
+        }
+
+        let any_drag_f = if local_any_drag { 1.0 } else { 0.0 };
+        let global_any_drag = if multi_rank {
+            comm.all_reduce_sum_f64(any_drag_f) > 0.0
+        } else {
+            local_any_drag
+        };
+        let global_n_active = if multi_rank {
+            comm.all_reduce_sum_f64(pi.active_cells.len() as f64) as usize
+        } else {
+            pi.active_cells.len()
+        };
+
+        if !global_any_drag || global_n_active == 0 {
+            for &c in &pi.active_cells {
+                pi.cell_touched[c] = 0;
+            }
+            bufs.pi_scratch = pi;
+            let pd_pgrad_force = if multi_rank {
+                [
+                    comm.all_reduce_sum_f64(local_pd_pgrad_force[0]),
+                    comm.all_reduce_sum_f64(local_pd_pgrad_force[1]),
+                    comm.all_reduce_sum_f64(local_pd_pgrad_force[2]),
+                ]
+            } else {
+                local_pd_pgrad_force
+            };
+            return DragExchangeTotals {
+                cfd_drag_sink: [0.0; 3],
+                pd_drag_force: [0.0; 3],
+                pd_pgrad_force,
+            };
+        }
+
+        // Precompute active-cell bulk masses, pre-drag velocities, and inviscid forces.
+        for &c in &pi.active_cells {
+            let vc = mesh.cell_volume(c);
+            let m_raw = state.u[c].rho;
+            let m_c = m_raw.max(1e-30);
+            let inv_mc = 1.0 / m_c;
+            let ux = state.u[c].rho_u * inv_mc;
+            let uy = state.u[c].rho_v * inv_mc;
+            let uz = state.u[c].rho_w * inv_mc;
+
+            let m_pred_raw = m_raw + dt * state.rhs[c].rho;
+            let m_pred = m_pred_raw.max(1e-30);
+            let mv = m_pred * vc;
+            pi.cell_mv[c] = mv;
+            pi.cell_inv_mv[c] = 1.0 / mv;
+            pi.cell_u0_x[c] = ux;
+            pi.cell_u0_y[c] = uy;
+            pi.cell_u0_z[c] = uz;
+
+            if m_raw > 1e-30 && m_pred_raw > 1e-30 {
+                pi.cell_rhs_fx[c] = vc * (state.rhs[c].rho_u - ux * state.rhs[c].rho);
+                pi.cell_rhs_fy[c] = vc * (state.rhs[c].rho_v - uy * state.rhs[c].rho);
+                pi.cell_rhs_fz[c] = vc * (state.rhs[c].rho_w - uz * state.rhs[c].rho);
+            } else {
+                let inv_mp = 1.0 / m_pred;
+                let upx = (state.u[c].rho_u + dt * state.rhs[c].rho_u) * inv_mp;
+                let upy = (state.u[c].rho_v + dt * state.rhs[c].rho_v) * inv_mp;
+                let upz = (state.u[c].rho_w + dt * state.rhs[c].rho_w) * inv_mp;
+                let mv_over_dt = mv / dt;
+                pi.cell_rhs_fx[c] = mv_over_dt * (upx - ux);
+                pi.cell_rhs_fy[c] = mv_over_dt * (upy - uy);
+                pi.cell_rhs_fz[c] = mv_over_dt * (upz - uz);
+            }
+            pi.cell_wt_fx[c] = 0.0;
+            pi.cell_wt_fy[c] = 0.0;
+            pi.cell_wt_fz[c] = 0.0;
+        }
+
+        // Build scalar-PI initial guess du_pi via forward scatter of F_pi.
+        bufs.forward_exchange_closure_internal(comm, 3);
+        for idx in 0..n_routed {
+            let s0 = pi.stencil_offsets[idx];
+            let s1 = pi.stencil_offsets[idx + 1];
+            let rb = idx * 3;
+            let fx = bufs.routed_closure_flat[rb];
+            let fy = bufs.routed_closure_flat[rb + 1];
+            let fz = bufs.routed_closure_flat[rb + 2];
+            for s in s0..s1 {
+                let c = pi.stencil_cells[s];
+                let w = pi.stencil_weights[s];
+                pi.cell_wt_fx[c] += w * fx;
+                pi.cell_wt_fy[c] += w * fy;
+                pi.cell_wt_fz[c] += w * fz;
+            }
+        }
+        for &c in &pi.active_cells {
+            let k = dt * pi.cell_inv_mv[c];
+            pi.cell_du_trial_x[c] = k * (pi.cell_rhs_fx[c] - pi.cell_wt_fx[c]);
+            pi.cell_du_trial_y[c] = k * (pi.cell_rhs_fy[c] - pi.cell_wt_fy[c]);
+            pi.cell_du_trial_z[c] = k * (pi.cell_rhs_fz[c] - pi.cell_wt_fz[c]);
+        }
+
+        let (res_pi, scale_pi, j_pi) = eval_coupled_pi_state_mpi(bufs, &mut pi, comm, true, dt);
+        let mut need_newton = res_pi > 1.0e-13 * scale_pi;
+        let (mut res_curr, mut scale_curr, mut j_curr) = (res_pi, scale_pi, j_pi);
+
+        if need_newton {
+            for &c in &pi.active_cells {
+                pi.cell_du_x[c] = 0.0;
+                pi.cell_du_y[c] = 0.0;
+                pi.cell_du_z[c] = 0.0;
+            }
+            let (res_0, scale_0, j_0) = eval_coupled_pi_state_mpi(bufs, &mut pi, comm, false, dt);
+            if res_0 <= 1.0e-13 * scale_0 {
+                need_newton = false;
+            } else if j_pi < j_0 || (j_pi == j_0 && res_pi < res_0) {
+                for &c in &pi.active_cells {
+                    pi.cell_du_x[c] = pi.cell_du_trial_x[c];
+                    pi.cell_du_y[c] = pi.cell_du_trial_y[c];
+                    pi.cell_du_z[c] = pi.cell_du_trial_z[c];
+                }
+                let (r, s, j) = eval_coupled_pi_state_mpi(bufs, &mut pi, comm, false, dt);
+                res_curr = r;
+                scale_curr = s;
+                j_curr = j;
+            } else {
+                res_curr = res_0;
+                scale_curr = scale_0;
+                j_curr = j_0;
+            }
+        }
+
+        if need_newton {
+            let max_cg = (global_n_active * 3).clamp(32, 256);
+            for _newton in 0..25 {
+                if res_curr <= 1.0e-12 * scale_curr {
+                    break;
+                }
+
+                // dfree = dt * (M V)^{-1} res; b = -dt * W^T (D_tan W dfree) in cg_r.
+                for &c in &pi.active_cells {
+                    let k = dt * pi.cell_inv_mv[c];
+                    pi.cg_dfree_x[c] = k * pi.cell_res_x[c];
+                    pi.cg_dfree_y[c] = k * pi.cell_res_y[c];
+                    pi.cg_dfree_z[c] = k * pi.cell_res_z[c];
+                    pi.cg_r_x[c] = 0.0;
+                    pi.cg_r_y[c] = 0.0;
+                    pi.cg_r_z[c] = 0.0;
+                    pi.cg_z_x[c] = 0.0;
+                    pi.cg_z_y[c] = 0.0;
+                    pi.cg_z_z[c] = 0.0;
+                }
+                bufs.partial_soa.resize(n_routed * 3, 0.0);
+                for idx in 0..n_routed {
+                    let s0 = pi.stencil_offsets[idx];
+                    let s1 = pi.stencil_offsets[idx + 1];
+                    let mut qx = 0.0;
+                    let mut qy = 0.0;
+                    let mut qz = 0.0;
+                    for s in s0..s1 {
+                        let c = pi.stencil_cells[s];
+                        let w = pi.stencil_weights[s];
+                        qx += w * pi.cg_dfree_x[c];
+                        qy += w * pi.cg_dfree_y[c];
+                        qz += w * pi.cg_dfree_z[c];
+                    }
+                    let b = idx * 3;
+                    bufs.partial_soa[b] = qx;
+                    bufs.partial_soa[b + 1] = qy;
+                    bufs.partial_soa[b + 2] = qz;
+                }
+                bufs.reverse_reduce_f64_internal(comm, 3);
+                bufs.owned_closure_flat.resize(n_owned * 3, 0.0);
+                for k in 0..n_owned {
+                    let b = k * 3;
+                    let qx = bufs.owned_reduced_soa[b];
+                    let qy = bufs.owned_reduced_soa[b + 1];
+                    let qz = bufs.owned_reduced_soa[b + 2];
+                    let bsec = pi.pt_beta_sec[k];
+                    let bext = pi.pt_beta_tan_extra[k];
+                    let dq = pi.pt_dir_x[k] * qx + pi.pt_dir_y[k] * qy + pi.pt_dir_z[k] * qz;
+                    bufs.owned_closure_flat[b] = -dt * (bsec * qx + bext * dq * pi.pt_dir_x[k]);
+                    bufs.owned_closure_flat[b + 1] =
+                        -dt * (bsec * qy + bext * dq * pi.pt_dir_y[k]);
+                    bufs.owned_closure_flat[b + 2] =
+                        -dt * (bsec * qz + bext * dq * pi.pt_dir_z[k]);
+                }
+                bufs.forward_exchange_closure_internal(comm, 3);
+                for idx in 0..n_routed {
+                    let s0 = pi.stencil_offsets[idx];
+                    let s1 = pi.stencil_offsets[idx + 1];
+                    let rb = idx * 3;
+                    let gx = bufs.routed_closure_flat[rb];
+                    let gy = bufs.routed_closure_flat[rb + 1];
+                    let gz = bufs.routed_closure_flat[rb + 2];
+                    for s in s0..s1 {
+                        let c = pi.stencil_cells[s];
+                        let w = pi.stencil_weights[s];
+                        pi.cg_r_x[c] += w * gx;
+                        pi.cg_r_y[c] += w * gy;
+                        pi.cg_r_z[c] += w * gz;
+                    }
+                }
+
+                // Mass-weighted CG.
+                let mut rho_loc = 0.0f64;
+                for &c in &pi.active_cells {
+                    let imv = pi.cell_inv_mv[c];
+                    let yx = imv * pi.cg_r_x[c];
+                    let yy = imv * pi.cg_r_y[c];
+                    let yz = imv * pi.cg_r_z[c];
+                    pi.cg_p_x[c] = yx;
+                    pi.cg_p_y[c] = yy;
+                    pi.cg_p_z[c] = yz;
+                    rho_loc += pi.cg_r_x[c] * yx + pi.cg_r_y[c] * yy + pi.cg_r_z[c] * yz;
+                }
+                let mut rho_cg = if multi_rank {
+                    comm.all_reduce_sum_f64(rho_loc)
+                } else {
+                    rho_loc
+                };
+                let rho0 = rho_cg;
+                if rho0 > 0.0 && rho0.is_finite() {
+                    let cg_tol_sq = 1.0e-26 * rho0;
+                    for _cg in 0..max_cg {
+                        for &c in &pi.active_cells {
+                            let mv = pi.cell_mv[c];
+                            pi.cg_ap_x[c] = mv * pi.cg_p_x[c];
+                            pi.cg_ap_y[c] = mv * pi.cg_p_y[c];
+                            pi.cg_ap_z[c] = mv * pi.cg_p_z[c];
+                        }
+                        for idx in 0..n_routed {
+                            let s0 = pi.stencil_offsets[idx];
+                            let s1 = pi.stencil_offsets[idx + 1];
+                            let mut qx = 0.0;
+                            let mut qy = 0.0;
+                            let mut qz = 0.0;
+                            for s in s0..s1 {
+                                let c = pi.stencil_cells[s];
+                                let w = pi.stencil_weights[s];
+                                qx += w * pi.cg_p_x[c];
+                                qy += w * pi.cg_p_y[c];
+                                qz += w * pi.cg_p_z[c];
+                            }
+                            let b = idx * 3;
+                            bufs.partial_soa[b] = qx;
+                            bufs.partial_soa[b + 1] = qy;
+                            bufs.partial_soa[b + 2] = qz;
+                        }
+                        bufs.reverse_reduce_f64_internal(comm, 3);
+                        for k in 0..n_owned {
+                            let b = k * 3;
+                            let qx = bufs.owned_reduced_soa[b];
+                            let qy = bufs.owned_reduced_soa[b + 1];
+                            let qz = bufs.owned_reduced_soa[b + 2];
+                            let bsec = pi.pt_beta_sec[k];
+                            let bext = pi.pt_beta_tan_extra[k];
+                            let dq =
+                                pi.pt_dir_x[k] * qx + pi.pt_dir_y[k] * qy + pi.pt_dir_z[k] * qz;
+                            bufs.owned_closure_flat[b] =
+                                dt * (bsec * qx + bext * dq * pi.pt_dir_x[k]);
+                            bufs.owned_closure_flat[b + 1] =
+                                dt * (bsec * qy + bext * dq * pi.pt_dir_y[k]);
+                            bufs.owned_closure_flat[b + 2] =
+                                dt * (bsec * qz + bext * dq * pi.pt_dir_z[k]);
+                        }
+                        bufs.forward_exchange_closure_internal(comm, 3);
+                        for idx in 0..n_routed {
+                            let s0 = pi.stencil_offsets[idx];
+                            let s1 = pi.stencil_offsets[idx + 1];
+                            let rb = idx * 3;
+                            let gx = bufs.routed_closure_flat[rb];
+                            let gy = bufs.routed_closure_flat[rb + 1];
+                            let gz = bufs.routed_closure_flat[rb + 2];
+                            for s in s0..s1 {
+                                let c = pi.stencil_cells[s];
+                                let w = pi.stencil_weights[s];
+                                pi.cg_ap_x[c] += w * gx;
+                                pi.cg_ap_y[c] += w * gy;
+                                pi.cg_ap_z[c] += w * gz;
+                            }
+                        }
+
+                        let mut p_ap_loc = 0.0f64;
+                        for &c in &pi.active_cells {
+                            p_ap_loc += pi.cg_p_x[c] * pi.cg_ap_x[c]
+                                + pi.cg_p_y[c] * pi.cg_ap_y[c]
+                                + pi.cg_p_z[c] * pi.cg_ap_z[c];
+                        }
+                        let p_ap = if multi_rank {
+                            comm.all_reduce_sum_f64(p_ap_loc)
+                        } else {
+                            p_ap_loc
+                        };
+                        if p_ap <= 0.0 || !p_ap.is_finite() {
+                            break;
+                        }
+                        let alpha = rho_cg / p_ap;
+                        let mut rho_new_loc = 0.0f64;
+                        for &c in &pi.active_cells {
+                            pi.cg_z_x[c] += alpha * pi.cg_p_x[c];
+                            pi.cg_z_y[c] += alpha * pi.cg_p_y[c];
+                            pi.cg_z_z[c] += alpha * pi.cg_p_z[c];
+                            pi.cg_r_x[c] -= alpha * pi.cg_ap_x[c];
+                            pi.cg_r_y[c] -= alpha * pi.cg_ap_y[c];
+                            pi.cg_r_z[c] -= alpha * pi.cg_ap_z[c];
+                            let imv = pi.cell_inv_mv[c];
+                            rho_new_loc += imv
+                                * (pi.cg_r_x[c] * pi.cg_r_x[c]
+                                    + pi.cg_r_y[c] * pi.cg_r_y[c]
+                                    + pi.cg_r_z[c] * pi.cg_r_z[c]);
+                        }
+                        let rho_new = if multi_rank {
+                            comm.all_reduce_sum_f64(rho_new_loc)
+                        } else {
+                            rho_new_loc
+                        };
+                        if rho_new <= cg_tol_sq || !rho_new.is_finite() {
+                            break;
+                        }
+                        let beta_cg = rho_new / rho_cg;
+                        for &c in &pi.active_cells {
+                            let imv = pi.cell_inv_mv[c];
+                            pi.cg_p_x[c] = imv * pi.cg_r_x[c] + beta_cg * pi.cg_p_x[c];
+                            pi.cg_p_y[c] = imv * pi.cg_r_y[c] + beta_cg * pi.cg_p_y[c];
+                            pi.cg_p_z[c] = imv * pi.cg_r_z[c] + beta_cg * pi.cg_p_z[c];
+                        }
+                        rho_cg = rho_new;
+                    }
+                }
+
+                let mut dir_deriv_loc = 0.0f64;
+                for &c in &pi.active_cells {
+                    let sx = pi.cg_dfree_x[c] + pi.cg_z_x[c];
+                    let sy = pi.cg_dfree_y[c] + pi.cg_z_y[c];
+                    let sz = pi.cg_dfree_z[c] + pi.cg_z_z[c];
+                    pi.cg_z_x[c] = sx;
+                    pi.cg_z_y[c] = sy;
+                    pi.cg_z_z[c] = sz;
+                    dir_deriv_loc -=
+                        pi.cell_res_x[c] * sx + pi.cell_res_y[c] * sy + pi.cell_res_z[c] * sz;
+                }
+                let dir_deriv = if multi_rank {
+                    comm.all_reduce_sum_f64(dir_deriv_loc)
+                } else {
+                    dir_deriv_loc
+                };
+                if dir_deriv >= 0.0 || !dir_deriv.is_finite() {
+                    break;
+                }
+
+                let mut lambda = 1.0f64;
+                let mut accepted = false;
+                for _ls in 0..16 {
+                    for &c in &pi.active_cells {
+                        pi.cell_du_trial_x[c] = pi.cell_du_x[c] + lambda * pi.cg_z_x[c];
+                        pi.cell_du_trial_y[c] = pi.cell_du_y[c] + lambda * pi.cg_z_y[c];
+                        pi.cell_du_trial_z[c] = pi.cell_du_z[c] + lambda * pi.cg_z_z[c];
+                    }
+                    let (res_t, scale_t, j_t) =
+                        eval_coupled_pi_state_mpi(bufs, &mut pi, comm, true, dt);
+                    if j_t <= j_curr + 1.0e-4 * lambda * dir_deriv || res_t < res_curr {
+                        for &c in &pi.active_cells {
+                            pi.cell_du_x[c] = pi.cell_du_trial_x[c];
+                            pi.cell_du_y[c] = pi.cell_du_trial_y[c];
+                            pi.cell_du_z[c] = pi.cell_du_trial_z[c];
+                        }
+                        res_curr = res_t;
+                        scale_curr = scale_t;
+                        j_curr = j_t;
+                        accepted = true;
+                        break;
+                    }
+                    lambda *= 0.5;
+                }
+                if !accepted {
+                    let _ = eval_coupled_pi_state_mpi(bufs, &mut pi, comm, false, dt);
+                    break;
+                }
+            }
+        }
+
+        // Final scatter of (f_drag, drag_work) to overlapping CFD ranks.
+        bufs.owned_closure_flat
+            .resize(n_owned * DRAG_SCATTER_STRIDE, 0.0);
+        let mut local_pd_drag_force = [0.0f64; 3];
+        for (k, out_f) in out_forces.iter_mut().enumerate().take(n_owned) {
+            let fx = pi.pt_f_x[k];
+            let fy = pi.pt_f_y[k];
+            let fz = pi.pt_f_z[k];
+            let drag_work = if drag_cfg.include_drag_work {
+                fx * pi.pt_us_x[k] + fy * pi.pt_us_y[k] + fz * pi.pt_us_z[k]
+            } else {
+                0.0
+            };
+            out_f.drag = [fx, fy, fz];
+            local_pd_drag_force[0] += fx;
+            local_pd_drag_force[1] += fy;
+            local_pd_drag_force[2] += fz;
+            let ob = k * DRAG_SCATTER_STRIDE;
+            bufs.owned_closure_flat[ob] = fx;
+            bufs.owned_closure_flat[ob + 1] = fy;
+            bufs.owned_closure_flat[ob + 2] = fz;
+            bufs.owned_closure_flat[ob + 3] = drag_work;
+        }
+        bufs.forward_exchange_closure_internal(comm, DRAG_SCATTER_STRIDE);
+
+        for &c in &pi.active_cells {
+            pi.drag_rhs_u[c] = 0.0;
+            pi.drag_rhs_v[c] = 0.0;
+            pi.drag_rhs_w[c] = 0.0;
+            pi.drag_rhs_e[c] = 0.0;
+        }
+        let mut local_cfd_sink = [0.0f64; 3];
+        for idx in 0..n_routed {
+            let rb = idx * DRAG_SCATTER_STRIDE;
+            let fx = bufs.routed_closure_flat[rb];
+            let fy = bufs.routed_closure_flat[rb + 1];
+            let fz = bufs.routed_closure_flat[rb + 2];
+            let drag_work = bufs.routed_closure_flat[rb + 3];
+            let s0 = pi.stencil_offsets[idx];
+            let s1 = pi.stencil_offsets[idx + 1];
+            for s in s0..s1 {
+                let c = pi.stencil_cells[s];
+                let w = pi.stencil_weights[s];
+                let w_inv_v = w / mesh.cell_volume(c);
+                pi.drag_rhs_u[c] += fx * w_inv_v;
+                pi.drag_rhs_v[c] += fy * w_inv_v;
+                pi.drag_rhs_w[c] += fz * w_inv_v;
+                if drag_cfg.include_drag_work {
+                    pi.drag_rhs_e[c] += drag_work * w_inv_v;
+                }
+                local_cfd_sink[0] -= w * fx;
+                local_cfd_sink[1] -= w * fy;
+                local_cfd_sink[2] -= w * fz;
+            }
+        }
+        for &c in &pi.active_cells {
+            state.rhs[c].rho_u -= pi.drag_rhs_u[c];
+            state.rhs[c].rho_v -= pi.drag_rhs_v[c];
+            state.rhs[c].rho_w -= pi.drag_rhs_w[c];
+            state.rhs[c].rho_e -= pi.drag_rhs_e[c];
+            pi.drag_rhs_u[c] = 0.0;
+            pi.drag_rhs_v[c] = 0.0;
+            pi.drag_rhs_w[c] = 0.0;
+            pi.drag_rhs_e[c] = 0.0;
+            pi.cell_touched[c] = 0;
+        }
+        bufs.pi_scratch = pi;
+
+        let (cfd_drag_sink, pd_drag_force, pd_pgrad_force) = if multi_rank {
             (
                 [
                     comm.all_reduce_sum_f64(local_cfd_sink[0]),
