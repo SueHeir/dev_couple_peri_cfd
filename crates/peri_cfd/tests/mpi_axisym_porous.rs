@@ -32,18 +32,22 @@
 use std::f64::consts::TAU;
 
 use cfd_boundary::{BoundaryRegistry, Periodic, SlipWall};
-use cfd_eos::{thermal_conductivity_pr, Eos, IdealGas, Prandtl, Viscosity};
+use cfd_eos::{
+    thermal_conductivity_pr, Eos, IdealGas, Prandtl, ThermallyPerfectGas, Viscosity,
+};
 use cfd_riemann::Hllc;
 use cfd_solver::{
     CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin, SolverState,
+    ThermallyPerfectGasPlugin,
 };
-use cfd_state::{CfdState, ConsVar, PrimVar};
+use cfd_state::{CfdState, ConsVar, PrimVar, SolidMask};
 use field_core::{
     BoundarySide, CommPlugin, FieldRegistry, FieldRegistryPlugin, FvMesh, HaloPeriodicity,
     HaloTopology, StructuredMesh, UniformMesh, UniformMeshConfig, UniformMeshPlugin, Vec3,
 };
 use grass_app::prelude::*;
 use grass_mpi::{CommResource, SingleProcessComm};
+use grass_scheduler::{Res, ResMut};
 use peri_cfd::prelude::*;
 
 struct SerialCommPlugin;
@@ -503,6 +507,209 @@ fn run_axisym_poiseuille_and_fourier_mpi(comm: &CommHandle) {
     );
 }
 
+fn run_axisym_tp_viscous_porous_mpi(comm: &CommHandle, scaling: ViscousPorosityScaling) {
+    // High-temperature 2-D axisymmetric (u_x, u_r, T) shear + thermal diffusion
+    // with ThermallyPerfectGas::air(), Viscosity::Sutherland, and spatially
+    // varying porosity spanning X and Y rank cuts under AxisymPorousPlugin::thermally_perfect.
+    let lx = 0.16;
+    let r_lo = 0.04;
+    let r_hi = 0.16;
+    let lr = r_hi - r_lo;
+    let mesh_cfg = UniformMeshConfig {
+        nx: 16,
+        ny: 12,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, r_lo, 0.0],
+        bounds_hi: [lx, r_hi, 0.01],
+        ..Default::default()
+    };
+
+    let eps_fn = move |x: Vec3| -> f64 {
+        0.72 + 0.18 * (TAU * x[0] / lx).sin() * (TAU * (x[1] - r_lo) / lr).cos()
+    };
+
+    let build_app = |use_mpi: bool| -> App {
+        let gas = ThermallyPerfectGas::air();
+        let init_fn = move |x: Vec3| -> ConsVar {
+            let eps = eps_fn(x);
+            let p = 25_000.0;
+            let t = 1800.0 + 450.0 * (TAU * x[0] / lx).cos() * (TAU * (x[1] - r_lo) / lr).cos();
+            let rho = p / (gas.r_gas() * t);
+            let ux = 120.0 + 35.0 * (TAU * x[0] / lx).sin() * (TAU * (x[1] - r_lo) / lr).cos();
+            let ur =
+                25.0 * (TAU * (x[1] - r_lo) / lr).sin() * (1.0 + 0.25 * (TAU * x[0] / lx).cos());
+            gas.prim_to_cons(&PrimVar::new(rho, ux, ur, 0.0, p, t)) * eps
+        };
+
+        let mut bcs = BoundaryRegistry::default();
+        bcs.set(BoundarySide::XLo, Periodic);
+        bcs.set(BoundarySide::XHi, Periodic);
+        bcs.set(BoundarySide::YLo, Periodic);
+        bcs.set(BoundarySide::YHi, Periodic);
+        bcs.set(BoundarySide::ZLo, SlipWall);
+        bcs.set(BoundarySide::ZHi, SlipWall);
+
+        let mesh_plugin = UniformMeshPlugin::new(mesh_cfg.clone())
+            .with_halo_topology(HaloTopology::Full26)
+            .with_halo_periodicity(HaloPeriodicity::on([true, true, false]));
+        let mut app = App::new();
+        if use_mpi {
+            app.add_plugins(CommPlugin)
+                .add_plugins(FieldRegistryPlugin)
+                .add_plugins(mesh_plugin);
+        } else {
+            app.add_plugins(SerialCommPlugin)
+                .add_plugins(FieldRegistryPlugin)
+                .add_plugins(mesh_plugin);
+        }
+
+        app.add_plugins(ThermallyPerfectGasPlugin::air())
+            .add_plugins(CfdStatePlugin::new(init_fn))
+            .add_plugins(PorosityPlugin::prescribed(eps_fn))
+            .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
+            .add_plugins(IntegratorPlugin::rk3())
+            .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+                cfl: 0.25,
+                fixed_dt: None,
+                viscous: false,
+            }))
+            .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
+            .add_plugins(AxisymPorousPlugin::<UniformMesh>::thermally_perfect(
+                AxisymViscousConfig::porous(scaling, 0.25),
+            ));
+        app.add_resource(Viscosity::Sutherland);
+        app.add_resource(Prandtl(0.71));
+        app.prepare();
+        app
+    };
+
+    let mut mpi_app = build_app(true);
+    let mut ser_app = build_app(false);
+
+    for _ in 0..6 {
+        mpi_app.run();
+        ser_app.run();
+    }
+
+    let label = format!("axisym_tp_sutherland_porous_{scaling:?}");
+    compare_mpi_vs_serial(comm, &label, &mesh_cfg, &mpi_app, &ser_app, 1e-12, 1e-13);
+}
+
+fn setup_block_solid_mask(mesh: Res<UniformMesh>, mut reg: ResMut<FieldRegistry>) {
+    let n_tot = mesh.n_cells_total();
+    let tot = mesh.total_dims();
+    let ng = mesh.n_ghost();
+    let dx = mesh.spacing(0, 0);
+    let dy = mesh.spacing(1, 0);
+    let x0_local = mesh.cell_centroid(mesh.idx(0, 0, 0))[0] - 0.5 * dx;
+    let y0_local = mesh.cell_centroid(mesh.idx(0, 0, 0))[1] - 0.5 * dy;
+    let mut solid = vec![false; n_tot];
+    for kr in 0..tot[2] {
+        for jr in 0..tot[1] {
+            let r = y0_local + ((jr as isize - ng as isize) as f64 + 0.5) * dy;
+            for ir in 0..tot[0] {
+                let x = x0_local + ((ir as isize - ng as isize) as f64 + 0.5) * dx;
+                if (0.06..=0.10).contains(&x) && (0.08..=0.12).contains(&r) {
+                    solid[mesh.idx_raw(ir, jr, kr)] = true;
+                }
+            }
+        }
+    }
+    reg.register(SolidMask { solid });
+}
+
+fn run_axisym_tp_viscous_pure_fluid_solid_mask_mpi(comm: &CommHandle) {
+    // Pure-fluid / sharp-wall mode (scaling = None, respecting SolidMask)
+    // with ThermallyPerfectGas::air() + Viscosity::Sutherland across X/Y rank cuts.
+    let lx = 0.16;
+    let r_lo = 0.04;
+    let r_hi = 0.16;
+    let lr = r_hi - r_lo;
+    let mesh_cfg = UniformMeshConfig {
+        nx: 16,
+        ny: 12,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, r_lo, 0.0],
+        bounds_hi: [lx, r_hi, 0.01],
+        ..Default::default()
+    };
+
+    let build_app = |use_mpi: bool| -> App {
+        let gas = ThermallyPerfectGas::air();
+        let init_fn = move |x: Vec3| -> ConsVar {
+            let p = 20_000.0;
+            let t = 1600.0 + 350.0 * (TAU * x[0] / lx).sin() * (TAU * (x[1] - r_lo) / lr).cos();
+            let rho = p / (gas.r_gas() * t);
+            let ux = 80.0 + 20.0 * (TAU * x[0] / lx).cos();
+            let ur = 15.0 * (TAU * (x[1] - r_lo) / lr).sin();
+            gas.prim_to_cons(&PrimVar::new(rho, ux, ur, 0.0, p, t))
+        };
+
+        let mut bcs = BoundaryRegistry::default();
+        bcs.set(BoundarySide::XLo, Periodic);
+        bcs.set(BoundarySide::XHi, Periodic);
+        bcs.set(BoundarySide::YLo, Periodic);
+        bcs.set(BoundarySide::YHi, Periodic);
+        bcs.set(BoundarySide::ZLo, SlipWall);
+        bcs.set(BoundarySide::ZHi, SlipWall);
+
+        let mesh_plugin = UniformMeshPlugin::new(mesh_cfg.clone())
+            .with_halo_topology(HaloTopology::Full26)
+            .with_halo_periodicity(HaloPeriodicity::on([true, true, false]));
+        let mut app = App::new();
+        if use_mpi {
+            app.add_plugins(CommPlugin)
+                .add_plugins(FieldRegistryPlugin)
+                .add_plugins(mesh_plugin);
+        } else {
+            app.add_plugins(SerialCommPlugin)
+                .add_plugins(FieldRegistryPlugin)
+                .add_plugins(mesh_plugin);
+        }
+
+        app.add_plugins(ThermallyPerfectGasPlugin::air())
+            .add_plugins(CfdStatePlugin::new(init_fn))
+            .add_plugins(cfd_boundary::StructuredBoundaryPlugin::<UniformMesh>::new(
+                bcs,
+            ))
+            .add_plugins(IntegratorPlugin::rk3())
+            .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+                cfl: 0.25,
+                fixed_dt: None,
+                viscous: false,
+            }))
+            .add_plugins(cfd_solver::FluxPlugin::<UniformMesh>::hllc())
+            .add_plugins(AxisymPorousPlugin::<UniformMesh>::thermally_perfect(
+                AxisymViscousConfig::pure_fluid(0.25),
+            ));
+        app.add_resource(Viscosity::Sutherland);
+        app.add_resource(Prandtl(0.71));
+        app.add_setup_system(setup_block_solid_mask, ScheduleSetupSet::PostSetup);
+        app.prepare();
+        app
+    };
+
+    let mut mpi_app = build_app(true);
+    let mut ser_app = build_app(false);
+
+    for _ in 0..4 {
+        mpi_app.run();
+        ser_app.run();
+    }
+
+    compare_mpi_vs_serial(
+        comm,
+        "axisym_tp_sutherland_pure_fluid_solid_mask",
+        &mesh_cfg,
+        &mpi_app,
+        &ser_app,
+        1e-12,
+        1e-13,
+    );
+}
+
 #[test]
 fn mpi_axisym_porous_invariance() {
     let comm = CommHandle::new();
@@ -510,6 +717,9 @@ fn mpi_axisym_porous_invariance() {
     run_axisym_porous_diffusion_and_source_mpi(&comm, ViscousPorosityScaling::InterfaceAware);
     run_axisym_porous_diffusion_and_source_mpi(&comm, ViscousPorosityScaling::FaceEps);
     run_axisym_poiseuille_and_fourier_mpi(&comm);
+    run_axisym_tp_viscous_porous_mpi(&comm, ViscousPorosityScaling::InterfaceAware);
+    run_axisym_tp_viscous_porous_mpi(&comm, ViscousPorosityScaling::FaceEps);
+    run_axisym_tp_viscous_pure_fluid_solid_mask_mpi(&comm);
     comm.barrier();
     comm.finalize();
 }

@@ -24,10 +24,14 @@
 use std::f64::consts::{PI, TAU};
 
 use cfd_boundary::{BoundaryRegistry, Periodic, SlipWall};
-use cfd_eos::{thermal_conductivity_pr, Eos, IdealGas, Prandtl, Viscosity};
+use cfd_eos::{
+    thermal_conductivity_cp, thermal_conductivity_pr, Eos, IdealGas, Prandtl, ThermallyPerfectGas,
+    Viscosity,
+};
 use cfd_riemann::Hllc;
 use cfd_solver::{
-    CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin,
+    CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin, SolverState,
+    ThermallyPerfectGasPlugin,
 };
 use cfd_state::{CfdState, ConsVar, PrimVar, SolidMask};
 use field_core::{
@@ -1032,4 +1036,475 @@ fn ng2_first_ghost_ring_centred_gradients_exact_across_subdomain_cut() {
         max_rel < 1e-13,
         "ng=2 1st-ghost-ring cut invariance error={max_rel:.3e} >= 1e-13"
     );
+}
+
+#[test]
+fn tp_viscous_ideal_gas_parity_exact() {
+    let gas = IdealGas::air();
+    let visc = Viscosity::Sutherland;
+    let pr = Prandtl(0.71);
+    let mesh = make_axisym_mesh(12, 10, 2, 0.12, 0.10);
+    let n_tot = mesh.n_cells_total();
+    let tot = mesh.total_dims();
+    let ng = mesh.n_ghost();
+
+    let mut st_ref = new_cfd_state(n_tot);
+    let mut por = new_porosity_field(n_tot);
+    let dx = mesh.spacing(0, 0);
+    let dy = mesh.spacing(1, 0);
+    for kr in 0..tot[2] {
+        for jr in 0..tot[1] {
+            let r = ((jr as isize - ng as isize) as f64 + 0.5) * dy;
+            for ir in 0..tot[0] {
+                let x = ((ir as isize - ng as isize) as f64 + 0.5) * dx;
+                let c = mesh.idx_raw(ir, jr, kr);
+                let eps = 0.65 + 0.25 * (TAU * x / 0.12).sin() * (PI * r / 0.10).cos();
+                let u_x = 120.0 + 30.0 * (TAU * x / 0.12).cos() * (PI * r / 0.10).cos();
+                let u_r = 25.0 * (PI * r / 0.10).sin() * (1.0 + 0.2 * (TAU * x / 0.12).sin());
+                let t = 600.0 + 250.0 * (TAU * x / 0.12).sin() + 150.0 * (PI * r / 0.10).cos();
+                let rho = 0.45;
+                let p = rho * gas.r_gas * t;
+                por.eps[c] = eps;
+                por.phi[c] = 1.0 - eps;
+                st_ref.u[c] = gas.prim_to_cons(&PrimVar::new(rho, u_x, u_r, 0.0, p, t)) * eps;
+            }
+        }
+    }
+
+    for scaling in [
+        ViscousPorosityScaling::InterfaceAware,
+        ViscousPorosityScaling::FaceEps,
+        ViscousPorosityScaling::Intrinsic,
+    ] {
+        let mut st_old = clone_cfd_state(&st_ref);
+        let mut st_tp = clone_cfd_state(&st_ref);
+        let mut bufs_old = AxisymPorousSoaBuffers::default();
+        let mut bufs_tp = AxisymPorousSoaBuffers::default();
+
+        assemble_axisym_porous_viscous(
+            &mesh,
+            &mut st_old,
+            Some(&por),
+            &gas,
+            &visc,
+            pr,
+            scaling,
+            &mut bufs_old,
+        );
+        assemble_axisym_tp_viscous(
+            &mesh,
+            &mut st_tp,
+            Some(&por),
+            None,
+            &gas,
+            &visc,
+            pr,
+            Some(scaling),
+            &mut bufs_tp,
+        );
+
+        let mut max_diff = 0.0_f64;
+        for j in 0..10 {
+            for i in 0..12 {
+                let c = mesh.idx(i, j, 0);
+                max_diff = max_diff.max(cons_diff_max_abs(st_old.rhs[c], st_tp.rhs[c]));
+            }
+        }
+        assert_eq!(
+            max_diff, 0.0,
+            "IdealGas parity mismatch for {scaling:?}: max_diff={max_diff:.3e}"
+        );
+    }
+}
+
+#[test]
+fn tp_viscous_high_temp_variable_cp_and_sutherland_conduction() {
+    let tp_gas = ThermallyPerfectGas::air();
+    let id_gas = IdealGas::air();
+    let visc = Viscosity::Sutherland;
+    let pr = Prandtl(0.71);
+    let mesh = make_axisym_mesh(6, 12, 2, 0.06, 0.12);
+    let n_tot = mesh.n_cells_total();
+    let tot = mesh.total_dims();
+    let ng = mesh.n_ghost();
+    let dy = mesh.spacing(1, 0);
+
+    let mut st_tp = new_cfd_state(n_tot);
+    let mut st_id = new_cfd_state(n_tot);
+    let rho = 0.15;
+    let t_base = 1600.0;
+    let dt_amp = 700.0;
+    let r_max = 0.12;
+
+    for kr in 0..tot[2] {
+        for jr in 0..tot[1] {
+            let r = ((jr as isize - ng as isize) as f64 + 0.5) * dy;
+            let t = t_base + dt_amp * (r / r_max).powi(2);
+            let p_tp = rho * tp_gas.r_gas() * t;
+            let p_id = rho * id_gas.r_gas * t;
+            let u_tp = tp_gas.prim_to_cons(&PrimVar::new(rho, 0.0, 0.0, 0.0, p_tp, t));
+            let u_id = id_gas.prim_to_cons(&PrimVar::new(rho, 0.0, 0.0, 0.0, p_id, t));
+            for ir in 0..tot[0] {
+                let c = mesh.idx_raw(ir, jr, kr);
+                st_tp.u[c] = u_tp;
+                st_id.u[c] = u_id;
+            }
+        }
+    }
+
+    let mut bufs_tp = AxisymPorousSoaBuffers::default();
+    let mut bufs_id = AxisymPorousSoaBuffers::default();
+    assemble_axisym_tp_viscous(
+        &mesh,
+        &mut st_tp,
+        None,
+        None,
+        &tp_gas,
+        &visc,
+        pr,
+        None,
+        &mut bufs_tp,
+    );
+    assemble_axisym_tp_viscous(
+        &mesh,
+        &mut st_id,
+        None,
+        None,
+        &id_gas,
+        &visc,
+        pr,
+        None,
+        &mut bufs_id,
+    );
+
+    // Verify exact discrete cylindrical Fourier conduction with k(T) = mu(T) * cp(T) / Pr.
+    let mut max_rel_err = 0.0_f64;
+    let mut min_tp_vs_id_ratio = f64::MAX;
+    for j in 0..12 {
+        let r_m = (j as f64 + 0.5) * dy;
+        let r_lo = (r_m - 0.5 * dy).max(0.0);
+        let r_hi = r_m + 0.5 * dy;
+        let t_c = t_base + dt_amp * (r_m / r_max).powi(2);
+        let t_lo = t_base + dt_amp * ((r_m - dy) / r_max).powi(2);
+        let t_hi = t_base + dt_amp * ((r_m + dy) / r_max).powi(2);
+
+        let k_at = |t: f64| thermal_conductivity_cp(visc.mu(t), tp_gas.cp(t), pr);
+        let q_lo = if r_lo <= 1e-15 {
+            0.0
+        } else {
+            -0.5 * (k_at(t_lo) + k_at(t_c)) * (t_c - t_lo) / dy
+        };
+        let q_hi = -0.5 * (k_at(t_c) + k_at(t_hi)) * (t_hi - t_c) / dy;
+        let expected_rhs_e = (r_hi * (-q_hi) - r_lo * (-q_lo)) / (r_m * dy);
+
+        let c = mesh.idx(3, j, 0);
+        let rel = (st_tp.rhs[c].rho_e - expected_rhs_e).abs() / expected_rhs_e.abs().max(1.0);
+        max_rel_err = max_rel_err.max(rel);
+        assert!(st_tp.rhs[c].rho.abs() < 1e-15);
+        assert!(st_tp.rhs[c].rho_u.abs() < 1e-15);
+        assert!(st_tp.rhs[c].rho_v.abs() < 1e-15);
+        min_tp_vs_id_ratio = min_tp_vs_id_ratio.min(st_tp.rhs[c].rho_e / st_id.rhs[c].rho_e);
+    }
+    assert!(
+        max_rel_err < 1e-12,
+        "ThermallyPerfectGas Sutherland Fourier conduction rel_err={max_rel_err:.3e}"
+    );
+    // At T >= 1600 K, NASA-9 air c_p(T) is > 20% higher than calorically perfect air.
+    assert!(
+        min_tp_vs_id_ratio > 1.18,
+        "expected ThermallyPerfectGas conduction to exceed IdealGas by >18% at 1600-2300 K, got ratio {min_tp_vs_id_ratio:.4}"
+    );
+}
+
+#[test]
+fn tp_viscous_solid_mask_pure_fluid_mode() {
+    let eos = ThermallyPerfectGas::air();
+    let visc = Viscosity::Sutherland;
+    let pr = Prandtl::AIR;
+    let mesh = make_axisym_mesh(10, 8, 2, 0.10, 0.08);
+    let n_tot = mesh.n_cells_total();
+    let tot = mesh.total_dims();
+    let ng = mesh.n_ghost();
+
+    let mut st = new_cfd_state(n_tot);
+    let mut mask = SolidMask {
+        solid: vec![false; n_tot],
+    };
+
+    let t_fluid = 1200.0;
+    let t_wall = 400.0;
+    let rho_f = 0.25;
+    let u_fluid = eos.prim_to_cons(&PrimVar::new(
+        rho_f,
+        50.0,
+        0.0,
+        0.0,
+        rho_f * eos.r_gas() * t_fluid,
+        t_fluid,
+    ));
+    let u_wall_ghost = eos.prim_to_cons(&PrimVar::new(
+        rho_f * (t_fluid / t_wall),
+        0.0,
+        0.0,
+        0.0,
+        rho_f * eos.r_gas() * t_fluid,
+        t_wall,
+    ));
+
+    // Mark x >= 0.05 as solid; cells right inside the boundary hold reflected
+    // wall state while deep solid cells are left zero-initialized.
+    for kr in 0..tot[2] {
+        for jr in 0..tot[1] {
+            for ir in 0..tot[0] {
+                let c = mesh.idx_raw(ir, jr, kr);
+                let i_rel = ir as isize - ng as isize;
+                if i_rel >= 5 {
+                    mask.solid[c] = true;
+                    if i_rel == 5 {
+                        st.u[c] = u_wall_ghost;
+                    } else {
+                        st.u[c] = ConsVar::ZERO;
+                    }
+                } else {
+                    st.u[c] = u_fluid;
+                }
+            }
+        }
+    }
+
+    let mut bufs = AxisymPorousSoaBuffers::default();
+    assemble_axisym_tp_viscous(
+        &mesh,
+        &mut st,
+        None,
+        Some(&mask),
+        &eos,
+        &visc,
+        pr,
+        None,
+        &mut bufs,
+    );
+
+    // Every solid owned cell must have identically zero RHS (and finite).
+    for j in 0..8 {
+        for i in 5..10 {
+            let c = mesh.idx(i, j, 0);
+            assert_eq!(st.rhs[c].rho, 0.0);
+            assert_eq!(st.rhs[c].rho_u, 0.0);
+            assert_eq!(st.rhs[c].rho_v, 0.0);
+            assert_eq!(st.rhs[c].rho_e, 0.0);
+        }
+        // Adjacent fluid cell (i = 4) must feel cooling heat flux from the cold wall (i = 5).
+        let c_adj = mesh.idx(4, j, 0);
+        assert!(st.rhs[c_adj].rho_e.is_finite());
+        assert!(
+            st.rhs[c_adj].rho_e < 0.0,
+            "fluid cell next to cold solid wall should cool, got rhs_e={}",
+            st.rhs[c_adj].rho_e
+        );
+    }
+}
+
+#[test]
+fn tp_viscous_cfl_dt_scaling_and_stretched_mesh() {
+    let eos = ThermallyPerfectGas::air();
+    let visc = Viscosity::Sutherland;
+    let pr = Prandtl(0.71);
+
+    // Non-uniform x_edges: fine 0.002 m cell at i = 2, coarser 0.010 m elsewhere.
+    let x_edges = vec![0.0, 0.010, 0.020, 0.022, 0.032, 0.042];
+    let mesh = UniformMesh::from_config(&UniformMeshConfig {
+        nx: 5,
+        ny: 4,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [0.042, 0.040, 0.01],
+        x_edges: Some(x_edges),
+        y_edges: None,
+        z_edges: None,
+    });
+    let n_tot = mesh.n_cells_total();
+    let mut st = new_cfd_state(n_tot);
+    let mut por = new_porosity_field(n_tot);
+    let mut mask = SolidMask {
+        solid: vec![false; n_tot],
+    };
+
+    let rho = 0.2;
+    let t = 2000.0;
+    let p = rho * eos.r_gas() * t;
+    let u_cell = eos.prim_to_cons(&PrimVar::new(rho, 100.0, 0.0, 0.0, p, t));
+    for c in 0..n_tot {
+        st.u[c] = u_cell;
+        por.eps[c] = 1.0;
+    }
+
+    // Set a porous cell at the fine cell (i=2, j=1) with eps = 0.5 -> InterfaceAware scale_e = 2.0.
+    let c_fine = mesh.idx(2, 1, 0);
+    por.eps[c_fine] = 0.5;
+    st.u[c_fine] = u_cell * 0.5;
+
+    // Set a solid cell at (i=0, j=0) with very low density/high T that MUST be ignored by SolidMask.
+    let c_solid = mesh.idx(0, 0, 0);
+    mask.solid[c_solid] = true;
+    st.u[c_solid] = eos.prim_to_cons(&PrimVar::new(1e-4, 0.0, 0.0, 0.0, 1e-4 * eos.r_gas() * 4000.0, 4000.0));
+
+    let cfg_ia = AxisymViscousConfig::porous(ViscousPorosityScaling::InterfaceAware, 0.3);
+    let dt_ia = axisym_tp_viscous_cfl_dt(
+        &mesh,
+        &st,
+        Some(&por),
+        Some(&mask),
+        &eos,
+        &visc,
+        pr,
+        &cfg_ia,
+    );
+
+    let mu = visc.mu(t);
+    let gamma = eos.gamma(t);
+    let h_min = 0.002_f64;
+    let nu_eff_expected = 2.0 * (mu / rho) * (gamma / pr.0).max(4.0 / 3.0);
+    let dt_expected = 0.3 * 0.25 * h_min * h_min / nu_eff_expected;
+    assert!(
+        (dt_ia - dt_expected).abs() / dt_expected < 1e-13,
+        "dt_ia={dt_ia:.12e} vs expected={dt_expected:.12e}"
+    );
+
+    // Pure-fluid mode (scaling = None) drops scale_e from 2.0 -> 1.0, doubling dt.
+    let cfg_pf = AxisymViscousConfig::pure_fluid(0.3);
+    let dt_pf = axisym_tp_viscous_cfl_dt(
+        &mesh,
+        &st,
+        Some(&por),
+        Some(&mask),
+        &eos,
+        &visc,
+        pr,
+        &cfg_pf,
+    );
+    assert!((dt_pf / dt_ia - 2.0).abs() < 1e-13);
+
+    // Low-Prandtl conduction-dominated scaling: dt scales linearly with Pr.
+    let dt_low_pr = axisym_tp_viscous_cfl_dt(
+        &mesh,
+        &st,
+        Some(&por),
+        Some(&mask),
+        &eos,
+        &visc,
+        Prandtl(0.05),
+        &cfg_pf,
+    );
+    let expected_pr_ratio = (gamma / 0.05) / (gamma / pr.0).max(4.0 / 3.0);
+    assert!((dt_pf / dt_low_pr - expected_pr_ratio).abs() / expected_pr_ratio < 1e-13);
+}
+
+#[test]
+fn tp_viscous_plugin_end_to_end_rk3_freestream_and_cfl() {
+    let eos = ThermallyPerfectGas::air();
+    let rho_inf = 0.12;
+    let u_inf = 300.0;
+    let t_inf = 1800.0;
+    let p_inf = rho_inf * eos.r_gas() * t_inf;
+    let u_quiescent = eos.prim_to_cons(&PrimVar::new(rho_inf, 0.0, 0.0, 0.0, p_inf, t_inf));
+    let u_moving = eos.prim_to_cons(&PrimVar::new(rho_inf, u_inf, 0.0, 0.0, p_inf, t_inf));
+
+    let mesh_cfg = UniformMeshConfig {
+        nx: 12,
+        ny: 8,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [0.12, 0.08, 0.01],
+        ..Default::default()
+    };
+
+    // Case A: quiescent high-T gas over discontinuous porosity jump.
+    // Case B: moving high-T axial stream over uniform porous medium.
+    for (label, u_intr, varying_eps) in [
+        ("quiescent_varying_eps", u_quiescent, true),
+        ("moving_uniform_eps", u_moving, false),
+    ] {
+        let mut bcs = BoundaryRegistry::default();
+        bcs.set(BoundarySide::XLo, Periodic);
+        bcs.set(BoundarySide::XHi, Periodic);
+        bcs.set(BoundarySide::YLo, SlipWall);
+        bcs.set(BoundarySide::YHi, SlipWall);
+        bcs.set(BoundarySide::ZLo, SlipWall);
+        bcs.set(BoundarySide::ZHi, SlipWall);
+
+        let eps_fn = move |x: Vec3| -> f64 {
+            if varying_eps && x[0] > 0.04 && x[0] < 0.08 && x[1] < 0.04 {
+                0.45
+            } else if varying_eps {
+                1.0
+            } else {
+                0.65
+            }
+        };
+
+        let mut app = App::new();
+        app.add_plugins(FieldDefaultPlugins {
+            mesh: mesh_cfg.clone(),
+        })
+        .add_plugins(CfdStatePlugin::new(move |x: Vec3| u_intr * eps_fn(x)))
+        .add_plugins(ThermallyPerfectGasPlugin::air())
+        .add_plugins(PorosityPlugin::prescribed(eps_fn))
+        .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
+        .add_plugins(IntegratorPlugin::rk3())
+        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+            cfl: 0.3,
+            fixed_dt: None,
+            viscous: false,
+        }))
+        .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
+        .add_plugins(AxisymPorousPlugin::<UniformMesh>::thermally_perfect(
+            AxisymViscousConfig::porous(ViscousPorosityScaling::InterfaceAware, 0.3),
+        ));
+        app.add_resource(Viscosity::Sutherland);
+        app.add_resource(Prandtl(0.71));
+
+        app.prepare();
+        app.run();
+
+        // Capture SoA buffer pointer/capacity after step 1 and verify zero reallocation across steps 2..=5.
+        let (ptr_ux_1, cap_ux_1) = {
+            let bufs = app.get_resource_ref::<AxisymPorousSoaBuffers>().unwrap();
+            assert!(!bufs.is_empty());
+            (bufs.ux.as_ptr(), bufs.ux.capacity())
+        };
+        let dt_1 = app.get_resource_ref::<SolverState>().unwrap().dt;
+        assert!(dt_1 > 0.0 && dt_1.is_finite());
+
+        for _ in 0..4 {
+            app.run();
+        }
+
+        {
+            let bufs = app.get_resource_ref::<AxisymPorousSoaBuffers>().unwrap();
+            assert_eq!(bufs.ux.as_ptr(), ptr_ux_1, "{label}: SoA buffer reallocated!");
+            assert_eq!(bufs.ux.capacity(), cap_ux_1);
+        }
+
+        let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+        let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
+        let st = reg.expect::<CfdState>("CfdState");
+        let por = reg.expect::<PorosityField>("PorosityField");
+        let [ni, nj, _] = mesh.dims();
+        let mut max_rel_err = 0.0_f64;
+        for j in 0..nj {
+            for i in 0..ni {
+                let c = mesh.idx(i, j, 0);
+                let expected = u_intr * por.eps[c];
+                let err = cons_diff_max_abs(st.u[c], expected) / cons_max_abs(expected).max(1.0);
+                max_rel_err = max_rel_err.max(err);
+            }
+        }
+        assert!(
+            max_rel_err < 1e-12,
+            "{label}: ThermallyPerfectGas RK3 free-stream error={max_rel_err:.3e}"
+        );
+    }
 }

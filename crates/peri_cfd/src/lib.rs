@@ -39,8 +39,9 @@ pub mod viscous_porous;
 pub mod prelude {
     pub use crate::axisym::{
         assemble_axisym_inviscid_source, assemble_axisym_porous_viscous,
-        axisym_inviscid_source_system, axisym_porous_viscous_system, AxisymPorousPlugin,
-        AxisymPorousSoaBuffers, AxisymPorousViscousConfig,
+        assemble_axisym_tp_viscous, axisym_inviscid_source_system, axisym_porous_viscous_system,
+        axisym_tp_viscous_cfl_dt, axisym_tp_viscous_cfl_system, axisym_tp_viscous_system,
+        AxisymPorousPlugin, AxisymPorousSoaBuffers, AxisymPorousViscousConfig, AxisymViscousConfig,
     };
     pub use crate::boundary::{
         volume_averaged_boundary_system, BackPressureOutlet, CharacteristicFarField,
