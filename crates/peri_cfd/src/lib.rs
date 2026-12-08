@@ -60,13 +60,15 @@ pub mod prelude {
     };
     pub use crate::drag::{
         assemble_darcy_forchheimer_exchange, assemble_darcy_forchheimer_exchange_global,
+        assemble_darcy_forchheimer_exchange_global_sharpened,
+        assemble_darcy_forchheimer_exchange_global_sharpened_with_scratch,
         assemble_darcy_forchheimer_exchange_global_with_dt,
         assemble_darcy_forchheimer_exchange_with_dt, compressible_darcy_forchheimer_dp,
         darcy_forchheimer_relaxation_analytic, darcy_forchheimer_source_system,
         point_implicit_darcy_forchheimer, DarcyForchheimerPlugin, DragConfig, DragExchangeTotals,
-        DragIntegration, InterphaseForceField, PermeabilityLaw, PointForce, PointImplicitDrag,
-        PointPermeability, PressureInlet, StageWeightScheme, TabulatedInterpolation,
-        TabulatedPermeability, TabulatedPermeabilityError,
+        DragIntegration, DragScratchBuffers, InterphaseForceField, PermeabilityLaw, PointForce,
+        PointImplicitDrag, PointPermeability, PressureInlet, StageWeightScheme,
+        TabulatedInterpolation, TabulatedPermeability, TabulatedPermeabilityError,
     };
     pub use crate::euler_porous::{
         init_porosity_system, mms_source_system, porosity_boundary_system,
@@ -122,7 +124,9 @@ pub mod prelude {
         measure_open_channel_cv_fluxes_muscl_local, measure_open_channel_cv_fluxes_with_sampling,
         measure_open_channel_cv_fluxes_with_sampling_local,
         measure_subapp_open_channel_cv_fluxes, measure_subapp_open_channel_cv_fluxes_muscl,
-        precond_cfl_system, tick_cfd_quasi_steady_system,
+        precond_cfl_system, preserve_intrinsic_gas_state_on_porosity_update,
+        redeposit_subapp_preserve_intrinsic, tick_cfd_quasi_steady_system,
+        update_app_porosity_preserve_intrinsic, update_subapp_porosity_preserve_intrinsic,
         weiss_smith_beta_sq, weiss_smith_max_wave_speed, weiss_smith_preconditioned_flux_normal,
         DualTimeOrder, LowMachPrecond, OpenChannelCvBalanceTracker, OpenChannelCvFluxSampling,
         OpenChannelCvFluxes, OpenChannelCvSpec, PorousFlowAdvanceMode, QuasiSteadyAdvancePlugin,
