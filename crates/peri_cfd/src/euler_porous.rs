@@ -139,57 +139,6 @@ pub fn reflect_normal_velocity(u: ConsVar, nhat: [f64; 3]) -> ConsVar {
     )
 }
 
-/// Compute cell-centered void-fraction gradients `∇ε_c` via the Green–Gauss
-/// divergence formula using arithmetic face averages `ε_f = 0.5 (ε_L + ε_R)`.
-///
-/// Under `--features mpi-routing`, when a `grass_mpi::CommBackend` is provided
-/// and `mesh.halo_plan()` is non-serial, forward-exchanges the owned-cell
-/// gradients across every halo link so ghost cells across MPI subdomain cuts
-/// carry the exact owning-rank gradient. This keeps
-/// [`interface_reflection_normal`] rank-count invariant when a curved solid
-/// boundary coincides with an MPI subdomain cut (including at multi-rank corner
-/// intersections and for `ng == 1`).
-fn compute_cell_eps_gradients<M: FvMesh>(
-    mesh: &M,
-    por: &PorosityField,
-    #[cfg(feature = "mpi-routing")] comm: Option<&dyn CommBackend>,
-) -> Vec<[f64; 3]> {
-    let n_total = mesh.n_cells_total();
-    let mut grad = vec![[0.0f64; 3]; n_total];
-    mesh.for_each_face(&mut |f| {
-        let an = f.area_normal;
-        let eps_f = 0.5 * (por.eps[f.owner] + por.eps[f.other]);
-        let inv_vo = 1.0 / mesh.cell_volume(f.owner);
-        grad[f.owner][0] += eps_f * an[0] * inv_vo;
-        grad[f.owner][1] += eps_f * an[1] * inv_vo;
-        grad[f.owner][2] += eps_f * an[2] * inv_vo;
-        if f.patch.is_none() && mesh.is_local_cell(f.other) {
-            let inv_vr = 1.0 / mesh.cell_volume(f.other);
-            grad[f.other][0] -= eps_f * an[0] * inv_vr;
-            grad[f.other][1] -= eps_f * an[1] * inv_vr;
-            grad[f.other][2] -= eps_f * an[2] * inv_vr;
-        }
-    });
-    #[cfg(feature = "mpi-routing")]
-    if let Some(comm) = comm {
-        let plan = mesh.halo_plan();
-        if !plan.is_serial() {
-            for link in &plan.links {
-                let mut send = Vec::with_capacity(link.send_cells.len() * 3);
-                for &c in &link.send_cells {
-                    send.extend_from_slice(&grad[c]);
-                }
-                let recv = comm.sendrecv_f64(link.rank, &send, link.rank);
-                debug_assert_eq!(recv.len(), link.recv_cells.len() * 3);
-                for (k, &c) in link.recv_cells.iter().enumerate() {
-                    grad[c] = [recv[3 * k], recv[3 * k + 1], recv[3 * k + 2]];
-                }
-            }
-        }
-    }
-    grad
-}
-
 /// Unit interface normal `m̂` oriented from `owner` toward `other`, derived
 /// from the face-averaged volume-fraction gradient `∇ε`.
 ///
@@ -457,6 +406,104 @@ pub fn porosity_boundary_system<M: FvMesh>(
 
 // ─── 1st-order volume-averaged flux + well-balanced p ∇ε ─────────────────────
 
+/// Persistent flat Structure-of-Arrays (SoA) scratch columns reused by
+/// [`volume_averaged_flux_system`] and [`volume_averaged_muscl_flux_system`]
+/// so the inviscid porous Euler hot loops perform zero per-step heap
+/// allocations and zero `f64` atomics.
+#[derive(Clone, Debug, Default)]
+pub struct PorousEulerSoaBuffers {
+    grad_eps_x: Vec<f64>,
+    grad_eps_y: Vec<f64>,
+    grad_eps_z: Vec<f64>,
+    ref_grad_x: Vec<f64>,
+    ref_grad_y: Vec<f64>,
+    ref_grad_z: Vec<f64>,
+}
+
+impl PorousEulerSoaBuffers {
+    #[inline]
+    fn prepare(&mut self, n_total: usize, need_ref_grad: bool) {
+        if self.grad_eps_x.len() != n_total {
+            self.grad_eps_x.resize(n_total, 0.0);
+            self.grad_eps_y.resize(n_total, 0.0);
+            self.grad_eps_z.resize(n_total, 0.0);
+        } else {
+            self.grad_eps_x.fill(0.0);
+            self.grad_eps_y.fill(0.0);
+            self.grad_eps_z.fill(0.0);
+        }
+        if need_ref_grad {
+            if self.ref_grad_x.len() != n_total {
+                self.ref_grad_x.resize(n_total, 0.0);
+                self.ref_grad_y.resize(n_total, 0.0);
+                self.ref_grad_z.resize(n_total, 0.0);
+            } else {
+                self.ref_grad_x.fill(0.0);
+                self.ref_grad_y.fill(0.0);
+                self.ref_grad_z.fill(0.0);
+            }
+        }
+    }
+
+    /// Populate cell-centered void-fraction gradients `∇ε_c` via the Green–Gauss
+    /// divergence formula using arithmetic face averages `ε_f = 0.5 (ε_L + ε_R)`.
+    ///
+    /// Under `--features mpi-routing`, when a `grass_mpi::CommBackend` is provided
+    /// and `mesh.halo_plan()` is non-serial, forward-exchanges the owned-cell
+    /// gradients across every halo link so ghost cells across MPI subdomain cuts
+    /// carry the exact owning-rank gradient. This keeps
+    /// [`interface_reflection_normal`] rank-count invariant when a curved solid
+    /// boundary coincides with an MPI subdomain cut (including at multi-rank corner
+    /// intersections and for `ng == 1`).
+    fn populate_ref_eps_gradients<M: FvMesh>(
+        &mut self,
+        mesh: &M,
+        por: &PorosityField,
+        #[cfg(feature = "mpi-routing")] comm: Option<&dyn CommBackend>,
+    ) {
+        mesh.for_each_face(&mut |f| {
+            let an = f.area_normal;
+            let area = (an[0] * an[0] + an[1] * an[1] + an[2] * an[2]).sqrt();
+            if area == 0.0 {
+                return;
+            }
+            let nhat = [an[0] / area, an[1] / area, an[2] / area];
+            let eps_f = 0.5 * (por.eps[f.owner] + por.eps[f.other]);
+            let inv_vo = area / mesh.cell_volume(f.owner);
+            self.ref_grad_x[f.owner] += eps_f * inv_vo * nhat[0];
+            self.ref_grad_y[f.owner] += eps_f * inv_vo * nhat[1];
+            self.ref_grad_z[f.owner] += eps_f * inv_vo * nhat[2];
+            if f.patch.is_none() && mesh.is_local_cell(f.other) {
+                let inv_vr = area / mesh.cell_volume(f.other);
+                self.ref_grad_x[f.other] -= eps_f * inv_vr * nhat[0];
+                self.ref_grad_y[f.other] -= eps_f * inv_vr * nhat[1];
+                self.ref_grad_z[f.other] -= eps_f * inv_vr * nhat[2];
+            }
+        });
+        #[cfg(feature = "mpi-routing")]
+        if let Some(comm) = comm {
+            let plan = mesh.halo_plan();
+            if !plan.is_serial() {
+                for link in &plan.links {
+                    let mut send = Vec::with_capacity(link.send_cells.len() * 3);
+                    for &c in &link.send_cells {
+                        send.push(self.ref_grad_x[c]);
+                        send.push(self.ref_grad_y[c]);
+                        send.push(self.ref_grad_z[c]);
+                    }
+                    let recv = comm.sendrecv_f64(link.rank, &send, link.rank);
+                    debug_assert_eq!(recv.len(), link.recv_cells.len() * 3);
+                    for (k, &c) in link.recv_cells.iter().enumerate() {
+                        self.ref_grad_x[c] = recv[3 * k];
+                        self.ref_grad_y[c] = recv[3 * k + 1];
+                        self.ref_grad_z[c] = recv[3 * k + 2];
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// `Flux` system: 1st-order volume-averaged Euler flux divergence plus the
 /// consistent well-balanced `p ∇ε` nozzle source term.
 ///
@@ -473,6 +520,7 @@ pub fn volume_averaged_flux_system<M: FvMesh>(
     cfg: Res<VolumeAveragedConfig>,
     bcs: Option<Res<BoundaryRegistry>>,
     #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
+    mut bufs: Option<ResMut<PorousEulerSoaBuffers>>,
 ) {
     let mut state = reg.expect_mut::<CfdState>("CfdState not registered");
     let por = reg.expect::<PorosityField>("PorosityField not registered");
@@ -481,15 +529,31 @@ pub fn volume_averaged_flux_system<M: FvMesh>(
     let bcs_ref = bcs.as_deref();
 
     let n_total = mesh.n_cells_total();
-    let mut grad_eps = vec![[0.0f64; 3]; n_total];
-    let eps_grad_ref = cfg.impermeable_phi_threshold.map(|_| {
-        compute_cell_eps_gradients(
+    let need_ref = cfg.impermeable_phi_threshold.is_some();
+    let mut local_bufs;
+    let b: &mut PorousEulerSoaBuffers = match bufs.as_deref_mut() {
+        Some(b) => b,
+        None => {
+            local_bufs = PorousEulerSoaBuffers::default();
+            &mut local_bufs
+        }
+    };
+    b.prepare(n_total, need_ref);
+    if need_ref {
+        b.populate_ref_eps_gradients(
             &*mesh,
             &por,
             #[cfg(feature = "mpi-routing")]
             comm.as_deref().map(|c| c.0.as_ref()),
-        )
-    });
+        );
+    }
+
+    let grad_eps_x = &mut b.grad_eps_x;
+    let grad_eps_y = &mut b.grad_eps_y;
+    let grad_eps_z = &mut b.grad_eps_z;
+    let ref_gx = &b.ref_grad_x;
+    let ref_gy = &b.ref_grad_y;
+    let ref_gz = &b.ref_grad_z;
 
     mesh.for_each_face(&mut |f| {
         let an = f.area_normal;
@@ -511,19 +575,20 @@ pub fn volume_averaged_flux_system<M: FvMesh>(
                 let lo_solid = 1.0 - eps_l >= phi_th;
                 let hi_solid = 1.0 - eps_r >= phi_th;
                 if lo_solid != hi_solid {
-                    let mhat = if let Some(ref g) = eps_grad_ref {
-                        interface_reflection_normal(g[f.owner], g[f.other], nhat, !lo_solid)
-                    } else {
-                        nhat
-                    };
+                    let mhat = interface_reflection_normal(
+                        [ref_gx[f.owner], ref_gy[f.owner], ref_gz[f.owner]],
+                        [ref_gx[f.other], ref_gy[f.other], ref_gz[f.other]],
+                        nhat,
+                        !lo_solid,
+                    );
                     if !lo_solid {
                         // owner is gas, other is impermeable solid
                         let fn_gas =
                             projected_impermeable_gas_flux(u_l, eps_l, eos, flux, nhat, mhat, true);
                         state.rhs[f.owner] -= fn_gas * inv_vo;
-                        grad_eps[f.owner][0] += eps_l * inv_vo * nhat[0];
-                        grad_eps[f.owner][1] += eps_l * inv_vo * nhat[1];
-                        grad_eps[f.owner][2] += eps_l * inv_vo * nhat[2];
+                        grad_eps_x[f.owner] += eps_l * inv_vo * nhat[0];
+                        grad_eps_y[f.owner] += eps_l * inv_vo * nhat[1];
+                        grad_eps_z[f.owner] += eps_l * inv_vo * nhat[2];
                         if mesh.is_local_cell(f.other) {
                             let inv_vr = area / mesh.cell_volume(f.other);
                             let p_sol = eos.pressure(&u_r);
@@ -535,9 +600,9 @@ pub fn volume_averaged_flux_system<M: FvMesh>(
                                 0.0,
                             );
                             state.rhs[f.other] += fn_sol * inv_vr;
-                            grad_eps[f.other][0] -= eps_r * inv_vr * nhat[0];
-                            grad_eps[f.other][1] -= eps_r * inv_vr * nhat[1];
-                            grad_eps[f.other][2] -= eps_r * inv_vr * nhat[2];
+                            grad_eps_x[f.other] -= eps_r * inv_vr * nhat[0];
+                            grad_eps_y[f.other] -= eps_r * inv_vr * nhat[1];
+                            grad_eps_z[f.other] -= eps_r * inv_vr * nhat[2];
                         }
                     } else {
                         // owner is impermeable solid, other is gas
@@ -550,18 +615,18 @@ pub fn volume_averaged_flux_system<M: FvMesh>(
                             0.0,
                         );
                         state.rhs[f.owner] -= fn_sol * inv_vo;
-                        grad_eps[f.owner][0] += eps_l * inv_vo * nhat[0];
-                        grad_eps[f.owner][1] += eps_l * inv_vo * nhat[1];
-                        grad_eps[f.owner][2] += eps_l * inv_vo * nhat[2];
+                        grad_eps_x[f.owner] += eps_l * inv_vo * nhat[0];
+                        grad_eps_y[f.owner] += eps_l * inv_vo * nhat[1];
+                        grad_eps_z[f.owner] += eps_l * inv_vo * nhat[2];
                         if mesh.is_local_cell(f.other) {
                             let inv_vr = area / mesh.cell_volume(f.other);
                             let fn_gas = projected_impermeable_gas_flux(
                                 u_r, eps_r, eos, flux, nhat, mhat, false,
                             );
                             state.rhs[f.other] += fn_gas * inv_vr;
-                            grad_eps[f.other][0] -= eps_r * inv_vr * nhat[0];
-                            grad_eps[f.other][1] -= eps_r * inv_vr * nhat[1];
-                            grad_eps[f.other][2] -= eps_r * inv_vr * nhat[2];
+                            grad_eps_x[f.other] -= eps_r * inv_vr * nhat[0];
+                            grad_eps_y[f.other] -= eps_r * inv_vr * nhat[1];
+                            grad_eps_z[f.other] -= eps_r * inv_vr * nhat[2];
                         }
                     }
                     return;
@@ -586,9 +651,9 @@ pub fn volume_averaged_flux_system<M: FvMesh>(
                     0.0,
                 );
                 state.rhs[f.owner] -= fn_sol * inv_vo;
-                grad_eps[f.owner][0] += eps_l * inv_vo * nhat[0];
-                grad_eps[f.owner][1] += eps_l * inv_vo * nhat[1];
-                grad_eps[f.owner][2] += eps_l * inv_vo * nhat[2];
+                grad_eps_x[f.owner] += eps_l * inv_vo * nhat[0];
+                grad_eps_y[f.owner] += eps_l * inv_vo * nhat[1];
+                grad_eps_z[f.owner] += eps_l * inv_vo * nhat[2];
                 return;
             }
         }
@@ -597,31 +662,31 @@ pub fn volume_averaged_flux_system<M: FvMesh>(
         let fn_ = flux.flux_normal(&u_l, &u_r, eos, nhat) * eps_f;
 
         state.rhs[f.owner] -= fn_ * inv_vo;
-        grad_eps[f.owner][0] += eps_f * inv_vo * nhat[0];
-        grad_eps[f.owner][1] += eps_f * inv_vo * nhat[1];
-        grad_eps[f.owner][2] += eps_f * inv_vo * nhat[2];
+        grad_eps_x[f.owner] += eps_f * inv_vo * nhat[0];
+        grad_eps_y[f.owner] += eps_f * inv_vo * nhat[1];
+        grad_eps_z[f.owner] += eps_f * inv_vo * nhat[2];
 
         if f.patch.is_none() && mesh.is_local_cell(f.other) {
             let inv_vr = area / mesh.cell_volume(f.other);
             state.rhs[f.other] += fn_ * inv_vr;
-            grad_eps[f.other][0] -= eps_f * inv_vr * nhat[0];
-            grad_eps[f.other][1] -= eps_f * inv_vr * nhat[1];
-            grad_eps[f.other][2] -= eps_f * inv_vr * nhat[2];
+            grad_eps_x[f.other] -= eps_f * inv_vr * nhat[0];
+            grad_eps_y[f.other] -= eps_f * inv_vr * nhat[1];
+            grad_eps_z[f.other] -= eps_f * inv_vr * nhat[2];
         }
     });
 
     if cfg.enable_nozzle_term || cfg.enable_compaction_work {
         let has_deps_dt = cfg.enable_compaction_work && por.deps_dt.len() >= n_total;
-        for (c, &g_eps) in grad_eps.iter().enumerate().take(n_total) {
+        for c in 0..n_total {
             if !mesh.is_local_cell(c) {
                 continue;
             }
             let u_intr = state.u[c] * (1.0 / por.eps[c]);
             let p = eos.pressure(&u_intr);
             if cfg.enable_nozzle_term {
-                state.rhs[c].rho_u += p * g_eps[0];
-                state.rhs[c].rho_v += p * g_eps[1];
-                state.rhs[c].rho_w += p * g_eps[2];
+                state.rhs[c].rho_u += p * grad_eps_x[c];
+                state.rhs[c].rho_v += p * grad_eps_y[c];
+                state.rhs[c].rho_w += p * grad_eps_z[c];
             }
             if has_deps_dt {
                 state.rhs[c].rho_e -= p * por.deps_dt[c];
@@ -654,6 +719,7 @@ impl<M: FvMesh> Plugin for VolumeAveragedFluxPlugin<M> {
 
     fn build(&self, app: &mut App) {
         app.add_resource(RiemannFluxResource(Arc::clone(&self.flux)));
+        app.add_resource(PorousEulerSoaBuffers::default());
         app.add_setup_system(init_porosity_system::<M>, grass_app::ScheduleSetupSet::Setup);
         app.add_update_system(porosity_transient_system::<M>, MeshScheduleSet::PreHalo);
         app.add_update_system(porosity_boundary_system::<M>, MeshScheduleSet::Boundary);
@@ -926,6 +992,7 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
     cfg: Res<VolumeAveragedConfig>,
     bcs: Option<Res<BoundaryRegistry>>,
     #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
+    mut bufs: Option<ResMut<PorousEulerSoaBuffers>>,
 ) {
     let mut state = reg.expect_mut::<CfdState>("CfdState not registered");
     let por = reg.expect::<PorosityField>("PorosityField not registered");
@@ -935,15 +1002,31 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
     let bcs_ref = bcs.as_deref();
 
     let n_total = mesh.n_cells_total();
-    let mut grad_eps = vec![[0.0f64; 3]; n_total];
-    let eps_grad_ref = cfg.impermeable_phi_threshold.map(|_| {
-        compute_cell_eps_gradients(
+    let need_ref = cfg.impermeable_phi_threshold.is_some();
+    let mut local_bufs;
+    let b: &mut PorousEulerSoaBuffers = match bufs.as_deref_mut() {
+        Some(b) => b,
+        None => {
+            local_bufs = PorousEulerSoaBuffers::default();
+            &mut local_bufs
+        }
+    };
+    b.prepare(n_total, need_ref);
+    if need_ref {
+        b.populate_ref_eps_gradients(
             &*mesh,
             &por,
             #[cfg(feature = "mpi-routing")]
             comm.as_deref().map(|c| c.0.as_ref()),
-        )
-    });
+        );
+    }
+
+    let grad_eps_x = &mut b.grad_eps_x;
+    let grad_eps_y = &mut b.grad_eps_y;
+    let grad_eps_z = &mut b.grad_eps_z;
+    let ref_gx = &b.ref_grad_x;
+    let ref_gy = &b.ref_grad_y;
+    let ref_gz = &b.ref_grad_z;
 
     mesh.for_each_face(&mut |f| {
         let an = f.area_normal;
@@ -966,11 +1049,12 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
                 let lo_solid = 1.0 - eps_l >= phi_th;
                 let hi_solid = 1.0 - eps_r >= phi_th;
                 if lo_solid != hi_solid {
-                    let mhat = if let Some(ref g) = eps_grad_ref {
-                        interface_reflection_normal(g[f.owner], g[f.other], nhat, !lo_solid)
-                    } else {
-                        nhat
-                    };
+                    let mhat = interface_reflection_normal(
+                        [ref_gx[f.owner], ref_gy[f.owner], ref_gz[f.owner]],
+                        [ref_gx[f.other], ref_gy[f.other], ref_gz[f.other]],
+                        nhat,
+                        !lo_solid,
+                    );
                     if !lo_solid {
                         let fn_gas = projected_impermeable_gas_flux(
                             u_owner_intr,
@@ -982,9 +1066,9 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
                             true,
                         );
                         state.rhs[f.owner] -= fn_gas * inv_vo;
-                        grad_eps[f.owner][0] += eps_l * inv_vo * nhat[0];
-                        grad_eps[f.owner][1] += eps_l * inv_vo * nhat[1];
-                        grad_eps[f.owner][2] += eps_l * inv_vo * nhat[2];
+                        grad_eps_x[f.owner] += eps_l * inv_vo * nhat[0];
+                        grad_eps_y[f.owner] += eps_l * inv_vo * nhat[1];
+                        grad_eps_z[f.owner] += eps_l * inv_vo * nhat[2];
                         if mesh.is_local_cell(f.other) {
                             let inv_vr = area / mesh.cell_volume(f.other);
                             let p_sol = eos.pressure(&u_other_intr);
@@ -996,9 +1080,9 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
                                 0.0,
                             );
                             state.rhs[f.other] += fn_sol * inv_vr;
-                            grad_eps[f.other][0] -= eps_r * inv_vr * nhat[0];
-                            grad_eps[f.other][1] -= eps_r * inv_vr * nhat[1];
-                            grad_eps[f.other][2] -= eps_r * inv_vr * nhat[2];
+                            grad_eps_x[f.other] -= eps_r * inv_vr * nhat[0];
+                            grad_eps_y[f.other] -= eps_r * inv_vr * nhat[1];
+                            grad_eps_z[f.other] -= eps_r * inv_vr * nhat[2];
                         }
                     } else {
                         let p_sol = eos.pressure(&u_owner_intr);
@@ -1010,9 +1094,9 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
                             0.0,
                         );
                         state.rhs[f.owner] -= fn_sol * inv_vo;
-                        grad_eps[f.owner][0] += eps_l * inv_vo * nhat[0];
-                        grad_eps[f.owner][1] += eps_l * inv_vo * nhat[1];
-                        grad_eps[f.owner][2] += eps_l * inv_vo * nhat[2];
+                        grad_eps_x[f.owner] += eps_l * inv_vo * nhat[0];
+                        grad_eps_y[f.owner] += eps_l * inv_vo * nhat[1];
+                        grad_eps_z[f.owner] += eps_l * inv_vo * nhat[2];
                         if mesh.is_local_cell(f.other) {
                             let inv_vr = area / mesh.cell_volume(f.other);
                             let fn_gas = projected_impermeable_gas_flux(
@@ -1025,9 +1109,9 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
                                 false,
                             );
                             state.rhs[f.other] += fn_gas * inv_vr;
-                            grad_eps[f.other][0] -= eps_r * inv_vr * nhat[0];
-                            grad_eps[f.other][1] -= eps_r * inv_vr * nhat[1];
-                            grad_eps[f.other][2] -= eps_r * inv_vr * nhat[2];
+                            grad_eps_x[f.other] -= eps_r * inv_vr * nhat[0];
+                            grad_eps_y[f.other] -= eps_r * inv_vr * nhat[1];
+                            grad_eps_z[f.other] -= eps_r * inv_vr * nhat[2];
                         }
                     }
                     return;
@@ -1052,9 +1136,9 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
                     0.0,
                 );
                 state.rhs[f.owner] -= fn_sol * inv_vo;
-                grad_eps[f.owner][0] += eps_l * inv_vo * nhat[0];
-                grad_eps[f.owner][1] += eps_l * inv_vo * nhat[1];
-                grad_eps[f.owner][2] += eps_l * inv_vo * nhat[2];
+                grad_eps_x[f.owner] += eps_l * inv_vo * nhat[0];
+                grad_eps_y[f.owner] += eps_l * inv_vo * nhat[1];
+                grad_eps_z[f.owner] += eps_l * inv_vo * nhat[2];
                 return;
             }
         }
@@ -1089,31 +1173,31 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
         let fn_ = flux.flux_normal(&u_l, &u_r, eos, nhat) * eps_f;
 
         state.rhs[f.owner] -= fn_ * inv_vo;
-        grad_eps[f.owner][0] += eps_f * inv_vo * nhat[0];
-        grad_eps[f.owner][1] += eps_f * inv_vo * nhat[1];
-        grad_eps[f.owner][2] += eps_f * inv_vo * nhat[2];
+        grad_eps_x[f.owner] += eps_f * inv_vo * nhat[0];
+        grad_eps_y[f.owner] += eps_f * inv_vo * nhat[1];
+        grad_eps_z[f.owner] += eps_f * inv_vo * nhat[2];
 
         if interior && mesh.is_local_cell(f.other) {
             let inv_vr = area / mesh.cell_volume(f.other);
             state.rhs[f.other] += fn_ * inv_vr;
-            grad_eps[f.other][0] -= eps_f * inv_vr * nhat[0];
-            grad_eps[f.other][1] -= eps_f * inv_vr * nhat[1];
-            grad_eps[f.other][2] -= eps_f * inv_vr * nhat[2];
+            grad_eps_x[f.other] -= eps_f * inv_vr * nhat[0];
+            grad_eps_y[f.other] -= eps_f * inv_vr * nhat[1];
+            grad_eps_z[f.other] -= eps_f * inv_vr * nhat[2];
         }
     });
 
     if cfg.enable_nozzle_term || cfg.enable_compaction_work {
         let has_deps_dt = cfg.enable_compaction_work && por.deps_dt.len() >= n_total;
-        for (c, &g_eps) in grad_eps.iter().enumerate().take(n_total) {
+        for c in 0..n_total {
             if !mesh.is_local_cell(c) {
                 continue;
             }
             let u_intr = state.u[c] * (1.0 / por.eps[c]);
             let p = eos.pressure(&u_intr);
             if cfg.enable_nozzle_term {
-                state.rhs[c].rho_u += p * g_eps[0];
-                state.rhs[c].rho_v += p * g_eps[1];
-                state.rhs[c].rho_w += p * g_eps[2];
+                state.rhs[c].rho_u += p * grad_eps_x[c];
+                state.rhs[c].rho_v += p * grad_eps_y[c];
+                state.rhs[c].rho_w += p * grad_eps_z[c];
             }
             if has_deps_dt {
                 state.rhs[c].rho_e -= p * por.deps_dt[c];
@@ -1151,6 +1235,7 @@ impl<M: StructuredMesh + CartesianMesh> Plugin for VolumeAveragedMusclPlugin<M> 
         app.add_resource(RiemannFluxResource(Arc::clone(&self.flux)));
         app.add_resource(self.limiter);
         app.add_resource(IntrinsicMusclSlopes::default());
+        app.add_resource(PorousEulerSoaBuffers::default());
         app.add_setup_system(init_porosity_system::<M>, grass_app::ScheduleSetupSet::Setup);
         app.add_update_system(porosity_transient_system::<M>, MeshScheduleSet::PreHalo);
         app.add_update_system(porosity_boundary_system::<M>, MeshScheduleSet::Boundary);

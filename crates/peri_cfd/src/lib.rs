@@ -76,8 +76,9 @@ pub mod prelude {
         init_porosity_system, mms_source_system, porosity_boundary_system,
         porosity_transient_system, rk_stage_time, volume_averaged_flux_system,
         volume_averaged_muscl_flux_system, IntrinsicLimiter, IntrinsicMusclSlopes, MmsSourceFn,
-        MmsSourcePlugin, PorosityPlugin, PrescribedPorosity, PrescribedPorosityTransient,
-        VolumeAveragedConfig, VolumeAveragedFluxPlugin, VolumeAveragedMusclPlugin,
+        MmsSourcePlugin, PorosityPlugin, PorousEulerSoaBuffers, PrescribedPorosity,
+        PrescribedPorosityTransient, VolumeAveragedConfig, VolumeAveragedFluxPlugin,
+        VolumeAveragedMusclPlugin,
     };
     #[cfg(feature = "mpi-routing")]
     pub use crate::heat::compute_heat_exchange_all_stages_mpi_system;
@@ -179,12 +180,14 @@ pub mod prelude {
     };
     pub use crate::viscous_porous::{
         assemble_volume_averaged_viscous, assemble_volume_averaged_viscous_pr,
-        face_diffusive_weight, face_diffusive_weight_projected, face_viscous_factor,
-        solid_cell_diffusive_precond_system, volume_averaged_cfl_lambda_max,
-        volume_averaged_cfl_system, volume_averaged_viscous_cell_states_pr,
-        volume_averaged_viscous_cfl_system, volume_averaged_viscous_face_flux,
-        volume_averaged_viscous_system, InterfaceDiffusiveClosure, InterfaceSharpeningConfig,
-        ViscousPorosityScaling, VolumeAveragedViscousConfig, VolumeAveragedViscousPlugin,
+        assemble_volume_averaged_viscous_pr_with_buffers,
+        assemble_volume_averaged_viscous_with_buffers, face_diffusive_weight,
+        face_diffusive_weight_projected, face_viscous_factor, solid_cell_diffusive_precond_system,
+        volume_averaged_cfl_lambda_max, volume_averaged_cfl_system,
+        volume_averaged_viscous_cell_states_pr, volume_averaged_viscous_cfl_system,
+        volume_averaged_viscous_face_flux, volume_averaged_viscous_system,
+        InterfaceDiffusiveClosure, InterfaceSharpeningConfig, ViscousPorosityScaling,
+        ViscousPorousSoaBuffers, VolumeAveragedViscousConfig, VolumeAveragedViscousPlugin,
         SOLID_CELL_DIFFUSIVE_PRECOND_LABEL,
     };
 }

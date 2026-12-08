@@ -1404,7 +1404,7 @@ pub fn apply_point_implicit_ltne_precond(
     let c = eos.sound_speed(u_intr).max(1e-12);
     let c2 = c * c;
     let gamma = (c2 * u_intr.rho / p).clamp(1.01, 3.0);
-    let e_int = (u_intr.rho_e * inv_rho - 0.5 * q2).max(1e-30);
+    let e_int = u_intr.rho_e * inv_rho - 0.5 * q2;
     let h_total = (u_intr.rho_e + p) * inv_rho;
 
     let inv_one_plus_sigma = 1.0 / (1.0 + sigma_bdf.max(0.0));
@@ -1531,9 +1531,12 @@ pub fn point_implicit_ltne_pre_update_system<M: FvMesh>(
         if h_v <= 0.0 || !h_v.is_finite() {
             continue;
         }
-        // Intrinsic volumetric heat capacity rho * c_v = rho * e_int / T_g.
-        let rho_e_int = (u_intr.rho_e - 0.5 * u_intr.rho * q2).max(1.0e-30);
-        let rho_cv = rho_e_int / prim.t;
+        // Intrinsic volumetric heat capacity rho * c_v from EOS state (exact for
+        // calorically perfect, thermally perfect, and equilibrium real gases).
+        let cp_cell = eos_ref.cp_state(&u_intr);
+        let gamma_cell = eos_ref.gamma_state(&u_intr).clamp(1.01, 3.0);
+        let cv_cell = (cp_cell / gamma_cell).max(1.0);
+        let rho_cv = prim.rho * cv_cell;
         let denom_cap = (eps * rho_cv).max(1.0e-30);
 
         let lts = if has_lts {

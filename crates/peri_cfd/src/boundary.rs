@@ -113,8 +113,16 @@ pub struct SubsonicVelocityTempInflow {
 
 impl BoundaryCondition for SubsonicVelocityTempInflow {
     fn ghost(&self, interior: &ConsVar, _side: BoundarySide, eos: &dyn Eos) -> ConsVar {
-        let p = eos.pressure(interior);
-        let rho = p / (self.r_gas * self.temp);
+        let prim_i = eos.cons_to_prim(interior);
+        let p = prim_i.p;
+        let rho = if (self.r_gas - eos.r_gas()).abs() <= 1e-9 * eos.r_gas().abs().max(1.0)
+            && p > 0.0
+            && prim_i.t > 0.0
+        {
+            eos.isothermal_wall_ghost_density(prim_i.rho, p, prim_i.t, self.temp)
+        } else {
+            p / (self.r_gas * self.temp)
+        };
         eos.prim_to_cons(&PrimVar::new(
             rho,
             self.vel[0],
@@ -146,7 +154,11 @@ impl BoundaryCondition for BackPressureOutlet {
     fn ghost(&self, interior: &ConsVar, _side: BoundarySide, eos: &dyn Eos) -> ConsVar {
         let mut prim = eos.cons_to_prim(interior);
         prim.p = self.p_out;
-        prim.t = self.p_out / (prim.rho * self.r_gas);
+        prim.t = if (self.r_gas - eos.r_gas()).abs() <= 1e-9 * eos.r_gas().abs().max(1.0) {
+            eos.temperature_from_p_rho(self.p_out, prim.rho)
+        } else {
+            self.p_out / (prim.rho * self.r_gas)
+        };
         eos.prim_to_cons(&prim)
     }
 
@@ -497,7 +509,11 @@ impl BoundaryCondition for CharacteristicPressureOutlet {
         prim.v = vel[1];
         prim.w = vel[2];
 
-        prim.t = prim.p / (prim.rho * self.r_gas);
+        prim.t = if (self.r_gas - eos.r_gas()).abs() <= 1e-9 * eos.r_gas().abs().max(1.0) {
+            eos.temperature_from_p_rho(prim.p, prim.rho)
+        } else {
+            prim.p / (prim.rho * self.r_gas)
+        };
         eos.prim_to_cons(&prim)
     }
 
@@ -615,6 +631,29 @@ impl CharacteristicFarField {
         Self::from_p_t(p_inf, t_inf, vel_inf, 1.4, crate::seam::R_GAS)
     }
 
+    /// Construct a 1-D normal-characteristic far-field BC from `(p_inf, t_inf, vel_inf)`
+    /// using an arbitrary [`Eos`] (calorically perfect, thermally perfect, or
+    /// equilibrium real gas) to determine the consistent far-field density
+    /// `ρ_∞(p_∞, T_∞)` and local isentropic exponent `γ_s`.
+    pub fn from_eos(p_inf: f64, t_inf: f64, vel_inf: Vec3, eos: &dyn Eos) -> Self {
+        assert!(
+            p_inf.is_finite() && p_inf > 0.0,
+            "CharacteristicFarField requires finite p_inf > 0, got {p_inf}"
+        );
+        assert!(
+            t_inf.is_finite() && t_inf > 0.0,
+            "CharacteristicFarField requires finite t_inf > 0, got {t_inf}"
+        );
+        let r_gas = eos.r_gas();
+        let rho_ideal = p_inf / (r_gas * t_inf);
+        let rho_inf = eos.isothermal_wall_ghost_density(rho_ideal, p_inf, t_inf, t_inf);
+        let u_inf = eos.prim_to_cons(&PrimVar::new(
+            rho_inf, vel_inf[0], vel_inf[1], vel_inf[2], p_inf, t_inf,
+        ));
+        let gamma = eos.gamma_state(&u_inf).clamp(1.01, 3.0);
+        Self::new(rho_inf, vel_inf, p_inf, gamma, r_gas)
+    }
+
     /// Far-field static temperature `T_∞ = p_∞ / (ρ_∞ R)` \[K\].
     #[inline]
     pub fn t_inf(&self) -> f64 {
@@ -632,7 +671,21 @@ impl BoundaryCondition for CharacteristicFarField {
     fn ghost(&self, interior: &ConsVar, side: BoundarySide, eos: &dyn Eos) -> ConsVar {
         let prim_i = eos.cons_to_prim(interior);
         let c_i = eos.sound_speed(interior);
-        let c_inf = self.c_inf();
+        let t_inf = if (self.r_gas - eos.r_gas()).abs() <= 1e-9 * eos.r_gas().abs().max(1.0) {
+            eos.temperature_from_p_rho(self.p_inf, self.rho_inf)
+        } else {
+            self.t_inf()
+        };
+        let u_inf = eos.prim_to_cons(&PrimVar::new(
+            self.rho_inf,
+            self.vel_inf[0],
+            self.vel_inf[1],
+            self.vel_inf[2],
+            self.p_inf,
+            t_inf,
+        ));
+        let c_inf = eos.sound_speed(&u_inf);
+        let gamma_eff = eos.gamma_state(&u_inf).clamp(1.01, 3.0);
         let (axis, out_sign) = side_axis_and_outward_sign(side);
         let t1 = (axis + 1) % 3;
         let t2 = (axis + 2) % 3;
@@ -648,18 +701,11 @@ impl BoundaryCondition for CharacteristicFarField {
 
         // Supersonic inflow: all characteristics enter from the far-field.
         if u_n_i <= -c_i {
-            return eos.prim_to_cons(&PrimVar::new(
-                self.rho_inf,
-                self.vel_inf[0],
-                self.vel_inf[1],
-                self.vel_inf[2],
-                self.p_inf,
-                self.t_inf(),
-            ));
+            return u_inf;
         }
 
         // Subsonic branch: outgoing interior R+ and incoming far-field R-.
-        let gm1 = self.gamma - 1.0;
+        let gm1 = gamma_eff - 1.0;
         let r_plus = u_n_i + 2.0 * c_i / gm1;
         let r_minus = u_n_inf - 2.0 * c_inf / gm1;
 
@@ -676,8 +722,12 @@ impl BoundaryCondition for CharacteristicFarField {
         };
 
         let rho_b = rho_ref * (c_b / c_ref).powf(2.0 / gm1);
-        let p_b = rho_b * c_b * c_b / self.gamma;
-        let t_b = (c_b * c_b) / (self.gamma * self.r_gas);
+        let p_b = rho_b * c_b * c_b / gamma_eff;
+        let t_b = if (self.r_gas - eos.r_gas()).abs() <= 1e-9 * eos.r_gas().abs().max(1.0) {
+            eos.temperature_from_p_rho(p_b, rho_b)
+        } else {
+            (c_b * c_b) / (gamma_eff * self.r_gas)
+        };
 
         let mut vel_b = [0.0; 3];
         vel_b[axis] = out_sign * u_n_b;
