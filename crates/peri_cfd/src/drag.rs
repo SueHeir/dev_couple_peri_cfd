@@ -924,15 +924,21 @@ pub enum DragIntegration {
     /// Explicit evaluation at the current stage velocity `u_g - u_s`.
     /// Subject to the explicit drag-stiffness stability limit `dt <= O(τ_drag)`.
     Explicit,
-    /// Point-implicit (exact quadratic backward-Euler) solve for the
-    /// Darcy–Forchheimer drag force density on each substage, using the
-    /// pre-drag predictor gas velocity
-    /// `u_g^pred = (m_g u_g + dt R_mom^inv) / (m_g + dt R_rho^inv)`.
+    /// Coupled multi-cell point-implicit (exact backward-Euler) solve for the
+    /// Darcy–Forchheimer drag force density on each substage, solving the
+    /// strictly convex cell–point system
+    /// `m_c^pred V_c (u_c^* - u_c^pred) + dt Σ_p w_{p,c} F_p(u^*) = 0` with
+    /// `F_p(u^*) = V_{bulk,p} β_DF(|(W u^*)_p - u_{s,p}|) ((W u^*)_p - u_{s,p})`
+    /// via allocation-free SoA Newton + range-projected mass-weighted CG.
     ///
-    /// Removes the explicit `τ_drag` timestep restriction, preserves exact
-    /// steady states with zero `dt`-dependent splitting error, guarantees
-    /// non-negative drag dissipation, and conserves total gas + solid momentum
-    /// to floating-point round-off for both Forward Euler and TVD-RK3.
+    /// Reduces in zero iterations to the scalar quadratic formula when
+    /// `W W^T = I` (non-overlapping single-cell stencils or uniform states),
+    /// removes the explicit `τ_drag` timestep restriction, preserves the exact
+    /// discrete steady-state fixed point with zero `O(dt β / ρ)` bias for
+    /// arbitrary multi-cell overlapping stencils (Trilinear, Quadratic B-spline,
+    /// compacted planes) under large `dt_pseudo`, guarantees non-negative drag
+    /// dissipation, and conserves total gas + solid momentum to floating-point
+    /// round-off for both Forward Euler and TVD-RK3.
     #[default]
     PointImplicit,
     /// Two-pass cell-exact point-implicit Darcy–Forchheimer assembly.
@@ -1303,6 +1309,64 @@ pub struct DragScratchBuffers {
     pub gamma_cell: Vec<f64>,
     /// Reusable per-stage point-force buffer for [`darcy_forchheimer_source_system`].
     pub stage_forces: Vec<PointForce>,
+
+    // ── Coupled multi-cell PointImplicit flat SoA scratch (allocation-free) ──
+    pub(crate) cell_touched: Vec<u8>,
+    pub(crate) active_cells: Vec<usize>,
+    pub(crate) cell_mv: Vec<f64>,
+    pub(crate) cell_inv_mv: Vec<f64>,
+    pub(crate) cell_u0_x: Vec<f64>,
+    pub(crate) cell_u0_y: Vec<f64>,
+    pub(crate) cell_u0_z: Vec<f64>,
+    pub(crate) cell_rhs_fx: Vec<f64>,
+    pub(crate) cell_rhs_fy: Vec<f64>,
+    pub(crate) cell_rhs_fz: Vec<f64>,
+    pub(crate) cell_du_x: Vec<f64>,
+    pub(crate) cell_du_y: Vec<f64>,
+    pub(crate) cell_du_z: Vec<f64>,
+    pub(crate) cell_du_trial_x: Vec<f64>,
+    pub(crate) cell_du_trial_y: Vec<f64>,
+    pub(crate) cell_du_trial_z: Vec<f64>,
+    pub(crate) cell_res_x: Vec<f64>,
+    pub(crate) cell_res_y: Vec<f64>,
+    pub(crate) cell_res_z: Vec<f64>,
+    pub(crate) cell_wt_fx: Vec<f64>,
+    pub(crate) cell_wt_fy: Vec<f64>,
+    pub(crate) cell_wt_fz: Vec<f64>,
+    pub(crate) cg_z_x: Vec<f64>,
+    pub(crate) cg_z_y: Vec<f64>,
+    pub(crate) cg_z_z: Vec<f64>,
+    pub(crate) cg_r_x: Vec<f64>,
+    pub(crate) cg_r_y: Vec<f64>,
+    pub(crate) cg_r_z: Vec<f64>,
+    pub(crate) cg_p_x: Vec<f64>,
+    pub(crate) cg_p_y: Vec<f64>,
+    pub(crate) cg_p_z: Vec<f64>,
+    pub(crate) cg_ap_x: Vec<f64>,
+    pub(crate) cg_ap_y: Vec<f64>,
+    pub(crate) cg_ap_z: Vec<f64>,
+    pub(crate) cg_dfree_x: Vec<f64>,
+    pub(crate) cg_dfree_y: Vec<f64>,
+    pub(crate) cg_dfree_z: Vec<f64>,
+    pub(crate) pt_beta_d: Vec<f64>,
+    pub(crate) pt_beta_i: Vec<f64>,
+    pub(crate) pt_beta_sec: Vec<f64>,
+    pub(crate) pt_beta_tan_extra: Vec<f64>,
+    pub(crate) pt_dir_x: Vec<f64>,
+    pub(crate) pt_dir_y: Vec<f64>,
+    pub(crate) pt_dir_z: Vec<f64>,
+    pub(crate) pt_f_x: Vec<f64>,
+    pub(crate) pt_f_y: Vec<f64>,
+    pub(crate) pt_f_z: Vec<f64>,
+    pub(crate) pt_f_pi_x: Vec<f64>,
+    pub(crate) pt_f_pi_y: Vec<f64>,
+    pub(crate) pt_f_pi_z: Vec<f64>,
+    pub(crate) pt_us_x: Vec<f64>,
+    pub(crate) pt_us_y: Vec<f64>,
+    pub(crate) pt_us_z: Vec<f64>,
+    pub(crate) stencil_offsets: Vec<usize>,
+    pub(crate) stencil_cells: Vec<usize>,
+    pub(crate) stencil_weights: Vec<f64>,
 }
 
 impl DragScratchBuffers {
@@ -1330,6 +1394,89 @@ impl DragScratchBuffers {
                 self.gamma_cell.fill(0.0);
             }
         }
+    }
+
+    /// Ensure coupled multi-cell `PointImplicit` SoA cell and point buffers have
+    /// sufficient length without reallocating once sized.
+    pub(crate) fn prepare_coupled_pi(&mut self, n_cells: usize, n_pts: usize) {
+        if self.drag_rhs_u.len() != n_cells {
+            self.drag_rhs_u.resize(n_cells, 0.0);
+            self.drag_rhs_v.resize(n_cells, 0.0);
+            self.drag_rhs_w.resize(n_cells, 0.0);
+            self.drag_rhs_e.resize(n_cells, 0.0);
+        }
+        if self.cell_touched.len() != n_cells {
+            self.cell_touched.resize(n_cells, 0);
+            self.cell_mv.resize(n_cells, 0.0);
+            self.cell_inv_mv.resize(n_cells, 0.0);
+            self.cell_u0_x.resize(n_cells, 0.0);
+            self.cell_u0_y.resize(n_cells, 0.0);
+            self.cell_u0_z.resize(n_cells, 0.0);
+            self.cell_rhs_fx.resize(n_cells, 0.0);
+            self.cell_rhs_fy.resize(n_cells, 0.0);
+            self.cell_rhs_fz.resize(n_cells, 0.0);
+            self.cell_du_x.resize(n_cells, 0.0);
+            self.cell_du_y.resize(n_cells, 0.0);
+            self.cell_du_z.resize(n_cells, 0.0);
+            self.cell_du_trial_x.resize(n_cells, 0.0);
+            self.cell_du_trial_y.resize(n_cells, 0.0);
+            self.cell_du_trial_z.resize(n_cells, 0.0);
+            self.cell_res_x.resize(n_cells, 0.0);
+            self.cell_res_y.resize(n_cells, 0.0);
+            self.cell_res_z.resize(n_cells, 0.0);
+            self.cell_wt_fx.resize(n_cells, 0.0);
+            self.cell_wt_fy.resize(n_cells, 0.0);
+            self.cell_wt_fz.resize(n_cells, 0.0);
+            self.cg_z_x.resize(n_cells, 0.0);
+            self.cg_z_y.resize(n_cells, 0.0);
+            self.cg_z_z.resize(n_cells, 0.0);
+            self.cg_r_x.resize(n_cells, 0.0);
+            self.cg_r_y.resize(n_cells, 0.0);
+            self.cg_r_z.resize(n_cells, 0.0);
+            self.cg_p_x.resize(n_cells, 0.0);
+            self.cg_p_y.resize(n_cells, 0.0);
+            self.cg_p_z.resize(n_cells, 0.0);
+            self.cg_ap_x.resize(n_cells, 0.0);
+            self.cg_ap_y.resize(n_cells, 0.0);
+            self.cg_ap_z.resize(n_cells, 0.0);
+            self.cg_dfree_x.resize(n_cells, 0.0);
+            self.cg_dfree_y.resize(n_cells, 0.0);
+            self.cg_dfree_z.resize(n_cells, 0.0);
+        }
+        self.active_cells.clear();
+        self.pt_beta_d.resize(n_pts, 0.0);
+        self.pt_beta_i.resize(n_pts, 0.0);
+        self.pt_beta_sec.resize(n_pts, 0.0);
+        self.pt_beta_tan_extra.resize(n_pts, 0.0);
+        self.pt_dir_x.resize(n_pts, 0.0);
+        self.pt_dir_y.resize(n_pts, 0.0);
+        self.pt_dir_z.resize(n_pts, 0.0);
+        self.pt_f_x.resize(n_pts, 0.0);
+        self.pt_f_y.resize(n_pts, 0.0);
+        self.pt_f_z.resize(n_pts, 0.0);
+        self.pt_f_pi_x.resize(n_pts, 0.0);
+        self.pt_f_pi_y.resize(n_pts, 0.0);
+        self.pt_f_pi_z.resize(n_pts, 0.0);
+        self.pt_us_x.resize(n_pts, 0.0);
+        self.pt_us_y.resize(n_pts, 0.0);
+        self.pt_us_z.resize(n_pts, 0.0);
+        self.stencil_offsets.clear();
+        self.stencil_offsets.reserve(n_pts + 1);
+        self.stencil_cells.clear();
+        self.stencil_weights.clear();
+    }
+
+    /// Return `(cell_cap, point_cap, stencil_cap, active_cap)` capacities of
+    /// the coupled `PointImplicit` SoA scratch buffers (useful for verifying
+    /// allocation-free reuse across timesteps).
+    #[inline]
+    pub fn coupled_scratch_capacities(&self) -> (usize, usize, usize, usize) {
+        (
+            self.cell_mv.capacity(),
+            self.pt_beta_d.capacity(),
+            self.stencil_cells.capacity(),
+            self.active_cells.capacity(),
+        )
     }
 }
 
@@ -1399,6 +1546,23 @@ pub fn assemble_darcy_forchheimer_exchange_global_sharpened_with_scratch(
         );
 
     let n_cells = state.rhs.len();
+    if use_point_implicit && !use_cell_exact {
+        return assemble_coupled_point_implicit_drag(
+            mesh,
+            global,
+            state,
+            porosity,
+            eos,
+            points,
+            permeability,
+            porosity_cfg,
+            drag_cfg,
+            dt,
+            scratch,
+            out_forces,
+        );
+    }
+
     // Buffer drag sinks during point-implicit assembly so every point reads the
     // uncontaminated pre-drag inviscid RHS `state.rhs` regardless of point order.
     scratch.prepare_cells(n_cells, use_point_implicit, use_cell_exact);
@@ -1715,6 +1879,692 @@ pub fn assemble_darcy_forchheimer_exchange_global_sharpened_with_scratch(
             state.rhs[c].rho_w -= scratch.drag_rhs_w[c];
             state.rhs[c].rho_e -= scratch.drag_rhs_e[c];
         }
+    }
+
+    totals
+}
+
+/// Evaluate coupled multi-cell point-implicit state at cell velocity increment
+/// `du` (`u^* = u_0 + du`), updating per-point drag forces `pt_f`, tangent
+/// parameters `(pt_beta_sec, pt_beta_tan_extra, pt_dir)`, scattered forces
+/// `cell_wt_f`, and force-unit Newton residuals `cell_res`.
+///
+/// Returns `(res_norm, f_scale, j_total)` where `j_total` is the strictly
+/// convex variational energy whose negative gradient is `cell_res`.
+#[allow(clippy::too_many_arguments)]
+fn eval_coupled_pi_state(
+    scratch: &mut DragScratchBuffers,
+    use_trial: bool,
+    n_pts: usize,
+    dt: f64,
+) -> (f64, f64, f64) {
+    let active = scratch.active_cells.as_slice();
+    for &c in active {
+        scratch.cell_wt_fx[c] = 0.0;
+        scratch.cell_wt_fy[c] = 0.0;
+        scratch.cell_wt_fz[c] = 0.0;
+    }
+
+    let (du_x, du_y, du_z) = if use_trial {
+        (
+            scratch.cell_du_trial_x.as_slice(),
+            scratch.cell_du_trial_y.as_slice(),
+            scratch.cell_du_trial_z.as_slice(),
+        )
+    } else {
+        (
+            scratch.cell_du_x.as_slice(),
+            scratch.cell_du_y.as_slice(),
+            scratch.cell_du_z.as_slice(),
+        )
+    };
+    let u0_x = scratch.cell_u0_x.as_slice();
+    let u0_y = scratch.cell_u0_y.as_slice();
+    let u0_z = scratch.cell_u0_z.as_slice();
+    let offsets = scratch.stencil_offsets.as_slice();
+    let s_cells = scratch.stencil_cells.as_slice();
+    let s_weights = scratch.stencil_weights.as_slice();
+
+    let mut j_pts = 0.0f64;
+    for p in 0..n_pts {
+        let s0 = offsets[p];
+        let s1 = offsets[p + 1];
+        if s0 == s1 {
+            scratch.pt_f_x[p] = 0.0;
+            scratch.pt_f_y[p] = 0.0;
+            scratch.pt_f_z[p] = 0.0;
+            scratch.pt_beta_sec[p] = 0.0;
+            scratch.pt_beta_tan_extra[p] = 0.0;
+            scratch.pt_dir_x[p] = 0.0;
+            scratch.pt_dir_y[p] = 0.0;
+            scratch.pt_dir_z[p] = 0.0;
+            continue;
+        }
+        let mut ugx = 0.0;
+        let mut ugy = 0.0;
+        let mut ugz = 0.0;
+        for s in s0..s1 {
+            let c = s_cells[s];
+            let w = s_weights[s];
+            ugx += w * (u0_x[c] + du_x[c]);
+            ugy += w * (u0_y[c] + du_y[c]);
+            ugz += w * (u0_z[c] + du_z[c]);
+        }
+        let rx = ugx - scratch.pt_us_x[p];
+        let ry = ugy - scratch.pt_us_y[p];
+        let rz = ugz - scratch.pt_us_z[p];
+        let speed_sq = rx * rx + ry * ry + rz * rz;
+        let speed = speed_sq.sqrt();
+        let bd = scratch.pt_beta_d[p];
+        let bi = scratch.pt_beta_i[p];
+        let beta_sec = bd + bi * speed;
+        let fx = beta_sec * rx;
+        let fy = beta_sec * ry;
+        let fz = beta_sec * rz;
+
+        scratch.pt_f_x[p] = fx;
+        scratch.pt_f_y[p] = fy;
+        scratch.pt_f_z[p] = fz;
+        scratch.pt_beta_sec[p] = beta_sec;
+        scratch.pt_beta_tan_extra[p] = bi * speed;
+        if speed > 1.0e-30 {
+            let inv_s = 1.0 / speed;
+            scratch.pt_dir_x[p] = rx * inv_s;
+            scratch.pt_dir_y[p] = ry * inv_s;
+            scratch.pt_dir_z[p] = rz * inv_s;
+        } else {
+            scratch.pt_dir_x[p] = 0.0;
+            scratch.pt_dir_y[p] = 0.0;
+            scratch.pt_dir_z[p] = 0.0;
+        }
+        j_pts += 0.5 * bd * speed_sq + (1.0 / 3.0) * bi * speed_sq * speed;
+
+        for s in s0..s1 {
+            let c = s_cells[s];
+            let w = s_weights[s];
+            scratch.cell_wt_fx[c] += w * fx;
+            scratch.cell_wt_fy[c] += w * fy;
+            scratch.cell_wt_fz[c] += w * fz;
+        }
+    }
+
+    let inv_dt = 1.0 / dt;
+    let mut res_sq = 0.0f64;
+    let mut rhs_sq = 0.0f64;
+    let mut wtf_sq = 0.0f64;
+    let mut j_cell = 0.0f64;
+    for &c in active {
+        let dux = du_x[c];
+        let duy = du_y[c];
+        let duz = du_z[c];
+        let mv_over_dt = scratch.cell_mv[c] * inv_dt;
+        let rfx = scratch.cell_rhs_fx[c];
+        let rfy = scratch.cell_rhs_fy[c];
+        let rfz = scratch.cell_rhs_fz[c];
+        let wfx = scratch.cell_wt_fx[c];
+        let wfy = scratch.cell_wt_fy[c];
+        let wfz = scratch.cell_wt_fz[c];
+        let rx = rfx - mv_over_dt * dux - wfx;
+        let ry = rfy - mv_over_dt * duy - wfy;
+        let rz = rfz - mv_over_dt * duz - wfz;
+        scratch.cell_res_x[c] = rx;
+        scratch.cell_res_y[c] = ry;
+        scratch.cell_res_z[c] = rz;
+        res_sq += rx * rx + ry * ry + rz * rz;
+        rhs_sq += rfx * rfx + rfy * rfy + rfz * rfz;
+        wtf_sq += wfx * wfx + wfy * wfy + wfz * wfz;
+        j_cell += 0.5 * mv_over_dt * (dux * dux + duy * duy + duz * duz)
+            - (rfx * dux + rfy * duy + rfz * duz);
+    }
+
+    let res_norm = res_sq.sqrt();
+    let f_scale = rhs_sq.max(wtf_sq).sqrt().max(1.0e-30);
+    (res_norm, f_scale, j_cell + j_pts)
+}
+
+/// Matrix-free coupled multi-cell point-implicit Darcy–Forchheimer solver.
+///
+/// Solves the exact strictly convex backward-Euler system
+/// ```text
+///   (m_c^pred V_c / dt) (u_c^* - u_c) + Σ_p w_{p,c} F_p(u^*) = V_c (R_mom,c^inv - u_c R_rho,c^inv),
+///   F_p(u^*) = V_{bulk,p} (β_{D,p} + β_{I,p} |r_p|) r_p,   r_p = (W u^*)_p - u_{s,p},
+/// ```
+/// using allocation-free flat SoA Newton + range-projected mass-weighted CG
+/// with zero `f64` atomics.
+///
+/// Fast paths:
+/// - Exits in 0 iterations when `W W^T = I` (non-overlapping single-cell
+///   stencils or uniform states) via the scalar `point_implicit_darcy_forchheimer`
+///   initial guess.
+/// - Exits in 0 iterations at an exact steady-state fixed point (`du = 0`),
+///   eliminating the `O(dt β / ρ)` multi-cell stencil overlap bias completely.
+#[allow(clippy::too_many_arguments)]
+fn assemble_coupled_point_implicit_drag(
+    mesh: &UniformMesh,
+    global: &GlobalUniformGrid,
+    state: &mut CfdState,
+    porosity: &PorosityField,
+    eos: &dyn Eos,
+    points: &[PeriPoint],
+    permeability: &PointPermeability,
+    porosity_cfg: PorosityConfig,
+    drag_cfg: DragConfig,
+    dt: f64,
+    scratch: &mut DragScratchBuffers,
+    out_forces: &mut Vec<PointForce>,
+) -> DragExchangeTotals {
+    let local_dims = mesh.dims();
+    let ng = mesh.n_ghost();
+    let offset = global.local_offset(mesh);
+    let n_cells = state.rhs.len();
+    let n_pts = points.len();
+
+    scratch.prepare_coupled_pi(n_cells, n_pts);
+    out_forces.clear();
+    out_forces.reserve(n_pts);
+
+    let mut totals = DragExchangeTotals::default();
+    let mut any_drag = false;
+
+    // Pass 1: gather per-point gas state, cache flat CSR stencil, collect
+    // active cells, compute pressure-gradient force and scalar PI initial guess.
+    scratch.stencil_offsets.push(0);
+    for (idx, p) in points.iter().enumerate() {
+        let sx = global.axis_stencil(
+            0,
+            p.pos[0],
+            porosity_cfg.wrap.periodic[0],
+            porosity_cfg.kernel,
+        );
+        let sy = global.axis_stencil(
+            1,
+            p.pos[1],
+            porosity_cfg.wrap.periodic[1],
+            porosity_cfg.kernel,
+        );
+        let sz = global.axis_stencil(
+            2,
+            p.pos[2],
+            porosity_cfg.wrap.periodic[2],
+            porosity_cfg.kernel,
+        );
+
+        let s_start = scratch.stencil_cells.len();
+        let mut rho = 0.0;
+        let mut eps = 0.0;
+        let mut grad_p = [0.0; 3];
+        let mut m_g_pred = 0.0;
+        let mut u_g_pred = [0.0; 3];
+
+        for &(gi, wx) in sx.as_slice() {
+            if gi < offset[0] || gi >= offset[0] + local_dims[0] {
+                continue;
+            }
+            let li = gi - offset[0];
+            for &(gj, wy) in sy.as_slice() {
+                if gj < offset[1] || gj >= offset[1] + local_dims[1] {
+                    continue;
+                }
+                let lj = gj - offset[1];
+                let wxy = wx * wy;
+                for &(gk, wz) in sz.as_slice() {
+                    if gk < offset[2] || gk >= offset[2] + local_dims[2] {
+                        continue;
+                    }
+                    let lk = gk - offset[2];
+                    let w = wxy * wz;
+                    if w == 0.0 {
+                        continue;
+                    }
+                    let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
+                    scratch.stencil_cells.push(c);
+                    scratch.stencil_weights.push(w);
+                    if scratch.cell_touched[c] == 0 {
+                        scratch.cell_touched[c] = 1;
+                        scratch.active_cells.push(c);
+                    }
+
+                    let ec = porosity.eps[c];
+                    let u_intr = state.u[c] * (1.0 / ec);
+                    let prim = eos.cons_to_prim(&u_intr);
+                    let gp = cell_pressure_gradient(mesh, state, porosity, eos, li, lj, lk);
+
+                    rho += w * prim.rho;
+                    eps += w * ec;
+                    grad_p[0] += w * gp[0];
+                    grad_p[1] += w * gp[1];
+                    grad_p[2] += w * gp[2];
+
+                    let m_pred_c = (state.u[c].rho + dt * state.rhs[c].rho).max(1e-30);
+                    let inv_m = 1.0 / m_pred_c;
+                    m_g_pred += w * m_pred_c;
+                    u_g_pred[0] += w * (state.u[c].rho_u + dt * state.rhs[c].rho_u) * inv_m;
+                    u_g_pred[1] += w * (state.u[c].rho_v + dt * state.rhs[c].rho_v) * inv_m;
+                    u_g_pred[2] += w * (state.u[c].rho_w + dt * state.rhs[c].rho_w) * inv_m;
+                }
+            }
+        }
+        scratch.stencil_offsets.push(scratch.stencil_cells.len());
+
+        if scratch.stencil_cells.len() == s_start {
+            scratch.pt_beta_d[idx] = 0.0;
+            scratch.pt_beta_i[idx] = 0.0;
+            scratch.pt_us_x[idx] = p.vel[0];
+            scratch.pt_us_y[idx] = p.vel[1];
+            scratch.pt_us_z[idx] = p.vel[2];
+            scratch.pt_f_pi_x[idx] = 0.0;
+            scratch.pt_f_pi_y[idx] = 0.0;
+            scratch.pt_f_pi_z[idx] = 0.0;
+            out_forces.push(PointForce::default());
+            continue;
+        }
+
+        let law = permeability.law_ref(idx);
+        let phi_p = (1.0 - eps).max(drag_cfg.phi_min);
+        let v_bulk = p.volume / phi_p;
+        let eps_c = eps.clamp(1e-6, 1.0);
+        let (inv_k, beta_f) = law.inv_k_and_beta_f(eps_c);
+        let eps2 = eps_c * eps_c;
+        let bd = v_bulk * eps2 * drag_cfg.viscosity * inv_k;
+        let bi = v_bulk * eps2 * eps_c * rho * beta_f;
+        if bd > 0.0 || bi > 0.0 {
+            any_drag = true;
+        }
+        scratch.pt_beta_d[idx] = bd;
+        scratch.pt_beta_i[idx] = bi;
+        scratch.pt_us_x[idx] = p.vel[0];
+        scratch.pt_us_y[idx] = p.vel[1];
+        scratch.pt_us_z[idx] = p.vel[2];
+
+        let u_rel_pred = [
+            u_g_pred[0] - p.vel[0],
+            u_g_pred[1] - p.vel[1],
+            u_g_pred[2] - p.vel[2],
+        ];
+        let pi = point_implicit_darcy_forchheimer(
+            law,
+            eps,
+            rho,
+            drag_cfg.viscosity,
+            m_g_pred,
+            u_rel_pred,
+            dt,
+        );
+        scratch.pt_f_pi_x[idx] = v_bulk * pi.force_density[0];
+        scratch.pt_f_pi_y[idx] = v_bulk * pi.force_density[1];
+        scratch.pt_f_pi_z[idx] = v_bulk * pi.force_density[2];
+
+        let f_pgrad = if drag_cfg.include_pressure_grad {
+            [
+                -p.volume * grad_p[0],
+                -p.volume * grad_p[1],
+                -p.volume * grad_p[2],
+            ]
+        } else {
+            [0.0; 3]
+        };
+        totals.pd_pgrad_force[0] += f_pgrad[0];
+        totals.pd_pgrad_force[1] += f_pgrad[1];
+        totals.pd_pgrad_force[2] += f_pgrad[2];
+        out_forces.push(PointForce {
+            drag: [0.0; 3],
+            pressure_grad: f_pgrad,
+        });
+    }
+
+    if !any_drag || scratch.active_cells.is_empty() {
+        for &c in &scratch.active_cells {
+            scratch.cell_touched[c] = 0;
+        }
+        return totals;
+    }
+
+    // Pass 2: precompute active-cell bulk masses, pre-drag velocities, and
+    // cancellation-free velocity-space inviscid forces.
+    for &c in &scratch.active_cells {
+        let vc = mesh.cell_volume(c);
+        let m_raw = state.u[c].rho;
+        let m_c = m_raw.max(1e-30);
+        let inv_mc = 1.0 / m_c;
+        let ux = state.u[c].rho_u * inv_mc;
+        let uy = state.u[c].rho_v * inv_mc;
+        let uz = state.u[c].rho_w * inv_mc;
+
+        let m_pred_raw = m_raw + dt * state.rhs[c].rho;
+        let m_pred = m_pred_raw.max(1e-30);
+        let mv = m_pred * vc;
+        scratch.cell_mv[c] = mv;
+        scratch.cell_inv_mv[c] = 1.0 / mv;
+        scratch.cell_u0_x[c] = ux;
+        scratch.cell_u0_y[c] = uy;
+        scratch.cell_u0_z[c] = uz;
+
+        if m_raw > 1e-30 && m_pred_raw > 1e-30 {
+            scratch.cell_rhs_fx[c] = vc * (state.rhs[c].rho_u - ux * state.rhs[c].rho);
+            scratch.cell_rhs_fy[c] = vc * (state.rhs[c].rho_v - uy * state.rhs[c].rho);
+            scratch.cell_rhs_fz[c] = vc * (state.rhs[c].rho_w - uz * state.rhs[c].rho);
+        } else {
+            let inv_mp = 1.0 / m_pred;
+            let upx = (state.u[c].rho_u + dt * state.rhs[c].rho_u) * inv_mp;
+            let upy = (state.u[c].rho_v + dt * state.rhs[c].rho_v) * inv_mp;
+            let upz = (state.u[c].rho_w + dt * state.rhs[c].rho_w) * inv_mp;
+            let mv_over_dt = mv / dt;
+            scratch.cell_rhs_fx[c] = mv_over_dt * (upx - ux);
+            scratch.cell_rhs_fy[c] = mv_over_dt * (upy - uy);
+            scratch.cell_rhs_fz[c] = mv_over_dt * (upz - uz);
+        }
+        scratch.cell_wt_fx[c] = 0.0;
+        scratch.cell_wt_fy[c] = 0.0;
+        scratch.cell_wt_fz[c] = 0.0;
+    }
+
+    // Build scalar-PI initial guess du_pi = dt * (M V)^{-1} (rhs_f - W^T F_pi).
+    for p in 0..n_pts {
+        let s0 = scratch.stencil_offsets[p];
+        let s1 = scratch.stencil_offsets[p + 1];
+        let fx = scratch.pt_f_pi_x[p];
+        let fy = scratch.pt_f_pi_y[p];
+        let fz = scratch.pt_f_pi_z[p];
+        for s in s0..s1 {
+            let c = scratch.stencil_cells[s];
+            let w = scratch.stencil_weights[s];
+            scratch.cell_wt_fx[c] += w * fx;
+            scratch.cell_wt_fy[c] += w * fy;
+            scratch.cell_wt_fz[c] += w * fz;
+        }
+    }
+    for &c in &scratch.active_cells {
+        let k = dt * scratch.cell_inv_mv[c];
+        scratch.cell_du_trial_x[c] = k * (scratch.cell_rhs_fx[c] - scratch.cell_wt_fx[c]);
+        scratch.cell_du_trial_y[c] = k * (scratch.cell_rhs_fy[c] - scratch.cell_wt_fy[c]);
+        scratch.cell_du_trial_z[c] = k * (scratch.cell_rhs_fz[c] - scratch.cell_wt_fz[c]);
+    }
+
+    let (res_pi, scale_pi, j_pi) = eval_coupled_pi_state(scratch, true, n_pts, dt);
+
+    // Fast path 1: scalar PI is already exact (W W^T = I or uniform state).
+    let mut need_newton = res_pi > 1.0e-13 * scale_pi;
+    let (mut res_curr, mut scale_curr, mut j_curr) = (res_pi, scale_pi, j_pi);
+
+    if need_newton {
+        for &c in &scratch.active_cells {
+            scratch.cell_du_x[c] = 0.0;
+            scratch.cell_du_y[c] = 0.0;
+            scratch.cell_du_z[c] = 0.0;
+        }
+        let (res_0, scale_0, j_0) = eval_coupled_pi_state(scratch, false, n_pts, dt);
+        if res_0 <= 1.0e-13 * scale_0 {
+            // Fast path 2: already at exact discrete steady state (du = 0).
+            need_newton = false;
+        } else if j_pi < j_0 || (j_pi == j_0 && res_pi < res_0) {
+            for &c in &scratch.active_cells {
+                scratch.cell_du_x[c] = scratch.cell_du_trial_x[c];
+                scratch.cell_du_y[c] = scratch.cell_du_trial_y[c];
+                scratch.cell_du_z[c] = scratch.cell_du_trial_z[c];
+            }
+            let (r, s, j) = eval_coupled_pi_state(scratch, false, n_pts, dt);
+            res_curr = r;
+            scale_curr = s;
+            j_curr = j;
+        } else {
+            res_curr = res_0;
+            scale_curr = scale_0;
+            j_curr = j_0;
+        }
+    }
+
+    // Pass 3: Newton + range-projected mass-weighted CG for the strictly convex
+    // coupled cell-point system.
+    if need_newton {
+        let max_cg = (scratch.active_cells.len() * 3).clamp(32, 256);
+        for _newton in 0..25 {
+            if res_curr <= 1.0e-12 * scale_curr {
+                break;
+            }
+
+            // Compute free step dfree = dt * (M V)^{-1} res and range-projected
+            // RHS b = -dt * W^T (D_tan W dfree) in cg_r.
+            for &c in &scratch.active_cells {
+                let k = dt * scratch.cell_inv_mv[c];
+                scratch.cg_dfree_x[c] = k * scratch.cell_res_x[c];
+                scratch.cg_dfree_y[c] = k * scratch.cell_res_y[c];
+                scratch.cg_dfree_z[c] = k * scratch.cell_res_z[c];
+                scratch.cg_r_x[c] = 0.0;
+                scratch.cg_r_y[c] = 0.0;
+                scratch.cg_r_z[c] = 0.0;
+                scratch.cg_z_x[c] = 0.0;
+                scratch.cg_z_y[c] = 0.0;
+                scratch.cg_z_z[c] = 0.0;
+            }
+            for p in 0..n_pts {
+                let s0 = scratch.stencil_offsets[p];
+                let s1 = scratch.stencil_offsets[p + 1];
+                if s0 == s1 {
+                    continue;
+                }
+                let mut qx = 0.0;
+                let mut qy = 0.0;
+                let mut qz = 0.0;
+                for s in s0..s1 {
+                    let c = scratch.stencil_cells[s];
+                    let w = scratch.stencil_weights[s];
+                    qx += w * scratch.cg_dfree_x[c];
+                    qy += w * scratch.cg_dfree_y[c];
+                    qz += w * scratch.cg_dfree_z[c];
+                }
+                let bsec = scratch.pt_beta_sec[p];
+                let bext = scratch.pt_beta_tan_extra[p];
+                let dq = scratch.pt_dir_x[p] * qx
+                    + scratch.pt_dir_y[p] * qy
+                    + scratch.pt_dir_z[p] * qz;
+                let gx = -dt * (bsec * qx + bext * dq * scratch.pt_dir_x[p]);
+                let gy = -dt * (bsec * qy + bext * dq * scratch.pt_dir_y[p]);
+                let gz = -dt * (bsec * qz + bext * dq * scratch.pt_dir_z[p]);
+                for s in s0..s1 {
+                    let c = scratch.stencil_cells[s];
+                    let w = scratch.stencil_weights[s];
+                    scratch.cg_r_x[c] += w * gx;
+                    scratch.cg_r_y[c] += w * gy;
+                    scratch.cg_r_z[c] += w * gz;
+                }
+            }
+
+            // Mass-weighted CG: solve (M V + dt W^T D_tan W) z = b with
+            // preconditioner (M V)^{-1}. Because b ∈ range(W^T), ker(W) is
+            // orthogonal to the entire Krylov subspace and condition number is
+            // bounded independent of dt -> ∞.
+            let mut rho_cg = 0.0f64;
+            for &c in &scratch.active_cells {
+                let imv = scratch.cell_inv_mv[c];
+                let yx = imv * scratch.cg_r_x[c];
+                let yy = imv * scratch.cg_r_y[c];
+                let yz = imv * scratch.cg_r_z[c];
+                scratch.cg_p_x[c] = yx;
+                scratch.cg_p_y[c] = yy;
+                scratch.cg_p_z[c] = yz;
+                rho_cg += scratch.cg_r_x[c] * yx
+                    + scratch.cg_r_y[c] * yy
+                    + scratch.cg_r_z[c] * yz;
+            }
+            let rho0 = rho_cg;
+            if rho0 > 0.0 && rho0.is_finite() {
+                let cg_tol_sq = 1.0e-26 * rho0;
+                for _cg in 0..max_cg {
+                    for &c in &scratch.active_cells {
+                        let mv = scratch.cell_mv[c];
+                        scratch.cg_ap_x[c] = mv * scratch.cg_p_x[c];
+                        scratch.cg_ap_y[c] = mv * scratch.cg_p_y[c];
+                        scratch.cg_ap_z[c] = mv * scratch.cg_p_z[c];
+                    }
+                    for p in 0..n_pts {
+                        let s0 = scratch.stencil_offsets[p];
+                        let s1 = scratch.stencil_offsets[p + 1];
+                        if s0 == s1 {
+                            continue;
+                        }
+                        let mut qx = 0.0;
+                        let mut qy = 0.0;
+                        let mut qz = 0.0;
+                        for s in s0..s1 {
+                            let c = scratch.stencil_cells[s];
+                            let w = scratch.stencil_weights[s];
+                            qx += w * scratch.cg_p_x[c];
+                            qy += w * scratch.cg_p_y[c];
+                            qz += w * scratch.cg_p_z[c];
+                        }
+                        let bsec = scratch.pt_beta_sec[p];
+                        let bext = scratch.pt_beta_tan_extra[p];
+                        let dq = scratch.pt_dir_x[p] * qx
+                            + scratch.pt_dir_y[p] * qy
+                            + scratch.pt_dir_z[p] * qz;
+                        let gx = dt * (bsec * qx + bext * dq * scratch.pt_dir_x[p]);
+                        let gy = dt * (bsec * qy + bext * dq * scratch.pt_dir_y[p]);
+                        let gz = dt * (bsec * qz + bext * dq * scratch.pt_dir_z[p]);
+                        for s in s0..s1 {
+                            let c = scratch.stencil_cells[s];
+                            let w = scratch.stencil_weights[s];
+                            scratch.cg_ap_x[c] += w * gx;
+                            scratch.cg_ap_y[c] += w * gy;
+                            scratch.cg_ap_z[c] += w * gz;
+                        }
+                    }
+
+                    let mut p_ap = 0.0f64;
+                    for &c in &scratch.active_cells {
+                        p_ap += scratch.cg_p_x[c] * scratch.cg_ap_x[c]
+                            + scratch.cg_p_y[c] * scratch.cg_ap_y[c]
+                            + scratch.cg_p_z[c] * scratch.cg_ap_z[c];
+                    }
+                    if p_ap <= 0.0 || !p_ap.is_finite() {
+                        break;
+                    }
+                    let alpha = rho_cg / p_ap;
+                    let mut rho_new = 0.0f64;
+                    for &c in &scratch.active_cells {
+                        scratch.cg_z_x[c] += alpha * scratch.cg_p_x[c];
+                        scratch.cg_z_y[c] += alpha * scratch.cg_p_y[c];
+                        scratch.cg_z_z[c] += alpha * scratch.cg_p_z[c];
+                        scratch.cg_r_x[c] -= alpha * scratch.cg_ap_x[c];
+                        scratch.cg_r_y[c] -= alpha * scratch.cg_ap_y[c];
+                        scratch.cg_r_z[c] -= alpha * scratch.cg_ap_z[c];
+                        let imv = scratch.cell_inv_mv[c];
+                        rho_new += imv
+                            * (scratch.cg_r_x[c] * scratch.cg_r_x[c]
+                                + scratch.cg_r_y[c] * scratch.cg_r_y[c]
+                                + scratch.cg_r_z[c] * scratch.cg_r_z[c]);
+                    }
+                    if rho_new <= cg_tol_sq || !rho_new.is_finite() {
+                        break;
+                    }
+                    let beta_cg = rho_new / rho_cg;
+                    for &c in &scratch.active_cells {
+                        let imv = scratch.cell_inv_mv[c];
+                        scratch.cg_p_x[c] = imv * scratch.cg_r_x[c] + beta_cg * scratch.cg_p_x[c];
+                        scratch.cg_p_y[c] = imv * scratch.cg_r_y[c] + beta_cg * scratch.cg_p_y[c];
+                        scratch.cg_p_z[c] = imv * scratch.cg_r_z[c] + beta_cg * scratch.cg_p_z[c];
+                    }
+                    rho_cg = rho_new;
+                }
+            }
+
+            // Recombine Newton step = dfree + z into cg_z and compute directional
+            // derivative g · step = -res · step < 0.
+            let mut dir_deriv = 0.0f64;
+            for &c in &scratch.active_cells {
+                let sx = scratch.cg_dfree_x[c] + scratch.cg_z_x[c];
+                let sy = scratch.cg_dfree_y[c] + scratch.cg_z_y[c];
+                let sz = scratch.cg_dfree_z[c] + scratch.cg_z_z[c];
+                scratch.cg_z_x[c] = sx;
+                scratch.cg_z_y[c] = sy;
+                scratch.cg_z_z[c] = sz;
+                dir_deriv -= scratch.cell_res_x[c] * sx
+                    + scratch.cell_res_y[c] * sy
+                    + scratch.cell_res_z[c] * sz;
+            }
+            if dir_deriv >= 0.0 || !dir_deriv.is_finite() {
+                break;
+            }
+
+            // Backtracking Armijo line search on the strictly convex objective.
+            let mut lambda = 1.0f64;
+            let mut accepted = false;
+            for _ls in 0..16 {
+                for &c in &scratch.active_cells {
+                    scratch.cell_du_trial_x[c] = scratch.cell_du_x[c] + lambda * scratch.cg_z_x[c];
+                    scratch.cell_du_trial_y[c] = scratch.cell_du_y[c] + lambda * scratch.cg_z_y[c];
+                    scratch.cell_du_trial_z[c] = scratch.cell_du_z[c] + lambda * scratch.cg_z_z[c];
+                }
+                let (res_t, scale_t, j_t) = eval_coupled_pi_state(scratch, true, n_pts, dt);
+                if j_t <= j_curr + 1.0e-4 * lambda * dir_deriv || res_t < res_curr {
+                    for &c in &scratch.active_cells {
+                        scratch.cell_du_x[c] = scratch.cell_du_trial_x[c];
+                        scratch.cell_du_y[c] = scratch.cell_du_trial_y[c];
+                        scratch.cell_du_z[c] = scratch.cell_du_trial_z[c];
+                    }
+                    res_curr = res_t;
+                    scale_curr = scale_t;
+                    j_curr = j_t;
+                    accepted = true;
+                    break;
+                }
+                lambda *= 0.5;
+            }
+            if !accepted {
+                let _ = eval_coupled_pi_state(scratch, false, n_pts, dt);
+                break;
+            }
+        }
+    }
+
+    // Pass 4: deposit exact equal-and-opposite drag sink & drag work on active
+    // cells and record final per-point forces.
+    for &c in &scratch.active_cells {
+        scratch.drag_rhs_u[c] = 0.0;
+        scratch.drag_rhs_v[c] = 0.0;
+        scratch.drag_rhs_w[c] = 0.0;
+        scratch.drag_rhs_e[c] = 0.0;
+    }
+    for (p, out_f) in out_forces.iter_mut().enumerate().take(n_pts) {
+        let fx = scratch.pt_f_x[p];
+        let fy = scratch.pt_f_y[p];
+        let fz = scratch.pt_f_z[p];
+        out_f.drag = [fx, fy, fz];
+        totals.pd_drag_force[0] += fx;
+        totals.pd_drag_force[1] += fy;
+        totals.pd_drag_force[2] += fz;
+
+        let drag_work = if drag_cfg.include_drag_work {
+            fx * scratch.pt_us_x[p] + fy * scratch.pt_us_y[p] + fz * scratch.pt_us_z[p]
+        } else {
+            0.0
+        };
+        let s0 = scratch.stencil_offsets[p];
+        let s1 = scratch.stencil_offsets[p + 1];
+        for s in s0..s1 {
+            let c = scratch.stencil_cells[s];
+            let w = scratch.stencil_weights[s];
+            let w_inv_v = w / mesh.cell_volume(c);
+            scratch.drag_rhs_u[c] += fx * w_inv_v;
+            scratch.drag_rhs_v[c] += fy * w_inv_v;
+            scratch.drag_rhs_w[c] += fz * w_inv_v;
+            if drag_cfg.include_drag_work {
+                scratch.drag_rhs_e[c] += drag_work * w_inv_v;
+            }
+            totals.cfd_drag_sink[0] -= w * fx;
+            totals.cfd_drag_sink[1] -= w * fy;
+            totals.cfd_drag_sink[2] -= w * fz;
+        }
+    }
+    for &c in &scratch.active_cells {
+        state.rhs[c].rho_u -= scratch.drag_rhs_u[c];
+        state.rhs[c].rho_v -= scratch.drag_rhs_v[c];
+        state.rhs[c].rho_w -= scratch.drag_rhs_w[c];
+        state.rhs[c].rho_e -= scratch.drag_rhs_e[c];
+        scratch.drag_rhs_u[c] = 0.0;
+        scratch.drag_rhs_v[c] = 0.0;
+        scratch.drag_rhs_w[c] = 0.0;
+        scratch.drag_rhs_e[c] = 0.0;
+        scratch.cell_touched[c] = 0;
     }
 
     totals
