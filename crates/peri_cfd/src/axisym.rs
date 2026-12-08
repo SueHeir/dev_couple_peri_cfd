@@ -129,7 +129,7 @@ pub struct AxisymPorousSoaBuffers {
     pub ux: Vec<f64>,
     /// Intrinsic radial velocity `u_r` [m/s] per cell (owned + ghost).
     pub ur: Vec<f64>,
-    /// Intrinsic gas temperature `T` [K] per cell (owned + ghost).
+    /// Intrinsic gas temperature `T` \[K\] per cell (owned + ghost).
     pub temp: Vec<f64>,
     /// Dynamic viscosity `μ(T)` [Pa·s] per cell (owned + ghost).
     pub mu: Vec<f64>,
@@ -137,7 +137,7 @@ pub struct AxisymPorousSoaBuffers {
     pub kappa: Vec<f64>,
     /// Clamped void fraction `ε` per cell (owned + ghost).
     pub eps: Vec<f64>,
-    /// Cell-centre radial coordinate `r` [m] per cell (owned + ghost).
+    /// Cell-centre radial coordinate `r` \[m\] per cell (owned + ghost).
     pub r_c: Vec<f64>,
     /// Centred axial derivative `∂u_x/∂x` [1/s] (owned + 1st ghost ring when `ng >= 2`).
     pub dux_dx: Vec<f64>,

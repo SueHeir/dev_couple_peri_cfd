@@ -272,7 +272,7 @@ fn neumaier_add(sum: &mut f64, comp: &mut f64, term: f64) {
 /// [`UniformMesh`].
 ///
 /// Uses the exact adjoint stencil weights `w_{p,c}` (`Σ_c w_{p,c} = 1`) from
-/// [`axis_stencil`] to both interpolate the intrinsic gas state to each PD
+/// [`GlobalUniformGrid::axis_stencil`] to both interpolate the intrinsic gas state to each PD
 /// point and deposit the equal-and-opposite volumetric energy source
 /// `S_{E,c} = -(1/V_c) Σ_p w_{p,c} Q̇_{gs,p}` onto CFD cells.
 #[allow(clippy::too_many_arguments)]
