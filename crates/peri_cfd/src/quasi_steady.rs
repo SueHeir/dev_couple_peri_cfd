@@ -273,8 +273,14 @@ pub fn weiss_smith_max_wave_speed(un: f64, c: f64, beta_sq: f64) -> f64 {
 ///
 /// ```text
 ///   P⁻¹ R = R - (1 - β²) (R_p / c²) [1, u, v, w, H]^T,
-///   R_p   = (γ - 1) (R_{ρE} - u·R_{ρu} + ½ |u|² R_ρ).
+///   R_p   = (γ_s - 1) [R_{ρE} - u·R_{ρu} + (½ |u|² - e + p/(ρ (γ_s - 1))) R_ρ].
 /// ```
+///
+/// The `p/(ρ (γ_s - 1)) - e` correction vanishes identically for a calorically
+/// perfect ideal gas (`e = p / (ρ (γ - 1))`) and guarantees `w_p^T v = c²`,
+/// `det(P⁻¹) = β² > 0`, and `P · P⁻¹ = I` to machine precision for thermally
+/// perfect (`ThermallyPerfectGas`) and equilibrium real-gas (`EquilibriumAir`)
+/// equations of state.
 ///
 /// Exact rank-1 analytic operator: `P⁻¹ R = 0 ⟺ R = 0` for all `β² > 0`, and
 /// `P⁻¹ = I` identically at `β² = 1`.
@@ -297,10 +303,14 @@ pub fn apply_weiss_smith_precond_inv(
     let c = eos.sound_speed(u_intr).max(1e-12);
     let c2 = c * c;
     let gamma = (c2 * u_intr.rho / p).clamp(1.01, 3.0);
+    let e_int = u_intr.rho_e * inv_rho - 0.5 * q2;
+    let e_ideal = p * inv_rho / (gamma - 1.0);
     let h_total = (u_intr.rho_e + p) * inv_rho;
 
     let r_p = (gamma - 1.0)
-        * (rhs.rho_e - (ux * rhs.rho_u + uy * rhs.rho_v + uz * rhs.rho_w) + 0.5 * q2 * rhs.rho);
+        * (rhs.rho_e
+            - (ux * rhs.rho_u + uy * rhs.rho_v + uz * rhs.rho_w)
+            + (0.5 * q2 - e_int + e_ideal) * rhs.rho);
     let delta_rho = -(1.0 - beta_sq) * (r_p / c2);
     ConsVar {
         rho: rhs.rho + delta_rho,
@@ -315,7 +325,8 @@ pub fn apply_weiss_smith_precond_inv(
 /// conserved state jump `du` at intrinsic state `u_intr`:
 ///
 /// ```text
-///   P ΔU = ΔU + ((1 - β²) / β²) (ΔU_p / c²) [1, u, v, w, H]^T.
+///   P ΔU = ΔU + ((1 - β²) / β²) (ΔU_p / c²) [1, u, v, w, H]^T,
+///   ΔU_p = (γ_s - 1) [Δ(ρE) - u·Δ(ρu) + (½ |u|² - e + p/(ρ (γ_s - 1))) Δρ].
 /// ```
 #[inline]
 pub fn apply_weiss_smith_precond_fwd(
@@ -336,10 +347,14 @@ pub fn apply_weiss_smith_precond_fwd(
     let c = eos.sound_speed(u_intr).max(1e-12);
     let c2 = c * c;
     let gamma = (c2 * u_intr.rho / p).clamp(1.01, 3.0);
+    let e_int = u_intr.rho_e * inv_rho - 0.5 * q2;
+    let e_ideal = p * inv_rho / (gamma - 1.0);
     let h_total = (u_intr.rho_e + p) * inv_rho;
 
     let du_p = (gamma - 1.0)
-        * (du.rho_e - (ux * du.rho_u + uy * du.rho_v + uz * du.rho_w) + 0.5 * q2 * du.rho);
+        * (du.rho_e
+            - (ux * du.rho_u + uy * du.rho_v + uz * du.rho_w)
+            + (0.5 * q2 - e_int + e_ideal) * du.rho);
     let delta_rho = ((1.0 - beta_sq) / beta_sq.max(1e-8)) * (du_p / c2);
     ConsVar {
         rho: du.rho + delta_rho,

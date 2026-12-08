@@ -2930,7 +2930,16 @@ pub struct PressureInlet {
 impl BoundaryCondition for PressureInlet {
     fn ghost(&self, interior: &ConsVar, _side: BoundarySide, eos: &dyn Eos) -> ConsVar {
         let prim = eos.cons_to_prim(interior);
-        let rho = self.p / (R_GAS * self.t);
+        let rho = if prim.p > 0.0 && prim.t > 0.0 {
+            eos.isothermal_wall_ghost_density(
+                prim.rho * (self.p / prim.p),
+                self.p,
+                prim.t,
+                self.t,
+            )
+        } else {
+            self.p / (eos.r_gas() * self.t)
+        };
         eos.prim_to_cons(&PrimVar::new(rho, prim.u, prim.v, prim.w, self.p, self.t))
     }
 
