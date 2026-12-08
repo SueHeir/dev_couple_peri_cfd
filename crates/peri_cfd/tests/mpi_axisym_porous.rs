@@ -31,7 +31,7 @@
 
 use std::f64::consts::TAU;
 
-use cfd_boundary::{BoundaryRegistry, Periodic, SlipWall};
+use cfd_boundary::{BoundaryRegistry, IsothermalWall, Periodic, SlipWall};
 use cfd_eos::{
     thermal_conductivity_pr, Eos, IdealGas, Prandtl, ThermallyPerfectGas, Viscosity,
 };
@@ -111,6 +111,7 @@ fn compare_mpi_vs_serial(
     let ng_ser = ser_mesh.n_ghost();
 
     let mut local_max_diff = 0.0_f64;
+    let mut worst_ij = (0usize, 0usize);
     for k in 0..ldims[2] {
         for j in 0..ldims[1] {
             for i in 0..ldims[0] {
@@ -119,8 +120,11 @@ fn compare_mpi_vs_serial(
                 let gk = offset[2] + k;
                 let c_mpi = mpi_mesh.idx_raw(i + ng, j + ng, k + ng);
                 let c_ser = ser_mesh.idx_raw(gi + ng_ser, gj + ng_ser, gk + ng_ser);
-                local_max_diff =
-                    local_max_diff.max(max_cons_rel_diff(mpi_st.u[c_mpi], ser_st.u[c_ser]));
+                let d = max_cons_rel_diff(mpi_st.u[c_mpi], ser_st.u[c_ser]);
+                if d > local_max_diff {
+                    local_max_diff = d;
+                    worst_ij = (gi, gj);
+                }
             }
         }
     }
@@ -128,9 +132,12 @@ fn compare_mpi_vs_serial(
     let global_max_diff = comm.all_reduce_max(local_max_diff);
     assert!(
         global_max_diff <= state_tol,
-        "rank {}/{}: {label} MPI vs serial max_cons_rel_diff={global_max_diff:.3e} > {state_tol:.1e}",
+        "rank {}/{}: {label} MPI vs serial max_cons_rel_diff={global_max_diff:.3e} > {state_tol:.1e} (local={local_max_diff:.3e} at global ({},{}), pgrid={:?})",
         comm.rank(),
-        comm.size()
+        comm.size(),
+        worst_ij.0,
+        worst_ij.1,
+        mpi_mesh.process_grid()
     );
 }
 
@@ -710,6 +717,468 @@ fn run_axisym_tp_viscous_pure_fluid_solid_mask_mpi(comm: &CommHandle) {
     );
 }
 
+fn stretched_wall_edges_mpi(n: usize, len: f64, ratio: f64) -> Vec<f64> {
+    assert!(n >= 2);
+    let q = ratio.powf(1.0 / ((n - 1) as f64));
+    let mut raw = Vec::with_capacity(n);
+    let mut sum = 0.0;
+    for j in 0..n {
+        let w = q.powi((n - 1 - j) as i32);
+        raw.push(w);
+        sum += w;
+    }
+    let mut edges = Vec::with_capacity(n + 1);
+    edges.push(0.0);
+    let mut acc = 0.0;
+    for (j, w) in raw.into_iter().enumerate() {
+        acc += len * (w / sum);
+        edges.push(if j + 1 == n { len } else { acc });
+    }
+    edges
+}
+
+fn compare_lts_diagnostics(
+    comm: &CommHandle,
+    label: &str,
+    mpi_app: &App,
+    ser_app: &App,
+    ratio_tol: f64,
+    res_tol: f64,
+) {
+    let mpi_b = mpi_app
+        .get_resource_ref::<AxisymPorousSoaBuffers>()
+        .unwrap();
+    let ser_b = ser_app
+        .get_resource_ref::<AxisymPorousSoaBuffers>()
+        .unwrap();
+
+    let rel_ratio = (mpi_b.lts_max_ratio - ser_b.lts_max_ratio).abs()
+        / ser_b.lts_max_ratio.abs().max(1.0);
+    let rel_l2 =
+        (mpi_b.lts_rhs_l2 - ser_b.lts_rhs_l2).abs() / ser_b.lts_rhs_l2.abs().max(1e-30);
+    let rel_linf =
+        (mpi_b.lts_rhs_linf - ser_b.lts_rhs_linf).abs() / ser_b.lts_rhs_linf.abs().max(1e-30);
+
+    let g_ratio = comm.all_reduce_max(rel_ratio);
+    let g_l2 = comm.all_reduce_max(rel_l2);
+    let g_linf = comm.all_reduce_max(rel_linf);
+
+    assert!(
+        g_ratio <= ratio_tol && g_l2 <= res_tol && g_linf <= res_tol,
+        "rank {}/{}: {label} LTS diagnostics mismatch vs serial: ratio_rel={g_ratio:.3e} (tol={ratio_tol:.1e}), l2_rel={g_l2:.3e}, linf_rel={g_linf:.3e} (res_tol={res_tol:.1e})",
+        comm.rank(),
+        comm.size()
+    );
+}
+
+fn run_axisym_lts_stretched_porous_steady_state_mpi(comm: &CommHandle) {
+    // Stretched-grid axisymmetric viscous porous thermal-relaxation channel with
+    // LTS enabled, verified across 1/2/4 MPI ranks (1×1×1, 1×2×1, 2×2×1) against
+    // the serial oracle. Uses SlipWall on XLo/XHi, SlipWall on axis YLo, and
+    // IsothermalWall on YHi with 12× radial clustering toward YHi.
+    let gas = IdealGas::air();
+    let mu_const = 5.0e-2;
+    let rho0 = 1.0;
+    let t_wall = 300.0;
+    let t_core_init = 550.0;
+    let p0 = rho0 * gas.r_gas * t_wall;
+    let r_pipe = 0.01;
+    let lx = 0.02;
+    let eps_unif = 0.8;
+
+    let y_edges = stretched_wall_edges_mpi(16, r_pipe, 12.0);
+    let mesh_cfg = UniformMeshConfig {
+        nx: 8,
+        ny: 16,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [lx, r_pipe, 0.01],
+        x_edges: None,
+        y_edges: Some(y_edges),
+        z_edges: None,
+    };
+
+    let build_app = |use_mpi: bool| -> App {
+        let mut bcs = BoundaryRegistry::default();
+        bcs.set(BoundarySide::XLo, Periodic);
+        bcs.set(BoundarySide::XHi, Periodic);
+        bcs.set(BoundarySide::YLo, SlipWall);
+        bcs.set(BoundarySide::YHi, IsothermalWall::stationary(t_wall));
+        bcs.set(BoundarySide::ZLo, SlipWall);
+        bcs.set(BoundarySide::ZHi, SlipWall);
+
+        let mesh_plugin = UniformMeshPlugin::new(mesh_cfg.clone())
+            .with_halo_topology(HaloTopology::Full26)
+            .with_halo_periodicity(HaloPeriodicity::on([true, false, false]));
+        let mut app = App::new();
+        if use_mpi {
+            app.add_plugins(CommPlugin)
+                .add_plugins(FieldRegistryPlugin)
+                .add_plugins(mesh_plugin);
+        } else {
+            app.add_plugins(SerialCommPlugin)
+                .add_plugins(FieldRegistryPlugin)
+                .add_plugins(mesh_plugin);
+        }
+
+        let init_fn = move |x: Vec3| -> ConsVar {
+            let frac = (1.0 - (x[1] / r_pipe).powi(2)).max(0.0);
+            let t = t_wall + (t_core_init - t_wall) * frac;
+            let rho = p0 / (gas.r_gas * t);
+            gas.prim_to_cons(&PrimVar::new(rho, 0.0, 0.0, 0.0, p0, t)) * eps_unif
+        };
+        app.add_plugins(IdealGasPlugin)
+            .add_plugins(CfdStatePlugin::new(init_fn))
+            .add_plugins(PorosityPlugin::prescribed(move |_x: Vec3| eps_unif))
+            .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
+            .add_plugins(IntegratorPlugin::rk3())
+            .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+                cfl: 0.4,
+                fixed_dt: None,
+                viscous: false,
+            }))
+            .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
+            .add_plugins(
+                AxisymPorousPlugin::<UniformMesh>::thermally_perfect(AxisymViscousConfig::porous(
+                    ViscousPorosityScaling::FaceEps,
+                    0.4,
+                ))
+                .with_lts(
+                    AxisymLtsConfig::new(150.0)
+                        .with_cfl_inv(0.4)
+                        .with_cfl_visc(0.4),
+                ),
+            );
+        app.add_resource(Viscosity::Constant(mu_const));
+        app.add_resource(Prandtl::AIR);
+        app.prepare();
+        app
+    };
+
+    let mut mpi_app = build_app(true);
+    let mut ser_app = build_app(false);
+
+    mpi_app.run();
+    ser_app.run();
+    let rhs_0 = mpi_app
+        .get_resource_ref::<AxisymPorousSoaBuffers>()
+        .unwrap()
+        .lts_rhs_l2;
+
+    for _ in 1..(3 * 2500) {
+        mpi_app.run();
+        ser_app.run();
+    }
+
+    let bufs = mpi_app
+        .get_resource_ref::<AxisymPorousSoaBuffers>()
+        .unwrap();
+    assert!(
+        bufs.lts_max_ratio > 8.0,
+        "rank {}/{}: stretched LTS ratio should exceed 8, got {:.2}",
+        comm.rank(),
+        comm.size(),
+        bufs.lts_max_ratio
+    );
+    let rel_res = bufs.lts_rhs_l2 / rhs_0.max(1e-30);
+    assert!(
+        rel_res < 5e-2,
+        "rank {}/{}: stretched LTS steady-state residual should decay < 5e-2, got {rel_res:.3e}",
+        comm.rank(),
+        comm.size()
+    );
+
+    // Compare MPI vs serial across 1/2/4 ranks after 2500 RK3 steps (7500 stages).
+    // Note: Halo runs before Boundary, so Full26 corner ghosts at an interior
+    // X-cut abutting physical YLo/YHi walls are 1 stage lagged by O(dt * dU/dt)
+    // (~4.5e-5 while rel_res ~ 1e-2) and vanish identically at steady state.
+    compare_mpi_vs_serial(
+        comm,
+        "axisym_lts_stretched_porous_steady_state",
+        &mesh_cfg,
+        &mpi_app,
+        &ser_app,
+        1e-4,
+        1e-6,
+    );
+    compare_lts_diagnostics(
+        comm,
+        "axisym_lts_stretched_porous_steady_state",
+        &mpi_app,
+        &ser_app,
+        1e-6,
+        1e-4,
+    );
+}
+
+fn run_axisym_lts_stretched_periodic_exact_mpi(comm: &CommHandle) {
+    // Machine-exact (< 1e-12) 1/2/4-rank MPI invariance check for LTS on a
+    // stretched 2-D axisymmetric annulus (periodic in both X and Y so there are
+    // no physical wall corner ghosts) with ThermallyPerfectGas + Sutherland +
+    // spatially varying porosity spanning X and Y rank cuts.
+    let lx = 0.08;
+    let r_lo = 0.02;
+    let r_hi = 0.06;
+    let lr = r_hi - r_lo;
+    let y_edges: Vec<f64> = stretched_wall_edges_mpi(12, lr, 6.0)
+        .into_iter()
+        .map(|y| r_lo + y)
+        .collect();
+    let mesh_cfg = UniformMeshConfig {
+        nx: 12,
+        ny: 12,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, r_lo, 0.0],
+        bounds_hi: [lx, r_hi, 0.01],
+        x_edges: None,
+        y_edges: Some(y_edges),
+        z_edges: None,
+    };
+
+    let eps_fn = move |x: Vec3| -> f64 {
+        0.65 + 0.25 * (TAU * x[0] / lx).sin() * (TAU * (x[1] - r_lo) / lr).cos()
+    };
+
+    let build_app = |use_mpi: bool| -> App {
+        let eos_init = ThermallyPerfectGas::air();
+        let init_fn = move |x: Vec3| -> ConsVar {
+            let e = eps_fn(x);
+            let p = 25_000.0;
+            let t = 1400.0 + 300.0 * (TAU * x[0] / lx).cos() * (TAU * (x[1] - r_lo) / lr).cos();
+            let rho = p / (eos_init.r_gas() * t);
+            let ux = 60.0 + 15.0 * (TAU * x[0] / lx).sin();
+            let ur = 10.0 * (TAU * (x[1] - r_lo) / lr).sin();
+            eos_init.prim_to_cons(&PrimVar::new(rho, ux, ur, 0.0, p, t)) * e
+        };
+
+        let mut bcs = BoundaryRegistry::default();
+        bcs.set(BoundarySide::XLo, Periodic);
+        bcs.set(BoundarySide::XHi, Periodic);
+        bcs.set(BoundarySide::YLo, Periodic);
+        bcs.set(BoundarySide::YHi, Periodic);
+        bcs.set(BoundarySide::ZLo, SlipWall);
+        bcs.set(BoundarySide::ZHi, SlipWall);
+
+        let mesh_plugin = UniformMeshPlugin::new(mesh_cfg.clone())
+            .with_halo_topology(HaloTopology::Full26)
+            .with_halo_periodicity(HaloPeriodicity::on([true, true, false]));
+        let mut app = App::new();
+        if use_mpi {
+            app.add_plugins(CommPlugin)
+                .add_plugins(FieldRegistryPlugin)
+                .add_plugins(mesh_plugin);
+        } else {
+            app.add_plugins(SerialCommPlugin)
+                .add_plugins(FieldRegistryPlugin)
+                .add_plugins(mesh_plugin);
+        }
+
+        app.add_plugins(ThermallyPerfectGasPlugin::air())
+            .add_plugins(CfdStatePlugin::new(init_fn))
+            .add_plugins(PorosityPlugin::prescribed(eps_fn))
+            .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
+            .add_plugins(IntegratorPlugin::rk3())
+            .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+                cfl: 0.3,
+                fixed_dt: None,
+                viscous: false,
+            }))
+            .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
+            .add_plugins(
+                AxisymPorousPlugin::<UniformMesh>::thermally_perfect(AxisymViscousConfig::porous(
+                    ViscousPorosityScaling::InterfaceAware,
+                    0.3,
+                ))
+                .with_lts(AxisymLtsConfig::new(50.0).with_cfl_ramp(5, 0.4)),
+            );
+        app.add_resource(Viscosity::Sutherland);
+        app.add_resource(Prandtl(0.71));
+        app.prepare();
+        app
+    };
+
+    let mut mpi_app = build_app(true);
+    let mut ser_app = build_app(false);
+    for _ in 0..(3 * 8) {
+        mpi_app.run();
+        ser_app.run();
+    }
+
+    let bufs = mpi_app
+        .get_resource_ref::<AxisymPorousSoaBuffers>()
+        .unwrap();
+    assert!(
+        bufs.lts_max_ratio > 3.0,
+        "rank {}/{}: periodic stretched LTS ratio should exceed 3, got {:.2}",
+        comm.rank(),
+        comm.size(),
+        bufs.lts_max_ratio
+    );
+
+    compare_mpi_vs_serial(
+        comm,
+        "axisym_lts_stretched_periodic_exact",
+        &mesh_cfg,
+        &mpi_app,
+        &ser_app,
+        1e-12,
+        1e-13,
+    );
+    compare_lts_diagnostics(
+        comm,
+        "axisym_lts_stretched_periodic_exact",
+        &mpi_app,
+        &ser_app,
+        1e-12,
+        1e-11,
+    );
+}
+
+fn run_axisym_lts_impermeable_limit_mpi(comm: &CommHandle) {
+    // Impermeable-limit axisymmetric porous interface (eps = 0.01 for r > 0.65 R,
+    // eps = 1.0 for r <= 0.65 R) with ThermallyPerfectGas + Sutherland + LTS
+    // + CFL ramp across 1/2/4 MPI ranks.
+    let eos = ThermallyPerfectGas::air();
+    let rho0 = 0.25;
+    let t_wall = 400.0;
+    let t_core_init = 700.0;
+    let p0 = rho0 * eos.r_gas() * t_wall;
+    let r_pipe = 0.02;
+    let r_if = 0.65 * r_pipe;
+
+    let mesh_cfg = UniformMeshConfig {
+        nx: 8,
+        ny: 16,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [0.04, r_pipe, 0.01],
+        ..Default::default()
+    };
+
+    let build_app = |use_mpi: bool| -> App {
+        let mut bcs = BoundaryRegistry::default();
+        bcs.set(BoundarySide::XLo, Periodic);
+        bcs.set(BoundarySide::XHi, Periodic);
+        bcs.set(BoundarySide::YLo, SlipWall);
+        bcs.set(BoundarySide::YHi, IsothermalWall::stationary(t_wall));
+        bcs.set(BoundarySide::ZLo, SlipWall);
+        bcs.set(BoundarySide::ZHi, SlipWall);
+
+        let eps_fn = move |x: Vec3| -> f64 {
+            if x[1] > r_if {
+                0.01
+            } else {
+                1.0
+            }
+        };
+        let eos_init = ThermallyPerfectGas::air();
+        let init_fn = move |x: Vec3| -> ConsVar {
+            let e = eps_fn(x);
+            let frac = (1.0 - (x[1] / r_pipe).powi(2)).max(0.0);
+            let t = t_wall + (t_core_init - t_wall) * frac;
+            let rho = p0 / (eos_init.r_gas() * t);
+            eos_init.prim_to_cons(&PrimVar::new(rho, 0.0, 0.0, 0.0, p0, t)) * e
+        };
+
+        let mesh_plugin = UniformMeshPlugin::new(mesh_cfg.clone())
+            .with_halo_topology(HaloTopology::Full26)
+            .with_halo_periodicity(HaloPeriodicity::on([true, false, false]));
+        let mut app = App::new();
+        if use_mpi {
+            app.add_plugins(CommPlugin)
+                .add_plugins(FieldRegistryPlugin)
+                .add_plugins(mesh_plugin);
+        } else {
+            app.add_plugins(SerialCommPlugin)
+                .add_plugins(FieldRegistryPlugin)
+                .add_plugins(mesh_plugin);
+        }
+
+        app.add_plugins(ThermallyPerfectGasPlugin::air())
+            .add_plugins(CfdStatePlugin::new(init_fn))
+            .add_plugins(PorosityPlugin::prescribed(eps_fn))
+            .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
+            .add_plugins(IntegratorPlugin::rk3())
+            .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+                cfl: 0.35,
+                fixed_dt: None,
+                viscous: false,
+            }))
+            .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
+            .add_plugins(
+                AxisymPorousPlugin::<UniformMesh>::thermally_perfect(AxisymViscousConfig::porous(
+                    ViscousPorosityScaling::InterfaceAware,
+                    0.35,
+                ))
+                .with_lts(
+                    AxisymLtsConfig::new(200.0)
+                        .with_cfl_inv(0.35)
+                        .with_cfl_visc(0.35)
+                        .with_cfl_ramp(10, 0.5),
+                ),
+            );
+        app.add_resource(Viscosity::Sutherland);
+        app.add_resource(Prandtl(0.71));
+        app.prepare();
+        app
+    };
+
+    let mut mpi_app = build_app(true);
+    let mut ser_app = build_app(false);
+
+    mpi_app.run();
+    ser_app.run();
+    let rhs_0 = mpi_app
+        .get_resource_ref::<AxisymPorousSoaBuffers>()
+        .unwrap()
+        .lts_rhs_l2;
+
+    for _ in 1..(3 * 150) {
+        mpi_app.run();
+        ser_app.run();
+    }
+
+    let bufs = mpi_app
+        .get_resource_ref::<AxisymPorousSoaBuffers>()
+        .unwrap();
+    assert!(
+        bufs.lts_max_ratio > 10.0,
+        "rank {}/{}: impermeable-limit LTS ratio should exceed 10, got {:.2}",
+        comm.rank(),
+        comm.size(),
+        bufs.lts_max_ratio
+    );
+    assert!(
+        bufs.lts_rhs_l2 < rhs_0,
+        "rank {}/{}: impermeable-limit LTS residual should decrease: {:.3e} vs {:.3e}",
+        comm.rank(),
+        comm.size(),
+        bufs.lts_rhs_l2,
+        rhs_0
+    );
+
+    compare_mpi_vs_serial(
+        comm,
+        "axisym_lts_impermeable_limit_interface",
+        &mesh_cfg,
+        &mpi_app,
+        &ser_app,
+        1e-5,
+        1e-8,
+    );
+    compare_lts_diagnostics(
+        comm,
+        "axisym_lts_impermeable_limit_interface",
+        &mpi_app,
+        &ser_app,
+        1e-8,
+        1e-5,
+    );
+}
+
 #[test]
 fn mpi_axisym_porous_invariance() {
     let comm = CommHandle::new();
@@ -720,6 +1189,9 @@ fn mpi_axisym_porous_invariance() {
     run_axisym_tp_viscous_porous_mpi(&comm, ViscousPorosityScaling::InterfaceAware);
     run_axisym_tp_viscous_porous_mpi(&comm, ViscousPorosityScaling::FaceEps);
     run_axisym_tp_viscous_pure_fluid_solid_mask_mpi(&comm);
+    run_axisym_lts_stretched_periodic_exact_mpi(&comm);
+    run_axisym_lts_stretched_porous_steady_state_mpi(&comm);
+    run_axisym_lts_impermeable_limit_mpi(&comm);
     comm.barrier();
     comm.finalize();
 }
