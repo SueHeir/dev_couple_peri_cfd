@@ -72,20 +72,23 @@ pub mod prelude {
         assemble_darcy_forchheimer_exchange_with_dt, compressible_darcy_forchheimer_dp,
         compressible_darcy_forchheimer_dp_axis, darcy_forchheimer_relaxation_analytic,
         darcy_forchheimer_source_system, point_implicit_darcy_forchheimer,
-        point_implicit_drag_pre_update_system, AnisotropicPermeability, DarcyForchheimerPlugin,
-        DragConfig, DragExchangeTotals, DragIntegration, DragPrecondLaw, DragScratchBuffers,
-        InterphaseForceField, PermeabilityLaw, PointForce, PointImplicitDrag,
+        point_implicit_darcy_forchheimer_at_pressure, point_implicit_drag_pre_update_system,
+        AnisotropicPermeability, DarcyForchheimerPlugin, DragConfig, DragExchangeTotals,
+        DragIntegration, DragPrecondLaw, DragScratchBuffers, InterphaseForceField,
+        KlinkenbergPermeability, KlinkenbergSlip, PermeabilityLaw, PointForce, PointImplicitDrag,
         PointImplicitDragPrecondPlugin, PointPermeability, PressureInlet, PrincipalRotation,
         PrincipalRotationError, StageWeightScheme, TabulatedInterpolation, TabulatedPermeability,
         TabulatedPermeabilityError, POINT_IMPLICIT_DRAG_PRE_UPDATE_LABEL,
     };
     pub use crate::euler_porous::{
         init_porosity_system, mms_source_system, porosity_boundary_system,
-        porosity_transient_system, rk_stage_time, volume_averaged_flux_system,
+        porosity_transient_system, porous_positivity_pre_update_system,
+        positivity_preserving_increment_scale, rk_stage_time, volume_averaged_flux_system,
         volume_averaged_muscl_flux_system, IntrinsicLimiter, IntrinsicMusclSlopes, MmsSourceFn,
-        MmsSourcePlugin, PorosityPlugin, PorousEulerSoaBuffers, PrescribedPorosity,
+        MmsSourcePlugin, PorosityPlugin, PorousEulerSoaBuffers, PorousPositivityConfig,
+        PorousPositivityPlugin, PorousPositivityStats, PrescribedPorosity,
         PrescribedPorosityTransient, VolumeAveragedConfig, VolumeAveragedFluxPlugin,
-        VolumeAveragedMusclPlugin,
+        VolumeAveragedMusclPlugin, POROUS_POSITIVITY_PRE_UPDATE_LABEL,
     };
     #[cfg(feature = "mpi-routing")]
     pub use crate::heat::compute_heat_exchange_all_stages_mpi_system;
