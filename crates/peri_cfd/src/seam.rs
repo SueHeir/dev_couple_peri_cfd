@@ -717,7 +717,8 @@ mod mpi_routing {
         PorosityConfig, PorosityField,
     };
     use crate::drag::{
-        point_implicit_darcy_forchheimer, DragConfig, DragExchangeTotals, DragIntegration,
+        anisotropic_beta_sec, anisotropic_forchheimer_b, point_implicit_darcy_forchheimer,
+        AnisotropicPermeability, DragConfig, DragExchangeTotals, DragIntegration,
         DragScratchBuffers, InterphaseForceField, PermeabilityLaw, PointForce, PointPermeability,
     };
     use crate::heat::{
@@ -744,88 +745,204 @@ mod mpi_routing {
     const DRAG_SCATTER_STRIDE: usize = 4;
 
     /// Stride (number of `f64`s) for forward scatter of cell-exact point-implicit
-    /// per-point parameters: `[v_bulk, law_tag, p0, p1, p2]`.
-    const CELL_EXACT_SCATTER_STRIDE: usize = 5;
+    /// per-point parameters: `[v_bulk, law_tag, p0, p1, p2, p3, p4, p5, p6]`.
+    const CELL_EXACT_SCATTER_STRIDE: usize = 9;
 
-    /// Pack a [`PermeabilityLaw`] into 4 `f64`s (`[tag, p0, p1, p2]`) for
+    /// Pack a [`PermeabilityLaw`] into 8 `f64`s (`[tag, p0..p6]`) for
     /// allocation-free MPI forward scatter to overlapping CFD ranks.
     #[inline]
     fn pack_cell_exact_law(
         law: &PermeabilityLaw,
         default_law: &PermeabilityLaw,
         eps_p: f64,
-    ) -> [f64; 4] {
+    ) -> [f64; 8] {
         match law {
-            PermeabilityLaw::Zero => [0.0, 0.0, 0.0, 0.0],
+            PermeabilityLaw::Zero => [0.0; 8],
             PermeabilityLaw::Constant {
                 permeability,
                 forchheimer,
-            } => [1.0, *permeability, *forchheimer, 0.0],
+            } => [1.0, *permeability, *forchheimer, 0.0, 0.0, 0.0, 0.0, 0.0],
             PermeabilityLaw::KozenyCarman {
                 k_ref,
                 eps_ref,
                 forchheimer_ref,
-            } => [2.0, *k_ref, *eps_ref, *forchheimer_ref],
-            PermeabilityLaw::Ergun { diameter } => [3.0, *diameter, 0.0, 0.0],
-            PermeabilityLaw::MacDonald { diameter } => [4.0, *diameter, 0.0, 0.0],
+            } => [2.0, *k_ref, *eps_ref, *forchheimer_ref, 0.0, 0.0, 0.0, 0.0],
+            PermeabilityLaw::Ergun { diameter } => [3.0, *diameter, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            PermeabilityLaw::MacDonald { diameter } => {
+                [4.0, *diameter, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            }
             PermeabilityLaw::DaviesFibrous {
                 fiber_diameter,
                 forchheimer_cf,
-            } => [5.0, *fiber_diameter, *forchheimer_cf, 0.0],
+            } => [5.0, *fiber_diameter, *forchheimer_cf, 0.0, 0.0, 0.0, 0.0, 0.0],
             PermeabilityLaw::Tabulated(table) => {
                 if let PermeabilityLaw::Tabulated(def) = default_law {
                     if std::sync::Arc::ptr_eq(table, def) || table == def {
-                        return [6.0, 0.0, 0.0, 0.0];
+                        return [6.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
                     }
                 }
                 let (inv_k, beta_f) = law.inv_k_and_beta_f(eps_p);
-                [7.0, inv_k, beta_f, 0.0]
+                [7.0, inv_k, beta_f, 0.0, 0.0, 0.0, 0.0, 0.0]
             }
+            PermeabilityLaw::Anisotropic(aniso) => match aniso.as_ref() {
+                AnisotropicPermeability::Constant {
+                    permeability,
+                    forchheimer,
+                } => [
+                    8.0,
+                    permeability[0],
+                    permeability[1],
+                    permeability[2],
+                    forchheimer[0],
+                    forchheimer[1],
+                    forchheimer[2],
+                    0.0,
+                ],
+                AnisotropicPermeability::KozenyCarman {
+                    k_ref,
+                    eps_ref,
+                    forchheimer_ref,
+                } => [
+                    9.0,
+                    k_ref[0],
+                    k_ref[1],
+                    k_ref[2],
+                    *eps_ref,
+                    forchheimer_ref[0],
+                    forchheimer_ref[1],
+                    forchheimer_ref[2],
+                ],
+                AnisotropicPermeability::Tabulated(tables) => {
+                    if let PermeabilityLaw::Anisotropic(def_aniso) = default_law {
+                        if let AnisotropicPermeability::Tabulated(def) = def_aniso.as_ref() {
+                            if (std::sync::Arc::ptr_eq(&tables[0], &def[0]) || tables[0] == def[0])
+                                && (std::sync::Arc::ptr_eq(&tables[1], &def[1])
+                                    || tables[1] == def[1])
+                                && (std::sync::Arc::ptr_eq(&tables[2], &def[2])
+                                    || tables[2] == def[2])
+                            {
+                                return [10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+                            }
+                        }
+                    }
+                    let (ik, bf) = law.inv_k_and_beta_f_tensor(eps_p);
+                    [11.0, ik[0], ik[1], ik[2], bf[0], bf[1], bf[2], 0.0]
+                }
+            },
         }
     }
 
-    /// Evaluate `beta_df(ec, rho_c, mu, speed)` from a packed `[tag, p0, p1, p2]`
-    /// descriptor with zero heap allocations.
+    /// Evaluate per-axis `beta_df_tensor(ec, rho_c, mu, u_rel)` from a packed
+    /// `[tag, p0..p6]` descriptor with zero heap allocations.
     #[inline]
-    fn eval_packed_beta_df(
+    fn eval_packed_beta_df_tensor(
         packed: &[f64],
         default_law: &PermeabilityLaw,
         ec: f64,
         rho_c: f64,
         mu: f64,
-        speed: f64,
-    ) -> f64 {
+        u_rel: [f64; 3],
+    ) -> [f64; 3] {
         match packed[0] as u8 {
-            0 => 0.0,
-            1 => PermeabilityLaw::Constant {
-                permeability: packed[1],
-                forchheimer: packed[2],
+            0 => [0.0; 3],
+            1 => {
+                let speed = (u_rel[0] * u_rel[0] + u_rel[1] * u_rel[1] + u_rel[2] * u_rel[2]).sqrt();
+                let b = PermeabilityLaw::Constant {
+                    permeability: packed[1],
+                    forchheimer: packed[2],
+                }
+                .beta_df(ec, rho_c, mu, speed);
+                [b, b, b]
             }
-            .beta_df(ec, rho_c, mu, speed),
-            2 => PermeabilityLaw::KozenyCarman {
-                k_ref: packed[1],
-                eps_ref: packed[2],
-                forchheimer_ref: packed[3],
+            2 => {
+                let speed = (u_rel[0] * u_rel[0] + u_rel[1] * u_rel[1] + u_rel[2] * u_rel[2]).sqrt();
+                let b = PermeabilityLaw::KozenyCarman {
+                    k_ref: packed[1],
+                    eps_ref: packed[2],
+                    forchheimer_ref: packed[3],
+                }
+                .beta_df(ec, rho_c, mu, speed);
+                [b, b, b]
             }
-            .beta_df(ec, rho_c, mu, speed),
-            3 => PermeabilityLaw::Ergun {
-                diameter: packed[1],
+            3 => {
+                let speed = (u_rel[0] * u_rel[0] + u_rel[1] * u_rel[1] + u_rel[2] * u_rel[2]).sqrt();
+                let b = PermeabilityLaw::Ergun {
+                    diameter: packed[1],
+                }
+                .beta_df(ec, rho_c, mu, speed);
+                [b, b, b]
             }
-            .beta_df(ec, rho_c, mu, speed),
-            4 => PermeabilityLaw::MacDonald {
-                diameter: packed[1],
+            4 => {
+                let speed = (u_rel[0] * u_rel[0] + u_rel[1] * u_rel[1] + u_rel[2] * u_rel[2]).sqrt();
+                let b = PermeabilityLaw::MacDonald {
+                    diameter: packed[1],
+                }
+                .beta_df(ec, rho_c, mu, speed);
+                [b, b, b]
             }
-            .beta_df(ec, rho_c, mu, speed),
-            5 => PermeabilityLaw::DaviesFibrous {
-                fiber_diameter: packed[1],
-                forchheimer_cf: packed[2],
+            5 => {
+                let speed = (u_rel[0] * u_rel[0] + u_rel[1] * u_rel[1] + u_rel[2] * u_rel[2]).sqrt();
+                let b = PermeabilityLaw::DaviesFibrous {
+                    fiber_diameter: packed[1],
+                    forchheimer_cf: packed[2],
+                }
+                .beta_df(ec, rho_c, mu, speed);
+                [b, b, b]
             }
-            .beta_df(ec, rho_c, mu, speed),
-            6 => default_law.beta_df(ec, rho_c, mu, speed),
+            6 | 10 => default_law.beta_df_tensor(ec, rho_c, mu, u_rel),
+            7 => {
+                let e = ec.clamp(1e-6, 1.0);
+                let e2 = e * e;
+                let speed = (u_rel[0] * u_rel[0] + u_rel[1] * u_rel[1] + u_rel[2] * u_rel[2]).sqrt();
+                let b = e2 * mu * packed[1] + e2 * e * rho_c * packed[2] * speed;
+                [b, b, b]
+            }
+            8 => {
+                let e = ec.clamp(1e-6, 1.0);
+                let e2 = e * e;
+                let e3_rho = e2 * e * rho_c;
+                let bd = [
+                    e2 * mu / packed[1],
+                    e2 * mu / packed[2],
+                    e2 * mu / packed[3],
+                ];
+                let bi = [
+                    e3_rho * packed[4],
+                    e3_rho * packed[5],
+                    e3_rho * packed[6],
+                ];
+                anisotropic_beta_sec(bd, bi, u_rel)
+            }
+            9 => {
+                let e = ec.clamp(1e-6, 1.0);
+                let phi = (1.0 - e).max(0.0);
+                let eps_ref = packed[4];
+                let phi_ref = (1.0 - eps_ref).max(1e-12);
+                let e3 = e * e * e;
+                let e_ref3 = eps_ref * eps_ref * eps_ref;
+                let k_scale = (e_ref3 / e3) * (phi * phi) / (phi_ref * phi_ref);
+                let bf_scale = (phi / phi_ref) * (e_ref3 / e3);
+                let e2_mu = e * e * mu;
+                let e3_rho = e3 * rho_c;
+                let bd = [
+                    e2_mu * (k_scale / packed[1]),
+                    e2_mu * (k_scale / packed[2]),
+                    e2_mu * (k_scale / packed[3]),
+                ];
+                let bi = [
+                    e3_rho * packed[5] * bf_scale,
+                    e3_rho * packed[6] * bf_scale,
+                    e3_rho * packed[7] * bf_scale,
+                ];
+                anisotropic_beta_sec(bd, bi, u_rel)
+            }
             _ => {
                 let e = ec.clamp(1e-6, 1.0);
                 let e2 = e * e;
-                e2 * mu * packed[1] + e2 * e * rho_c * packed[2] * speed
+                let e3_rho = e2 * e * rho_c;
+                let bd = [e2 * mu * packed[1], e2 * mu * packed[2], e2 * mu * packed[3]];
+                let bi = [e3_rho * packed[4], e3_rho * packed[5], e3_rho * packed[6]];
+                anisotropic_beta_sec(bd, bi, u_rel)
             }
         }
     }
@@ -1164,6 +1281,8 @@ mod mpi_routing {
         recv_scratch: Vec<f64>,
         drag_rhs_scratch: Vec<[f64; 4]>,
         gamma_cell_scratch: Vec<f64>,
+        gamma_cell_scratch_y: Vec<f64>,
+        gamma_cell_scratch_z: Vec<f64>,
         stage_forces_scratch: Vec<PointForce>,
         pi_scratch: DragScratchBuffers,
     }
@@ -2311,10 +2430,8 @@ mod mpi_routing {
                 let packed = pack_cell_exact_law(law, &permeability.default_law, eps);
                 let ob = k * CELL_EXACT_SCATTER_STRIDE;
                 bufs.owned_closure_flat[ob] = p.volume / phi_p;
-                bufs.owned_closure_flat[ob + 1] = packed[0];
-                bufs.owned_closure_flat[ob + 2] = packed[1];
-                bufs.owned_closure_flat[ob + 3] = packed[2];
-                bufs.owned_closure_flat[ob + 4] = packed[3];
+                bufs.owned_closure_flat[ob + 1..ob + CELL_EXACT_SCATTER_STRIDE]
+                    .copy_from_slice(&packed);
                 let f_pgrad = if drag_cfg.include_pressure_grad {
                     [
                         -p.volume * grad_p[0],
@@ -2336,9 +2453,13 @@ mod mpi_routing {
             // 4. Forward-scatter `[v_bulk, law_tag, p0, p1, p2]` to overlapping CFD ranks.
             bufs.forward_exchange_closure_internal(comm, CELL_EXACT_SCATTER_STRIDE);
 
-            // 5a. Accumulate exact cell-local drag conductance `gamma_cell[c]`.
+            // 5a. Accumulate exact cell-local per-axis drag conductance `gamma_cell[c]`.
             bufs.gamma_cell_scratch.resize(state.rhs.len(), 0.0);
             bufs.gamma_cell_scratch.fill(0.0);
+            bufs.gamma_cell_scratch_y.resize(state.rhs.len(), 0.0);
+            bufs.gamma_cell_scratch_y.fill(0.0);
+            bufs.gamma_cell_scratch_z.resize(state.rhs.len(), 0.0);
+            bufs.gamma_cell_scratch_z.fill(0.0);
             bufs.drag_rhs_scratch.resize(state.rhs.len(), [0.0; 4]);
             bufs.drag_rhs_scratch.fill([0.0; 4]);
             for idx in 0..n_routed {
@@ -2395,17 +2516,18 @@ mod mpi_routing {
                                 (state.u[c].rho_v + dt * state.rhs[c].rho_v) * inv_m - p.vel[1];
                             let uz =
                                 (state.u[c].rho_w + dt * state.rhs[c].rho_w) * inv_m - p.vel[2];
-                            let speed = (ux * ux + uy * uy + uz * uz).sqrt();
-                            let beta = eval_packed_beta_df(
+                            let beta = eval_packed_beta_df_tensor(
                                 packed,
                                 &permeability.default_law,
                                 ec,
                                 rho_c,
                                 drag_cfg.viscosity,
-                                speed,
+                                [ux, uy, uz],
                             );
-                            bufs.gamma_cell_scratch[c] +=
-                                w * (v_bulk / mesh.cell_volume(c)) * beta;
+                            let factor = w * (v_bulk / mesh.cell_volume(c));
+                            bufs.gamma_cell_scratch[c] += factor * beta[0];
+                            bufs.gamma_cell_scratch_y[c] += factor * beta[1];
+                            bufs.gamma_cell_scratch_z[c] += factor * beta[2];
                         }
                     }
                 }
@@ -2471,20 +2593,24 @@ mod mpi_routing {
                                 (state.u[c].rho_v + dt * state.rhs[c].rho_v) * inv_m - p.vel[1];
                             let uz =
                                 (state.u[c].rho_w + dt * state.rhs[c].rho_w) * inv_m - p.vel[2];
-                            let speed = (ux * ux + uy * uy + uz * uz).sqrt();
-                            let beta = eval_packed_beta_df(
+                            let beta = eval_packed_beta_df_tensor(
                                 packed,
                                 &permeability.default_law,
                                 ec,
                                 rho_c,
                                 drag_cfg.viscosity,
-                                speed,
+                                [ux, uy, uz],
                             );
-                            let coeff = (w * v_bulk * beta)
-                                / (1.0 + dt * bufs.gamma_cell_scratch[c] * inv_m);
-                            let fx = coeff * ux;
-                            let fy = coeff * uy;
-                            let fz = coeff * uz;
+                            let w_vb = w * v_bulk;
+                            let fx = ((w_vb * beta[0])
+                                / (1.0 + dt * bufs.gamma_cell_scratch[c] * inv_m))
+                                * ux;
+                            let fy = ((w_vb * beta[1])
+                                / (1.0 + dt * bufs.gamma_cell_scratch_y[c] * inv_m))
+                                * uy;
+                            let fz = ((w_vb * beta[2])
+                                / (1.0 + dt * bufs.gamma_cell_scratch_z[c] * inv_m))
+                                * uz;
                             f_sum[0] += fx;
                             f_sum[1] += fy;
                             f_sum[2] += fz;
@@ -2614,11 +2740,12 @@ mod mpi_routing {
                 ]
             } else {
                 let u_rel = [u_g[0] - p.vel[0], u_g[1] - p.vel[1], u_g[2] - p.vel[2]];
-                let rel_speed =
-                    (u_rel[0] * u_rel[0] + u_rel[1] * u_rel[1] + u_rel[2] * u_rel[2]).sqrt();
-                let beta = law.beta_df(eps, rho, drag_cfg.viscosity, rel_speed);
-                let coeff = v_bulk * beta;
-                [coeff * u_rel[0], coeff * u_rel[1], coeff * u_rel[2]]
+                let beta = law.beta_df_tensor(eps, rho, drag_cfg.viscosity, u_rel);
+                [
+                    v_bulk * beta[0] * u_rel[0],
+                    v_bulk * beta[1] * u_rel[1],
+                    v_bulk * beta[2] * u_rel[2],
+                ]
             };
 
             let f_pgrad = if drag_cfg.include_pressure_grad {
@@ -2827,31 +2954,40 @@ mod mpi_routing {
             let rx = ugx - pi.pt_us_x[k];
             let ry = ugy - pi.pt_us_y[k];
             let rz = ugz - pi.pt_us_z[k];
-            let speed_sq = rx * rx + ry * ry + rz * rz;
-            let speed = speed_sq.sqrt();
-            let bd = pi.pt_beta_d[k];
-            let bi = pi.pt_beta_i[k];
-            let beta_sec = bd + bi * speed;
-            let fx = beta_sec * rx;
-            let fy = beta_sec * ry;
-            let fz = beta_sec * rz;
+            let bdx = pi.pt_beta_dx[k];
+            let bdy = pi.pt_beta_dy[k];
+            let bdz = pi.pt_beta_dz[k];
+            let bx = pi.pt_beta_bx[k];
+            let by = pi.pt_beta_by[k];
+            let bz = pi.pt_beta_bz[k];
+            let s_sq = bx * rx * rx + by * ry * ry + bz * rz * rz;
+            let s_val = s_sq.sqrt();
+            let bsec_x = bdx + s_val * bx;
+            let bsec_y = bdy + s_val * by;
+            let bsec_z = bdz + s_val * bz;
+            let fx = bsec_x * rx;
+            let fy = bsec_y * ry;
+            let fz = bsec_z * rz;
 
             pi.pt_f_x[k] = fx;
             pi.pt_f_y[k] = fy;
             pi.pt_f_z[k] = fz;
-            pi.pt_beta_sec[k] = beta_sec;
-            pi.pt_beta_tan_extra[k] = bi * speed;
-            if speed > 1.0e-30 {
-                let inv_s = 1.0 / speed;
-                pi.pt_dir_x[k] = rx * inv_s;
-                pi.pt_dir_y[k] = ry * inv_s;
-                pi.pt_dir_z[k] = rz * inv_s;
+            pi.pt_beta_sec_x[k] = bsec_x;
+            pi.pt_beta_sec_y[k] = bsec_y;
+            pi.pt_beta_sec_z[k] = bsec_z;
+            pi.pt_beta_tan_extra[k] = s_val;
+            if s_val > 1.0e-30 {
+                let inv_s = 1.0 / s_val;
+                pi.pt_dir_x[k] = bx * rx * inv_s;
+                pi.pt_dir_y[k] = by * ry * inv_s;
+                pi.pt_dir_z[k] = bz * rz * inv_s;
             } else {
                 pi.pt_dir_x[k] = 0.0;
                 pi.pt_dir_y[k] = 0.0;
                 pi.pt_dir_z[k] = 0.0;
             }
-            j_pts_loc += 0.5 * bd * speed_sq + (1.0 / 3.0) * bi * speed_sq * speed;
+            j_pts_loc += 0.5 * (bdx * rx * rx + bdy * ry * ry + bdz * rz * rz)
+                + (1.0 / 3.0) * s_sq * s_val;
             bufs.owned_closure_flat[b] = fx;
             bufs.owned_closure_flat[b + 1] = fy;
             bufs.owned_closure_flat[b + 2] = fz;
@@ -3027,15 +3163,28 @@ mod mpi_routing {
             let phi_p = (1.0 - eps).max(drag_cfg.phi_min);
             let v_bulk = p.volume / phi_p;
             let eps_c = eps.clamp(1e-6, 1.0);
-            let (inv_k, beta_f) = law.inv_k_and_beta_f(eps_c);
+            let (inv_k, beta_f) = law.inv_k_and_beta_f_tensor(eps_c);
             let eps2 = eps_c * eps_c;
-            let bd = v_bulk * eps2 * drag_cfg.viscosity * inv_k;
-            let bi = v_bulk * eps2 * eps_c * rho * beta_f;
-            if bd > 0.0 || bi > 0.0 {
+            let d_scale = v_bulk * eps2 * drag_cfg.viscosity;
+            let i_scale = v_bulk * eps2 * eps_c * rho;
+            let bd = [d_scale * inv_k[0], d_scale * inv_k[1], d_scale * inv_k[2]];
+            let bi = [i_scale * beta_f[0], i_scale * beta_f[1], i_scale * beta_f[2]];
+            if bd[0] > 0.0
+                || bd[1] > 0.0
+                || bd[2] > 0.0
+                || bi[0] > 0.0
+                || bi[1] > 0.0
+                || bi[2] > 0.0
+            {
                 local_any_drag = true;
             }
-            pi.pt_beta_d[k] = bd;
-            pi.pt_beta_i[k] = bi;
+            let b_forch = anisotropic_forchheimer_b(bi);
+            pi.pt_beta_dx[k] = bd[0];
+            pi.pt_beta_dy[k] = bd[1];
+            pi.pt_beta_dz[k] = bd[2];
+            pi.pt_beta_bx[k] = b_forch[0];
+            pi.pt_beta_by[k] = b_forch[1];
+            pi.pt_beta_bz[k] = b_forch[2];
             pi.pt_us_x[k] = p.vel[0];
             pi.pt_us_y[k] = p.vel[1];
             pi.pt_us_z[k] = p.vel[2];
@@ -3243,14 +3392,16 @@ mod mpi_routing {
                     let qx = bufs.owned_reduced_soa[b];
                     let qy = bufs.owned_reduced_soa[b + 1];
                     let qz = bufs.owned_reduced_soa[b + 2];
-                    let bsec = pi.pt_beta_sec[k];
+                    let bsec_x = pi.pt_beta_sec_x[k];
+                    let bsec_y = pi.pt_beta_sec_y[k];
+                    let bsec_z = pi.pt_beta_sec_z[k];
                     let bext = pi.pt_beta_tan_extra[k];
                     let dq = pi.pt_dir_x[k] * qx + pi.pt_dir_y[k] * qy + pi.pt_dir_z[k] * qz;
-                    bufs.owned_closure_flat[b] = -dt * (bsec * qx + bext * dq * pi.pt_dir_x[k]);
+                    bufs.owned_closure_flat[b] = -dt * (bsec_x * qx + bext * dq * pi.pt_dir_x[k]);
                     bufs.owned_closure_flat[b + 1] =
-                        -dt * (bsec * qy + bext * dq * pi.pt_dir_y[k]);
+                        -dt * (bsec_y * qy + bext * dq * pi.pt_dir_y[k]);
                     bufs.owned_closure_flat[b + 2] =
-                        -dt * (bsec * qz + bext * dq * pi.pt_dir_z[k]);
+                        -dt * (bsec_z * qz + bext * dq * pi.pt_dir_z[k]);
                 }
                 bufs.forward_exchange_closure_internal(comm, 3);
                 for idx in 0..n_routed {
@@ -3320,16 +3471,18 @@ mod mpi_routing {
                             let qx = bufs.owned_reduced_soa[b];
                             let qy = bufs.owned_reduced_soa[b + 1];
                             let qz = bufs.owned_reduced_soa[b + 2];
-                            let bsec = pi.pt_beta_sec[k];
+                            let bsec_x = pi.pt_beta_sec_x[k];
+                            let bsec_y = pi.pt_beta_sec_y[k];
+                            let bsec_z = pi.pt_beta_sec_z[k];
                             let bext = pi.pt_beta_tan_extra[k];
                             let dq =
                                 pi.pt_dir_x[k] * qx + pi.pt_dir_y[k] * qy + pi.pt_dir_z[k] * qz;
                             bufs.owned_closure_flat[b] =
-                                dt * (bsec * qx + bext * dq * pi.pt_dir_x[k]);
+                                dt * (bsec_x * qx + bext * dq * pi.pt_dir_x[k]);
                             bufs.owned_closure_flat[b + 1] =
-                                dt * (bsec * qy + bext * dq * pi.pt_dir_y[k]);
+                                dt * (bsec_y * qy + bext * dq * pi.pt_dir_y[k]);
                             bufs.owned_closure_flat[b + 2] =
-                                dt * (bsec * qz + bext * dq * pi.pt_dir_z[k]);
+                                dt * (bsec_z * qz + bext * dq * pi.pt_dir_z[k]);
                         }
                         bufs.forward_exchange_closure_internal(comm, 3);
                         for idx in 0..n_routed {
