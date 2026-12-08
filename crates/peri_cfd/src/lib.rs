@@ -85,9 +85,9 @@ pub mod prelude {
         init_porosity_system, mms_source_system, porosity_boundary_system,
         porosity_transient_system, porous_positivity_pre_update_system,
         positivity_preserving_increment_scale, rk_stage_time, volume_averaged_flux_system,
-        volume_averaged_muscl_flux_system, IntrinsicLimiter, IntrinsicMusclSlopes, MmsSourceFn,
-        MmsSourcePlugin, PorosityPlugin, PorousEulerSoaBuffers, PorousPositivityConfig,
-        PorousPositivityPlugin, PorousPositivityStats, PrescribedPorosity,
+        volume_averaged_muscl_flux_system, IntrinsicLimiter, IntrinsicMusclSlopes, LowMachFluxMode,
+        MmsSourceFn, MmsSourcePlugin, PorosityPlugin, PorousEulerSoaBuffers,
+        PorousPositivityConfig, PorousPositivityPlugin, PorousPositivityStats, PrescribedPorosity,
         PrescribedPorosityTransient, VolumeAveragedConfig, VolumeAveragedFluxPlugin,
         VolumeAveragedMusclPlugin, POROUS_POSITIVITY_PRE_UPDATE_LABEL,
     };
