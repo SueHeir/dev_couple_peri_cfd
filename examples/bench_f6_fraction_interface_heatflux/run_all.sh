@@ -69,6 +69,43 @@ run_case 27_cyl_base_C3_tri --case cylinder_frac --nx 120 --ny 72 --kernel trili
 run_case 28_cyl_rem_C3_tri --case cylinder_frac --nx 120 --ny 72 --kernel trilinear --closure remedy & pids+=($!)
 for pid in "${pids[@]}"; do wait "$pid"; done
 
+# Wave 5: Variable-property Sutherland energy conservation, Couette, and conjugate peri_thermal Couette + C1 cylinder
+pids=()
+run_case 29_energy_suth --case energy_cons_sutherland & pids+=($!)
+run_case 30_csref_16 --case couette_suth_ref --ny 16 & pids+=($!)
+run_case 31_csref_32 --case couette_suth_ref --ny 32 & pids+=($!)
+run_case 32_csfrac_16_tri --case couette_suth_frac --ny 16 --kernel trilinear & pids+=($!)
+run_case 33_csfrac_32_tri --case couette_suth_frac --ny 32 --kernel trilinear & pids+=($!)
+run_case 34_csfrac_32_b2 --case couette_suth_frac --ny 32 --kernel b2 & pids+=($!)
+run_case 35_ccref_16 --case conjugate_couette_ref --ny 16 & pids+=($!)
+run_case 36_ccref_32 --case conjugate_couette_ref --ny 32 & pids+=($!)
+run_case 37_ccfrac_16_tri --case conjugate_couette_frac --ny 16 --kernel trilinear & pids+=($!)
+run_case 38_ccfrac_32_tri --case conjugate_couette_frac --ny 32 --kernel trilinear & pids+=($!)
+run_case 39_ccfrac_32_b2 --case conjugate_couette_frac --ny 32 --kernel b2 & pids+=($!)
+run_case 40_cyls_ref_C1 --case cylinder_suth_ref --nx 50 --ny 30 & pids+=($!)
+run_case 41_cyls_frac_C1_tri --case cylinder_suth_frac --nx 50 --ny 30 --kernel trilinear & pids+=($!)
+run_case 42_ccyl_ref_C1 --case conjugate_cyl_ref --nx 50 --ny 30 & pids+=($!)
+run_case 43_ccyl_frac_C1_tri --case conjugate_cyl_frac --nx 50 --ny 30 --kernel trilinear & pids+=($!)
+for pid in "${pids[@]}"; do wait "$pid"; done
+
+# Wave 6: Sutherland & conjugate peri_thermal Mach 5 cylinder C2
+pids=()
+run_case 44_cyls_ref_C2 --case cylinder_suth_ref --nx 80 --ny 48 & pids+=($!)
+run_case 45_cyls_frac_C2_tri --case cylinder_suth_frac --nx 80 --ny 48 --kernel trilinear & pids+=($!)
+run_case 46_cyls_frac_C2_b2 --case cylinder_suth_frac --nx 80 --ny 48 --kernel b2 & pids+=($!)
+run_case 47_ccyl_ref_C2 --case conjugate_cyl_ref --nx 80 --ny 48 & pids+=($!)
+run_case 48_ccyl_frac_C2_tri --case conjugate_cyl_frac --nx 80 --ny 48 --kernel trilinear & pids+=($!)
+run_case 49_ccyl_frac_C2_b2 --case conjugate_cyl_frac --nx 80 --ny 48 --kernel b2 & pids+=($!)
+for pid in "${pids[@]}"; do wait "$pid"; done
+
+# Wave 7: Sutherland & conjugate peri_thermal Mach 5 cylinder C3
+pids=()
+run_case 50_cyls_ref_C3 --case cylinder_suth_ref --nx 120 --ny 72 & pids+=($!)
+run_case 51_cyls_frac_C3_tri --case cylinder_suth_frac --nx 120 --ny 72 --kernel trilinear & pids+=($!)
+run_case 52_ccyl_ref_C3 --case conjugate_cyl_ref --nx 120 --ny 72 & pids+=($!)
+run_case 53_ccyl_frac_C3_tri --case conjugate_cyl_frac --nx 120 --ny 72 --kernel trilinear & pids+=($!)
+for pid in "${pids[@]}"; do wait "$pid"; done
+
 {
     echo "# host=$HOST arch=$ARCH"
     cat "$TMP_DIR"/*.csv

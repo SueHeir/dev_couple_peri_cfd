@@ -67,7 +67,7 @@ fn neumaier_add(sum: &mut f64, comp: &mut f64, term: f64) {
 // ─── SoA per-cell source resource ────────────────────────────────────────────
 
 /// Per-cell volumetric gas mass and energy sources deposited from material
-/// points onto a finite-volume CFD mesh using [`axis_stencil`].
+/// points onto a finite-volume CFD mesh using [`GlobalUniformGrid::axis_stencil`].
 ///
 /// Stored in Structure-of-Arrays (SoA) layout with reusable buffers so
 /// repeated deposition passes perform zero heap allocations once sized.
@@ -206,7 +206,7 @@ fn deposit_impl(
 /// injected total energies `e_inj_pts` [J/kg] (energy rate `mdot_p * e_inj_p`
 /// \[W\]) conservatively onto a serial [`UniformMesh`].
 ///
-/// Uses the exact same [`axis_stencil`] weights `w_{p,c}` (`Σ_c w_{p,c} = 1`)
+/// Uses the exact same [`GlobalUniformGrid::axis_stencil`] weights `w_{p,c}` (`Σ_c w_{p,c} = 1`)
 /// as [`crate::deposit::deposit_solid_fraction`]. Performs zero heap
 /// allocations once `out` is sized for `mesh`.
 ///

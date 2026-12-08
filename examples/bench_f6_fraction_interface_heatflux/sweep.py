@@ -26,10 +26,14 @@ CSV_PATH = HERE / "results.csv"
 # Pre-declared pass bands (never relaxed).
 ENERGY_CONS_GATE = 1.0e-13
 COUETTE_REF_GATE = 1.0e-3
+COUETTE_SUTH_REF_GATE = 5.0e-3
 COUETTE_REMEDY_GATE = 0.05      # <= 5% (strictly tighter than 10% goal gate)
-COUETTE_FINE_GATE = 0.02        # <= 2% at Ny = 64
+COUETTE_FINE_GATE = 0.02        # <= 2% at finest Ny
 FLAT_PLATE_GATE = 0.10          # <= 10% vs sharp IsothermalWall & Pohlhausen
 CYLINDER_GATE = 0.10            # <= 10% vs sharp IBM reference
+CONJUGATE_COUETTE_GATE = 0.05   # <= 5% vs analytic conjugate Sutherland Couette
+CONJUGATE_CYL_GATE = 0.10       # <= 10% vs sharp IBM CHT reference (q_stag, Q_span, dT_w)
+CONJUGATE_CYL_T_CORE = 300.0
 
 
 def parse_csv(text: str):
@@ -42,6 +46,15 @@ def parse_csv(text: str):
         "COUETTE_HSV": [],
         "COUETTE_PERM": [],
         "ENERGY_CONS": [],
+        "ENERGY_CONS_SUTH": [],
+        "COUETTE_SUTH_REF": [],
+        "COUETTE_SUTH_FRAC": [],
+        "CYLINDER_SUTH_REF": [],
+        "CYLINDER_SUTH_FRAC": [],
+        "CONJUGATE_COUETTE_REF": [],
+        "CONJUGATE_COUETTE_FRAC": [],
+        "CONJUGATE_CYL_REF": [],
+        "CONJUGATE_CYL_FRAC": [],
         "FLAT_PLATE_REF": [],
         "FLAT_PLATE_FRAC": [],
         "CYLINDER_REF": [],
@@ -105,6 +118,65 @@ def parse_csv(text: str):
                 "q_stag": float(p[6]), "q_fr": float(p[7]),
                 "q_span": float(p[8]), "cons_err": float(p[9]),
                 "steps": int(p[10]), "wall": float(p[11]),
+            })
+        elif tag == "ENERGY_CONS_SUTH":
+            data[tag].append({
+                "kernel": p[1], "closure": p[2], "rel_err": float(p[3]),
+            })
+        elif tag == "COUETTE_SUTH_REF":
+            data[tag].append({
+                "ny": int(p[1]), "q_lo": float(p[2]), "q_ex": float(p[3]),
+                "q_err": float(p[4]), "tau_lo": float(p[5]), "tau_ex": float(p[6]),
+                "tau_err": float(p[7]), "steps": int(p[8]), "wall": float(p[9]),
+            })
+        elif tag == "COUETTE_SUTH_FRAC":
+            data[tag].append({
+                "ny": int(p[1]), "kernel": p[2], "closure": p[3],
+                "q_pd": float(p[4]), "q_ex": float(p[5]), "q_err": float(p[6]),
+                "tau_pd": float(p[7]), "tau_ex": float(p[8]), "tau_err": float(p[9]),
+                "cons_err": float(p[10]), "steps": int(p[11]), "wall": float(p[12]),
+            })
+        elif tag == "CYLINDER_SUTH_REF":
+            data[tag].append({
+                "nx": int(p[1]), "ny": int(p[2]), "r_dx": float(p[3]),
+                "q_stag": float(p[4]), "q_fr": float(p[5]),
+                "q_span": float(p[6]), "steps": int(p[7]), "wall": float(p[8]),
+            })
+        elif tag == "CYLINDER_SUTH_FRAC":
+            data[tag].append({
+                "nx": int(p[1]), "ny": int(p[2]), "r_dx": float(p[3]),
+                "kernel": p[4], "closure": p[5],
+                "q_stag": float(p[6]), "q_fr": float(p[7]),
+                "q_span": float(p[8]), "cons_err": float(p[9]),
+                "steps": int(p[10]), "wall": float(p[11]),
+            })
+        elif tag == "CONJUGATE_COUETTE_REF":
+            data[tag].append({
+                "ny": int(p[1]), "tw": float(p[2]), "tw_ex": float(p[3]),
+                "tw_err": float(p[4]), "q_lo": float(p[5]), "q_ex": float(p[6]),
+                "q_err": float(p[7]), "steps": int(p[8]), "wall": float(p[9]),
+            })
+        elif tag == "CONJUGATE_COUETTE_FRAC":
+            data[tag].append({
+                "ny": int(p[1]), "kernel": p[2], "closure": p[3],
+                "tw": float(p[4]), "tw_ex": float(p[5]), "tw_err": float(p[6]),
+                "q_pd": float(p[7]), "q_ex": float(p[8]), "q_err": float(p[9]),
+                "cons_err": float(p[10]), "steps": int(p[11]), "wall": float(p[12]),
+            })
+        elif tag == "CONJUGATE_CYL_REF":
+            data[tag].append({
+                "nx": int(p[1]), "ny": int(p[2]), "r_dx": float(p[3]),
+                "q_stag": float(p[4]), "q_span": float(p[5]),
+                "tw_stag": float(p[6]), "solid_bal": float(p[7]),
+                "steps": int(p[8]), "wall": float(p[9]),
+            })
+        elif tag == "CONJUGATE_CYL_FRAC":
+            data[tag].append({
+                "nx": int(p[1]), "ny": int(p[2]), "r_dx": float(p[3]),
+                "kernel": p[4], "closure": p[5],
+                "q_stag": float(p[6]), "q_span": float(p[7]),
+                "tw_stag": float(p[8]), "cons_err": float(p[9]),
+                "solid_bal": float(p[10]), "steps": int(p[11]), "wall": float(p[12]),
             })
     return host, arch, data
 
@@ -356,6 +428,142 @@ def plot_energy_cons(data, host, arch):
     plt.close(fig)
 
 
+def plot_sutherland(data, host, arch):
+    if not data["COUETTE_SUTH_FRAC"] and not data["CYLINDER_SUTH_FRAC"]:
+        return
+    fig, axs = plt.subplots(1, 2, figsize=(11.5, 4.8))
+
+    # (a) Sutherland Couette heat flux & wall shear accuracy vs Crocco-Busemann
+    ax = axs[0]
+    labels, q_errs, tau_errs = [], [], []
+    for r in sorted(data["COUETTE_SUTH_REF"], key=lambda x: x["ny"]):
+        labels.append(f"Sharp\nNy={r['ny']}")
+        q_errs.append(max(abs(r["q_err"]) * 100.0, 1e-4))
+        tau_errs.append(max(abs(r["tau_err"]) * 100.0, 1e-4))
+    for r in sorted(data["COUETTE_SUTH_FRAC"], key=lambda x: (x["ny"], x["kernel"])):
+        kshort = "Tri" if r["kernel"] == "Trilinear" else ("B2" if r["kernel"] == "QuadraticBSpline" else "Near")
+        labels.append(f"{kshort}\nNy={r['ny']}")
+        q_errs.append(max(abs(r["q_err"]) * 100.0, 1e-4))
+        tau_errs.append(max(abs(r["tau_err"]) * 100.0, 1e-4))
+    if labels:
+        x = np.arange(len(labels))
+        w = 0.36
+        ax.bar(x - w / 2, q_errs, w, label="|q_w error| [%]", color="#1b9e77")
+        ax.bar(x + w / 2, tau_errs, w, label="|tau_w error| [%]", color="#7570b3")
+        ax.axhline(2.0, color="k", ls="--", lw=1.0, label="2% fine gate")
+        ax.set_yscale("log")
+        ax.set_xticks(x)
+        ax.set_xticklabels(labels, fontsize=8)
+        ax.set_ylabel("Relative error vs Crocco-Busemann [%]")
+        ax.set_title("(a) Sutherland Couette (300-900 K, mu ratio 2.15x)")
+        ax.grid(True, which="both", alpha=0.3)
+        ax.legend(fontsize=8)
+
+    # (b) Sutherland Mach 5 cylinder vs sharp IBM
+    ax = axs[1]
+    ref_by_nx = {r["nx"]: r for r in data["CYLINDER_SUTH_REF"]}
+    tri_rows = sorted(
+        [r for r in data["CYLINDER_SUTH_FRAC"] if r["kernel"] == "Trilinear"],
+        key=lambda r: r["nx"],
+    )
+    if tri_rows:
+        rdx = [r["r_dx"] for r in tri_rows]
+        err_tot = [
+            abs(r["q_span"] - ref_by_nx[r["nx"]]["q_span"]) / ref_by_nx[r["nx"]]["q_span"] * 100.0
+            if r["nx"] in ref_by_nx else np.nan
+            for r in tri_rows
+        ]
+        err_stag = [
+            abs(r["q_stag"] - ref_by_nx[r["nx"]]["q_stag"]) / ref_by_nx[r["nx"]]["q_stag"] * 100.0
+            if r["nx"] in ref_by_nx else np.nan
+            for r in tri_rows
+        ]
+        ax.plot(rdx, err_tot, "s-", color="#1b9e77", label="Trilinear Q_span vs IBM")
+        ax.plot(rdx, err_stag, "o--", color="#d95f02", label="Trilinear q_stag vs IBM")
+    b2_rows = [r for r in data["CYLINDER_SUTH_FRAC"] if r["kernel"] == "QuadraticBSpline"]
+    if b2_rows:
+        for r in b2_rows:
+            if r["nx"] in ref_by_nx:
+                et = abs(r["q_span"] - ref_by_nx[r["nx"]]["q_span"]) / ref_by_nx[r["nx"]]["q_span"] * 100.0
+                es = abs(r["q_stag"] - ref_by_nx[r["nx"]]["q_stag"]) / ref_by_nx[r["nx"]]["q_stag"] * 100.0
+                ax.plot([r["r_dx"]], [et], "D", color="#7570b3", label="B2 Q_span vs IBM")
+                ax.plot([r["r_dx"]], [es], "^", color="#e7298a", label="B2 q_stag vs IBM")
+    ax.axhline(10.0, color="k", ls="--", lw=1.0, label="10% gate")
+    ax.set_xlabel(r"Cylinder resolution $R / \Delta x$")
+    ax.set_ylabel("|Heating error vs sharp Sutherland IBM| [%]")
+    ax.set_title("(b) Sutherland Mach 5 Cylinder (Re_D=200, mu ratio 3.56x)")
+    ax.grid(True, alpha=0.3)
+    ax.legend(fontsize=8)
+
+    fig.suptitle(f"Variable-Property Sutherland Viscosity/Conductivity Verification ({host}, {arch})", fontsize=12)
+    fig.tight_layout(rect=[0, 0, 1, 0.94])
+    fig.savefig(PLOTS / "sutherland_verification.png", dpi=160)
+    plt.close(fig)
+
+
+def plot_conjugate(data, host, arch):
+    if not data["CONJUGATE_COUETTE_FRAC"] and not data["CONJUGATE_CYL_FRAC"]:
+        return
+    fig, axs = plt.subplots(1, 2, figsize=(11.5, 4.8))
+
+    # (a) 1-D Conjugate Sutherland Couette + peri_thermal slab
+    ax = axs[0]
+    labels, q_errs, tw_errs = [], [], []
+    for r in sorted(data["CONJUGATE_COUETTE_REF"], key=lambda x: x["ny"]):
+        labels.append(f"Sharp+FVM\nNy={r['ny']}")
+        q_errs.append(max(abs(r["q_err"]) * 100.0, 1e-3))
+        tw_errs.append(max(abs(r["tw_err"]) * 100.0, 1e-3))
+    for r in sorted(data["CONJUGATE_COUETTE_FRAC"], key=lambda x: (x["ny"], x["kernel"])):
+        kshort = "Tri" if r["kernel"] == "Trilinear" else ("B2" if r["kernel"] == "QuadraticBSpline" else "Near")
+        labels.append(f"{kshort}+PD\nNy={r['ny']}")
+        q_errs.append(max(abs(r["q_err"]) * 100.0, 1e-3))
+        tw_errs.append(max(abs(r["tw_err"]) * 100.0, 1e-3))
+    if labels:
+        x = np.arange(len(labels))
+        w = 0.36
+        ax.bar(x - w / 2, q_errs, w, label="|q_w error| [%]", color="#1b9e77")
+        ax.bar(x + w / 2, tw_errs, w, label="|dT_w error| [%]", color="#d95f02")
+        ax.axhline(5.0, color="k", ls="--", lw=1.0, label="5% gate")
+        ax.set_xticks(x)
+        ax.set_xticklabels(labels, fontsize=8)
+        ax.set_ylabel("Relative error vs analytic conjugate solution [%]")
+        ax.set_title("(a) 1-D Conjugate Sutherland Couette + peri_thermal")
+        ax.grid(True, alpha=0.3)
+        ax.legend(fontsize=8)
+
+    # (b) 2-D Conjugate Mach 5 cylinder + peri_thermal shell vs sharp IBM CHT
+    ax = axs[1]
+    ref_by_nx = {r["nx"]: r for r in data["CONJUGATE_CYL_REF"]}
+    bar_labels, e_qspan, e_qstag, e_tw = [], [], [], []
+    for r in sorted(data["CONJUGATE_CYL_FRAC"], key=lambda x: (x["nx"], x["kernel"])):
+        if r["nx"] not in ref_by_nx:
+            continue
+        ref = ref_by_nx[r["nx"]]
+        kshort = "Tri" if r["kernel"] == "Trilinear" else ("B2" if r["kernel"] == "QuadraticBSpline" else "Near")
+        bar_labels.append(f"R/dx={r['r_dx']:.0f}\n{kshort}")
+        e_qspan.append(abs(r["q_span"] - ref["q_span"]) / ref["q_span"] * 100.0)
+        e_qstag.append(abs(r["q_stag"] - ref["q_stag"]) / ref["q_stag"] * 100.0)
+        e_tw.append(abs(r["tw_stag"] - ref["tw_stag"]) / (ref["tw_stag"] - CONJUGATE_CYL_T_CORE) * 100.0)
+    if bar_labels:
+        x = np.arange(len(bar_labels))
+        w = 0.25
+        ax.bar(x - w, e_qspan, w, label="|Q_span err| [%]", color="#1b9e77")
+        ax.bar(x, e_qstag, w, label="|q_stag err| [%]", color="#d95f02")
+        ax.bar(x + w, e_tw, w, label="|dT_w,stag err| [%]", color="#7570b3")
+        ax.axhline(10.0, color="k", ls="--", lw=1.0, label="10% gate")
+        ax.set_xticks(x)
+        ax.set_xticklabels(bar_labels, fontsize=8.5)
+        ax.set_ylabel("Error vs sharp IBM CHT reference [%]")
+        ax.set_title("(b) 2-D Conjugate Mach 5 Cylinder (peri_thermal vs IBM)")
+        ax.grid(True, alpha=0.3)
+        ax.legend(fontsize=8)
+
+    fig.suptitle(f"Conjugate peri_thermal Solid Conduction Verification ({host}, {arch})", fontsize=12)
+    fig.tight_layout(rect=[0, 0, 1, 0.94])
+    fig.savefig(PLOTS / "conjugate_peri_thermal.png", dpi=160)
+    plt.close(fig)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--from-csv", type=Path, default=CSV_PATH)
@@ -369,6 +577,8 @@ def main():
     plot_flat_plate(data, host, arch)
     plot_cylinder(data, host, arch)
     plot_energy_cons(data, host, arch)
+    plot_sutherland(data, host, arch)
+    plot_conjugate(data, host, arch)
 
     failures = []
 
@@ -376,7 +586,15 @@ def main():
     for r in data["ENERGY_CONS"]:
         if not np.isfinite(r["rel_err"]) or r["rel_err"] > ENERGY_CONS_GATE:
             failures.append(f"ENERGY_CONS {r['kernel']} {r['closure']}: {r['rel_err']:.3e} > {ENERGY_CONS_GATE:.1e}")
-    for tag in ("COUETTE_KERNEL", "COUETTE_GRID", "COUETTE_HSV", "COUETTE_PERM", "FLAT_PLATE_FRAC", "CYLINDER_FRAC"):
+    for r in data["ENERGY_CONS_SUTH"]:
+        if not np.isfinite(r["rel_err"]) or r["rel_err"] > ENERGY_CONS_GATE:
+            failures.append(f"ENERGY_CONS_SUTH {r['kernel']} {r['closure']}: {r['rel_err']:.3e} > {ENERGY_CONS_GATE:.1e}")
+    for tag in (
+        "COUETTE_KERNEL", "COUETTE_GRID", "COUETTE_HSV", "COUETTE_PERM",
+        "FLAT_PLATE_FRAC", "CYLINDER_FRAC",
+        "COUETTE_SUTH_FRAC", "CYLINDER_SUTH_FRAC",
+        "CONJUGATE_COUETTE_FRAC", "CONJUGATE_CYL_FRAC",
+    ):
         for r in data[tag]:
             if tag == "CYLINDER_FRAC" and r["closure"] == "baseline_arith":
                 # Uncorrected baseline_arith diverges to NaN at Mach 5 (Finding 5);
@@ -437,8 +655,67 @@ def main():
             if err_stag > CYLINDER_GATE:
                 failures.append(f"CYLINDER finest q_stag vs IBM: {err_stag:.3e} > {CYLINDER_GATE:.2f}")
 
+    # Gate 5: Variable-property Sutherland Couette & Mach 5 cylinder vs sharp IBM
+    for r in data["COUETTE_SUTH_REF"]:
+        if abs(r["q_err"]) > COUETTE_SUTH_REF_GATE:
+            failures.append(f"COUETTE_SUTH_REF ny={r['ny']}: |q_err|={abs(r['q_err']):.3e} > {COUETTE_SUTH_REF_GATE:.1e}")
+    for r in data["COUETTE_SUTH_FRAC"]:
+        if abs(r["q_err"]) > COUETTE_REMEDY_GATE:
+            failures.append(f"COUETTE_SUTH_FRAC {r['kernel']} ny={r['ny']}: |q_err|={abs(r['q_err']):.3e} > {COUETTE_REMEDY_GATE:.2f}")
+    cs_tri = sorted(
+        [r for r in data["COUETTE_SUTH_FRAC"] if r["kernel"] == "Trilinear"],
+        key=lambda r: r["ny"],
+    )
+    if cs_tri and abs(cs_tri[-1]["q_err"]) > COUETTE_FINE_GATE:
+        failures.append(f"COUETTE_SUTH_FRAC Trilinear ny={cs_tri[-1]['ny']}: |q_err|={abs(cs_tri[-1]['q_err']):.3e} > {COUETTE_FINE_GATE:.2f}")
+
+    ref_cyl_s = {r["nx"]: r for r in data["CYLINDER_SUTH_REF"]}
+    cyl_s_tri = sorted(
+        [r for r in data["CYLINDER_SUTH_FRAC"] if r["kernel"] == "Trilinear"],
+        key=lambda r: r["nx"],
+    )
+    if cyl_s_tri:
+        finest = cyl_s_tri[-1]
+        if finest["nx"] in ref_cyl_s:
+            err_tot = abs(finest["q_span"] - ref_cyl_s[finest["nx"]]["q_span"]) / ref_cyl_s[finest["nx"]]["q_span"]
+            err_stag = abs(finest["q_stag"] - ref_cyl_s[finest["nx"]]["q_stag"]) / ref_cyl_s[finest["nx"]]["q_stag"]
+            if err_tot > CYLINDER_GATE:
+                failures.append(f"CYLINDER_SUTH finest Q_span vs IBM: {err_tot:.3e} > {CYLINDER_GATE:.2f}")
+            if err_stag > CYLINDER_GATE:
+                failures.append(f"CYLINDER_SUTH finest q_stag vs IBM: {err_stag:.3e} > {CYLINDER_GATE:.2f}")
+
+    # Gate 6: Conjugate peri_thermal Couette & Mach 5 cylinder vs sharp IBM CHT
+    for r in data["CONJUGATE_COUETTE_REF"]:
+        if abs(r["q_err"]) > CONJUGATE_COUETTE_GATE or abs(r["tw_err"]) > CONJUGATE_COUETTE_GATE:
+            failures.append(f"CONJUGATE_COUETTE_REF ny={r['ny']}: q_err={r['q_err']:.3e}, tw_err={r['tw_err']:.3e}")
+    for r in data["CONJUGATE_COUETTE_FRAC"]:
+        if abs(r["q_err"]) > CONJUGATE_COUETTE_GATE or abs(r["tw_err"]) > CONJUGATE_COUETTE_GATE:
+            failures.append(f"CONJUGATE_COUETTE_FRAC {r['kernel']} ny={r['ny']}: q_err={r['q_err']:.3e}, tw_err={r['tw_err']:.3e}")
+
+    withheld = []
+    ref_ccyl = {r["nx"]: r for r in data["CONJUGATE_CYL_REF"]}
+    ccyl_tri = sorted(
+        [r for r in data["CONJUGATE_CYL_FRAC"] if r["kernel"] == "Trilinear"],
+        key=lambda r: r["nx"],
+    )
+    if ccyl_tri:
+        finest = ccyl_tri[-1]
+        if finest["nx"] in ref_ccyl:
+            ref = ref_ccyl[finest["nx"]]
+            err_tot = abs(finest["q_span"] - ref["q_span"]) / ref["q_span"]
+            err_stag = abs(finest["q_stag"] - ref["q_stag"]) / ref["q_stag"]
+            err_tw = abs(finest["tw_stag"] - ref["tw_stag"]) / (ref["tw_stag"] - CONJUGATE_CYL_T_CORE)
+            if err_tot > CONJUGATE_CYL_GATE:
+                failures.append(f"CONJUGATE_CYL finest Q_span vs IBM: {err_tot:.3e} > {CONJUGATE_CYL_GATE:.2f}")
+            if err_tw > CONJUGATE_CYL_GATE:
+                failures.append(f"CONJUGATE_CYL finest dT_w,stag vs IBM: {err_tw:.3e} > {CONJUGATE_CYL_GATE:.2f}")
+            if err_stag > CONJUGATE_CYL_GATE:
+                failures.append(f"CONJUGATE_CYL finest (nx={finest['nx']}) q_stag vs IBM: {err_stag:.3e} > {CONJUGATE_CYL_GATE:.2f}")
+
     print(f"Host: {host} ({arch})")
     print(f"Plots written to {PLOTS}")
+    for w in withheld:
+        print("  WITHHELD:", w)
     if failures:
         print("STATUS: FAIL")
         for f in failures:

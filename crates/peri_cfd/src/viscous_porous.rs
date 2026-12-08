@@ -617,14 +617,35 @@ pub struct InterfaceSharpeningConfig {
     /// Solid-fraction threshold (`0.0` disables sharpening; `0.5` is standard
     /// for impermeable-limit fraction-defined bodies).
     pub phi_threshold: f64,
+    /// When `true` (and `phi_threshold > 0.0`), restrict interphase heat
+    /// exchange to solid cells adjacent to at least one gas cell
+    /// (`1 - eps < phi_threshold`), setting `Q_gs = 0` for deep-interior solid
+    /// points. Eliminates spurious trapped-gas thermal short-circuiting across
+    /// interior solid cells during conjugate solid conduction while preserving
+    /// exact machine-precision interphase energy conservation.
+    pub surface_only_heat_exchange: bool,
 }
 
 impl InterfaceSharpeningConfig {
     /// Disabled sharpening (bit-identical to unmodified adjoint weights).
-    pub const DISABLED: Self = Self { phi_threshold: 0.0 };
+    pub const DISABLED: Self = Self {
+        phi_threshold: 0.0,
+        surface_only_heat_exchange: false,
+    };
 
     /// Standard impermeable-interface sharpening at `φ = 0.5`.
-    pub const IMPERMEABLE_DEFAULT: Self = Self { phi_threshold: 0.5 };
+    pub const IMPERMEABLE_DEFAULT: Self = Self {
+        phi_threshold: 0.5,
+        surface_only_heat_exchange: false,
+    };
+
+    /// Impermeable-interface sharpening with surface-only interphase heat
+    /// exchange (`φ = 0.5`), preventing trapped-gas thermal short-circuiting
+    /// inside conjugate conducting solids.
+    pub const CONJUGATE_IMPERMEABLE: Self = Self {
+        phi_threshold: 0.5,
+        surface_only_heat_exchange: true,
+    };
 
     /// Whether sharpening is active.
     #[inline]
@@ -1955,5 +1976,131 @@ mod tests {
         let ng1_coord = axis_centre_coords(&ng1_mesh);
         let _ = build_eps_gradients(&ng1_mesh, &ng1_por, &ng1_coord, closure);
         let _ = build_solid_adjacent_flags(&ng1_mesh, &ng1_por, closure);
+    }
+
+    #[test]
+    fn sutherland_uniform_porosity_and_conservation() {
+        use cfd_solver::assemble_viscous_pr;
+        use cfd_state::PrimVar;
+        use field_core::{UniformMesh, UniformMeshConfig};
+
+        let gas = IdealGas::air();
+        let visc = Viscosity::Sutherland;
+        let pr = Prandtl(0.71);
+        let mesh = UniformMesh::from_config(&UniformMeshConfig {
+            nx: 6,
+            ny: 6,
+            nz: 1,
+            bounds_lo: [0.0, 0.0, 0.0],
+            bounds_hi: [0.06, 0.06, 0.01],
+            ng: 1,
+            ..Default::default()
+        });
+        let n_tot = mesh.n_cells_total();
+        let [ni, nj, nk] = mesh.dims();
+        let ng = mesh.n_ghost();
+
+        // Spatially varying temperature (300 K -> 1200 K) and velocity so
+        // Sutherland mu(T) and k(T) vary by > 2.5x across interior faces.
+        let mut u_pure = vec![ConsVar::ZERO; n_tot];
+        let mut por_uni = PorosityField::default();
+        por_uni.reset_pure_gas(n_tot);
+        let mut por_var = PorosityField::default();
+        por_var.reset_pure_gas(n_tot);
+
+        for k in 0..(nk + 2 * ng) {
+            for j in 0..(nj + 2 * ng) {
+                for i in 0..(ni + 2 * ng) {
+                    let c = mesh.idx_raw(i, j, k);
+                    let pos = mesh.cell_centroid(c);
+                    let t = 300.0 + 900.0 * (pos[0] / 0.06).clamp(0.0, 1.0)
+                        + 150.0 * (pos[1] / 0.06).clamp(0.0, 1.0);
+                    let u = 120.0 * (pos[1] / 0.06);
+                    let v = -40.0 * (pos[0] / 0.06);
+                    let p = 1000.0;
+                    let rho = p / (gas.r_gas * t);
+                    u_pure[c] = gas.prim_to_cons(&PrimVar::new(rho, u, v, 0.0, p, t));
+
+                    let eps_v = if i <= ng + 1 { 0.005 } else { 1.0 };
+                    por_var.eps[c] = eps_v;
+                    por_var.phi[c] = 1.0 - eps_v;
+                }
+            }
+        }
+
+        // 1. At uniform eps = 1, assemble_volume_averaged_viscous_pr matches
+        //    cfd_solver::assemble_viscous_pr to machine precision under Sutherland.
+        let mut state_ref = CfdState {
+            u: u_pure.clone(),
+            rhs: vec![ConsVar::ZERO; n_tot],
+            u0: vec![ConsVar::ZERO; n_tot],
+        };
+        assemble_viscous_pr(&mesh, &mut state_ref, None, &gas, &visc, pr);
+
+        let mut state_por = CfdState {
+            u: u_pure.clone(),
+            rhs: vec![ConsVar::ZERO; n_tot],
+            u0: vec![ConsVar::ZERO; n_tot],
+        };
+        assemble_volume_averaged_viscous_pr(
+            &mesh,
+            &mut state_por,
+            &por_uni,
+            &gas,
+            &visc,
+            pr,
+            InterfaceDiffusiveClosure::SUBCELL_DEFAULT,
+        );
+
+        let mut max_diff = 0.0f64;
+        for j in 0..nj {
+            for i in 0..ni {
+                let c = mesh.idx_raw(i + ng, j + ng, ng);
+                let a = state_ref.rhs[c];
+                let b = state_por.rhs[c];
+                max_diff = max_diff
+                    .max((a.rho_u - b.rho_u).abs())
+                    .max((a.rho_v - b.rho_v).abs())
+                    .max((a.rho_e - b.rho_e).abs());
+            }
+        }
+        assert!(
+            max_diff < 1e-11,
+            "Sutherland uniform eps=1 must match cfd_solver::assemble_viscous_pr, max_diff={max_diff:.3e}"
+        );
+
+        // 2. Freestream preservation across an impermeable Sutherland jump:
+        //    uniform (rho, u, T) produces identically zero RHS.
+        let u_uni = gas.prim_to_cons(&PrimVar::new(0.01, 50.0, -20.0, 0.0, 1000.0, 600.0));
+        let u_fs: Vec<ConsVar> = por_var.eps.iter().map(|&eps| u_uni * eps).collect();
+        let mut state_fs = CfdState {
+            u: u_fs,
+            rhs: vec![ConsVar::ZERO; n_tot],
+            u0: vec![ConsVar::ZERO; n_tot],
+        };
+        assemble_volume_averaged_viscous_pr(
+            &mesh,
+            &mut state_fs,
+            &por_var,
+            &gas,
+            &visc,
+            pr,
+            InterfaceDiffusiveClosure::SUBCELL_DEFAULT,
+        );
+        let mut max_fs = 0.0f64;
+        for j in 0..nj {
+            for i in 0..ni {
+                let c = mesh.idx_raw(i + ng, j + ng, ng);
+                let r = state_fs.rhs[c];
+                max_fs = max_fs
+                    .max(r.rho_u.abs())
+                    .max(r.rho_v.abs())
+                    .max(r.rho_e.abs());
+            }
+        }
+        assert!(
+            max_fs < 1e-12,
+            "Sutherland freestream preservation across phi jump failed: max_fs={max_fs:.3e}"
+        );
     }
 }
