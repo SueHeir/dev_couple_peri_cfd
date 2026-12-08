@@ -745,6 +745,11 @@ mod mpi_routing {
     /// `[f_drag_x, f_drag_y, f_drag_z, drag_work]`.
     const DRAG_SCATTER_STRIDE: usize = 4;
 
+    /// Stride (number of `f64`s) for forward scatter of explicit drag closure
+    /// results plus per-point tangent drag conductance:
+    /// `[f_drag_x, f_drag_y, f_drag_z, drag_work, v_bulk * B_tan_{xx,yy,zz,xy,xz,yz}]`.
+    const DRAG_EXPLICIT_SCATTER_STRIDE: usize = 10;
+
     /// Stride (number of `f64`s) for forward scatter of cell-exact point-implicit
     /// per-point parameters: `[v_bulk, law_tag, p0..p6, has_rot, r00..r22]`.
     const CELL_EXACT_SCATTER_STRIDE: usize = 19;
@@ -1343,6 +1348,7 @@ mod mpi_routing {
         gamma_cell_scratch_xy: Vec<f64>,
         gamma_cell_scratch_xz: Vec<f64>,
         gamma_cell_scratch_yz: Vec<f64>,
+        gamma_cell_valid: bool,
         stage_forces_scratch: Vec<PointForce>,
         pi_scratch: DragScratchBuffers,
     }
@@ -2751,6 +2757,8 @@ mod mpi_routing {
                 (local_cfd_sink, local_pd_drag_force, local_pd_pgrad_force)
             };
 
+            bufs.gamma_cell_valid = true;
+
             return DragExchangeTotals {
                 cfd_drag_sink,
                 pd_drag_force,
@@ -2759,6 +2767,7 @@ mod mpi_routing {
         }
 
         if use_point_implicit {
+            bufs.gamma_cell_valid = false;
             return assemble_coupled_point_implicit_drag_mpi(
                 mesh,
                 global,
@@ -2777,7 +2786,7 @@ mod mpi_routing {
         out_forces.clear();
         out_forces.reserve(bufs.local_count);
         bufs.owned_closure_flat
-            .resize(bufs.local_count * DRAG_SCATTER_STRIDE, 0.0);
+            .resize(bufs.local_count * DRAG_EXPLICIT_SCATTER_STRIDE, 0.0);
 
         let mut local_pd_drag_force = [0.0f64; 3];
         let mut local_pd_pgrad_force = [0.0f64; 3];
@@ -2794,6 +2803,7 @@ mod mpi_routing {
             let law = bufs.law_ref_for_local(k, permeability);
             let phi_p = (1.0 - eps).max(drag_cfg.phi_min);
             let v_bulk = p.volume / phi_p;
+            let u_rel = [u_g[0] - p.vel[0], u_g[1] - p.vel[1], u_g[2] - p.vel[2]];
             let f_drag = if use_point_implicit {
                 let m_g_pred = s[8];
                 let u_rel_pred = [s[9] - p.vel[0], s[10] - p.vel[1], s[11] - p.vel[2]];
@@ -2811,20 +2821,19 @@ mod mpi_routing {
                     v_bulk * pi.force_density[1],
                     v_bulk * pi.force_density[2],
                 ]
+            } else if law.has_rotation() {
+                let fd = law.drag_force_density(eps, rho, drag_cfg.viscosity, u_rel);
+                [v_bulk * fd[0], v_bulk * fd[1], v_bulk * fd[2]]
             } else {
-                let u_rel = [u_g[0] - p.vel[0], u_g[1] - p.vel[1], u_g[2] - p.vel[2]];
-                if law.has_rotation() {
-                    let fd = law.drag_force_density(eps, rho, drag_cfg.viscosity, u_rel);
-                    [v_bulk * fd[0], v_bulk * fd[1], v_bulk * fd[2]]
-                } else {
-                    let beta = law.beta_df_tensor(eps, rho, drag_cfg.viscosity, u_rel);
-                    [
-                        v_bulk * beta[0] * u_rel[0],
-                        v_bulk * beta[1] * u_rel[1],
-                        v_bulk * beta[2] * u_rel[2],
-                    ]
-                }
+                let beta = law.beta_df_tensor(eps, rho, drag_cfg.viscosity, u_rel);
+                [
+                    v_bulk * beta[0] * u_rel[0],
+                    v_bulk * beta[1] * u_rel[1],
+                    v_bulk * beta[2] * u_rel[2],
+                ]
             };
+            let beta_tan =
+                law.beta_df_tangent_tensor_global(eps, rho, drag_cfg.viscosity, u_rel);
 
             let f_pgrad = if drag_cfg.include_pressure_grad {
                 [
@@ -2853,32 +2862,61 @@ mod mpi_routing {
             local_pd_pgrad_force[1] += f_pgrad[1];
             local_pd_pgrad_force[2] += f_pgrad[2];
 
-            let ob = k * DRAG_SCATTER_STRIDE;
+            let ob = k * DRAG_EXPLICIT_SCATTER_STRIDE;
             bufs.owned_closure_flat[ob] = f_drag[0];
             bufs.owned_closure_flat[ob + 1] = f_drag[1];
             bufs.owned_closure_flat[ob + 2] = f_drag[2];
             bufs.owned_closure_flat[ob + 3] = drag_work;
+            bufs.owned_closure_flat[ob + 4] = v_bulk * beta_tan[0];
+            bufs.owned_closure_flat[ob + 5] = v_bulk * beta_tan[1];
+            bufs.owned_closure_flat[ob + 6] = v_bulk * beta_tan[2];
+            bufs.owned_closure_flat[ob + 7] = v_bulk * beta_tan[3];
+            bufs.owned_closure_flat[ob + 8] = v_bulk * beta_tan[4];
+            bufs.owned_closure_flat[ob + 9] = v_bulk * beta_tan[5];
         }
 
-        // Pass 4: sparse forward exchange of `(f_drag, drag_work)` to overlapping CFD ranks.
-        bufs.forward_exchange_closure_internal(comm, DRAG_SCATTER_STRIDE);
+        // Pass 4: sparse forward exchange of `(f_drag, drag_work, v_bulk * B_tan)`
+        // to overlapping CFD ranks in a single MPI round.
+        bufs.forward_exchange_closure_internal(comm, DRAG_EXPLICIT_SCATTER_STRIDE);
 
-        // Pass 5: scatter equal-and-opposite drag sink onto owned CFD cells.
+        // Pass 5: scatter equal-and-opposite drag sink and deposited cell-local
+        // tangent drag conductance `gamma_cell*` onto owned CFD cells.
+        let n_cells = state.rhs.len();
+        bufs.gamma_cell_scratch.resize(n_cells, 0.0);
+        bufs.gamma_cell_scratch.fill(0.0);
+        bufs.gamma_cell_scratch_y.resize(n_cells, 0.0);
+        bufs.gamma_cell_scratch_y.fill(0.0);
+        bufs.gamma_cell_scratch_z.resize(n_cells, 0.0);
+        bufs.gamma_cell_scratch_z.fill(0.0);
+        bufs.gamma_cell_scratch_xy.resize(n_cells, 0.0);
+        bufs.gamma_cell_scratch_xy.fill(0.0);
+        bufs.gamma_cell_scratch_xz.resize(n_cells, 0.0);
+        bufs.gamma_cell_scratch_xz.fill(0.0);
+        bufs.gamma_cell_scratch_yz.resize(n_cells, 0.0);
+        bufs.gamma_cell_scratch_yz.fill(0.0);
         if use_point_implicit {
-            bufs.drag_rhs_scratch.resize(state.rhs.len(), [0.0; 4]);
+            bufs.drag_rhs_scratch.resize(n_cells, [0.0; 4]);
             bufs.drag_rhs_scratch.fill([0.0; 4]);
         }
 
         let mut local_cfd_sink = [0.0f64; 3];
         for idx in 0..n_routed {
             let p = bufs.global_points[idx];
-            let rb = idx * DRAG_SCATTER_STRIDE;
+            let rb = idx * DRAG_EXPLICIT_SCATTER_STRIDE;
             let f_drag = [
                 bufs.routed_closure_flat[rb],
                 bufs.routed_closure_flat[rb + 1],
                 bufs.routed_closure_flat[rb + 2],
             ];
             let drag_work = bufs.routed_closure_flat[rb + 3];
+            let vb_tan = [
+                bufs.routed_closure_flat[rb + 4],
+                bufs.routed_closure_flat[rb + 5],
+                bufs.routed_closure_flat[rb + 6],
+                bufs.routed_closure_flat[rb + 7],
+                bufs.routed_closure_flat[rb + 8],
+                bufs.routed_closure_flat[rb + 9],
+            ];
 
             let sx = global.axis_stencil(0, p.pos[0], porosity_cfg.wrap.periodic[0], porosity_cfg.kernel);
             let sy = global.axis_stencil(1, p.pos[1], porosity_cfg.wrap.periodic[1], porosity_cfg.kernel);
@@ -2904,6 +2942,12 @@ mod mpi_routing {
                         let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
                         let inv_vc = 1.0 / mesh.cell_volume(c);
                         let w_inv_v = w * inv_vc;
+                        bufs.gamma_cell_scratch[c] += w_inv_v * vb_tan[0];
+                        bufs.gamma_cell_scratch_y[c] += w_inv_v * vb_tan[1];
+                        bufs.gamma_cell_scratch_z[c] += w_inv_v * vb_tan[2];
+                        bufs.gamma_cell_scratch_xy[c] += w_inv_v * vb_tan[3];
+                        bufs.gamma_cell_scratch_xz[c] += w_inv_v * vb_tan[4];
+                        bufs.gamma_cell_scratch_yz[c] += w_inv_v * vb_tan[5];
                         if use_point_implicit {
                             bufs.drag_rhs_scratch[c][0] += f_drag[0] * w_inv_v;
                             bufs.drag_rhs_scratch[c][1] += f_drag[1] * w_inv_v;
@@ -2926,6 +2970,7 @@ mod mpi_routing {
                 }
             }
         }
+        bufs.gamma_cell_valid = true;
 
         if use_point_implicit {
             for (rhs, d) in state.rhs.iter_mut().zip(bufs.drag_rhs_scratch.iter()) {
@@ -3911,6 +3956,19 @@ mod mpi_routing {
         forces.forces.clear();
         forces.forces.extend_from_slice(&stage_forces);
         mpi_bufs.stage_forces_scratch = stage_forces;
+
+        if mpi_bufs.gamma_cell_valid {
+            forces.copy_gamma_cell_from_slices(
+                &mpi_bufs.gamma_cell_scratch,
+                &mpi_bufs.gamma_cell_scratch_y,
+                &mpi_bufs.gamma_cell_scratch_z,
+                &mpi_bufs.gamma_cell_scratch_xy,
+                &mpi_bufs.gamma_cell_scratch_xz,
+                &mpi_bufs.gamma_cell_scratch_yz,
+            );
+        } else {
+            forces.scratch.gamma_cell_valid = false;
+        }
 
         forces.total_cfd_drag_sink = totals.cfd_drag_sink;
         forces.total_pd_drag_force = totals.pd_drag_force;
