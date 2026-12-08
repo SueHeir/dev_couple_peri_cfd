@@ -1485,6 +1485,163 @@ fn run_axisym_tp_viscous_isothermal_ibm_mpi(comm: &CommHandle) {
     }
 }
 
+/// Verify 1/2/4-rank MPI decomposition invariance for [`AxisymInterfaceClosure`]
+/// (half-cell / subcell volume-fraction interface closure) on BOTH uniform and
+/// stretched axisymmetric meshes, under both global diffusive CFL and LTS, with
+/// a high-porosity impermeable-limit body (`φ_bulk = 0.10`, `ε_bulk = 0.90`)
+/// straddling X and Y rank cuts.
+fn run_axisym_interface_closure_mpi(comm: &CommHandle) {
+    let nx = 16usize;
+    let ny = 12usize;
+    let lx = 0.16;
+    let r_lo = 0.04;
+    let r_hi = 0.16;
+    let lr = r_hi - r_lo;
+    let phi_bulk = 0.10;
+    let eps_solid = 1.0 - phi_bulk;
+    let closure = AxisymInterfaceClosure::for_bulk_solid_fraction(phi_bulk);
+
+    let uniform_cfg = UniformMeshConfig {
+        nx,
+        ny,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, r_lo, 0.0],
+        bounds_hi: [lx, r_hi, 0.01],
+        ..Default::default()
+    };
+
+    let mut x_faces = Vec::with_capacity(nx + 1);
+    for i in 0..=nx {
+        let s = i as f64 / nx as f64;
+        x_faces.push(lx * (s + 0.12 * (TAU * s).sin() / TAU));
+    }
+    x_faces[0] = 0.0;
+    x_faces[nx] = lx;
+    let mut y_faces = Vec::with_capacity(ny + 1);
+    for j in 0..=ny {
+        let s = j as f64 / ny as f64;
+        y_faces.push(r_lo + lr * (s - 0.10 * (TAU * s).sin() / TAU));
+    }
+    y_faces[0] = r_lo;
+    y_faces[ny] = r_hi;
+    let stretched_cfg = UniformMeshConfig {
+        nx,
+        ny,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, r_lo, 0.0],
+        bounds_hi: [lx, r_hi, 0.01],
+        x_edges: Some(x_faces),
+        y_edges: Some(y_faces),
+        ..Default::default()
+    };
+
+    let cases: [(&str, &UniformMeshConfig, bool); 3] = [
+        ("axisym_interface_closure_uniform_cfl", &uniform_cfg, false),
+        ("axisym_interface_closure_stretched_cfl", &stretched_cfg, false),
+        ("axisym_interface_closure_stretched_lts", &stretched_cfg, true),
+    ];
+
+    for (label, mesh_cfg, use_lts) in cases {
+        let build_app = |use_mpi: bool| -> App {
+            let eps_fn = move |x: Vec3| -> f64 {
+                // Porous/impermeable body spanning both X (x = 0.08) and Y (r = 0.10)
+                // rank cuts, including a diagonal corner to exercise face_normal_proj.
+                let in_body = x[0] >= 0.055
+                    && x[0] <= 0.115
+                    && x[1] >= 0.070
+                    && x[1] <= 0.125
+                    && (x[0] - 0.055 + x[1] - 0.070) >= 0.025;
+                if in_body {
+                    eps_solid
+                } else {
+                    1.0
+                }
+            };
+
+            let init_fn = move |x: Vec3| -> ConsVar {
+                let gas = ThermallyPerfectGas::air();
+                let eps = eps_fn(x);
+                let p = 50_000.0 + 1_500.0 * (TAU * x[0] / lx).sin();
+                let t = if eps < 0.95 {
+                    350.0
+                } else {
+                    1800.0 + 250.0 * (TAU * (x[1] - r_lo) / lr).cos()
+                };
+                let rho = p / (gas.r_gas() * t);
+                let ux = if eps < 0.95 {
+                    0.0
+                } else {
+                    40.0 + 10.0 * (TAU * x[0] / lx).cos()
+                };
+                let ur = if eps < 0.95 {
+                    0.0
+                } else {
+                    8.0 * (TAU * (x[1] - r_lo) / lr).sin()
+                };
+                gas.prim_to_cons(&PrimVar::new(rho, ux, ur, 0.0, p, t)) * eps
+            };
+
+            let mut bcs = BoundaryRegistry::default();
+            bcs.set(BoundarySide::XLo, Periodic);
+            bcs.set(BoundarySide::XHi, Periodic);
+            bcs.set(BoundarySide::YLo, Periodic);
+            bcs.set(BoundarySide::YHi, Periodic);
+            bcs.set(BoundarySide::ZLo, SlipWall);
+            bcs.set(BoundarySide::ZHi, SlipWall);
+
+            let mesh_plugin = UniformMeshPlugin::new(mesh_cfg.clone())
+                .with_halo_topology(HaloTopology::Full26)
+                .with_halo_periodicity(HaloPeriodicity::on([true, true, false]));
+            let mut app = App::new();
+            if use_mpi {
+                app.add_plugins(CommPlugin)
+                    .add_plugins(FieldRegistryPlugin)
+                    .add_plugins(mesh_plugin);
+            } else {
+                app.add_plugins(SerialCommPlugin)
+                    .add_plugins(FieldRegistryPlugin)
+                    .add_plugins(mesh_plugin);
+            }
+
+            let tp_cfg = AxisymViscousConfig::porous(ViscousPorosityScaling::InterfaceAware, 0.25)
+                .with_interface_closure(closure);
+            let mut axisym_plugin = AxisymPorousPlugin::<UniformMesh>::thermally_perfect(tp_cfg);
+            if use_lts {
+                axisym_plugin = axisym_plugin.with_lts(AxisymLtsConfig::new(15.0));
+            }
+
+            app.add_plugins(ThermallyPerfectGasPlugin::air())
+                .add_plugins(PorosityPlugin::prescribed(eps_fn))
+                .add_plugins(CfdStatePlugin::new(init_fn))
+                .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
+                .add_plugins(IntegratorPlugin::rk3())
+                .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+                    cfl: 0.25,
+                    fixed_dt: None,
+                    viscous: false,
+                }))
+                .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
+                .add_plugins(axisym_plugin);
+            app.add_resource(Viscosity::Sutherland);
+            app.add_resource(Prandtl(0.71));
+            app.prepare();
+            app
+        };
+
+        let mut mpi_app = build_app(true);
+        let mut ser_app = build_app(false);
+
+        for _ in 0..(3 * 4) {
+            mpi_app.run();
+            ser_app.run();
+        }
+
+        compare_mpi_vs_serial(comm, label, mesh_cfg, &mpi_app, &ser_app, 1e-12, 1e-13);
+    }
+}
+
 #[test]
 fn mpi_axisym_porous_invariance() {
     let comm = CommHandle::new();
@@ -1496,6 +1653,7 @@ fn mpi_axisym_porous_invariance() {
     run_axisym_tp_viscous_porous_mpi(&comm, ViscousPorosityScaling::FaceEps);
     run_axisym_tp_viscous_pure_fluid_solid_mask_mpi(&comm);
     run_axisym_tp_viscous_isothermal_ibm_mpi(&comm);
+    run_axisym_interface_closure_mpi(&comm);
     run_axisym_lts_stretched_periodic_exact_mpi(&comm);
     run_axisym_lts_stretched_porous_steady_state_mpi(&comm);
     run_axisym_lts_impermeable_limit_mpi(&comm);

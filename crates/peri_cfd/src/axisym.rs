@@ -86,8 +86,8 @@ use grass_mpi::CommResource;
 use crate::deposit::PorosityField;
 use crate::drag::PermeabilityLaw;
 use crate::viscous_porous::{
-    face_viscous_factor, volume_averaged_cfl_system, ViscousPorosityScaling,
-    VolumeAveragedViscousConfig,
+    face_viscous_factor, volume_averaged_cfl_system, InterfaceDiffusiveClosure,
+    ViscousPorosityScaling, VolumeAveragedViscousConfig,
 };
 
 /// Floor applied to cell void fraction `ε` when recovering intrinsic gas states.
@@ -110,6 +110,146 @@ pub const AXISYM_LTS_CLAMP_POROUS_LABEL: &str = "peri_cfd::axisym_lts_clamp_poro
 /// Schedule label for [`axisym_lts_pre_update_system`] in
 /// `MeshScheduleSet::PreUpdate`.
 pub const AXISYM_LTS_PRE_UPDATE_LABEL: &str = "peri_cfd::axisym_lts_pre_update";
+
+/// Conservative half-cell / subcell interface diffusive closure for
+/// volume-fraction interfaces in [`crate::axisym`].
+///
+/// Under [`ViscousPorosityScaling::InterfaceAware`], the parallel-path face
+/// factor `f_ε = 2 ε_max - ε_min = 1 + φ_solid` only approaches the sharp-wall
+/// half-cell factor `2.0` (`d_eff = 0.5 w_fluid`) as `φ_solid → 1` (`ε_solid → 0`)
+/// on uniform sharp grids. For impermeable-limit porous bodies with arbitrary
+/// bulk solid volume fraction `φ_bulk ∈ (0, 1]` (e.g. high-porosity media
+/// driven to `K → 0` and stiff LTNE), or on stretched grids and smeared
+/// deposition stencils, `f_ε = 1 + φ_bulk < 2` leaves an `O(Δx)` full-cell
+/// wall-conduction deficit relative to sharp-wall isothermal IBM
+/// (`SolidWallThermal::Isothermal`).
+///
+/// When attached to [`AxisymViscousConfig`], [`AxisymPorousViscousConfig`], or
+/// [`AxisymLtsConfig`]:
+/// - On faces straddling the solid-fraction isosurface
+///   `φ = 1 - ε = phi_threshold`, reconstructs the normalized subcell wall
+///   distance `d_eff = d_frac * w_fluid` where
+///   `f_geom(φ) = (1 - φ / phi_bulk).clamp(0, 1)` and
+///   `d_frac = (f_geom_lo + f_geom_hi - 0.5).clamp(min_subcell_frac, 1.5)`,
+///   evaluates wall-normal velocity and temperature gradients using `1 / d_eff`,
+///   applies optional 2-D geometric staircase normal projection
+///   `|n_axis| / (|n_x| + |n_r|)` (exact `1.0` on axis-aligned walls), uses the
+///   solid-side velocity for viscous shear work, and takes tangential velocity
+///   gradients one-sided from the fluid cell.
+/// - On gas-side faces adjacent to a solid cell (`φ < phi_threshold` on both
+///   sides, at least one side bordering `φ >= phi_threshold`), unthrottles
+///   kernel tails (`f_ε = 1.0`).
+/// - In bulk fluid and bulk porous interiors, reduces to `0.5 * (ε_lo + ε_hi)`.
+///
+/// Preserves exact cylindrical conservation (`Σ r_m Δx Δr RHS` telescopes to
+/// machine precision), uniform free-stream invariance, zero per-stage heap
+/// allocations, zero `f64` atomics, and 1/2/4-rank MPI invariance (`ng >= 2`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AxisymInterfaceClosure {
+    /// Solid-fraction isosurface threshold `φ_th = 1 - ε_th ∈ (0, 1)`
+    /// separating fluid-dominated (`φ < φ_th`) and solid-dominated
+    /// (`φ >= φ_th`) cells.
+    pub phi_threshold: f64,
+    /// Reference bulk solid volume fraction `φ_bulk ∈ (0, 1]` used to normalize
+    /// geometric fluid fraction `f_geom(φ) = (1 - φ / φ_bulk).clamp(0, 1)`.
+    pub phi_bulk: f64,
+    /// Lower clamp on the subcell wall-distance fraction `d_frac = d_eff / w_fluid`
+    /// (default `0.25`, bounding wall-normal gradient amplification to `4×`).
+    pub min_subcell_frac: f64,
+    /// Apply 2-D geometric staircase normal projection `|n_axis| / (|n_x| + |n_r|)`
+    /// on straddling faces (default `true`; identically `1.0` on axis-aligned walls).
+    pub normal_projection: bool,
+}
+
+impl Default for AxisymInterfaceClosure {
+    fn default() -> Self {
+        Self::IMPERMEABLE_DEFAULT
+    }
+}
+
+impl AxisymInterfaceClosure {
+    /// Recommended default for dense impermeable volume-fraction bodies
+    /// (`phi_threshold = 0.5`, `phi_bulk = 1.0`, `min_subcell_frac = 0.25`,
+    /// `normal_projection = true`), matching
+    /// [`InterfaceDiffusiveClosure::SUBCELL_DEFAULT`] on uniform grids.
+    pub const IMPERMEABLE_DEFAULT: Self = Self {
+        phi_threshold: 0.5,
+        phi_bulk: 1.0,
+        min_subcell_frac: 0.25,
+        normal_projection: true,
+    };
+
+    /// Construct a half-cell interface closure for a body with bulk solid
+    /// volume fraction `phi_bulk ∈ (0, 1]` and midpoint isosurface threshold
+    /// `phi_threshold = 0.5 * phi_bulk`.
+    pub fn for_bulk_solid_fraction(phi_bulk: f64) -> Self {
+        let pb = phi_bulk.clamp(1e-6, 1.0);
+        Self {
+            phi_threshold: 0.5 * pb,
+            phi_bulk: pb,
+            min_subcell_frac: 0.25,
+            normal_projection: true,
+        }
+    }
+
+    /// Construct with explicit isosurface threshold `phi_threshold` and bulk
+    /// solid volume fraction `phi_bulk`.
+    pub fn new(phi_threshold: f64, phi_bulk: f64) -> Self {
+        let pb = phi_bulk.clamp(1e-6, 1.0);
+        Self {
+            phi_threshold: phi_threshold.clamp(1e-9, 1.0),
+            phi_bulk: pb,
+            min_subcell_frac: 0.25,
+            normal_projection: true,
+        }
+    }
+
+    /// Convert a 3-D [`InterfaceDiffusiveClosure`] into an
+    /// [`AxisymInterfaceClosure`] (returning `None` for `Arithmetic` and
+    /// `Harmonic`).
+    pub fn from_diffusive_closure(closure: InterfaceDiffusiveClosure) -> Option<Self> {
+        match closure {
+            InterfaceDiffusiveClosure::InterfaceAwareSubcell {
+                phi_threshold,
+                min_subcell_frac,
+            } => Some(Self {
+                phi_threshold: phi_threshold.clamp(1e-9, 1.0),
+                phi_bulk: (2.0 * phi_threshold).clamp(1e-6, 1.0),
+                min_subcell_frac: min_subcell_frac.clamp(0.05, 1.0),
+                normal_projection: true,
+            }),
+            InterfaceDiffusiveClosure::Arithmetic | InterfaceDiffusiveClosure::Harmonic => None,
+        }
+    }
+
+    /// Override the lower clamp `min_subcell_frac` on `d_eff / w_fluid`.
+    pub fn with_min_subcell_frac(mut self, min_subcell_frac: f64) -> Self {
+        self.min_subcell_frac = min_subcell_frac.clamp(0.05, 1.0);
+        self
+    }
+
+    /// Enable or disable 2-D geometric staircase normal projection on
+    /// straddling faces.
+    pub fn with_normal_projection(mut self, enabled: bool) -> Self {
+        self.normal_projection = enabled;
+        self
+    }
+
+    /// Normalized subcell wall-distance fraction `d_frac = d_eff / w_fluid`
+    /// on a face straddling `φ = phi_threshold`.
+    ///
+    /// Returns `0.5` identically for any sharp interface (`φ_fl = 0`,
+    /// `φ_sol >= phi_bulk`), reproducing the exact sharp-wall half-cell
+    /// distance `0.5 * w_fluid`.
+    #[inline]
+    pub fn subcell_distance_frac(&self, eps_lo: f64, eps_hi: f64) -> f64 {
+        let pb = self.phi_bulk.clamp(1e-6, 1.0);
+        let f_lo = (1.0 - (1.0 - eps_lo) / pb).clamp(0.0, 1.0);
+        let f_hi = (1.0 - (1.0 - eps_hi) / pb).clamp(0.0, 1.0);
+        let min_f = self.min_subcell_frac.clamp(0.05, 1.0);
+        (f_lo + f_hi - 0.5).clamp(min_f, 1.5)
+    }
+}
 
 /// Opt-in configuration for cell-local pseudo-time stepping (LTS) steady-state
 /// acceleration paired with [`AxisymPorousPlugin`].
@@ -152,6 +292,11 @@ pub struct AxisymLtsConfig {
     /// plugin's viscous mode (`Some(scaling)` for porous runs, `None` for
     /// pure-fluid `SolidMask` runs) unless explicitly set.
     pub scaling: Option<ViscousPorosityScaling>,
+    /// Optional half-cell / subcell interface diffusive closure used in the
+    /// per-cell diffusive stability rate. Automatically inherited by
+    /// [`AxisymPorousPlugin::with_lts`] from [`AxisymViscousConfig`] or
+    /// [`AxisymPorousViscousConfig`] when `None`.
+    pub interface_closure: Option<AxisymInterfaceClosure>,
     /// When `true`, clamp `AxisymPorousSoaBuffers::lts_scale[c]` to `1.0` in
     /// every owned porous cell whose solid volume fraction exceeds
     /// [`Self::porous_phi_threshold`] before [`axisym_lts_pre_update_system`]
@@ -182,6 +327,7 @@ impl Default for AxisymLtsConfig {
             cfl_ramp_steps: 0,
             cfl_ramp_start: 0.25,
             scaling: None,
+            interface_closure: None,
             clamp_porous_cells: false,
             porous_phi_threshold: 0.0,
         }
@@ -247,6 +393,13 @@ impl AxisymLtsConfig {
         self
     }
 
+    /// Set an explicit [`AxisymInterfaceClosure`] for the per-cell diffusive
+    /// stability rate.
+    pub fn with_interface_closure(mut self, closure: Option<AxisymInterfaceClosure>) -> Self {
+        self.interface_closure = closure;
+        self
+    }
+
     /// Enable or disable clamping `lts_scale[c] = 1.0` in porous cells
     /// (`φ > porous_phi_threshold`) before [`axisym_lts_pre_update_system`].
     pub fn with_clamp_porous_cells(mut self, clamp: bool) -> Self {
@@ -298,6 +451,10 @@ pub struct AxisymViscousConfig {
     /// Porous permeability law stored alongside the viscous configuration for
     /// coupled porous-flow drivers.
     pub perm_law: PermeabilityLaw,
+    /// Optional half-cell / subcell interface diffusive closure for
+    /// volume-fraction impermeable-limit interfaces. Defaults to `None`
+    /// (preserving legacy [`ViscousPorosityScaling`] behavior bit-for-bit).
+    pub interface_closure: Option<AxisymInterfaceClosure>,
 }
 
 impl Default for AxisymViscousConfig {
@@ -306,6 +463,7 @@ impl Default for AxisymViscousConfig {
             scaling: Some(ViscousPorosityScaling::InterfaceAware),
             cfl: 0.4,
             perm_law: PermeabilityLaw::Zero,
+            interface_closure: None,
         }
     }
 }
@@ -318,6 +476,7 @@ impl AxisymViscousConfig {
             scaling: Some(scaling),
             cfl,
             perm_law: PermeabilityLaw::Zero,
+            interface_closure: None,
         }
     }
 
@@ -328,12 +487,20 @@ impl AxisymViscousConfig {
             scaling: None,
             cfl,
             perm_law: PermeabilityLaw::Zero,
+            interface_closure: None,
         }
     }
 
     /// Attach a [`PermeabilityLaw`] to this configuration.
     pub fn with_perm_law(mut self, perm_law: PermeabilityLaw) -> Self {
         self.perm_law = perm_law;
+        self
+    }
+
+    /// Attach a conservative half-cell / subcell [`AxisymInterfaceClosure`]
+    /// for volume-fraction interfaces.
+    pub fn with_interface_closure(mut self, closure: AxisymInterfaceClosure) -> Self {
+        self.interface_closure = Some(closure);
         self
     }
 }
@@ -346,6 +513,9 @@ pub struct AxisymPorousViscousConfig {
     pub scaling: ViscousPorosityScaling,
     /// Whether [`AxisymPorousPlugin`] also installs [`axisym_inviscid_source_system`].
     pub include_inviscid_source: bool,
+    /// Optional half-cell / subcell interface diffusive closure for
+    /// volume-fraction impermeable-limit interfaces. Defaults to `None`.
+    pub interface_closure: Option<AxisymInterfaceClosure>,
 }
 
 impl Default for AxisymPorousViscousConfig {
@@ -353,6 +523,7 @@ impl Default for AxisymPorousViscousConfig {
         Self {
             scaling: ViscousPorosityScaling::InterfaceAware,
             include_inviscid_source: true,
+            interface_closure: None,
         }
     }
 }
@@ -364,6 +535,7 @@ impl AxisymPorousViscousConfig {
         Self {
             scaling,
             include_inviscid_source: true,
+            interface_closure: None,
         }
     }
 
@@ -381,6 +553,13 @@ impl AxisymPorousViscousConfig {
     /// [`AxisymPorousPlugin`].
     pub fn with_inviscid_source(mut self, enabled: bool) -> Self {
         self.include_inviscid_source = enabled;
+        self
+    }
+
+    /// Attach a conservative half-cell / subcell [`AxisymInterfaceClosure`]
+    /// for volume-fraction interfaces.
+    pub fn with_interface_closure(mut self, closure: AxisymInterfaceClosure) -> Self {
+        self.interface_closure = Some(closure);
         self
     }
 }
@@ -421,6 +600,16 @@ pub struct AxisymPorousSoaBuffers {
     pub coord_x: Vec<f64>,
     /// Cached cell-centre radial coordinates `r` for `0..ny_tot`.
     pub coord_y: Vec<f64>,
+    /// Cached axial cell widths `Δx` for `0..nx_tot` (owned + 1st ghost ring).
+    pub width_x: Vec<f64>,
+    /// Cached radial cell widths `Δr` for `0..ny_tot` (owned + 1st ghost ring).
+    pub width_y: Vec<f64>,
+    /// Centred axial porosity derivative `∂ε/∂x` [1/m] (owned + 1st ghost ring when `ng >= 2`).
+    pub grad_eps_x: Vec<f64>,
+    /// Centred radial porosity derivative `∂ε/∂r` [1/m] (owned + 1st ghost ring when `ng >= 2`).
+    pub grad_eps_r: Vec<f64>,
+    /// Solid-adjacent fluid-cell flag (`1` if `φ < φ_th` and an orthogonal neighbor has `φ >= φ_th`).
+    pub adj_solid: Vec<u8>,
     /// Per-cell local pseudo-timestep multiplier
     /// `s_c = clamp(Δτ_c / Δτ_min, 1.0, max_dt_ratio)` populated by
     /// [`axisym_lts_cfl_system`] (resized once, zero per-step allocations).
@@ -466,15 +655,31 @@ impl AxisymPorousSoaBuffers {
             self.dur_dx.resize(n_tot, 0.0);
             self.dur_dr.resize(n_tot, 0.0);
             self.has_grad.resize(n_tot, 0);
+            self.grad_eps_x.resize(n_tot, 0.0);
+            self.grad_eps_r.resize(n_tot, 0.0);
+            self.adj_solid.resize(n_tot, 0);
             self.lts_scale.resize(n_tot, 1.0);
-        } else if self.lts_scale.len() != n_tot {
-            self.lts_scale.resize(n_tot, 1.0);
+        } else {
+            if self.lts_scale.len() != n_tot {
+                self.lts_scale.resize(n_tot, 1.0);
+            }
+            if self.grad_eps_x.len() != n_tot {
+                self.grad_eps_x.resize(n_tot, 0.0);
+                self.grad_eps_r.resize(n_tot, 0.0);
+                self.adj_solid.resize(n_tot, 0);
+            }
         }
         if self.coord_x.len() != nx_tot {
             self.coord_x.resize(nx_tot, 0.0);
         }
         if self.coord_y.len() != ny_tot {
             self.coord_y.resize(ny_tot, 0.0);
+        }
+        if self.width_x.len() != nx_tot {
+            self.width_x.resize(nx_tot, 0.0);
+        }
+        if self.width_y.len() != ny_tot {
+            self.width_y.resize(ny_tot, 0.0);
         }
     }
 
@@ -503,6 +708,12 @@ impl AxisymPorousSoaBuffers {
         if self.coord_y.len() != ny_tot {
             self.coord_y.resize(ny_tot, 0.0);
         }
+        if self.width_x.len() != nx_tot {
+            self.width_x.resize(nx_tot, 0.0);
+        }
+        if self.width_y.len() != ny_tot {
+            self.width_y.resize(ny_tot, 0.0);
+        }
 
         for (ir, cx) in self.coord_x.iter_mut().enumerate().take(nx_tot) {
             *cx = mesh.cell_centroid(mesh.idx_raw(ir, ng, ng))[0];
@@ -510,6 +721,104 @@ impl AxisymPorousSoaBuffers {
         for (jr, cy) in self.coord_y.iter_mut().enumerate().take(ny_tot) {
             *cy = mesh.cell_centroid(mesh.idx_raw(ng, jr, ng))[1];
         }
+        for i in 0..ni {
+            self.width_x[i + ng] = mesh.spacing(0, i);
+        }
+        for j in 0..nj {
+            self.width_y[j + ng] = mesh.spacing(1, j);
+        }
+        if ng >= 1 && ni >= 1 {
+            let w_lo = (2.0 * (self.coord_x[ng] - self.coord_x[ng - 1]) - self.width_x[ng])
+                .max(1e-30);
+            let w_hi = (2.0 * (self.coord_x[ng + ni] - self.coord_x[ng + ni - 1])
+                - self.width_x[ng + ni - 1])
+                .max(1e-30);
+            self.width_x[ng - 1] = w_lo;
+            self.width_x[ng + ni] = w_hi;
+        }
+        if ng >= 1 && nj >= 1 {
+            let w_lo = (2.0 * (self.coord_y[ng] - self.coord_y[ng - 1]) - self.width_y[ng])
+                .max(1e-30);
+            let w_hi = (2.0 * (self.coord_y[ng + nj] - self.coord_y[ng + nj - 1])
+                - self.width_y[ng + nj - 1])
+                .max(1e-30);
+            self.width_y[ng - 1] = w_lo;
+            self.width_y[ng + nj] = w_hi;
+        }
+    }
+
+    /// Populate `grad_eps_x`, `grad_eps_r`, and `adj_solid` on owned cells and
+    /// the 1st ghost ring (when `ng >= 2`) in place with zero heap allocations.
+    pub fn populate_interface_geometry<M: StructuredMesh>(
+        &mut self,
+        mesh: &M,
+        por: &PorosityField,
+        closure: AxisymInterfaceClosure,
+    ) {
+        let [ni, nj, nk] = mesh.dims();
+        let ng = mesh.n_ghost();
+        let pad = ng.min(2);
+        let gpad = usize::from(ng >= 2);
+        let th = closure.phi_threshold;
+
+        for k in 0..nk {
+            let kr = k + ng;
+            for jr in (ng - pad)..(ng + nj + pad) {
+                for ir in (ng - pad)..(ng + ni + pad) {
+                    let c = mesh.idx_raw(ir, jr, kr);
+                    self.grad_eps_x[c] = 0.0;
+                    self.grad_eps_r[c] = 0.0;
+                    self.adj_solid[c] = 0;
+                }
+            }
+            for jr in (ng - gpad)..(ng + nj + gpad) {
+                let inv_span_r = 1.0 / (self.coord_y[jr + 1] - self.coord_y[jr - 1]);
+                for ir in (ng - gpad)..(ng + ni + gpad) {
+                    let inv_span_x = 1.0 / (self.coord_x[ir + 1] - self.coord_x[ir - 1]);
+                    let c = mesh.idx_raw(ir, jr, kr);
+                    let cmx = mesh.idx_raw(ir - 1, jr, kr);
+                    let cpx = mesh.idx_raw(ir + 1, jr, kr);
+                    let cmy = mesh.idx_raw(ir, jr - 1, kr);
+                    let cpy = mesh.idx_raw(ir, jr + 1, kr);
+
+                    let ec = por.eps[c].max(EPS_FLOOR);
+                    let emx = por.eps[cmx].max(EPS_FLOOR);
+                    let epx = por.eps[cpx].max(EPS_FLOOR);
+                    let emy = por.eps[cmy].max(EPS_FLOOR);
+                    let epy = por.eps[cpy].max(EPS_FLOOR);
+
+                    self.grad_eps_x[c] = (epx - emx) * inv_span_x;
+                    self.grad_eps_r[c] = (epy - emy) * inv_span_r;
+
+                    if 1.0 - ec < th
+                        && (1.0 - emx >= th
+                            || 1.0 - epx >= th
+                            || 1.0 - emy >= th
+                            || 1.0 - epy >= th)
+                    {
+                        self.adj_solid[c] = 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// 2-D geometric staircase normal projection `|n_axis| / (|n_x| + |n_r|)`
+    /// across face `(c_lo, c_hi)` along `axis` (`0` = axial `x`, `1` = radial `r`).
+    ///
+    /// Symmetric in `(c_lo, c_hi)`, equals `1.0` identically on axis-aligned
+    /// walls, and eliminates the `√2`–`2×` staircase over-conduction bias on
+    /// curved axisymmetric bodies.
+    #[inline]
+    pub fn face_normal_proj(&self, c_lo: usize, c_hi: usize, axis: usize) -> f64 {
+        let gx = (0.5 * (self.grad_eps_x[c_lo] + self.grad_eps_x[c_hi])).abs();
+        let gr = (0.5 * (self.grad_eps_r[c_lo] + self.grad_eps_r[c_hi])).abs();
+        let l1 = gx + gr;
+        if l1 <= 1e-14 {
+            return 1.0;
+        }
+        let ga = if axis == 0 { gx } else { gr };
+        (ga / l1).clamp(0.1, 1.0)
     }
 }
 
@@ -659,6 +968,13 @@ impl<M: StructuredMesh> Plugin for AxisymPorousPlugin<M> {
                     Some(self.config.scaling)
                 };
             }
+            if lts_cfg.interface_closure.is_none() {
+                lts_cfg.interface_closure = if let Some(tp_cfg) = &self.tp_viscous {
+                    tp_cfg.interface_closure
+                } else {
+                    self.config.interface_closure
+                };
+            }
             if lts_cfg.cfl_visc.is_none() {
                 if let Some(tp_cfg) = &self.tp_viscous {
                     lts_cfg.cfl_visc = Some(tp_cfg.cfl);
@@ -798,8 +1114,12 @@ pub fn axisym_inviscid_source_system<M: StructuredMesh>(
 ///   `(r_+ F_{r,+} - r_- F_{r,-}) / (r_m Δr)` (vanishing identically at
 ///   `r_- = 0`) and hoop stress `-f_ε(ε, ε) τ_θθ / r_m`.
 /// - Zero `f64` atomics (each owned cell writes exclusively to `state.rhs[c]`).
+///
+/// When `interface_closure` is `Some(ic)`, applies the conservative half-cell /
+/// subcell volume-fraction interface closure [`AxisymInterfaceClosure`] on
+/// faces straddling `φ = 1 - ε = ic.phi_threshold`.
 #[allow(clippy::too_many_arguments)]
-pub fn assemble_axisym_tp_viscous_thermal<M: StructuredMesh>(
+pub fn assemble_axisym_tp_viscous_closure<M: StructuredMesh>(
     mesh: &M,
     state: &mut CfdState,
     por: Option<&PorosityField>,
@@ -809,6 +1129,7 @@ pub fn assemble_axisym_tp_viscous_thermal<M: StructuredMesh>(
     visc: &Viscosity,
     pr: Prandtl,
     scaling: Option<ViscousPorosityScaling>,
+    interface_closure: Option<AxisymInterfaceClosure>,
     bufs: &mut AxisymPorousSoaBuffers,
 ) {
     let [ni, nj, nk] = mesh.dims();
@@ -819,6 +1140,9 @@ pub fn assemble_axisym_tp_viscous_thermal<M: StructuredMesh>(
 
     bufs.ensure_size(n_tot, nx_tot, ny_tot);
     bufs.populate_axis_coords(mesh);
+    if let (Some(ic), Some(p)) = (interface_closure, por) {
+        bufs.populate_interface_geometry(mesh, p, ic);
+    }
 
     let pad = ng.min(2);
     let gpad = if ng >= 2 { 1 } else { 0 };
@@ -924,6 +1248,9 @@ pub fn assemble_axisym_tp_viscous_thermal<M: StructuredMesh>(
         let has_grad = &bufs.has_grad;
         let coord_x = &bufs.coord_x;
         let coord_y = &bufs.coord_y;
+        let width_x = &bufs.width_x;
+        let width_y = &bufs.width_y;
+        let adj_solid = &bufs.adj_solid;
 
         let avg_tan = |c0: usize, c1: usize, g: &[f64]| -> f64 {
             match (has_grad[c0] != 0, has_grad[c1] != 0) {
@@ -982,15 +1309,21 @@ pub fn assemble_axisym_tp_viscous_thermal<M: StructuredMesh>(
         };
 
         // Axial face flux: F_x = f_eps * (0, tau_xx, tau_xr, 0, tau_xx*ux + tau_xr*ur - q_x)
-        let axial_flux = |cl: usize, cr: usize, dx_f: f64, w_fluid: f64, nb_is_lo: bool| -> ConsVar {
-            let f_eps = face_scale(eps_v[cl], eps_v[cr]);
+        let axial_flux = |cl: usize,
+                          cr: usize,
+                          dx_f: f64,
+                          w_lo: f64,
+                          w_hi: f64,
+                          nb_is_lo: bool|
+         -> ConsVar {
             let inv_dx_f = 1.0 / dx_f;
             let r_f = 0.5 * (r_v[cl] + r_v[cr]);
 
             let c_nb = if nb_is_lo { cl } else { cr };
             let c_fl = if nb_is_lo { cr } else { cl };
+            let w_fluid = if nb_is_lo { w_hi } else { w_lo };
 
-            let (mu, k_th, ux_f, ur_f, dux_dx_f, dur_dx_f, dt_dx_f, dux_dr_f, dur_dr_f) =
+            let (f_eps, mu, k_th, ux_f, ur_f, dux_dx_f, dur_dx_f, dt_dx_f, dux_dr_f, dur_dr_f) =
                 if let Some(st) = solid_thermal.filter(|_| is_solid(c_nb)) {
                     let (ux_nb, ur_nb, mu_nb, k_nb, dt_dx) =
                         resolve_solid_nb(c_fl, c_nb, st, inv_dx_f, w_fluid, nb_is_lo);
@@ -1010,6 +1343,7 @@ pub fn assemble_axisym_tp_viscous_thermal<M: StructuredMesh>(
                         (0.0, 0.0)
                     };
                     (
+                        face_scale(eps_v[cl], eps_v[cr]),
                         0.5 * (mu_v[c_fl] + mu_nb),
                         0.5 * (k_v[c_fl] + k_nb),
                         0.5 * (ux_l + ux_r),
@@ -1020,8 +1354,61 @@ pub fn assemble_axisym_tp_viscous_thermal<M: StructuredMesh>(
                         g_ux_dr,
                         g_ur_dr,
                     )
+                } else if let Some(ic) = interface_closure {
+                    let lo_solid = (1.0 - eps_v[cl]) >= ic.phi_threshold;
+                    let hi_solid = (1.0 - eps_v[cr]) >= ic.phi_threshold;
+                    if lo_solid != hi_solid {
+                        let (c_s, c_f, wf) = if lo_solid {
+                            (cl, cr, w_hi)
+                        } else {
+                            (cr, cl, w_lo)
+                        };
+                        let d_frac = ic.subcell_distance_frac(eps_v[cl], eps_v[cr]);
+                        let inv_d_eff = 1.0 / (d_frac * wf);
+                        let np = if ic.normal_projection {
+                            bufs.face_normal_proj(cl, cr, 0)
+                        } else {
+                            1.0
+                        };
+                        let (g_ux_dr, g_ur_dr) = if has_grad[c_f] != 0 {
+                            (dux_dr[c_f], dur_dr[c_f])
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        (
+                            np,
+                            0.5 * (mu_v[cl] + mu_v[cr]),
+                            0.5 * (k_v[cl] + k_v[cr]),
+                            ux[c_s],
+                            ur[c_s],
+                            (ux[cr] - ux[cl]) * inv_d_eff,
+                            (ur[cr] - ur[cl]) * inv_d_eff,
+                            (temp[cr] - temp[cl]) * inv_d_eff,
+                            g_ux_dr,
+                            g_ur_dr,
+                        )
+                    } else {
+                        let fe = if !lo_solid && (adj_solid[cl] != 0 || adj_solid[cr] != 0) {
+                            1.0
+                        } else {
+                            0.5 * (eps_v[cl] + eps_v[cr])
+                        };
+                        (
+                            fe,
+                            0.5 * (mu_v[cl] + mu_v[cr]),
+                            0.5 * (k_v[cl] + k_v[cr]),
+                            0.5 * (ux[cl] + ux[cr]),
+                            0.5 * (ur[cl] + ur[cr]),
+                            (ux[cr] - ux[cl]) * inv_dx_f,
+                            (ur[cr] - ur[cl]) * inv_dx_f,
+                            (temp[cr] - temp[cl]) * inv_dx_f,
+                            avg_tan(cl, cr, dux_dr),
+                            avg_tan(cl, cr, dur_dr),
+                        )
+                    }
                 } else {
                     (
+                        face_scale(eps_v[cl], eps_v[cr]),
                         0.5 * (mu_v[cl] + mu_v[cr]),
                         0.5 * (k_v[cl] + k_v[cr]),
                         0.5 * (ux[cl] + ux[cr]),
@@ -1056,19 +1443,20 @@ pub fn assemble_axisym_tp_viscous_thermal<M: StructuredMesh>(
                            ct: usize,
                            r_face: f64,
                            dy_f: f64,
-                           w_fluid: f64,
+                           w_lo: f64,
+                           w_hi: f64,
                            nb_is_lo: bool|
          -> ConsVar {
             if r_face <= 1e-15 {
                 return ConsVar::ZERO;
             }
-            let f_eps = face_scale(eps_v[cb], eps_v[ct]);
             let inv_dy_f = 1.0 / dy_f;
 
             let c_nb = if nb_is_lo { cb } else { ct };
             let c_fl = if nb_is_lo { ct } else { cb };
+            let w_fluid = if nb_is_lo { w_hi } else { w_lo };
 
-            let (mu, k_th, ux_f, ur_f, dux_dr_f, dur_dr_f, dt_dr_f, dux_dx_f, dur_dx_f) =
+            let (f_eps, mu, k_th, ux_f, ur_f, dux_dr_f, dur_dr_f, dt_dr_f, dux_dx_f, dur_dx_f) =
                 if let Some(st) = solid_thermal.filter(|_| is_solid(c_nb)) {
                     let (ux_nb, ur_nb, mu_nb, k_nb, dt_dr) =
                         resolve_solid_nb(c_fl, c_nb, st, inv_dy_f, w_fluid, nb_is_lo);
@@ -1088,6 +1476,7 @@ pub fn assemble_axisym_tp_viscous_thermal<M: StructuredMesh>(
                         (0.0, 0.0)
                     };
                     (
+                        face_scale(eps_v[cb], eps_v[ct]),
                         0.5 * (mu_v[c_fl] + mu_nb),
                         0.5 * (k_v[c_fl] + k_nb),
                         0.5 * (ux_b + ux_t),
@@ -1098,8 +1487,61 @@ pub fn assemble_axisym_tp_viscous_thermal<M: StructuredMesh>(
                         g_ux_dx,
                         g_ur_dx,
                     )
+                } else if let Some(ic) = interface_closure {
+                    let lo_solid = (1.0 - eps_v[cb]) >= ic.phi_threshold;
+                    let hi_solid = (1.0 - eps_v[ct]) >= ic.phi_threshold;
+                    if lo_solid != hi_solid {
+                        let (c_s, c_f, wf) = if lo_solid {
+                            (cb, ct, w_hi)
+                        } else {
+                            (ct, cb, w_lo)
+                        };
+                        let d_frac = ic.subcell_distance_frac(eps_v[cb], eps_v[ct]);
+                        let inv_d_eff = 1.0 / (d_frac * wf);
+                        let np = if ic.normal_projection {
+                            bufs.face_normal_proj(cb, ct, 1)
+                        } else {
+                            1.0
+                        };
+                        let (g_ux_dx, g_ur_dx) = if has_grad[c_f] != 0 {
+                            (dux_dx[c_f], dur_dx[c_f])
+                        } else {
+                            (0.0, 0.0)
+                        };
+                        (
+                            np,
+                            0.5 * (mu_v[cb] + mu_v[ct]),
+                            0.5 * (k_v[cb] + k_v[ct]),
+                            ux[c_s],
+                            ur[c_s],
+                            (ux[ct] - ux[cb]) * inv_d_eff,
+                            (ur[ct] - ur[cb]) * inv_d_eff,
+                            (temp[ct] - temp[cb]) * inv_d_eff,
+                            g_ux_dx,
+                            g_ur_dx,
+                        )
+                    } else {
+                        let fe = if !lo_solid && (adj_solid[cb] != 0 || adj_solid[ct] != 0) {
+                            1.0
+                        } else {
+                            0.5 * (eps_v[cb] + eps_v[ct])
+                        };
+                        (
+                            fe,
+                            0.5 * (mu_v[cb] + mu_v[ct]),
+                            0.5 * (k_v[cb] + k_v[ct]),
+                            0.5 * (ux[cb] + ux[ct]),
+                            0.5 * (ur[cb] + ur[ct]),
+                            (ux[ct] - ux[cb]) * inv_dy_f,
+                            (ur[ct] - ur[cb]) * inv_dy_f,
+                            (temp[ct] - temp[cb]) * inv_dy_f,
+                            avg_tan(cb, ct, dux_dx),
+                            avg_tan(cb, ct, dur_dx),
+                        )
+                    }
                 } else {
                     (
+                        face_scale(eps_v[cb], eps_v[ct]),
                         0.5 * (mu_v[cb] + mu_v[ct]),
                         0.5 * (k_v[cb] + k_v[ct]),
                         0.5 * (ux[cb] + ux[ct]),
@@ -1133,6 +1575,8 @@ pub fn assemble_axisym_tp_viscous_thermal<M: StructuredMesh>(
         for j in 0..nj {
             let jr = j + ng;
             let dy_j = mesh.spacing(1, j);
+            let dy_lo_w = width_y[jr - 1];
+            let dy_hi_w = width_y[jr + 1];
             let r_m = coord_y[jr];
             let r_lo = (r_m - 0.5 * dy_j).max(0.0);
             let r_hi = r_m + 0.5 * dy_j;
@@ -1147,6 +1591,8 @@ pub fn assemble_axisym_tp_viscous_thermal<M: StructuredMesh>(
                     continue;
                 }
                 let dx_i = mesh.spacing(0, i);
+                let dx_lo_w = width_x[ir - 1];
+                let dx_hi_w = width_x[ir + 1];
                 let dx_lo = coord_x[ir] - coord_x[ir - 1];
                 let dx_hi = coord_x[ir + 1] - coord_x[ir];
                 let inv_dx = 1.0 / dx_i;
@@ -1156,10 +1602,10 @@ pub fn assemble_axisym_tp_viscous_thermal<M: StructuredMesh>(
                 let cmy = mesh.idx_raw(ir, jr - 1, kr);
                 let cpy = mesh.idx_raw(ir, jr + 1, kr);
 
-                let fx_lo = axial_flux(cmx, c, dx_lo, dx_i, true);
-                let fx_hi = axial_flux(c, cpx, dx_hi, dx_i, false);
-                let fr_lo = radial_flux(cmy, c, r_lo, dy_lo, dy_j, true);
-                let fr_hi = radial_flux(c, cpy, r_hi, dy_hi, dy_j, false);
+                let fx_lo = axial_flux(cmx, c, dx_lo, dx_lo_w, dx_i, true);
+                let fx_hi = axial_flux(c, cpx, dx_hi, dx_i, dx_hi_w, false);
+                let fr_lo = radial_flux(cmy, c, r_lo, dy_lo, dy_lo_w, dy_j, true);
+                let fr_hi = radial_flux(c, cpy, r_hi, dy_hi, dy_j, dy_hi_w, false);
 
                 state.rhs[c].rho_u += (fx_hi.rho_u - fx_lo.rho_u) * inv_dx
                     + (r_hi * fr_hi.rho_u - r_lo * fr_lo.rho_u) * inv_rdy;
@@ -1179,6 +1625,38 @@ pub fn assemble_axisym_tp_viscous_thermal<M: StructuredMesh>(
             }
         }
     }
+}
+
+/// Pure-reference core of [`axisym_tp_viscous_system`] and
+/// [`axisym_porous_viscous_system`] with explicit [`SolidWallThermal`] wall
+/// policy (delegates to [`assemble_axisym_tp_viscous_closure`] with
+/// `interface_closure = None`).
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_axisym_tp_viscous_thermal<M: StructuredMesh>(
+    mesh: &M,
+    state: &mut CfdState,
+    por: Option<&PorosityField>,
+    mask: Option<&SolidMask>,
+    solid_thermal: Option<&SolidWallThermal>,
+    eos: &dyn Eos,
+    visc: &Viscosity,
+    pr: Prandtl,
+    scaling: Option<ViscousPorosityScaling>,
+    bufs: &mut AxisymPorousSoaBuffers,
+) {
+    assemble_axisym_tp_viscous_closure(
+        mesh,
+        state,
+        por,
+        mask,
+        solid_thermal,
+        eos,
+        visc,
+        pr,
+        scaling,
+        None,
+        bufs,
+    );
 }
 
 /// Pure-reference core of [`axisym_tp_viscous_system`] and
@@ -1255,7 +1733,7 @@ pub fn axisym_porous_viscous_system<M: StructuredMesh>(
     let por = reg.get::<PorosityField>();
     let mask = reg.get::<SolidMask>();
     let pr = prandtl.as_deref().copied().unwrap_or(Prandtl::AIR);
-    assemble_axisym_tp_viscous_thermal(
+    assemble_axisym_tp_viscous_closure(
         &*mesh,
         &mut state,
         por.as_deref(),
@@ -1265,6 +1743,7 @@ pub fn axisym_porous_viscous_system<M: StructuredMesh>(
         &visc,
         pr,
         Some(cfg.scaling),
+        cfg.interface_closure,
         &mut bufs,
     );
 }
@@ -1295,7 +1774,7 @@ pub fn axisym_tp_viscous_system<M: StructuredMesh>(
     let mask = reg.get::<SolidMask>();
     let pr = prandtl.as_deref().copied().unwrap_or(Prandtl::AIR);
     if let Some(ref mut shared_bufs) = bufs {
-        assemble_axisym_tp_viscous_thermal(
+        assemble_axisym_tp_viscous_closure(
             &*mesh,
             &mut state,
             por.as_deref(),
@@ -1305,11 +1784,12 @@ pub fn axisym_tp_viscous_system<M: StructuredMesh>(
             &visc,
             pr,
             cfg.scaling,
+            cfg.interface_closure,
             shared_bufs,
         );
     } else {
         let mut local_bufs = AxisymPorousSoaBuffers::default();
-        assemble_axisym_tp_viscous_thermal(
+        assemble_axisym_tp_viscous_closure(
             &*mesh,
             &mut state,
             por.as_deref(),
@@ -1319,6 +1799,7 @@ pub fn axisym_tp_viscous_system<M: StructuredMesh>(
             &visc,
             pr,
             cfg.scaling,
+            cfg.interface_closure,
             &mut local_bufs,
         );
     }
@@ -1343,12 +1824,16 @@ pub fn axisym_tp_viscous_cfl_dt<M: StructuredMesh>(
     cfg: &AxisymViscousConfig,
 ) -> f64 {
     let [ni, nj, nk] = mesh.dims();
+    let ng = mesh.n_ghost();
     let mut dt_diff = f64::MAX;
     for k in 0..nk {
+        let kr = k + ng;
         for j in 0..nj {
+            let jr = j + ng;
             let dy_j = mesh.spacing(1, j);
             for i in 0..ni {
-                let c = mesh.idx(i, j, k);
+                let ir = i + ng;
+                let c = mesh.idx_raw(ir, jr, kr);
                 if mask.is_some_and(|m| m.solid[c]) {
                     continue;
                 }
@@ -1361,16 +1846,69 @@ pub fn axisym_tp_viscous_cfl_dt<M: StructuredMesh>(
                 let t = prm.t.max(TEMP_FLOOR);
                 let mu = visc.mu(t);
                 let gamma = eos.gamma_state(&u_intr);
-                let scale_e = match cfg.scaling {
-                    Some(ViscousPorosityScaling::InterfaceAware) => (1.0 / e).min(4.0),
-                    _ => 1.0,
-                };
-                let nu_eff =
-                    scale_e * (mu / prm.rho.max(RHO_FLOOR_CFL)) * (gamma / pr.0).max(4.0 / 3.0);
-                if nu_eff > 1e-30 {
-                    let dx_i = mesh.spacing(0, i);
-                    let h2 = dx_i.min(dy_j).powi(2);
-                    dt_diff = dt_diff.min(cfg.cfl * 0.25 * h2 / nu_eff);
+                let nu_base = (mu / prm.rho.max(RHO_FLOOR_CFL)) * (gamma / pr.0).max(4.0 / 3.0);
+                if nu_base <= 1e-30 {
+                    continue;
+                }
+                let dx_i = mesh.spacing(0, i);
+                if let (Some(ic), Some(p)) = (cfg.interface_closure, por) {
+                    let c_solid = (1.0 - e) >= ic.phi_threshold;
+                    let (g_x, g_r) = if ng >= 1 {
+                        let c_pos = mesh.cell_centroid(c);
+                        let cmx = mesh.idx_raw(ir - 1, jr, kr);
+                        let cpx = mesh.idx_raw(ir + 1, jr, kr);
+                        let cmy = mesh.idx_raw(ir, jr - 1, kr);
+                        let cpy = mesh.idx_raw(ir, jr + 1, kr);
+                        let face_g = |c_nb: usize, axis: usize, w_c: f64| -> f64 {
+                            let e_nb = p.eps[c_nb].max(EPS_FLOOR);
+                            let nb_solid = (1.0 - e_nb) >= ic.phi_threshold;
+                            let h_f = (mesh.cell_centroid(c_nb)[axis] - c_pos[axis])
+                                .abs()
+                                .max(1e-30);
+                            if c_solid != nb_solid {
+                                let w_nb = (2.0 * h_f - w_c).max(1e-30);
+                                let w_fl = if c_solid { w_nb } else { w_c };
+                                let d_frac = ic.subcell_distance_frac(e, e_nb);
+                                1.0 / (d_frac * w_fl * w_c)
+                            } else if c_solid {
+                                0.5 * (e + e_nb) / (h_f * w_c)
+                            } else {
+                                1.0 / (h_f * w_c)
+                            }
+                        };
+                        let gx = face_g(cmx, 0, dx_i) + face_g(cpx, 0, dx_i);
+                        let r_m = c_pos[1];
+                        let r_lo = (r_m - 0.5 * dy_j).max(0.0);
+                        let r_hi = r_m + 0.5 * dy_j;
+                        let gr_lo = if r_lo > 1e-15 {
+                            face_g(cmy, 1, dy_j)
+                        } else {
+                            0.0
+                        };
+                        let gr_hi = face_g(cpy, 1, dy_j);
+                        let gr = if r_m > 1e-15 {
+                            (r_lo / r_m) * gr_lo + (r_hi / r_m) * gr_hi
+                        } else {
+                            gr_lo + gr_hi
+                        };
+                        (gx, gr)
+                    } else {
+                        (2.0 / (dx_i * dx_i), 2.0 / (dy_j * dy_j))
+                    };
+                    let diff_rate = (nu_base / e) * (g_x + g_r);
+                    if diff_rate > 1e-30 && diff_rate.is_finite() {
+                        dt_diff = dt_diff.min(cfg.cfl / diff_rate);
+                    }
+                } else {
+                    let scale_e = match cfg.scaling {
+                        Some(ViscousPorosityScaling::InterfaceAware) => (1.0 / e).min(4.0),
+                        _ => 1.0,
+                    };
+                    let nu_eff = scale_e * nu_base;
+                    if nu_eff > 1e-30 {
+                        let h2 = dx_i.min(dy_j).powi(2);
+                        dt_diff = dt_diff.min(cfg.cfl * 0.25 * h2 / nu_eff);
+                    }
                 }
             }
         }
@@ -1439,20 +1977,12 @@ pub fn axisym_tp_viscous_cfl_system<M: StructuredMesh>(
     }
 }
 
-/// Pure-reference phase 1 of [`axisym_lts_cfl_system`]: computes the combined
-/// inviscid + face-weighted cylindrical viscous/conductive local pseudo-timestep
-/// `Δτ_c` on every non-solid owned cell and stores it in `bufs.lts_scale[c]`.
-///
-/// Solid and ghost entries are written as `0.0`. Returns `(local_dt_min, local_dt_max)`
-/// across all owned active cells (`(f64::MAX, 0.0)` if no owned fluid cell has a
-/// positive rate).
-///
-/// Uses only owned cell spacings `Δx_i, Δr_j`, owned centroid radius `r_m`, and
-/// halo-exchanged neighbor porosities `ε`, guaranteeing exact MPI decomposition
-/// invariance on both uniform and stretched meshes with zero heap allocations
-/// after the first call and zero `f64` atomics.
+/// Pure-reference phase 1 of [`axisym_lts_cfl_system`] with optional
+/// [`AxisymInterfaceClosure`]: computes the combined inviscid + face-weighted
+/// cylindrical viscous/conductive local pseudo-timestep `Δτ_c` on every
+/// non-solid owned cell and stores it in `bufs.lts_scale[c]`.
 #[allow(clippy::too_many_arguments)]
-pub fn compute_axisym_lts_local_dt<M: StructuredMesh>(
+pub fn compute_axisym_lts_local_dt_with_closure<M: StructuredMesh>(
     mesh: &M,
     state: &CfdState,
     por: Option<&PorosityField>,
@@ -1461,6 +1991,7 @@ pub fn compute_axisym_lts_local_dt<M: StructuredMesh>(
     visc: &Viscosity,
     pr: Prandtl,
     scaling: Option<ViscousPorosityScaling>,
+    interface_closure: Option<AxisymInterfaceClosure>,
     cfl_inv: f64,
     cfl_visc: f64,
     bufs: &mut AxisymPorousSoaBuffers,
@@ -1473,6 +2004,10 @@ pub fn compute_axisym_lts_local_dt<M: StructuredMesh>(
 
     bufs.ensure_size(n_tot, nx_tot, ny_tot);
     bufs.lts_scale[..n_tot].fill(0.0);
+    if let (Some(ic), Some(p)) = (interface_closure, por) {
+        bufs.populate_axis_coords(mesh);
+        bufs.populate_interface_geometry(mesh, p, ic);
+    }
 
     let inv_cfl_inv = 1.0 / cfl_inv.max(1e-6);
     let inv_cfl_visc = 1.0 / cfl_visc.max(1e-6);
@@ -1557,22 +2092,131 @@ pub fn compute_axisym_lts_local_dt<M: StructuredMesh>(
                 let r_lo = (r_m - 0.5 * dy_j).max(0.0);
                 let r_hi = r_m + 0.5 * dy_j;
 
-                let f_x_lo = face_scale(eps_mx, e);
-                let f_x_hi = face_scale(e, eps_px);
-                let f_r_lo = if r_lo > 1e-15 {
-                    face_scale(eps_my, e)
+                let (g_x, g_r) = if let (Some(ic), Some(_)) = (interface_closure, por) {
+                    if ng >= 1 {
+                        let cmx = mesh.idx_raw(ir - 1, jr, kr);
+                        let cpx = mesh.idx_raw(ir + 1, jr, kr);
+                        let cmy = mesh.idx_raw(ir, jr - 1, kr);
+                        let cpy = mesh.idx_raw(ir, jr + 1, kr);
+                        let closure_g = |cl: usize,
+                                         cr: usize,
+                                         el: f64,
+                                         er: f64,
+                                         h_f: f64,
+                                         w_lo: f64,
+                                         w_hi: f64,
+                                         w_c: f64,
+                                         axis: usize|
+                         -> f64 {
+                            let lo_s = (1.0 - el) >= ic.phi_threshold;
+                            let hi_s = (1.0 - er) >= ic.phi_threshold;
+                            if lo_s != hi_s {
+                                let wf = if lo_s { w_hi } else { w_lo };
+                                let d_frac = ic.subcell_distance_frac(el, er);
+                                let np = if ic.normal_projection {
+                                    bufs.face_normal_proj(cl, cr, axis)
+                                } else {
+                                    1.0
+                                };
+                                np / (d_frac * wf * w_c)
+                            } else {
+                                let fe =
+                                    if !lo_s && (bufs.adj_solid[cl] != 0 || bufs.adj_solid[cr] != 0)
+                                    {
+                                        1.0
+                                    } else {
+                                        0.5 * (el + er)
+                                    };
+                                fe / (h_f * w_c)
+                            }
+                        };
+                        let dx_lo = bufs.coord_x[ir] - bufs.coord_x[ir - 1];
+                        let dx_hi = bufs.coord_x[ir + 1] - bufs.coord_x[ir];
+                        let dy_lo = bufs.coord_y[jr] - bufs.coord_y[jr - 1];
+                        let dy_hi = bufs.coord_y[jr + 1] - bufs.coord_y[jr];
+                        let gx = closure_g(
+                            cmx,
+                            c,
+                            eps_mx,
+                            e,
+                            dx_lo,
+                            bufs.width_x[ir - 1],
+                            dx_i,
+                            dx_i,
+                            0,
+                        ) + closure_g(
+                            c,
+                            cpx,
+                            e,
+                            eps_px,
+                            dx_hi,
+                            dx_i,
+                            bufs.width_x[ir + 1],
+                            dx_i,
+                            0,
+                        );
+                        let gr_lo = if r_lo > 1e-15 {
+                            closure_g(
+                                cmy,
+                                c,
+                                eps_my,
+                                e,
+                                dy_lo,
+                                bufs.width_y[jr - 1],
+                                dy_j,
+                                dy_j,
+                                1,
+                            )
+                        } else {
+                            0.0
+                        };
+                        let gr_hi = closure_g(
+                            c,
+                            cpy,
+                            e,
+                            eps_py,
+                            dy_hi,
+                            dy_j,
+                            bufs.width_y[jr + 1],
+                            dy_j,
+                            1,
+                        );
+                        let f_cell = face_scale(e, e);
+                        let gr = if r_m > 1e-15 {
+                            (r_lo / r_m) * gr_lo + (r_hi / r_m) * gr_hi + f_cell / (r_m * r_m)
+                        } else {
+                            gr_lo + gr_hi
+                        };
+                        (gx, gr)
+                    } else {
+                        let f_cell = face_scale(e, e);
+                        let gx = 2.0 * f_cell * inv_dx2;
+                        let gr = if r_m > 1e-15 {
+                            2.0 * f_cell * inv_dy2 + f_cell / (r_m * r_m)
+                        } else {
+                            2.0 * f_cell * inv_dy2
+                        };
+                        (gx, gr)
+                    }
                 } else {
-                    0.0
-                };
-                let f_r_hi = face_scale(e, eps_py);
-                let f_cell = face_scale(e, e);
+                    let f_x_lo = face_scale(eps_mx, e);
+                    let f_x_hi = face_scale(e, eps_px);
+                    let f_r_lo = if r_lo > 1e-15 {
+                        face_scale(eps_my, e)
+                    } else {
+                        0.0
+                    };
+                    let f_r_hi = face_scale(e, eps_py);
+                    let f_cell = face_scale(e, e);
 
-                let g_x = (f_x_lo + f_x_hi) * inv_dx2;
-                let g_r = if r_m > 1e-15 {
-                    ((r_lo / r_m) * f_r_lo + (r_hi / r_m) * f_r_hi) * inv_dy2
-                        + f_cell / (r_m * r_m)
-                } else {
-                    (f_r_lo + f_r_hi) * inv_dy2
+                    let gx = (f_x_lo + f_x_hi) * inv_dx2;
+                    let gr = if r_m > 1e-15 {
+                        ((r_lo / r_m) * f_r_lo + (r_hi / r_m) * f_r_hi) * inv_dy2
+                            + f_cell / (r_m * r_m)
+                    } else {
+                        (f_r_lo + f_r_hi) * inv_dy2
+                    };
+                    (gx, gr)
                 };
                 let diff_rate = (nu_eff / e) * (g_x + g_r);
 
@@ -1592,6 +2236,30 @@ pub fn compute_axisym_lts_local_dt<M: StructuredMesh>(
     }
 
     (dt_min, dt_max)
+}
+
+/// Pure-reference phase 1 of [`axisym_lts_cfl_system`]: computes the combined
+/// inviscid + face-weighted cylindrical viscous/conductive local pseudo-timestep
+/// `Δτ_c` on every non-solid owned cell and stores it in `bufs.lts_scale[c]`
+/// (delegates to [`compute_axisym_lts_local_dt_with_closure`] with
+/// `interface_closure = None`).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_axisym_lts_local_dt<M: StructuredMesh>(
+    mesh: &M,
+    state: &CfdState,
+    por: Option<&PorosityField>,
+    mask: Option<&SolidMask>,
+    eos: &dyn Eos,
+    visc: &Viscosity,
+    pr: Prandtl,
+    scaling: Option<ViscousPorosityScaling>,
+    cfl_inv: f64,
+    cfl_visc: f64,
+    bufs: &mut AxisymPorousSoaBuffers,
+) -> (f64, f64) {
+    compute_axisym_lts_local_dt_with_closure(
+        mesh, state, por, mask, eos, visc, pr, scaling, None, cfl_inv, cfl_visc, bufs,
+    )
 }
 
 /// Pure-reference phase 2 of [`axisym_lts_cfl_system`]: converts raw per-cell
@@ -1760,7 +2428,7 @@ pub fn axisym_lts_cfl_system<M: StructuredMesh>(
     let cfl_visc = lts_cfg.cfl_visc.unwrap_or(0.4) * ramp;
 
     #[allow(unused_mut)]
-    let (mut dt_min, mut dt_max) = compute_axisym_lts_local_dt(
+    let (mut dt_min, mut dt_max) = compute_axisym_lts_local_dt_with_closure(
         &*mesh,
         &state,
         por.as_deref(),
@@ -1769,6 +2437,7 @@ pub fn axisym_lts_cfl_system<M: StructuredMesh>(
         &visc,
         pr,
         scaling,
+        lts_cfg.interface_closure,
         cfl_inv,
         cfl_visc,
         &mut bufs,
