@@ -45,11 +45,12 @@ use grass_multi::{tick_n_times, MultiAppExt, MultiRes, MultiResMut};
 use grass_scheduler::prelude::*;
 use grass_scheduler::{Res, ResMut};
 use peri_atom::{PeriAtom, PeriAtomPlugin, PeriLatticePlugin, PeriMaterialTable};
-use peri_thermal::boundary::{correction_factors, FixedLayer};
+use peri_thermal::boundary::{correction_factors, FixedLayer, FluxLayer};
 use peri_thermal::kernel::micro_conductivity;
 use peri_thermal::{
-    plane_crossing_heat_flux, thermal_heat_rate, thermal_integrate, PeriThermalAtom,
-    PeriThermalPlugin, PeriThermalState, ThermalConfig, ThermalTagIndex, BOND_INTACT,
+    compute_min_stable_dt, plane_crossing_heat_flux, thermal_heat_rate, thermal_integrate,
+    PeriThermalAtom, PeriThermalPlugin, PeriThermalState, ThermalConfig, ThermalTagIndex,
+    BOND_INTACT,
 };
 use soil_core::{
     Atom, AtomDataRegistry, BondEntry, BondStore, CommBuffers, CommConfig, CommResource,
@@ -231,6 +232,13 @@ pub struct InterphaseHeatTransfer {
     pub q_dot_solid: Vec<f64>,
     /// Per-point heat transfer rate `Q̇_{gs,p}` \[W\] (positive = gas → solid).
     pub q_watts: Vec<f64>,
+    /// Per-point volumetric interphase heat-transfer coefficient per unit solid
+    /// volume `(h_sf · a_s)_p` [W/(m³_solid·K)] for coupled point-implicit
+    /// solid-side LTNE updates (`0.0` for uncoupled / deep-interior points).
+    pub h_solid: Vec<f64>,
+    /// Per-point interpolated intrinsic gas temperature `T_{g,p}` \[K\] paired
+    /// with `h_solid` (`q_dot_solid[k] = h_solid[k] * (t_gas[k] - T_{s,p})`).
+    pub t_gas: Vec<f64>,
     /// Compensated sum `Σ_p Q̇_{gs,p}` \[W\] over all coupled points.
     pub total_q_watts: f64,
     /// Whether the most recently imported `q_dot_solid` payload has already
@@ -241,6 +249,26 @@ pub struct InterphaseHeatTransfer {
     /// multirate solid advance so subsequent solid substeps preserve each
     /// atom's migrated/permuted `heat_source` column under MPI.
     pub applied: bool,
+}
+
+impl InterphaseHeatTransfer {
+    /// Copy all SoA columns from `src` into `self`, reusing existing `Vec`
+    /// capacities (allocation-free after warm-up) and resetting
+    /// `self.applied = false`.
+    pub fn copy_from(&mut self, src: &Self) {
+        self.point_indices.clear();
+        self.point_indices.extend_from_slice(&src.point_indices);
+        self.q_dot_solid.clear();
+        self.q_dot_solid.extend_from_slice(&src.q_dot_solid);
+        self.q_watts.clear();
+        self.q_watts.extend_from_slice(&src.q_watts);
+        self.h_solid.clear();
+        self.h_solid.extend_from_slice(&src.h_solid);
+        self.t_gas.clear();
+        self.t_gas.extend_from_slice(&src.t_gas);
+        self.total_q_watts = src.total_q_watts;
+        self.applied = false;
+    }
 }
 
 /// Per-cell volumetric gas energy source `S_{E,c}` [W/m³_bulk] deposited on
@@ -425,6 +453,8 @@ pub fn compute_interphase_heat_exchange_global_with_config(
     out_heat.point_indices.extend_from_slice(point_indices);
     out_heat.q_dot_solid.resize(n_pts, 0.0);
     out_heat.q_watts.resize(n_pts, 0.0);
+    out_heat.h_solid.resize(n_pts, 0.0);
+    out_heat.t_gas.resize(n_pts, 0.0);
 
     let local_dims = mesh.dims();
     let ng = mesh.n_ghost();
@@ -574,6 +604,8 @@ pub fn compute_interphase_heat_exchange_global_with_config(
                 // Deep interior solid point: conduct purely through peri_thermal.
                 out_heat.q_dot_solid[k] = 0.0;
                 out_heat.q_watts[k] = 0.0;
+                out_heat.h_solid[k] = 0.0;
+                out_heat.t_gas[k] = solid_temps[k];
                 continue;
             }
         } else {
@@ -622,6 +654,8 @@ pub fn compute_interphase_heat_exchange_global_with_config(
 
         out_heat.q_dot_solid[k] = q_dot_solid;
         out_heat.q_watts[k] = q_w;
+        out_heat.h_solid[k] = h_solid;
+        out_heat.t_gas[k] = t_g;
         neumaier_add(&mut q_sum, &mut q_comp, q_w);
 
         // Pass 2: deposit equal-and-opposite volumetric source -Q_p * w_{p,c} / V_c
@@ -1014,7 +1048,7 @@ pub fn build_peri_thermal_subapp(
 
     app.add_resource(thermal_cfg);
     app.add_update_system(
-        apply_interphase_heat_source_system,
+        apply_interphase_heat_source_system.label(APPLY_INTERPHASE_HEAT_SOURCE_LABEL),
         ParticleSimScheduleSet::PreForce,
     );
     app.add_update_system(thermal_heat_rate, ParticleSimScheduleSet::Force);
@@ -1114,7 +1148,7 @@ pub fn build_peri_thermal_plugin_subapp(
     // `TickPeri`) are applied BEFORE `NeighborPlugin`'s `sort_atoms_by_bin`
     // and `comm_exchange` permute or migrate `Atom` + `PeriThermalAtom` rows.
     app.add_update_system(
-        apply_interphase_heat_source_system,
+        apply_interphase_heat_source_system.label(APPLY_INTERPHASE_HEAT_SOURCE_LABEL),
         ParticleSimScheduleSet::PreInitialIntegration,
     );
 
@@ -1606,14 +1640,391 @@ pub fn import_heat_exchange(
     src: MultiRes<InterphaseHeatTransfer, CfdNs>,
     mut dst: MultiResMut<InterphaseHeatTransfer, PeriNs>,
 ) {
-    dst.point_indices.clear();
-    dst.point_indices.extend_from_slice(&src.point_indices);
-    dst.q_dot_solid.clear();
-    dst.q_dot_solid.extend_from_slice(&src.q_dot_solid);
-    dst.q_watts.clear();
-    dst.q_watts.extend_from_slice(&src.q_watts);
-    dst.total_q_watts = src.total_q_watts;
-    dst.applied = false;
+    dst.copy_from(&src);
+}
+
+/// Schedule label for [`apply_interphase_heat_source_system`].
+pub const APPLY_INTERPHASE_HEAT_SOURCE_LABEL: &str = "peri_cfd_apply_interphase_heat_source";
+
+/// Schedule label for [`apply_solid_point_implicit_ltne_system`] in
+/// `ParticleSimScheduleSet::PostForce`.
+pub const SOLID_POINT_IMPLICIT_LTNE_LABEL: &str = "peri_cfd_solid_point_implicit_ltne";
+
+/// Default safety factor applied to [`peri_thermal_stable_dt`] by
+/// [`step_peri_thermal_subcycled`] and multirate solid subcycling.
+pub const PERI_THERMAL_SUBCYCLE_CFL: f64 = 0.35;
+
+/// Compute the rank-local (and optionally MPI-reduced) minimum explicit
+/// forward-Euler stable timestep \[s\] from `peri_thermal` resources, accounting
+/// for `ThermalConfig::surface_correction` (`bond_correction`) scaling.
+pub fn peri_thermal_stable_dt_from_resources(
+    atoms: &Atom,
+    reg: &AtomDataRegistry,
+    table: &PeriMaterialTable,
+    cfg: &ThermalConfig,
+    domain: &Domain,
+    comm: Option<&CommResource>,
+) -> Option<f64> {
+    let pd = reg.get::<PeriAtom>()?;
+    let th = reg.get::<PeriThermalAtom>()?;
+    let bonds = reg.get::<BondStore>()?;
+    let tag_idx = ThermalTagIndex::build(atoms);
+    let local_dt = compute_min_stable_dt(atoms, &pd, &th, &bonds, table, cfg, domain, &tag_idx);
+    let global_dt = if let Some(c) = comm {
+        if c.0.size() > 1 {
+            c.0.all_reduce_min_f64(local_dt)
+        } else {
+            local_dt
+        }
+    } else {
+        local_dt
+    };
+    Some(global_dt)
+}
+
+/// Try to compute the exact minimum explicit forward-Euler stable timestep \[s\]
+/// for a `peri_thermal` sub-App, accounting for `ThermalConfig::surface_correction`
+/// (`bond_correction`) scaling and globally reduced across MPI ranks when a
+/// multi-rank `soil_core::CommResource` is present.
+///
+/// Returns `None` if the sub-App does not carry the required `peri_thermal`
+/// resources (`Atom`, `AtomDataRegistry`, `PeriMaterialTable`, `ThermalConfig`,
+/// `Domain`, `PeriAtom`, `PeriThermalAtom`, `BondStore`). Returns
+/// `Some(f64::INFINITY)` if there are no local points or no conducting bonds.
+pub fn try_peri_thermal_stable_dt(peri: &App) -> Option<f64> {
+    let atoms = peri.get_resource_ref::<Atom>()?;
+    let reg = peri.get_resource_ref::<AtomDataRegistry>()?;
+    let table = peri.get_resource_ref::<PeriMaterialTable>()?;
+    let cfg = peri.get_resource_ref::<ThermalConfig>()?;
+    let domain = peri.get_resource_ref::<Domain>()?;
+    let comm = peri.get_resource_ref::<CommResource>();
+    peri_thermal_stable_dt_from_resources(
+        &atoms,
+        &reg,
+        &table,
+        &cfg,
+        &domain,
+        comm.as_deref(),
+    )
+}
+
+/// Try to compute [`peri_thermal_stable_dt`] for a named `grass_multi` sub-App
+/// inside `parent` (e.g. `"peri"`).
+pub fn try_subapp_peri_thermal_stable_dt(parent: &App, sub: &str) -> Option<f64> {
+    let subs = parent.get_resource_ref::<grass_multi::SubApps>()?;
+    let participant = subs.find(sub)?;
+    let atoms_cell = participant.resource_cell(TypeId::of::<Atom>())?;
+    let reg_cell = participant.resource_cell(TypeId::of::<AtomDataRegistry>())?;
+    let table_cell = participant.resource_cell(TypeId::of::<PeriMaterialTable>())?;
+    let cfg_cell = participant.resource_cell(TypeId::of::<ThermalConfig>())?;
+    let domain_cell = participant.resource_cell(TypeId::of::<Domain>())?;
+    let comm_cell = participant.resource_cell(TypeId::of::<CommResource>());
+
+    let atoms_b = atoms_cell.borrow();
+    let reg_b = reg_cell.borrow();
+    let table_b = table_cell.borrow();
+    let cfg_b = cfg_cell.borrow();
+    let domain_b = domain_cell.borrow();
+    let comm_b = comm_cell.as_ref().map(|c| c.borrow());
+
+    let atoms = atoms_b.downcast_ref::<Atom>()?;
+    let reg = reg_b.downcast_ref::<AtomDataRegistry>()?;
+    let table = table_b.downcast_ref::<PeriMaterialTable>()?;
+    let cfg = cfg_b.downcast_ref::<ThermalConfig>()?;
+    let domain = domain_b.downcast_ref::<Domain>()?;
+    let comm = comm_b
+        .as_ref()
+        .and_then(|b| b.downcast_ref::<CommResource>());
+
+    peri_thermal_stable_dt_from_resources(atoms, reg, table, cfg, domain, comm)
+}
+
+/// Exact minimum explicit forward-Euler stable timestep \[s\] for a
+/// `peri_thermal` sub-App.
+///
+/// Incorporates `ThermalConfig::surface_correction` (`bond_correction`) scaling
+/// directly through `peri_thermal::compute_min_stable_dt` and globally reduces
+/// the minimum across MPI ranks when a multi-rank `soil_core::CommResource` is
+/// present.
+///
+/// # Panics
+/// Panics if the required `peri_thermal` resources are not registered on `peri`.
+pub fn peri_thermal_stable_dt(peri: &App) -> f64 {
+    try_peri_thermal_stable_dt(peri).expect("peri_thermal_stable_dt requires peri_thermal sub-App resources")
+}
+
+/// Subcycle a `peri_thermal` sub-App over `dt_total` with interphase heat input
+/// `heat_in`, subdividing into
+/// `n_sub = ceil(dt_total / (0.35 * dt_stable)).max(1)` uniform substeps and
+/// invoking `clamp_fn(ref_pos, temperatures)` after each substep.
+///
+/// Copies `heat_in` into `peri`'s [`InterphaseHeatTransfer`] resource once
+/// before subcycling using reusable `Vec` storage (zero per-step heap
+/// allocations after warm-up). Compatible with both explicit constant-source
+/// stepping and [`SolidPointImplicitLtnePlugin`] (which removes the explicit
+/// `dt * h_sf / (ρ_s c_s) < 1` stability limit).
+///
+/// Returns the number of substeps executed (`n_sub`).
+#[allow(clippy::unnecessary_cast)]
+pub fn step_peri_thermal_subcycled<F>(
+    peri: &mut App,
+    heat_in: &InterphaseHeatTransfer,
+    dt_total: f64,
+    dt_stable: f64,
+    mut clamp_fn: F,
+) -> usize
+where
+    F: FnMut(&[[f64; 3]], &mut [f64]),
+{
+    let n_sub = if dt_stable.is_finite() && dt_stable > 0.0 {
+        (dt_total / (PERI_THERMAL_SUBCYCLE_CFL * dt_stable))
+            .ceil()
+            .max(1.0) as usize
+    } else {
+        1
+    };
+    let dt_sub = dt_total / n_sub as f64;
+    {
+        let cell = peri.get_mut_resource(TypeId::of::<Atom>()).unwrap();
+        cell.borrow_mut().downcast_mut::<Atom>().unwrap().dt = dt_sub as Real;
+    }
+    {
+        let cell = peri
+            .get_mut_resource(TypeId::of::<ThermalConfig>())
+            .unwrap();
+        cell.borrow_mut()
+            .downcast_mut::<ThermalConfig>()
+            .unwrap()
+            .dt = Some(dt_sub);
+    }
+    {
+        let cell = peri
+            .get_mut_resource(TypeId::of::<InterphaseHeatTransfer>())
+            .unwrap();
+        let mut guard = cell.borrow_mut();
+        let dst = guard.downcast_mut::<InterphaseHeatTransfer>().unwrap();
+        dst.copy_from(heat_in);
+    }
+    for _ in 0..n_sub {
+        peri.run();
+        {
+            let atoms = peri.get_resource_ref::<Atom>().unwrap();
+            let n = atoms.nlocal() as usize;
+            let reg = peri.get_resource_ref::<AtomDataRegistry>().unwrap();
+            let pd = reg.expect::<PeriAtom>("step_peri_thermal_subcycled");
+            let mut th = reg.expect_mut::<PeriThermalAtom>("step_peri_thermal_subcycled");
+            clamp_fn(&pd.ref_pos[..n], &mut th.temperature[..n]);
+        }
+    }
+    n_sub
+}
+
+// ─── Coupled point-implicit solid-side LTNE update ───────────────────────────
+
+/// Allocation-free SoA scratch buffers on `PeriNs` for the coupled
+/// point-implicit solid-side LTNE update (no `f64` atomics).
+///
+/// Stores per-atom effective interphase heat-transfer coefficients
+/// `h_eff[i] = φ_i · (h_sf · a_s)_i` [W/(m³_solid·K)] and interpolated gas
+/// temperatures `t_gas[i]` \[K\] aligned with `0..atoms.nlocal()`.
+#[derive(Clone, Debug, Default)]
+pub struct SolidPointImplicitLtneSoa {
+    /// Effective volumetric interphase coefficient `φ_i · (h_sf · a_s)_i` [W/(m³_solid·K)].
+    pub h_eff: Vec<f64>,
+    /// Interpolated intrinsic gas temperature `T_{g,i}` \[K\].
+    pub t_gas: Vec<f64>,
+    /// Whether `h_eff` and `t_gas` have been populated from the latest imported
+    /// [`InterphaseHeatTransfer`] payload.
+    pub synced: bool,
+    /// Neumaier-compensated rank-local sum `Σ_i V_i · heat_source[i]` \[W\] of
+    /// the effective point-implicit interphase heat rate absorbed on the most
+    /// recent solid substep.
+    pub last_local_q_watts: f64,
+}
+
+/// Pure allocation-free SoA kernel for the coupled point-implicit solid-side
+/// LTNE temperature update (no `f64` atomics).
+///
+/// Rewrites `heat_sources[i]` (`0..nlocal`) so that the subsequent explicit
+/// forward-Euler integration
+/// `T_{s,i}^{n+1} = T_{s,i}^n + (dt / rc_i) · (q_cond,i + heat_source_i + q_flux,i)`
+/// in `peri_thermal::thermal_integrate` is algebraically identical to the
+/// unconditionally L-stable point-implicit solid-side LTNE update:
+///
+/// ```text
+///   rc_i · (T_{s,i}^{n+1} - T_{s,i}^n) / dt
+///       = q_cond,i + q_flux,i + h_eff,i · (T_{g,i} - T_{s,i}^{n+1})
+/// ```
+///
+/// With dimensionless solid-side LTNE stiffness `α_i = dt · h_eff,i / rc_i >= 0`:
+///
+/// ```text
+///   heat_sources[i] = [h_eff,i · (T_{g,i} - T_{s,i}^n) - α_i · (q_cond,i + q_flux,i)]
+///                     / (1 + α_i)
+///                   = h_eff,i · (T_{g,i} - T_{s,i}^{n+1})
+/// ```
+///
+/// Key properties:
+/// - **Unconditional L-stability:** removes the explicit
+///   `dt · h_eff / (ρ_s c_s) < 1` stability limit for arbitrary `α_i >= 0`.
+/// - **Exact steady-state fixed point:** `ΔT_s == 0 ⟺ q_cond + q_flux + h_eff (T_g - T_s) == 0`.
+/// - **Exact uncoupled identity:** leaves `heat_sources[i]` untouched when `h_eff[i] <= 0.0`.
+/// - **Zero heap allocations, zero `f64` atomics:** flat `0..nlocal` SoA pass.
+///
+/// Returns the Neumaier-compensated local sum `Σ_{i: h_eff > 0} V_i · heat_sources[i]` \[W\].
+#[allow(clippy::too_many_arguments)]
+pub fn apply_solid_point_implicit_ltne_soa(
+    temperatures: &[f64],
+    heat_rates: &[f64],
+    heat_capacities: &[f64],
+    volumes: &[f64],
+    ref_pos: &[[f64; 3]],
+    h_eff: &[f64],
+    t_gas: &[f64],
+    flux_layers: &[FluxLayer],
+    dt: f64,
+    nlocal: usize,
+    heat_sources: &mut [f64],
+) -> f64 {
+    if dt <= 0.0 || !dt.is_finite() {
+        return 0.0;
+    }
+    let n = nlocal
+        .min(temperatures.len())
+        .min(heat_rates.len())
+        .min(heat_capacities.len())
+        .min(volumes.len())
+        .min(ref_pos.len())
+        .min(h_eff.len())
+        .min(t_gas.len())
+        .min(heat_sources.len());
+
+    let mut q_sum = 0.0f64;
+    let mut q_comp = 0.0f64;
+    for i in 0..n {
+        let h = h_eff[i];
+        if h <= 0.0 || !h.is_finite() {
+            continue;
+        }
+        let rc = heat_capacities[i];
+        if rc <= 0.0 || !rc.is_finite() {
+            continue;
+        }
+        let mut q_flux = 0.0f64;
+        for layer in flux_layers {
+            if layer.contains(ref_pos[i]) {
+                q_flux += layer.volumetric_source();
+            }
+        }
+        let alpha = dt * h / rc;
+        let q_exp = h * (t_gas[i] - temperatures[i]);
+        let q_eff = (q_exp - alpha * (heat_rates[i] + q_flux)) / (1.0 + alpha);
+        heat_sources[i] = q_eff;
+        neumaier_add(&mut q_sum, &mut q_comp, q_eff * volumes[i]);
+    }
+    q_sum + q_comp
+}
+
+/// PD sub-App `PreInitialIntegration` system: scatter imported
+/// [`InterphaseHeatTransfer::h_solid`] and [`InterphaseHeatTransfer::t_gas`]
+/// into atom-aligned [`SolidPointImplicitLtneSoa`] columns (allocation-free
+/// after warm-up) before [`apply_interphase_heat_source_system`] marks
+/// `heat.applied = true`.
+pub fn sync_solid_point_implicit_ltne_system(
+    atoms: Res<Atom>,
+    heat: Res<InterphaseHeatTransfer>,
+    solid_frac: Option<Res<PeriSolidFraction>>,
+    mut soa: ResMut<SolidPointImplicitLtneSoa>,
+) {
+    if heat.applied {
+        return;
+    }
+    let nlocal = atoms.nlocal() as usize;
+    soa.h_eff.resize(nlocal, 0.0);
+    soa.h_eff.fill(0.0);
+    soa.t_gas.resize(nlocal, 0.0);
+    soa.t_gas.fill(0.0);
+
+    let n_src = heat
+        .point_indices
+        .len()
+        .min(heat.h_solid.len())
+        .min(heat.t_gas.len());
+    for k in 0..n_src {
+        let idx = heat.point_indices[k];
+        if idx < nlocal {
+            let phi = solid_frac.as_ref().map_or(1.0, |sf| sf.for_point(idx));
+            soa.h_eff[idx] = phi * heat.h_solid[k];
+            soa.t_gas[idx] = heat.t_gas[k];
+        }
+    }
+    soa.synced = true;
+}
+
+/// PD sub-App `PostForce` system: apply [`apply_solid_point_implicit_ltne_soa`]
+/// after `peri_thermal::thermal_heat_rate` (`Force`) and before
+/// `peri_thermal::thermal_integrate` (`FinalIntegration`), removing the
+/// explicit `dt · h_sf / (ρ_s c_s) < 1` stability constraint in allocation-free
+/// SoA layout with no `f64` atomics.
+pub fn apply_solid_point_implicit_ltne_system(
+    atoms: Res<Atom>,
+    reg: Res<AtomDataRegistry>,
+    cfg: Res<ThermalConfig>,
+    run_config: Res<RunConfig>,
+    mut soa: ResMut<SolidPointImplicitLtneSoa>,
+) {
+    if !cfg.update_temperature || !soa.synced {
+        return;
+    }
+    let dt = cfg.active_dt(&atoms, &run_config);
+    let nlocal = atoms.nlocal() as usize;
+    let pd = reg.expect::<PeriAtom>("apply_solid_point_implicit_ltne_system");
+    let mut th_guard = reg.expect_mut::<PeriThermalAtom>("apply_solid_point_implicit_ltne_system");
+    let th = &mut *th_guard;
+    let q_local = apply_solid_point_implicit_ltne_soa(
+        &th.temperature,
+        &th.heat_rate,
+        &th.heat_capacity,
+        &pd.volume,
+        &pd.ref_pos,
+        &soa.h_eff,
+        &soa.t_gas,
+        &cfg.flux_layers,
+        dt,
+        nlocal,
+        &mut th.heat_source,
+    );
+    soa.last_local_q_watts = q_local;
+}
+
+/// Plugin registering the coupled point-implicit solid-side LTNE update on
+/// `PeriNs`, removing the explicit `dt · h_sf / (ρ_s c_s) < 1` stability limit
+/// in allocation-free SoA layout with no `f64` atomics.
+///
+/// Registers [`SolidPointImplicitLtneSoa`], schedules
+/// [`sync_solid_point_implicit_ltne_system`] in
+/// `ParticleSimScheduleSet::PreInitialIntegration` (strictly before
+/// [`APPLY_INTERPHASE_HEAT_SOURCE_LABEL`]), and schedules
+/// [`apply_solid_point_implicit_ltne_system`] in
+/// `ParticleSimScheduleSet::PostForce` (strictly between
+/// `peri_thermal::thermal_heat_rate` and `peri_thermal::thermal_integrate`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SolidPointImplicitLtnePlugin;
+
+impl Plugin for SolidPointImplicitLtnePlugin {
+    fn build(&self, app: &mut App) {
+        if app.get_resource_ref::<SolidPointImplicitLtneSoa>().is_none() {
+            app.add_resource(SolidPointImplicitLtneSoa::default());
+        }
+        app.add_update_system(
+            sync_solid_point_implicit_ltne_system.before(APPLY_INTERPHASE_HEAT_SOURCE_LABEL),
+            ParticleSimScheduleSet::PreInitialIntegration,
+        );
+        app.add_update_system(
+            apply_solid_point_implicit_ltne_system.label(SOLID_POINT_IMPLICIT_LTNE_LABEL),
+            ParticleSimScheduleSet::PostForce,
+        );
+    }
 }
 
 /// PD sub-App `PreForce` / `PreInitialIntegration` system: write imported
@@ -2116,6 +2527,8 @@ thermo = 100
             point_indices: (0..n_pts).collect(),
             q_dot_solid: vec![q_dot_solid; n_pts],
             q_watts: vec![0.0; n_pts],
+            h_solid: Vec::new(),
+            t_gas: Vec::new(),
             total_q_watts: 0.0,
             applied: false,
         });

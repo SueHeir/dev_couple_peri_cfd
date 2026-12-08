@@ -66,8 +66,9 @@ use crate::heat::compute_heat_exchange_all_stages_mpi_system;
 use crate::heat::{compute_heat_exchange_all_stages_system, compute_heat_exchange_system};
 use crate::heat::{
     cfd_energy_source_system, export_peri_points_thermal, import_heat_exchange,
-    total_solid_energy, BackPlaneFlux, CfdEnergySourceField, HeatExchangeConfig,
-    HeatTransferCorrelation, InterphaseHeatTransfer, PeriPointThermal, PointImplicitLtnePlugin,
+    total_solid_energy, try_subapp_peri_thermal_stable_dt, BackPlaneFlux, CfdEnergySourceField,
+    HeatExchangeConfig, HeatTransferCorrelation, InterphaseHeatTransfer, PeriPointThermal,
+    PointImplicitLtnePlugin, PERI_THERMAL_SUBCYCLE_CFL,
 };
 use crate::interp::{cell_intrinsic_pressure, InterpolatedGasField};
 use crate::mpi_util::CommHandle;
@@ -1628,6 +1629,21 @@ impl MultirateDriver {
         }
     }
 
+    /// Effective maximum solid substep size, capping `self.config.dt_solid_max`
+    /// by `PERI_THERMAL_SUBCYCLE_CFL * peri_thermal_stable_dt` (accounting for
+    /// `surface_correction` scaling and globally reduced across MPI ranks) when
+    /// the `"peri"` sub-App carries `peri_thermal` resources.
+    fn effective_dt_solid_max(&self, parent: &App) -> f64 {
+        let mut cap = self.config.dt_solid_max;
+        if let Some(dt_pd) = try_subapp_peri_thermal_stable_dt(parent, "peri") {
+            let dt_pd_global = self.comm.all_reduce_min(dt_pd);
+            if dt_pd_global.is_finite() && dt_pd_global > 0.0 {
+                cap = cap.min(PERI_THERMAL_SUBCYCLE_CFL * dt_pd_global);
+            }
+        }
+        cap
+    }
+
     /// Execute one multirate exchange interval up to `t_limit` (clamping
     /// `dt_exch` so `t_end <= t_limit`).
     pub fn step(&mut self, parent: &mut App, t_limit: f64) -> MultirateStepReport {
@@ -1647,7 +1663,8 @@ impl MultirateDriver {
 
         let remaining = (t_limit - self.t_current).max(0.0);
         let dt_exch = self.dt_exch_current.min(remaining).max(1.0e-15);
-        let n_solid = (dt_exch / self.config.dt_solid_max).ceil().max(1.0) as usize;
+        let dt_solid_cap = self.effective_dt_solid_max(parent);
+        let n_solid = (dt_exch / dt_solid_cap).ceil().max(1.0) as usize;
         let dt_solid = dt_exch / n_solid as f64;
 
         // Write step control & quasi-steady config into parent App.

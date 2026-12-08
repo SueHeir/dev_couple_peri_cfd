@@ -45,12 +45,12 @@ use field_core::{
 };
 use grass_app::prelude::*;
 use grass_scheduler::prelude::*;
-use peri_atom::{PeriAtom, PeriMaterialTable};
+use peri_atom::PeriAtom;
 use peri_cfd::prelude::*;
 use peri_thermal::boundary::{FixedLayer, Side};
 use peri_thermal::kernel::Dim;
-use peri_thermal::{compute_min_stable_dt, PeriThermalAtom, ThermalConfig, ThermalTagIndex};
-use soil_core::{Atom, AtomDataRegistry, BondStore, BoundaryType, Domain};
+use peri_thermal::{PeriThermalAtom, ThermalConfig};
+use soil_core::{AtomDataRegistry, BoundaryType, Domain};
 
 const GAMMA: f64 = 1.4;
 const R_GAS_AIR: f64 = 287.058;
@@ -2040,77 +2040,6 @@ fn conjugate_couette_suth_exact() -> (f64, f64, f64) {
     (t_w, q_w, tau_w)
 }
 
-/// Exact stable explicit timestep for a `peri_thermal` sub-App.
-///
-/// `peri_thermal::compute_min_stable_dt` already incorporates `bond_correction`
-/// when `cfg.surface_correction` is enabled, so its return value is directly the
-/// true explicit stability limit (even for `Dim::Two` on 3-D cell volumes with
-/// arbitrary slab thickness `lz`).
-fn peri_thermal_stable_dt(peri: &App) -> f64 {
-    let atoms = peri.get_resource_ref::<Atom>().unwrap();
-    let reg = peri.get_resource_ref::<AtomDataRegistry>().unwrap();
-    let table = peri.get_resource_ref::<PeriMaterialTable>().unwrap();
-    let cfg = peri.get_resource_ref::<ThermalConfig>().unwrap();
-    let domain = peri.get_resource_ref::<Domain>().unwrap();
-    let pd = reg.expect::<PeriAtom>("peri_thermal_stable_dt");
-    let th = reg.expect::<PeriThermalAtom>("peri_thermal_stable_dt");
-    let bonds = reg.expect::<BondStore>("peri_thermal_stable_dt");
-    let tag_idx = ThermalTagIndex::build(&atoms);
-    compute_min_stable_dt(&atoms, &pd, &th, &bonds, &table, &cfg, &domain, &tag_idx)
-}
-
-/// Subcycle a `peri_thermal` sub-App over `dt_total` with constant interphase
-/// heat input `heat_in`, optionally clamping prescribed core points after each
-/// substep.
-fn step_peri_thermal_subcycled<F>(
-    peri: &mut App,
-    heat_in: &InterphaseHeatTransfer,
-    dt_total: f64,
-    dt_stable: f64,
-    mut clamp_fn: F,
-) where
-    F: FnMut(&[[f64; 3]], &mut [f64]),
-{
-    let n_sub = (dt_total / (0.35 * dt_stable)).ceil().max(1.0) as usize;
-    let dt_sub = dt_total / n_sub as f64;
-    {
-        let cell = peri.get_mut_resource(TypeId::of::<Atom>()).unwrap();
-        cell.borrow_mut().downcast_mut::<Atom>().unwrap().dt = dt_sub;
-    }
-    {
-        let cell = peri
-            .get_mut_resource(TypeId::of::<ThermalConfig>())
-            .unwrap();
-        cell.borrow_mut()
-            .downcast_mut::<ThermalConfig>()
-            .unwrap()
-            .dt = Some(dt_sub);
-    }
-    for _ in 0..n_sub {
-        {
-            let cell = peri
-                .get_mut_resource(TypeId::of::<InterphaseHeatTransfer>())
-                .unwrap();
-            let mut guard = cell.borrow_mut();
-            let dst = guard.downcast_mut::<InterphaseHeatTransfer>().unwrap();
-            dst.point_indices.clone_from(&heat_in.point_indices);
-            dst.q_dot_solid.clone_from(&heat_in.q_dot_solid);
-            dst.q_watts.clone_from(&heat_in.q_watts);
-            dst.total_q_watts = heat_in.total_q_watts;
-            dst.applied = false;
-        }
-        peri.run();
-        {
-            let atoms = peri.get_resource_ref::<Atom>().unwrap();
-            let n = atoms.nlocal() as usize;
-            let reg = peri.get_resource_ref::<AtomDataRegistry>().unwrap();
-            let pd = reg.expect::<PeriAtom>("step_peri_thermal_subcycled");
-            let mut th = reg.expect_mut::<PeriThermalAtom>("step_peri_thermal_subcycled");
-            clamp_fn(&pd.ref_pos[..n], &mut th.temperature[..n]);
-        }
-    }
-}
-
 /// Closed-domain explicit global energy conservation with BOTH variable-property
 /// Sutherland gas (`Viscosity::Sutherland`) AND active `peri_thermal` nonlocal
 /// solid conduction across all three deposition kernels (`remedy_subcell`).
@@ -2333,20 +2262,15 @@ fn run_energy_conservation_sutherland() {
 
         let e0 = total_e(&app, &peri);
         let dt_pd_stable = peri_thermal_stable_dt(&peri);
+        let mut heat_snap = InterphaseHeatTransfer::default();
         let mut max_rel_err = 0.0f64;
         for _ in 0..40 {
             app.run();
             let dt = app.get_resource_ref::<SolverState>().unwrap().dt;
-            let heat_snap = {
+            {
                 let h = app.get_resource_ref::<InterphaseHeatTransfer>().unwrap();
-                InterphaseHeatTransfer {
-                    point_indices: h.point_indices.clone(),
-                    q_dot_solid: h.q_dot_solid.clone(),
-                    q_watts: h.q_watts.clone(),
-                    total_q_watts: h.total_q_watts,
-                    applied: false,
-                }
-            };
+                heat_snap.copy_from(&h);
+            }
             step_peri_thermal_subcycled(&mut peri, &heat_snap, dt, dt_pd_stable, |_, _| {});
             {
                 let preg = peri.get_resource_ref::<AtomDataRegistry>().unwrap();
@@ -3362,6 +3286,7 @@ fn run_conjugate_couette_frac(ny_gas: usize, kernel: DepositionKernel) {
         ..Default::default()
     };
     let mut peri = build_peri_thermal_subapp(&peri_points, rho_s, 1.0e-7, th_cfg, horizon, domain);
+    peri.add_plugins(SolidPointImplicitLtnePlugin);
     {
         let cell = peri
             .get_mut_resource(TypeId::of::<PeriSolidFraction>())
@@ -3494,6 +3419,7 @@ fn run_conjugate_couette_frac(ny_gas: usize, kernel: DepositionKernel) {
     }
 
     let mut prev_t = Vec::new();
+    let mut heat_snap = InterphaseHeatTransfer::default();
     let max_steps = 500_000usize;
     let k_sub = 1usize;
     let mut dt_acc = 0.0f64;
@@ -3503,16 +3429,10 @@ fn run_conjugate_couette_frac(ny_gas: usize, kernel: DepositionKernel) {
         steps = s;
         dt_acc += app.get_resource_ref::<SolverState>().unwrap().dt;
         if s % k_sub == 0 {
-            let heat_snap = {
+            {
                 let h = app.get_resource_ref::<InterphaseHeatTransfer>().unwrap();
-                InterphaseHeatTransfer {
-                    point_indices: h.point_indices.clone(),
-                    q_dot_solid: h.q_dot_solid.clone(),
-                    q_watts: h.q_watts.clone(),
-                    total_q_watts: h.total_q_watts,
-                    applied: false,
-                }
-            };
+                heat_snap.copy_from(&h);
+            }
             step_peri_thermal_subcycled(&mut peri, &heat_snap, dt_acc, dt_pd_stable, |_, _| {});
             dt_acc = 0.0;
             {
@@ -3967,6 +3887,7 @@ fn run_conjugate_cyl_fraction(nx: usize, ny: usize, kernel: DepositionKernel) {
         ..Default::default()
     };
     let mut peri = build_peri_thermal_subapp(&points, rho_s, 1.0e-8, th_cfg, horizon, domain);
+    peri.add_plugins(SolidPointImplicitLtnePlugin);
     {
         let cell = peri
             .get_mut_resource(TypeId::of::<PeriSolidFraction>())
@@ -4133,6 +4054,7 @@ fn run_conjugate_cyl_fraction(nx: usize, ny: usize, kernel: DepositionKernel) {
     let k_sub = 10usize;
     let mut dt_acc = 0.0f64;
     let mut steps = 0usize;
+    let mut heat_snap = InterphaseHeatTransfer::default();
 
     for s in 1..=max_steps {
         app.run();
@@ -4140,16 +4062,10 @@ fn run_conjugate_cyl_fraction(nx: usize, ny: usize, kernel: DepositionKernel) {
         dt_acc += app.get_resource_ref::<SolverState>().unwrap().dt;
 
         if s % k_sub == 0 {
-            let heat_snap = {
+            {
                 let h = app.get_resource_ref::<InterphaseHeatTransfer>().unwrap();
-                InterphaseHeatTransfer {
-                    point_indices: h.point_indices.clone(),
-                    q_dot_solid: h.q_dot_solid.clone(),
-                    q_watts: h.q_watts.clone(),
-                    total_q_watts: h.total_q_watts,
-                    applied: false,
-                }
-            };
+                heat_snap.copy_from(&h);
+            }
             step_peri_thermal_subcycled(
                 &mut peri,
                 &heat_snap,

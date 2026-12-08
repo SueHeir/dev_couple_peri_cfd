@@ -713,7 +713,7 @@ mod mpi_routing {
     use grass_scheduler::{Res, ResMut};
 
     use crate::deposit::{
-        deposit_solid_fraction_global, DepositionStats, GlobalUniformGrid, PeriPoint,
+        axis_stencil, deposit_solid_fraction_global, DepositionStats, GlobalUniformGrid, PeriPoint,
         PorosityConfig, PorosityField,
     };
     use crate::drag::{
@@ -2941,8 +2941,12 @@ mod mpi_routing {
             .extend_from_slice(&bufs.local_point_indices);
         out_heat.q_dot_solid.clear();
         out_heat.q_watts.clear();
+        out_heat.h_solid.clear();
+        out_heat.t_gas.clear();
         out_heat.q_dot_solid.reserve(bufs.local_count);
         out_heat.q_watts.reserve(bufs.local_count);
+        out_heat.h_solid.reserve(bufs.local_count);
+        out_heat.t_gas.reserve(bufs.local_count);
 
         bufs.owned_closure_flat.resize(bufs.local_count, 0.0);
 
@@ -2969,6 +2973,8 @@ mod mpi_routing {
             neumaier_add(&mut q_sum, &mut q_comp, q_w);
             out_heat.q_dot_solid.push(q_dot_solid);
             out_heat.q_watts.push(q_w);
+            out_heat.h_solid.push(h_solid);
+            out_heat.t_gas.push(t_g);
             bufs.owned_closure_flat[k] = q_w;
         }
 
