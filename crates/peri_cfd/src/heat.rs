@@ -364,6 +364,47 @@ pub fn compute_interphase_heat_exchange_global_sharpened(
     out_heat: &mut InterphaseHeatTransfer,
     out_cfd_source: &mut CfdEnergySourceField,
 ) {
+    compute_interphase_heat_exchange_global_with_config(
+        mesh,
+        global,
+        state,
+        porosity,
+        eos,
+        points,
+        solid_temps,
+        point_indices,
+        cfg,
+        corr,
+        InterfaceSharpeningConfig {
+            phi_threshold,
+            surface_only_heat_exchange: false,
+        },
+        out_heat,
+        out_cfd_source,
+    );
+}
+
+/// Evaluate conservative interphase heat exchange with full
+/// [`InterfaceSharpeningConfig`] control (including optional surface-only
+/// interphase heat exchange for conjugate impermeable solids).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_interphase_heat_exchange_global_with_config(
+    mesh: &UniformMesh,
+    global: &GlobalUniformGrid,
+    state: &CfdState,
+    porosity: &PorosityField,
+    eos: &dyn Eos,
+    points: &[PeriPoint],
+    solid_temps: &[f64],
+    point_indices: &[usize],
+    cfg: PorosityConfig,
+    corr: &HeatTransferCorrelation,
+    sharpening: InterfaceSharpeningConfig,
+    out_heat: &mut InterphaseHeatTransfer,
+    out_cfd_source: &mut CfdEnergySourceField,
+) {
+    let phi_threshold = sharpening.phi_threshold;
+    let surface_only = sharpening.surface_only_heat_exchange && phi_threshold > 0.0;
     assert_eq!(
         points.len(),
         solid_temps.len(),
@@ -389,6 +430,70 @@ pub fn compute_interphase_heat_exchange_global_sharpened(
     let ng = mesh.n_ghost();
     let offset = global.local_offset(mesh);
 
+    // When `surface_only_heat_exchange` is enabled, identify solid-dominated
+    // interior cells (`1 - eps >= phi_threshold`) that share at least one
+    // interior face with a gas-dominated cell (`1 - eps < phi_threshold`).
+    let is_iface_solid: Vec<bool> = if surface_only {
+        let mut mask = vec![false; n_total];
+        let [ni, nj, nk] = local_dims;
+        for lk in 0..nk {
+            for lj in 0..nj {
+                for li in 0..ni {
+                    let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
+                    if 1.0 - porosity.eps[c] < phi_threshold {
+                        continue;
+                    }
+                    let mut adj_gas = false;
+                    if li > 0
+                        && 1.0 - porosity.eps[mesh.idx_raw(li + ng - 1, lj + ng, lk + ng)]
+                            < phi_threshold
+                    {
+                        adj_gas = true;
+                    }
+                    if !adj_gas
+                        && li + 1 < ni
+                        && 1.0 - porosity.eps[mesh.idx_raw(li + ng + 1, lj + ng, lk + ng)]
+                            < phi_threshold
+                    {
+                        adj_gas = true;
+                    }
+                    if !adj_gas
+                        && lj > 0
+                        && 1.0 - porosity.eps[mesh.idx_raw(li + ng, lj + ng - 1, lk + ng)]
+                            < phi_threshold
+                    {
+                        adj_gas = true;
+                    }
+                    if !adj_gas
+                        && lj + 1 < nj
+                        && 1.0 - porosity.eps[mesh.idx_raw(li + ng, lj + ng + 1, lk + ng)]
+                            < phi_threshold
+                    {
+                        adj_gas = true;
+                    }
+                    if !adj_gas
+                        && lk > 0
+                        && 1.0 - porosity.eps[mesh.idx_raw(li + ng, lj + ng, lk + ng - 1)]
+                            < phi_threshold
+                    {
+                        adj_gas = true;
+                    }
+                    if !adj_gas
+                        && lk + 1 < nk
+                        && 1.0 - porosity.eps[mesh.idx_raw(li + ng, lj + ng, lk + ng + 1)]
+                            < phi_threshold
+                    {
+                        adj_gas = true;
+                    }
+                    mask[c] = adj_gas;
+                }
+            }
+        }
+        mask
+    } else {
+        Vec::new()
+    };
+
     let mut q_sum = 0.0f64;
     let mut q_comp = 0.0f64;
 
@@ -400,6 +505,7 @@ pub fn compute_interphase_heat_exchange_global_sharpened(
         let mut stencil_cells = [(0usize, 0.0f64); 27];
         let mut n_stencil = 0usize;
         let mut w_solid_sum = 0.0f64;
+        let mut w_iface_sum = 0.0f64;
 
         for &(gi, wx) in sx.as_slice() {
             if gi < offset[0] || gi >= offset[0] + local_dims[0] {
@@ -423,19 +529,63 @@ pub fn compute_interphase_heat_exchange_global_sharpened(
                     n_stencil += 1;
                     if phi_threshold > 0.0 && 1.0 - porosity.eps[c] >= phi_threshold {
                         w_solid_sum += w;
+                        if surface_only && is_iface_solid[c] {
+                            w_iface_sum += w;
+                        }
                     }
                 }
             }
         }
 
-        let sharpen = phi_threshold > 0.0 && w_solid_sum > 1.0e-14;
-        if sharpen {
-            let inv_ws = 1.0 / w_solid_sum;
-            for entry in &mut stencil_cells[..n_stencil] {
-                if 1.0 - porosity.eps[entry.0] >= phi_threshold {
-                    entry.1 *= inv_ws;
+        if surface_only && w_solid_sum > 1.0e-14 {
+            // Only PD points whose own host cell is an interface solid cell
+            // exchange heat directly with the gas; deep-interior points whose
+            // wide kernel tail merely overlaps the interface cell receive zero
+            // direct gas heating so heat enters strictly at the surface layer
+            // regardless of kernel width (Trilinear vs QuadraticBSpline).
+            let mut own_in_local = true;
+            let mut li_own = [0usize; 3];
+            for a in 0..3 {
+                let h = (global.bounds_hi[a] - global.bounds_lo[a]) / global.dims[a] as f64;
+                let g = ((p.pos[a] - global.bounds_lo[a]) / h).floor() as isize;
+                let g_idx = if cfg.wrap.periodic[a] {
+                    g.rem_euclid(global.dims[a] as isize) as usize
                 } else {
-                    entry.1 = 0.0;
+                    g.clamp(0, (global.dims[a] - 1) as isize) as usize
+                };
+                if g_idx < offset[a] || g_idx >= offset[a] + local_dims[a] {
+                    own_in_local = false;
+                    break;
+                }
+                li_own[a] = g_idx - offset[a];
+            }
+            let own_is_iface = own_in_local
+                && is_iface_solid[mesh.idx_raw(li_own[0] + ng, li_own[1] + ng, li_own[2] + ng)];
+            if own_is_iface && w_iface_sum > 1.0e-14 {
+                let inv_wi = 1.0 / w_iface_sum;
+                for entry in &mut stencil_cells[..n_stencil] {
+                    if is_iface_solid[entry.0] {
+                        entry.1 *= inv_wi;
+                    } else {
+                        entry.1 = 0.0;
+                    }
+                }
+            } else {
+                // Deep interior solid point: conduct purely through peri_thermal.
+                out_heat.q_dot_solid[k] = 0.0;
+                out_heat.q_watts[k] = 0.0;
+                continue;
+            }
+        } else {
+            let sharpen = phi_threshold > 0.0 && w_solid_sum > 1.0e-14;
+            if sharpen {
+                let inv_ws = 1.0 / w_solid_sum;
+                for entry in &mut stencil_cells[..n_stencil] {
+                    if 1.0 - porosity.eps[entry.0] >= phi_threshold {
+                        entry.1 *= inv_ws;
+                    } else {
+                        entry.1 = 0.0;
+                    }
                 }
             }
         }
@@ -1107,8 +1257,8 @@ pub fn compute_heat_exchange_all_stages_system(
     let state = reg.expect::<CfdState>("CfdState not registered");
     let por = reg.expect::<PorosityField>("PorosityField not registered");
     let global = GlobalUniformGrid::from_serial_mesh(&mesh);
-    let phi_th = sharpening.map_or(0.0, |s| s.phi_threshold);
-    compute_interphase_heat_exchange_global_sharpened(
+    let sharp = sharpening.map_or(InterfaceSharpeningConfig::DISABLED, |s| *s);
+    compute_interphase_heat_exchange_global_with_config(
         &mesh,
         &global,
         &state,
@@ -1119,7 +1269,7 @@ pub fn compute_heat_exchange_all_stages_system(
         &point_th.point_indices,
         *por_cfg,
         &heat_cfg.correlation,
-        phi_th,
+        sharp,
         &mut out_heat,
         &mut out_cfd_source,
     );
@@ -1991,6 +2141,119 @@ thermo = 100
                 (temp - expected_t).abs() < 1e-10,
                 "point {i}: T={temp} != expected {expected_t}",
             );
+        }
+    }
+
+    #[test]
+    fn conjugate_impermeable_surface_only_zeroes_interior_and_conserves() {
+        use super::{
+            compute_interphase_heat_exchange_global_with_config, CfdEnergySourceField,
+            HeatTransferCorrelation,
+        };
+        use crate::deposit::{
+            BoundaryWrap, DepositionKernel, GlobalUniformGrid, PeriPoint, PorosityConfig,
+            PorosityField,
+        };
+        use crate::viscous_porous::InterfaceSharpeningConfig;
+        use cfd_eos::{Eos, IdealGas};
+        use cfd_state::{CfdState, ConsVar, PrimVar};
+        use field_core::{FvMesh, StructuredMesh, UniformMesh, UniformMeshConfig};
+
+        let gas = IdealGas::air();
+        let mesh = UniformMesh::from_config(&UniformMeshConfig {
+            nx: 6,
+            ny: 3,
+            nz: 1,
+            bounds_lo: [0.0, 0.0, 0.0],
+            bounds_hi: [0.06, 0.03, 0.01],
+            ng: 1,
+            ..Default::default()
+        });
+        let global = GlobalUniformGrid::from_serial_mesh(&mesh);
+        let n_tot = mesh.n_cells_total();
+        let ng = mesh.n_ghost();
+
+        // Solid in i = 0, 1, 2 (so i = 2 is the interface solid layer; i = 0, 1
+        // are deep interior solid cells); pure gas in i = 3, 4, 5.
+        let mut por = PorosityField::default();
+        por.reset_pure_gas(n_tot);
+        let mut state = CfdState {
+            u: vec![ConsVar::ZERO; n_tot],
+            rhs: vec![ConsVar::ZERO; n_tot],
+            u0: vec![ConsVar::ZERO; n_tot],
+        };
+        for j in 0..3 {
+            for i in 0..6 {
+                let c = mesh.idx_raw(i + ng, j + ng, ng);
+                let eps = if i <= 2 { 0.005 } else { 1.0 };
+                por.eps[c] = eps;
+                por.phi[c] = 1.0 - eps;
+                let t_g = 300.0 + 100.0 * i as f64;
+                let rho = 1000.0 / (gas.r_gas * t_g);
+                state.u[c] = gas.prim_to_cons(&PrimVar::new(rho, 0.0, 0.0, 0.0, 1000.0, t_g)) * eps;
+            }
+        }
+
+        // Three points: deep interior (i=0), second layer (i=1, whose B2/trilinear
+        // tail overlaps i=2), and interface layer (i=2).
+        let pts = vec![
+            PeriPoint {
+                id: 0,
+                pos: [0.005, 0.015, 0.005],
+                vel: [0.0; 3],
+                volume: 0.995 * 1e-6,
+            },
+            PeriPoint {
+                id: 1,
+                pos: [0.018, 0.015, 0.005],
+                vel: [0.0; 3],
+                volume: 0.995 * 1e-6,
+            },
+            PeriPoint {
+                id: 2,
+                pos: [0.025, 0.015, 0.005],
+                vel: [0.0; 3],
+                volume: 0.995 * 1e-6,
+            },
+        ];
+        let solid_temps = [300.0, 350.0, 400.0];
+        let point_indices = [0usize, 1, 2];
+        let corr = HeatTransferCorrelation::ConstantSurface {
+            h_sf: 1.0e5,
+            a_s: 1.0,
+        };
+
+        for kernel in [DepositionKernel::Trilinear, DepositionKernel::QuadraticBSpline] {
+            let cfg = PorosityConfig {
+                kernel,
+                wrap: BoundaryWrap {
+                    periodic: [false, true, true],
+                },
+                eps_min: 0.005,
+            };
+            let mut out_heat = InterphaseHeatTransfer::default();
+            let mut out_src = CfdEnergySourceField::default();
+            compute_interphase_heat_exchange_global_with_config(
+                &mesh,
+                &global,
+                &state,
+                &por,
+                &gas,
+                &pts,
+                &solid_temps,
+                &point_indices,
+                cfg,
+                &corr,
+                InterfaceSharpeningConfig::CONJUGATE_IMPERMEABLE,
+                &mut out_heat,
+                &mut out_src,
+            );
+            assert_eq!(out_heat.q_watts[0], 0.0, "{kernel:?}: deep interior point must have zero Q_gs");
+            assert_eq!(out_heat.q_watts[1], 0.0, "{kernel:?}: 2nd-layer point must have zero Q_gs");
+            assert!(out_heat.q_watts[2] > 0.0, "{kernel:?}: interface point must receive positive Q_gs");
+            let cons = (out_heat.total_q_watts + out_src.total_s_e_watts).abs()
+                / out_heat.total_q_watts.abs();
+            assert!(cons < 1e-14, "{kernel:?}: interphase conservation violated: {cons:.3e}");
         }
     }
 }

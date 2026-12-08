@@ -98,10 +98,12 @@ run_case 48_ccyl_frac_C2_tri --case conjugate_cyl_frac --nx 80 --ny 48 --kernel 
 run_case 49_ccyl_frac_C2_b2 --case conjugate_cyl_frac --nx 80 --ny 48 --kernel b2 & pids+=($!)
 for pid in "${pids[@]}"; do wait "$pid"; done
 
-# Wave 7: Sutherland Mach 5 cylinder C3
+# Wave 7: Sutherland & conjugate peri_thermal Mach 5 cylinder C3
 pids=()
 run_case 50_cyls_ref_C3 --case cylinder_suth_ref --nx 120 --ny 72 & pids+=($!)
 run_case 51_cyls_frac_C3_tri --case cylinder_suth_frac --nx 120 --ny 72 --kernel trilinear & pids+=($!)
+run_case 52_ccyl_ref_C3 --case conjugate_cyl_ref --nx 120 --ny 72 & pids+=($!)
+run_case 53_ccyl_frac_C3_tri --case conjugate_cyl_frac --nx 120 --ny 72 --kernel trilinear & pids+=($!)
 for pid in "${pids[@]}"; do wait "$pid"; done
 
 {

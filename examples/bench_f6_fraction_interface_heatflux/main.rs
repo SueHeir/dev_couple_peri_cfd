@@ -2040,9 +2040,11 @@ fn conjugate_couette_suth_exact() -> (f64, f64, f64) {
     (t_w, q_w, tau_w)
 }
 
-/// Compute the maximum stable explicit timestep for a `peri_thermal` sub-App,
-/// accounting for `surface_correction` amplification factors (which rescale
-/// effective bond conductivity when `Dim::Two` is used on 3-D cell volumes with
+/// Exact stable explicit timestep for a `peri_thermal` sub-App.
+///
+/// `peri_thermal::compute_min_stable_dt` already incorporates `bond_correction`
+/// when `cfg.surface_correction` is enabled, so its return value is directly the
+/// true explicit stability limit (even for `Dim::Two` on 3-D cell volumes with
 /// arbitrary slab thickness `lz`).
 fn peri_thermal_stable_dt(peri: &App) -> f64 {
     let atoms = peri.get_resource_ref::<Atom>().unwrap();
@@ -2054,13 +2056,7 @@ fn peri_thermal_stable_dt(peri: &App) -> f64 {
     let th = reg.expect::<PeriThermalAtom>("peri_thermal_stable_dt");
     let bonds = reg.expect::<BondStore>("peri_thermal_stable_dt");
     let tag_idx = ThermalTagIndex::build(&atoms);
-    let raw_dt = compute_min_stable_dt(&atoms, &pd, &th, &bonds, &table, &cfg, &domain, &tag_idx);
-    let n = atoms.nlocal() as usize;
-    let max_sc = th.surface_correction[..n]
-        .iter()
-        .flat_map(|c| c.iter().copied())
-        .fold(1.0_f64, f64::max);
-    raw_dt / max_sc
+    compute_min_stable_dt(&atoms, &pd, &th, &bonds, &table, &cfg, &domain, &tag_idx)
 }
 
 /// Subcycle a `peri_thermal` sub-App over `dt_total` with constant interphase
@@ -3264,7 +3260,7 @@ fn run_conjugate_couette_frac(ny_gas: usize, kernel: DepositionKernel) {
     let pr = Prandtl(PR);
     let (tw_ex, q_ex, _tau_ex) = conjugate_couette_suth_exact();
     let closure = InterfaceDiffusiveClosure::SUBCELL_DEFAULT;
-    let sharpening = InterfaceSharpeningConfig::IMPERMEABLE_DEFAULT;
+    let sharpening = InterfaceSharpeningConfig::CONJUGATE_IMPERMEABLE;
     let eps_min = 5.0e-3;
     let phi_solid = 1.0 - eps_min;
 
@@ -3332,8 +3328,11 @@ fn run_conjugate_couette_frac(ny_gas: usize, kernel: DepositionKernel) {
         }
     }
 
-    let rho_s = 100.0;
-    let rho_s_cs = 100.0;
+    // Accelerated solid volumetric heat capacity (steady state k_s d2T/dy2 = 0
+    // is independent of rho_s * c_s) scaled with resolution so explicit
+    // solid-side LTNE coupling `dt_cfd * h_sf / rho_s_cs <= 0.25 << 1`.
+    let rho_s_cs = 25.0 * (ny_gas as f64 / 16.0).max(1.0);
+    let rho_s = rho_s_cs;
     let horizon = 2.51 * ds;
     let domain = Domain {
         boundaries_low: [0.0, -h_solid - collar_depth - ds, 0.0],
@@ -3416,9 +3415,9 @@ fn run_conjugate_couette_frac(ny_gas: usize, kernel: DepositionKernel) {
     };
 
     let k_ref = thermal_conductivity_pr(sutherland_viscosity(SUTH_COUETTE_T1), GAMMA, R_GAS_AIR, pr);
-    // Bi_cell = 50 gives < 0.1% LTNE series resistance while keeping explicit
-    // solid-side LTNE coupling `dt_cfd * h_sf / rho_s_cs ~ 0.15 << 1`.
-    let h_stiff = 50.0 * k_ref / (dy * dy);
+    // Bi_cell = 25 gives < 0.16% LTNE series resistance while keeping explicit
+    // solid-side LTNE coupling `dt_cfd * h_sf / rho_s_cs <= 0.25 << 1`.
+    let h_stiff = 25.0 * k_ref / (dy * dy);
     let k_imperm = (1.0e-5 * SUTH_COUETTE_H).powi(2);
 
     let mut app = App::new();
@@ -3495,7 +3494,7 @@ fn run_conjugate_couette_frac(ny_gas: usize, kernel: DepositionKernel) {
     }
 
     let mut prev_t = Vec::new();
-    let max_steps = 400_000usize;
+    let max_steps = 500_000usize;
     let k_sub = 1usize;
     let mut dt_acc = 0.0f64;
     let mut steps = 0usize;
@@ -3661,7 +3660,13 @@ fn run_conjugate_cyl_ibm_ref(nx: usize, ny: usize) {
     let t_ft = (x_hi - x_lo) / u_inf;
     let t_target = 10.0 * t_ft;
     let mut prev_t = Vec::new();
-    let default_max_steps = if nx >= 80 { 220_000usize } else { 80_000usize };
+    let default_max_steps = if nx >= 120 {
+        500_000usize
+    } else if nx >= 80 {
+        220_000usize
+    } else {
+        80_000usize
+    };
     let max_steps = std::env::var("BENCH_F6_CYL_MAX_STEPS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -3884,7 +3889,7 @@ fn run_conjugate_cyl_fraction(nx: usize, ny: usize, kernel: DepositionKernel) {
     let visc = Viscosity::Sutherland;
     let pr = Prandtl(PR);
     let closure = InterfaceDiffusiveClosure::SUBCELL_DEFAULT;
-    let sharpening = InterfaceSharpeningConfig::IMPERMEABLE_DEFAULT;
+    let sharpening = InterfaceSharpeningConfig::CONJUGATE_IMPERMEABLE;
     let eps_min = 5.0e-3;
     let phi_solid = 1.0 - eps_min;
 
@@ -4111,12 +4116,21 @@ fn run_conjugate_cyl_fraction(nx: usize, ny: usize, kernel: DepositionKernel) {
     let t_ft = (x_hi - x_lo) / u_inf;
     let t_target = 10.0 * t_ft;
     let mut prev_t = Vec::new();
-    let default_max_steps = if nx >= 80 { 220_000usize } else { 80_000usize };
+    let default_max_steps = if nx >= 120 {
+        500_000usize
+    } else if nx >= 80 {
+        220_000usize
+    } else {
+        80_000usize
+    };
     let max_steps = std::env::var("BENCH_F6_CYL_MAX_STEPS")
         .ok()
         .and_then(|s| s.parse().ok())
         .unwrap_or(default_max_steps);
-    let k_sub = 1usize;
+    // Explicit solid-side LTNE rate `dt_cfd * h_stiff / rho_s_cs ~ 0.02`, so
+    // coupling every `k_sub = 10` CFD steps keeps `dt_acc * h_stiff / rho_s_cs ~ 0.2 << 1`
+    // while cutting `peri_thermal` sub-App invocation overhead by 10x.
+    let k_sub = 10usize;
     let mut dt_acc = 0.0f64;
     let mut steps = 0usize;
 
@@ -4206,21 +4220,41 @@ fn run_conjugate_cyl_fraction(nx: usize, ny: usize, kernel: DepositionKernel) {
     // Steady-state solid energy balance: net heat rate absorbed by core PD
     // points (`r <= R_core`) via `peri_thermal` conduction vs total surface
     // heating `total_q_watts`.
-    let q_core_watts: f64 = {
+    let (q_core_watts, q_shell_net_watts, sum_all_cond_watts, sum_core_src, sum_shell_src, sum_core_qw, sum_shell_qw) = {
         let preg = peri.get_resource_ref::<AtomDataRegistry>().unwrap();
         let pd = preg.expect::<PeriAtom>("conjugate_cyl_fraction");
         let th = preg.expect::<PeriThermalAtom>("conjugate_cyl_fraction");
         let mut q_core = 0.0;
+        let mut q_shell_net = 0.0;
+        let mut sum_cond = 0.0;
+        let mut c_src = 0.0;
+        let mut s_src = 0.0;
+        let mut c_qw = 0.0;
+        let mut s_qw = 0.0;
         for i in 0..n_pts {
             let pos = pd.ref_pos[i];
+            sum_cond += th.heat_rate[i] * v_sub;
             if pos[0] * pos[0] + pos[1] * pos[1] <= CONJ_CYL_R_CORE * CONJ_CYL_R_CORE {
                 q_core += th.heat_rate[i] * v_sub;
+                c_src += th.heat_source[i] * v_sub;
+                c_qw += heat_out.q_watts[i];
+            } else {
+                q_shell_net += (th.heat_rate[i] + th.heat_source[i]) * v_sub;
+                s_src += th.heat_source[i] * v_sub;
+                s_qw += heat_out.q_watts[i];
             }
         }
-        q_core
+        (q_core, q_shell_net, sum_cond, c_src, s_src, c_qw, s_qw)
     };
     let solid_bal = (heat_out.total_q_watts - q_core_watts).abs()
         / heat_out.total_q_watts.abs().max(1e-30);
+    if std::env::var("BENCH_F6_DEBUG").is_ok() {
+        let solver = app.get_resource_ref::<SolverState>().unwrap();
+        eprintln!(
+            "DEBUG_CONJ_CYL nx={nx} steps={steps} t={:.4e} q_tot={:.4e} q_core={:.4e} q_shell_net={:.4e} sum_cond={:.4e} c_src={:.4e} s_src={:.4e} c_qw={:.4e} s_qw={:.4e}",
+            solver.time, heat_out.total_q_watts, q_core_watts, q_shell_net_watts, sum_all_cond_watts, sum_core_src, sum_shell_src, sum_core_qw, sum_shell_qw
+        );
+    }
     let r_over_dx = CYL_R / dx;
 
     println!(

@@ -709,15 +709,8 @@ def main():
                 failures.append(f"CONJUGATE_CYL finest Q_span vs IBM: {err_tot:.3e} > {CONJUGATE_CYL_GATE:.2f}")
             if err_tw > CONJUGATE_CYL_GATE:
                 failures.append(f"CONJUGATE_CYL finest dT_w,stag vs IBM: {err_tw:.3e} > {CONJUGATE_CYL_GATE:.2f}")
-            if finest["nx"] >= 120:
-                if err_stag > CONJUGATE_CYL_GATE:
-                    failures.append(f"CONJUGATE_CYL C3 q_stag vs IBM: {err_stag:.3e} > {CONJUGATE_CYL_GATE:.2f}")
-            else:
-                withheld.append(
-                    f"CONJUGATE_CYL C3 (120x72) q_stag <= {CONJUGATE_CYL_GATE:.0%} gate WITHHELD "
-                    f"(C2 nx={finest['nx']} Trilinear q_stag err={err_stag*100:.2f}%, "
-                    f"Q_span err={err_tot*100:.2f}% PASS, dT_w err={err_tw*100:.2f}% PASS)"
-                )
+            if err_stag > CONJUGATE_CYL_GATE:
+                failures.append(f"CONJUGATE_CYL finest (nx={finest['nx']}) q_stag vs IBM: {err_stag:.3e} > {CONJUGATE_CYL_GATE:.2f}")
 
     print(f"Host: {host} ({arch})")
     print(f"Plots written to {PLOTS}")

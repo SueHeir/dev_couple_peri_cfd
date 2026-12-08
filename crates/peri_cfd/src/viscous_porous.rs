@@ -617,14 +617,35 @@ pub struct InterfaceSharpeningConfig {
     /// Solid-fraction threshold (`0.0` disables sharpening; `0.5` is standard
     /// for impermeable-limit fraction-defined bodies).
     pub phi_threshold: f64,
+    /// When `true` (and `phi_threshold > 0.0`), restrict interphase heat
+    /// exchange to solid cells adjacent to at least one gas cell
+    /// (`1 - eps < phi_threshold`), setting `Q_gs = 0` for deep-interior solid
+    /// points. Eliminates spurious trapped-gas thermal short-circuiting across
+    /// interior solid cells during conjugate solid conduction while preserving
+    /// exact machine-precision interphase energy conservation.
+    pub surface_only_heat_exchange: bool,
 }
 
 impl InterfaceSharpeningConfig {
     /// Disabled sharpening (bit-identical to unmodified adjoint weights).
-    pub const DISABLED: Self = Self { phi_threshold: 0.0 };
+    pub const DISABLED: Self = Self {
+        phi_threshold: 0.0,
+        surface_only_heat_exchange: false,
+    };
 
     /// Standard impermeable-interface sharpening at `φ = 0.5`.
-    pub const IMPERMEABLE_DEFAULT: Self = Self { phi_threshold: 0.5 };
+    pub const IMPERMEABLE_DEFAULT: Self = Self {
+        phi_threshold: 0.5,
+        surface_only_heat_exchange: false,
+    };
+
+    /// Impermeable-interface sharpening with surface-only interphase heat
+    /// exchange (`φ = 0.5`), preventing trapped-gas thermal short-circuiting
+    /// inside conjugate conducting solids.
+    pub const CONJUGATE_IMPERMEABLE: Self = Self {
+        phi_threshold: 0.5,
+        surface_only_heat_exchange: true,
+    };
 
     /// Whether sharpening is active.
     #[inline]
