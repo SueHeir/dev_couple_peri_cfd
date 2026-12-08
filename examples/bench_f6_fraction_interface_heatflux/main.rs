@@ -50,7 +50,7 @@ use peri_cfd::prelude::*;
 use peri_thermal::boundary::{FixedLayer, RadialFixedLayer, Side};
 use peri_thermal::kernel::Dim;
 use peri_thermal::{PeriThermalAtom, ThermalConfig};
-use soil_core::{AtomDataRegistry, BoundaryType, Domain};
+use soil_core::AtomDataRegistry;
 
 const GAMMA: f64 = 1.4;
 const R_GAS_AIR: f64 = 287.058;
@@ -185,6 +185,319 @@ fn max_gas_temp_diff(
     max_dt
 }
 
+/// Parameters for assembling a volume-averaged viscous porous-interface CFD
+/// `App` with Darcy–Forchheimer drag, LTNE heat exchange, and optional
+/// `PointImplicitLtnePlugin`.
+struct ViscousFractionAppSpec {
+    mesh_cfg: UniformMeshConfig,
+    bcs: BoundaryRegistry,
+    visc: Viscosity,
+    pr: Prandtl,
+    por_cfg: PorosityConfig,
+    points: Vec<PeriPoint>,
+    point_indices: Vec<usize>,
+    solid_temps: Vec<f64>,
+    closure: InterfaceDiffusiveClosure,
+    sharpening: InterfaceSharpeningConfig,
+    h_sf: f64,
+    drag_mu: f64,
+    permeability: f64,
+    cfl: f64,
+    use_rk3: bool,
+}
+
+fn build_viscous_fraction_app<F>(spec: ViscousFractionAppSpec, init_fn: F) -> App
+where
+    F: Fn([f64; 3]) -> cfd_state::ConsVar + Send + Sync + 'static,
+{
+    let mut app = App::new();
+    app.add_plugins(FieldDefaultPlugins {
+        mesh: spec.mesh_cfg,
+    })
+    .add_plugins(CfdStatePlugin::new(init_fn))
+    .add_plugins(IdealGasPlugin)
+    .add_plugins(PorosityPlugin::pure_gas())
+    .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
+    .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(spec.bcs))
+    .add_plugins(VolumeAveragedViscousPlugin::<UniformMesh>::new(
+        VolumeAveragedViscousConfig::with_subcell_closure(spec.closure, spec.use_rk3),
+    ));
+    if spec.use_rk3 {
+        app.add_plugins(IntegratorPlugin::rk3());
+    } else {
+        app.add_plugins(IntegratorPlugin::euler());
+    }
+    app.add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+        cfl: spec.cfl,
+        fixed_dt: None,
+        viscous: false,
+    }));
+    app.add_resource(spec.visc);
+    app.add_resource(spec.pr);
+    app.add_resource(spec.por_cfg);
+    app.add_resource(PeriPointSet {
+        points: spec.points,
+    });
+    app.add_resource(PeriPointThermal {
+        point_indices: spec.point_indices,
+        temps: spec.solid_temps,
+    });
+    app.add_resource(HeatExchangeConfig {
+        correlation: HeatTransferCorrelation::ConstantSurface {
+            h_sf: spec.h_sf,
+            a_s: 1.0,
+        },
+    });
+    app.add_resource(InterphaseHeatTransfer::default());
+    app.add_resource(CfdEnergySourceField::default());
+    if spec.sharpening.is_enabled() {
+        app.add_resource(spec.sharpening);
+    }
+    app.add_plugins(DarcyForchheimerPlugin::uniform(
+        DragConfig {
+            viscosity: spec.drag_mu,
+            integration: DragIntegration::PointImplicit,
+            stage_weights: StageWeightScheme::TvdRk3,
+            include_pressure_grad: true,
+            include_drag_work: true,
+            phi_min: 1.0e-6,
+        },
+        PermeabilityLaw::Constant {
+            permeability: spec.permeability,
+            forchheimer: 0.0,
+        },
+    ));
+    app.add_update_system(
+        compute_heat_exchange_all_stages_system.label("peri_cfd_heat_exchange"),
+        MeshScheduleSet::PreFlux,
+    );
+    app.add_update_system(
+        cfd_energy_source_system::<UniformMesh>,
+        MeshScheduleSet::PostFlux,
+    );
+    if spec.use_rk3 {
+        app.add_plugins(PointImplicitLtnePlugin::<UniformMesh>::new());
+    }
+    app.prepare();
+    if let Some(phi_th) = spec.closure.phi_threshold() {
+        app.get_mut_resource(TypeId::of::<VolumeAveragedConfig>())
+            .unwrap()
+            .borrow_mut()
+            .downcast_mut::<VolumeAveragedConfig>()
+            .unwrap()
+            .impermeable_phi_threshold = Some(phi_th);
+    }
+    {
+        let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+        let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
+        let pts = app.get_resource_ref::<PeriPointSet>().unwrap();
+        let mut por = reg.expect_mut::<PorosityField>("PorosityField");
+        deposit_solid_fraction(&mesh, &pts.points, &mut por, spec.por_cfg);
+    }
+    app
+}
+
+fn couette_bcs(t_hi: f64, u_hi: f64, ylo_iso: Option<f64>) -> BoundaryRegistry {
+    let mut bcs = BoundaryRegistry::default();
+    bcs.set(BoundarySide::XLo, Periodic);
+    bcs.set(BoundarySide::XHi, Periodic);
+    bcs.set(BoundarySide::ZLo, Periodic);
+    bcs.set(BoundarySide::ZHi, Periodic);
+    if let Some(t_lo) = ylo_iso {
+        bcs.set(BoundarySide::YLo, IsothermalWall::stationary(t_lo));
+    } else {
+        bcs.set(BoundarySide::YLo, NoSlipWall);
+    }
+    bcs.set(
+        BoundarySide::YHi,
+        IsothermalWall::moving(t_hi, [u_hi, 0.0, 0.0]),
+    );
+    bcs
+}
+
+fn make_couette_slab_points(
+    ny_solid: usize,
+    sub_y: usize,
+    dy: f64,
+    lz: f64,
+    eps_min: f64,
+    t_solid: f64,
+) -> (Vec<PeriPoint>, Vec<f64>, Vec<usize>) {
+    let h_solid = ny_solid as f64 * dy;
+    let dsy = dy / sub_y as f64;
+    let v_cell = dy * dy * lz;
+    let mut points = Vec::with_capacity(ny_solid * sub_y * 3);
+    let mut solid_temps = Vec::with_capacity(ny_solid * sub_y * 3);
+    let mut point_indices = Vec::with_capacity(ny_solid * sub_y * 3);
+    let mut id = 0u64;
+    for j in 0..(ny_solid * sub_y) {
+        let y = -h_solid + (j as f64 + 0.5) * dsy;
+        for i in 0..3 {
+            let x = (i as f64 + 0.5) * dy;
+            points.push(PeriPoint {
+                id,
+                pos: [x, y, 0.5 * lz],
+                vel: [0.0, 0.0, 0.0],
+                volume: (1.0 - eps_min) * v_cell / sub_y as f64,
+            });
+            solid_temps.push(t_solid);
+            point_indices.push(id as usize);
+            id += 1;
+        }
+    }
+    (points, solid_temps, point_indices)
+}
+
+fn run_to_steady_temp(
+    app: &mut App,
+    gas: &IdealGas,
+    porous: bool,
+    max_steps: usize,
+    tol: f64,
+    min_steps: usize,
+    t_target: f64,
+) -> usize {
+    let mut prev_t = Vec::new();
+    let mut steps = 0usize;
+    for s in 1..=max_steps {
+        app.run();
+        steps = s;
+        if s % 500 == 0 {
+            let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+            let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
+            let state = reg.expect::<CfdState>("CfdState");
+            let dt_max = if porous {
+                let por = reg.expect::<PorosityField>("PorosityField");
+                max_gas_temp_diff(&mesh, &state, Some(&por), gas, &mut prev_t)
+            } else {
+                max_gas_temp_diff(&mesh, &state, None, gas, &mut prev_t)
+            };
+            let time_ok = t_target <= 0.0
+                || app.get_resource_ref::<SolverState>().unwrap().time >= t_target;
+            if !dt_max.is_finite() || (time_ok && dt_max < tol && s >= min_steps) {
+                break;
+            }
+        }
+    }
+    steps
+}
+
+fn cyl_mesh_and_bcs(
+    nx: usize,
+    ny: usize,
+    rho_inf: f64,
+    u_inf: f64,
+    p_inf: f64,
+) -> (UniformMeshConfig, f64, f64, f64, BoundaryRegistry) {
+    let x_lo = -0.15;
+    let x_hi = 0.10;
+    let y_lo = 0.0;
+    let y_hi = 0.15;
+    let dx = (x_hi - x_lo) / nx as f64;
+    let dy = (y_hi - y_lo) / ny as f64;
+    let lz = dx;
+    let mesh_cfg = UniformMeshConfig {
+        nx,
+        ny,
+        nz: 1,
+        bounds_lo: [x_lo, y_lo, 0.0],
+        bounds_hi: [x_hi, y_hi, lz],
+        ng: 1,
+        ..Default::default()
+    };
+    let mut bcs = BoundaryRegistry::default();
+    bcs.set(
+        BoundarySide::XLo,
+        SupersonicInflow {
+            rho: rho_inf,
+            u: u_inf,
+            v: 0.0,
+            w: 0.0,
+            p: p_inf,
+        },
+    );
+    bcs.set(BoundarySide::XHi, SupersonicOutflow);
+    bcs.set(BoundarySide::YHi, SupersonicOutflow);
+    bcs.set(BoundarySide::YLo, Symmetry);
+    bcs.set(BoundarySide::ZLo, Periodic);
+    bcs.set(BoundarySide::ZHi, Periodic);
+    (mesh_cfg, dx, dy, lz, bcs)
+}
+
+fn cyl_max_steps(nx: usize, default_small: usize) -> usize {
+    let default_max_steps = if nx >= 120 {
+        500_000usize
+    } else if nx >= 80 {
+        220_000usize
+    } else {
+        default_small
+    };
+    std::env::var("BENCH_F6_CYL_MAX_STEPS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(default_max_steps)
+}
+
+fn make_cyl_points(
+    nx: usize,
+    ny: usize,
+    dx: f64,
+    dy: f64,
+    lz: f64,
+    eps_min: f64,
+    t_init: f64,
+) -> (Vec<PeriPoint>, Vec<f64>, Vec<usize>) {
+    let x_lo = -0.15;
+    let y_lo = 0.0;
+    let sub = 2usize;
+    let dsx = dx / sub as f64;
+    let dsy = dy / sub as f64;
+    let v_sub = dsx * dsy * lz;
+    let mut points = Vec::new();
+    let mut solid_temps = Vec::new();
+    let mut point_indices = Vec::new();
+    let mut id = 0u64;
+    for j in 0..(ny * sub) {
+        let y = y_lo + (j as f64 + 0.5) * dsy;
+        if y > CYL_R + dy {
+            continue;
+        }
+        for i in 0..(nx * sub) {
+            let x = x_lo + (i as f64 + 0.5) * dsx;
+            if x * x + y * y <= CYL_R * CYL_R {
+                points.push(PeriPoint {
+                    id,
+                    pos: [x, y, 0.5 * lz],
+                    vel: [0.0, 0.0, 0.0],
+                    volume: (1.0 - eps_min) * v_sub,
+                });
+                solid_temps.push(t_init);
+                point_indices.push(id as usize);
+                id += 1;
+            }
+        }
+    }
+    (points, solid_temps, point_indices)
+}
+
+fn cyl_eps_grid(
+    mesh_cfg: &UniformMeshConfig,
+    points: &[PeriPoint],
+    por_cfg: PorosityConfig,
+) -> Vec<f64> {
+    let mesh = UniformMesh::from_config(mesh_cfg);
+    let mut por_init = PorosityField::default();
+    deposit_solid_fraction(&mesh, points, &mut por_init, por_cfg);
+    let ng = mesh.n_ghost();
+    (0..mesh_cfg.ny)
+        .flat_map(|j| {
+            let por_ref = &por_init;
+            let mesh_ref = &mesh;
+            (0..mesh_cfg.nx).map(move |i| por_ref.eps[mesh_ref.idx_raw(i + ng, j + ng, ng)])
+        })
+        .collect()
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // CASE 1: Compressible Couette flow with viscous heating (White §3-2.1)
 // ═════════════════════════════════════════════════════════════════════════════
@@ -201,44 +514,37 @@ fn couette_exact_t(y: f64, k_g: f64) -> f64 {
         + 0.5 * COUETTE_MU * COUETTE_U * COUETTE_U / k_g * eta * (1.0 - eta)
 }
 
-fn run_couette_sharp_ref(ny: usize) {
-    let t0 = Instant::now();
+#[allow(clippy::too_many_arguments)]
+fn run_couette_sharp_impl(
+    ny: usize,
+    h: f64,
+    p0: f64,
+    t0_w: f64,
+    t1_w: f64,
+    u_top: f64,
+    visc: Viscosity,
+    max_steps: usize,
+    tol: f64,
+) -> (App, f64, f64, usize) {
     let gas = IdealGas::air();
-    let visc = Viscosity::Constant(COUETTE_MU);
     let pr = Prandtl(PR);
-    let k_g = thermal_conductivity_pr(COUETTE_MU, GAMMA, R_GAS_AIR, pr);
-    let q_ex = couette_exact_q_lo(k_g);
-
-    let dy = COUETTE_H / ny as f64;
-    let lx = 3.0 * dy;
-    let lz = dy;
+    let dy = h / ny as f64;
     let mesh_cfg = UniformMeshConfig {
         nx: 3,
         ny,
         nz: 1,
         bounds_lo: [0.0, 0.0, 0.0],
-        bounds_hi: [lx, COUETTE_H, lz],
+        bounds_hi: [3.0 * dy, h, dy],
         ng: 1,
         ..Default::default()
     };
-
-    let mut bcs = BoundaryRegistry::default();
-    bcs.set(BoundarySide::XLo, Periodic);
-    bcs.set(BoundarySide::XHi, Periodic);
-    bcs.set(BoundarySide::ZLo, Periodic);
-    bcs.set(BoundarySide::ZHi, Periodic);
-    bcs.set(BoundarySide::YLo, IsothermalWall::stationary(COUETTE_T0));
-    bcs.set(
-        BoundarySide::YHi,
-        IsothermalWall::moving(COUETTE_T1, [COUETTE_U, 0.0, 0.0]),
-    );
-
+    let bcs = couette_bcs(t1_w, u_top, Some(t0_w));
     let init_fn = move |x: [f64; 3]| {
-        let eta = (x[1] / COUETTE_H).clamp(0.0, 1.0);
-        let u = COUETTE_U * eta;
-        let t = COUETTE_T0 + (COUETTE_T1 - COUETTE_T0) * eta;
-        let rho = P0 / (R_GAS_AIR * t);
-        gas.prim_to_cons(&PrimVar::new(rho, u, 0.0, 0.0, P0, t))
+        let eta = (x[1] / h).clamp(0.0, 1.0);
+        let u = u_top * eta;
+        let t = t0_w + (t1_w - t0_w) * eta;
+        let rho = p0 / (R_GAS_AIR * t);
+        gas.prim_to_cons(&PrimVar::new(rho, u, 0.0, 0.0, p0, t))
     };
 
     let mut app = App::new();
@@ -257,34 +563,46 @@ fn run_couette_sharp_ref(ny: usize) {
     app.add_resource(pr);
     app.prepare();
 
-    let mut prev_t = Vec::new();
-    let max_steps = 900_000usize;
-    let mut steps = 0usize;
-    for s in 1..=max_steps {
-        app.run();
-        steps = s;
-        if s % 500 == 0 {
-            let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
-            let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
-            let state = reg.expect::<CfdState>("CfdState");
-            let dt_max = max_gas_temp_diff(&mesh, &state, None, &gas, &mut prev_t);
-            if dt_max < 1.0e-6 && s >= 2000 {
-                break;
-            }
-        }
-    }
+    let steps = run_to_steady_temp(&mut app, &gas, false, max_steps, tol, 2000, 0.0);
+    let (q_lo, tau_lo) = {
+        let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+        let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
+        let state = reg.expect::<CfdState>("CfdState");
+        let cells = viscous_cell_states_pr(&*mesh, &state.u, None, &gas, &visc, pr);
+        let ng = mesh.n_ghost();
+        let c_lo_ghost = mesh.idx_raw(ng + 1, ng - 1, ng);
+        let c_lo_int = mesh.idx_raw(ng + 1, ng, ng);
+        let f_lo = viscous_face_flux(1, &cells[c_lo_ghost], &cells[c_lo_int], dy);
+        (-f_lo.heat, f_lo.stress[0])
+    };
+    (app, q_lo, tau_lo, steps)
+}
+
+fn run_couette_sharp_ref(ny: usize) {
+    let t0 = Instant::now();
+    let gas = IdealGas::air();
+    let visc = Viscosity::Constant(COUETTE_MU);
+    let pr = Prandtl(PR);
+    let k_g = thermal_conductivity_pr(COUETTE_MU, GAMMA, R_GAS_AIR, pr);
+    let q_ex = couette_exact_q_lo(k_g);
+    let (app, q_lo, _tau_lo, steps) = run_couette_sharp_impl(
+        ny,
+        COUETTE_H,
+        P0,
+        COUETTE_T0,
+        COUETTE_T1,
+        COUETTE_U,
+        visc,
+        900_000,
+        1.0e-6,
+    );
+    let q_rel_err = (q_lo - q_ex).abs() / q_ex;
 
     let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
     let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
     let state = reg.expect::<CfdState>("CfdState");
     let cells = viscous_cell_states_pr(&*mesh, &state.u, None, &gas, &visc, pr);
     let ng = mesh.n_ghost();
-    let c_lo_ghost = mesh.idx_raw(ng + 1, ng - 1, ng);
-    let c_lo_int = mesh.idx_raw(ng + 1, ng, ng);
-    let f_lo = viscous_face_flux(1, &cells[c_lo_ghost], &cells[c_lo_int], dy);
-    let q_lo = -f_lo.heat;
-    let q_rel_err = (q_lo - q_ex).abs() / q_ex;
-
     let mut t_err_max = 0.0f64;
     for j in 0..ny {
         let c = mesh.idx_raw(ng + 1, j + ng, ng);
@@ -336,31 +654,8 @@ fn run_couette_fraction(
         ng: 1,
         ..Default::default()
     };
-    let mesh_for_pts = UniformMesh::from_config(&mesh_cfg);
-    let v_cell = dy * dy * lz;
-
-    let sub_y = 2usize;
-    let dsy = dy / sub_y as f64;
-    let mut points = Vec::new();
-    let mut solid_temps = Vec::new();
-    let mut point_indices = Vec::new();
-    let mut id = 0u64;
-    for j in 0..(ny_solid * sub_y) {
-        let y = -h_solid + (j as f64 + 0.5) * dsy;
-        for i in 0..3 {
-            let x = (i as f64 + 0.5) * dy;
-            points.push(PeriPoint {
-                id,
-                pos: [x, y, 0.5 * lz],
-                vel: [0.0, 0.0, 0.0],
-                volume: (1.0 - eps_min) * v_cell / sub_y as f64,
-            });
-            solid_temps.push(COUETTE_T0);
-            point_indices.push(id as usize);
-            id += 1;
-        }
-    }
-
+    let (points, solid_temps, point_indices) =
+        make_couette_slab_points(ny_solid, 2, dy, lz, eps_min, COUETTE_T0);
     let por_cfg = PorosityConfig {
         kernel,
         wrap: BoundaryWrap {
@@ -368,23 +663,13 @@ fn run_couette_fraction(
         },
         eps_min,
     };
+    let mesh_for_pts = UniformMesh::from_config(&mesh_cfg);
     let mut por_init = PorosityField::default();
     deposit_solid_fraction(&mesh_for_pts, &points, &mut por_init, por_cfg);
     let ng = mesh_for_pts.n_ghost();
     let eps_profile: Vec<f64> = (0..ny_total)
         .map(|j| por_init.eps[mesh_for_pts.idx_raw(ng, j + ng, ng)])
         .collect();
-
-    let mut bcs = BoundaryRegistry::default();
-    bcs.set(BoundarySide::XLo, Periodic);
-    bcs.set(BoundarySide::XHi, Periodic);
-    bcs.set(BoundarySide::ZLo, Periodic);
-    bcs.set(BoundarySide::ZHi, Periodic);
-    bcs.set(BoundarySide::YLo, NoSlipWall);
-    bcs.set(
-        BoundarySide::YHi,
-        IsothermalWall::moving(COUETTE_T1, [COUETTE_U, 0.0, 0.0]),
-    );
 
     let init_fn = move |x: [f64; 3]| {
         let y = x[1];
@@ -401,97 +686,29 @@ fn run_couette_fraction(
         gas.prim_to_cons(&PrimVar::new(rho, u, 0.0, 0.0, P0, t)) * eps
     };
 
-    let mut app = App::new();
-    app.add_plugins(FieldDefaultPlugins { mesh: mesh_cfg })
-        .add_plugins(CfdStatePlugin::new(init_fn))
-        .add_plugins(IdealGasPlugin)
-        .add_plugins(PorosityPlugin::pure_gas())
-        .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
-        .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
-        .add_plugins(VolumeAveragedViscousPlugin::<UniformMesh>::new(
-            VolumeAveragedViscousConfig::with_subcell_closure(closure, true),
-        ))
-        .add_plugins(IntegratorPlugin::rk3())
-        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
-            cfl: 0.35,
-            fixed_dt: None,
-            viscous: false,
-        }));
-    app.add_resource(visc);
-    app.add_resource(pr);
-    app.add_resource(por_cfg);
-    app.add_resource(PeriPointSet { points });
-    app.add_resource(PeriPointThermal {
-        point_indices,
-        temps: solid_temps,
-    });
-    app.add_resource(HeatExchangeConfig {
-        correlation: HeatTransferCorrelation::ConstantSurface {
+    let mut app = build_viscous_fraction_app(
+        ViscousFractionAppSpec {
+            mesh_cfg,
+            bcs: couette_bcs(COUETTE_T1, COUETTE_U, None),
+            visc,
+            pr,
+            por_cfg,
+            points,
+            point_indices,
+            solid_temps,
+            closure,
+            sharpening,
             h_sf: h_solid_vol,
-            a_s: 1.0,
-        },
-    });
-    app.add_resource(InterphaseHeatTransfer::default());
-    app.add_resource(CfdEnergySourceField::default());
-    if sharpening.is_enabled() {
-        app.add_resource(sharpening);
-    }
-
-    app.add_plugins(DarcyForchheimerPlugin::uniform(
-        DragConfig {
-            viscosity: COUETTE_MU,
-            integration: DragIntegration::PointImplicit,
-            stage_weights: StageWeightScheme::TvdRk3,
-            include_pressure_grad: true,
-            include_drag_work: true,
-            phi_min: 1.0e-6,
-        },
-        PermeabilityLaw::Constant {
+            drag_mu: COUETTE_MU,
             permeability: permeability_k,
-            forchheimer: 0.0,
+            cfl: 0.35,
+            use_rk3: true,
         },
-    ));
-    app.add_update_system(
-        compute_heat_exchange_all_stages_system.label("peri_cfd_heat_exchange"),
-        MeshScheduleSet::PreFlux,
+        init_fn,
     );
-    app.add_update_system(cfd_energy_source_system::<UniformMesh>, MeshScheduleSet::PostFlux);
-    app.add_plugins(PointImplicitLtnePlugin::<UniformMesh>::new());
-    app.prepare();
-    if let Some(phi_th) = closure.phi_threshold() {
-        app.get_mut_resource(TypeId::of::<VolumeAveragedConfig>())
-            .unwrap()
-            .borrow_mut()
-            .downcast_mut::<VolumeAveragedConfig>()
-            .unwrap()
-            .impermeable_phi_threshold = Some(phi_th);
-    }
 
-    {
-        let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
-        let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
-        let pts = app.get_resource_ref::<PeriPointSet>().unwrap();
-        let mut por = reg.expect_mut::<PorosityField>("PorosityField");
-        deposit_solid_fraction(&mesh, &pts.points, &mut por, por_cfg);
-    }
-
-    let mut prev_t = Vec::new();
     let max_steps = if ny_gas >= 64 { 2_500_000usize } else { 900_000usize };
-    let mut steps = 0usize;
-    for s in 1..=max_steps {
-        app.run();
-        steps = s;
-        if s % 500 == 0 {
-            let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
-            let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
-            let state = reg.expect::<CfdState>("CfdState");
-            let por = reg.expect::<PorosityField>("PorosityField");
-            let dt_max = max_gas_temp_diff(&mesh, &state, Some(&por), &gas, &mut prev_t);
-            if !dt_max.is_finite() || (dt_max < 1.0e-6 && s >= 2000) {
-                break;
-            }
-        }
-    }
+    let steps = run_to_steady_temp(&mut app, &gas, true, max_steps, 1.0e-6, 2000, 0.0);
 
     let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
     let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
@@ -909,80 +1126,27 @@ fn run_flat_plate_fraction(
     let h_stiff = 1.0e4 * k_g / (dy * dy);
     let k_imperm = 1.0e-12;
 
-    let mut app = App::new();
-    app.add_plugins(FieldDefaultPlugins { mesh: mesh_cfg })
-        .add_plugins(CfdStatePlugin::new(init_fn))
-        .add_plugins(IdealGasPlugin)
-        .add_plugins(PorosityPlugin::pure_gas())
-        .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
-        .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
-        .add_plugins(VolumeAveragedViscousPlugin::<UniformMesh>::new(
-            VolumeAveragedViscousConfig::with_subcell_closure(closure, true),
-        ))
-        .add_plugins(IntegratorPlugin::rk3())
-        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
-            cfl: 0.35,
-            fixed_dt: None,
-            viscous: false,
-        }));
-    app.add_resource(visc);
-    app.add_resource(pr);
-    app.add_resource(por_cfg);
-    app.add_resource(PeriPointSet { points });
-    app.add_resource(PeriPointThermal {
-        point_indices,
-        temps: solid_temps,
-    });
-    app.add_resource(HeatExchangeConfig {
-        correlation: HeatTransferCorrelation::ConstantSurface {
+    let mut app = build_viscous_fraction_app(
+        ViscousFractionAppSpec {
+            mesh_cfg,
+            bcs,
+            visc,
+            pr,
+            por_cfg,
+            points,
+            point_indices,
+            solid_temps,
+            closure,
+            sharpening,
             h_sf: h_stiff,
-            a_s: 1.0,
-        },
-    });
-    app.add_resource(InterphaseHeatTransfer::default());
-    app.add_resource(CfdEnergySourceField::default());
-    if sharpening.is_enabled() {
-        app.add_resource(sharpening);
-    }
-    app.add_plugins(DarcyForchheimerPlugin::uniform(
-        DragConfig {
-            viscosity: mu,
-            integration: DragIntegration::PointImplicit,
-            stage_weights: StageWeightScheme::TvdRk3,
-            include_pressure_grad: true,
-            include_drag_work: true,
-            phi_min: 1.0e-6,
-        },
-        PermeabilityLaw::Constant {
+            drag_mu: mu,
             permeability: k_imperm,
-            forchheimer: 0.0,
+            cfl: 0.35,
+            use_rk3: true,
         },
-    ));
-    app.add_update_system(
-        compute_heat_exchange_all_stages_system.label("peri_cfd_heat_exchange"),
-        MeshScheduleSet::PreFlux,
+        init_fn,
     );
-    app.add_update_system(cfd_energy_source_system::<UniformMesh>, MeshScheduleSet::PostFlux);
-    app.add_plugins(PointImplicitLtnePlugin::<UniformMesh>::new());
-    app.prepare();
-    if let Some(phi_th) = closure.phi_threshold() {
-        app.get_mut_resource(TypeId::of::<VolumeAveragedConfig>())
-            .unwrap()
-            .borrow_mut()
-            .downcast_mut::<VolumeAveragedConfig>()
-            .unwrap()
-            .impermeable_phi_threshold = Some(phi_th);
-    }
 
-    {
-        let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
-        let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
-        let pts = app.get_resource_ref::<PeriPointSet>().unwrap();
-        let mut por = reg.expect_mut::<PorosityField>("PorosityField");
-        deposit_solid_fraction(&mesh, &pts.points, &mut por, por_cfg);
-    }
-
-    let mut prev_t = Vec::new();
     let max_steps = if ny_gas >= 72 {
         360_000usize
     } else if ny_gas >= 48 {
@@ -990,21 +1154,7 @@ fn run_flat_plate_fraction(
     } else {
         120_000usize
     };
-    let mut steps = 0usize;
-    for s in 1..=max_steps {
-        app.run();
-        steps = s;
-        if s % 500 == 0 {
-            let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
-            let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
-            let state = reg.expect::<CfdState>("CfdState");
-            let por = reg.expect::<PorosityField>("PorosityField");
-            let dt_max = max_gas_temp_diff(&mesh, &state, Some(&por), &gas, &mut prev_t);
-            if dt_max < 1.0e-5 && s >= 3000 {
-                break;
-            }
-        }
-    }
+    let steps = run_to_steady_temp(&mut app, &gas, true, max_steps, 1.0e-5, 3000, 0.0);
 
     let heat_out = app.get_resource_ref::<InterphaseHeatTransfer>().unwrap();
     let cfd_src = app.get_resource_ref::<CfdEnergySourceField>().unwrap();
@@ -1097,44 +1247,12 @@ fn run_cylinder_ibm_ref(nx: usize, ny: usize) {
     let visc = Viscosity::Constant(mu);
     let pr = Prandtl(PR);
 
+    let (mesh_cfg, dx, dy, lz, bcs) = cyl_mesh_and_bcs(nx, ny, rho_inf, u_inf, CYL_P_INF);
     let x_lo = -0.15;
     let x_hi = 0.10;
-    let y_lo = 0.0;
-    let y_hi = 0.15;
-    let dx = (x_hi - x_lo) / nx as f64;
-    let dy = (y_hi - y_lo) / ny as f64;
-    let lz = dx;
-
-    let mesh_cfg = UniformMeshConfig {
-        nx,
-        ny,
-        nz: 1,
-        bounds_lo: [x_lo, y_lo, 0.0],
-        bounds_hi: [x_hi, y_hi, lz],
-        ng: 1,
-        ..Default::default()
-    };
-
     let u_inf_cons = gas.prim_to_cons(&PrimVar::new(
         rho_inf, u_inf, 0.0, 0.0, CYL_P_INF, CYL_T_INF,
     ));
-
-    let mut bcs = BoundaryRegistry::default();
-    bcs.set(
-        BoundarySide::XLo,
-        SupersonicInflow {
-            rho: rho_inf,
-            u: u_inf,
-            v: 0.0,
-            w: 0.0,
-            p: CYL_P_INF,
-        },
-    );
-    bcs.set(BoundarySide::XHi, SupersonicOutflow);
-    bcs.set(BoundarySide::YHi, SupersonicOutflow);
-    bcs.set(BoundarySide::YLo, Symmetry);
-    bcs.set(BoundarySide::ZLo, Periodic);
-    bcs.set(BoundarySide::ZHi, Periodic);
 
     let cyl = Cylinder {
         center_xy: [0.0, 0.0],
@@ -1163,17 +1281,7 @@ fn run_cylinder_ibm_ref(nx: usize, ny: usize) {
     let t_ft = (x_hi - x_lo) / u_inf;
     let t_target = 5.0 * t_ft;
     let mut prev_t = Vec::new();
-    let default_max_steps = if nx >= 120 {
-        500_000usize
-    } else if nx >= 80 {
-        220_000usize
-    } else {
-        60_000usize
-    };
-    let max_steps = std::env::var("BENCH_F6_CYL_MAX_STEPS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(default_max_steps);
+    let max_steps = cyl_max_steps(nx, 60_000);
     let diag = std::env::var("BENCH_F6_DIAG").is_ok();
     let mut steps = 0usize;
     for s in 1..=max_steps {
@@ -1335,51 +1443,9 @@ fn run_cylinder_fraction(
     let x_lo = -0.15;
     let x_hi = 0.10;
     let y_lo = 0.0;
-    let y_hi = 0.15;
-    let dx = (x_hi - x_lo) / nx as f64;
-    let dy = (y_hi - y_lo) / ny as f64;
-    let lz = dx;
-
-    let mesh_cfg = UniformMeshConfig {
-        nx,
-        ny,
-        nz: 1,
-        bounds_lo: [x_lo, y_lo, 0.0],
-        bounds_hi: [x_hi, y_hi, lz],
-        ng: 1,
-        ..Default::default()
-    };
-    let mesh_for_pts = UniformMesh::from_config(&mesh_cfg);
-
-    let sub = 2usize;
-    let dsx = dx / sub as f64;
-    let dsy = dy / sub as f64;
-    let v_sub = dsx * dsy * lz;
-    let mut points = Vec::new();
-    let mut solid_temps = Vec::new();
-    let mut point_indices = Vec::new();
-    let mut id = 0u64;
-    for j in 0..(ny * sub) {
-        let y = y_lo + (j as f64 + 0.5) * dsy;
-        if y > CYL_R + dy {
-            continue;
-        }
-        for i in 0..(nx * sub) {
-            let x = x_lo + (i as f64 + 0.5) * dsx;
-            if x * x + y * y <= CYL_R * CYL_R {
-                points.push(PeriPoint {
-                    id,
-                    pos: [x, y, 0.5 * lz],
-                    vel: [0.0, 0.0, 0.0],
-                    volume: (1.0 - eps_min) * v_sub,
-                });
-                solid_temps.push(cyl_t_wall());
-                point_indices.push(id as usize);
-                id += 1;
-            }
-        }
-    }
-
+    let (mesh_cfg, dx, dy, lz, bcs) = cyl_mesh_and_bcs(nx, ny, rho_inf, u_inf, CYL_P_INF);
+    let (points, solid_temps, point_indices) =
+        make_cyl_points(nx, ny, dx, dy, lz, eps_min, cyl_t_wall());
     let por_cfg = PorosityConfig {
         kernel,
         wrap: BoundaryWrap {
@@ -1387,38 +1453,10 @@ fn run_cylinder_fraction(
         },
         eps_min,
     };
-    let mut por_init = PorosityField::default();
-    deposit_solid_fraction(&mesh_for_pts, &points, &mut por_init, por_cfg);
-    let ng = mesh_for_pts.n_ghost();
-
+    let eps_grid = cyl_eps_grid(&mesh_cfg, &points, por_cfg);
     let u_inf_cons = gas.prim_to_cons(&PrimVar::new(
         rho_inf, u_inf, 0.0, 0.0, CYL_P_INF, CYL_T_INF,
     ));
-
-    let mut bcs = BoundaryRegistry::default();
-    bcs.set(
-        BoundarySide::XLo,
-        SupersonicInflow {
-            rho: rho_inf,
-            u: u_inf,
-            v: 0.0,
-            w: 0.0,
-            p: CYL_P_INF,
-        },
-    );
-    bcs.set(BoundarySide::XHi, SupersonicOutflow);
-    bcs.set(BoundarySide::YHi, SupersonicOutflow);
-    bcs.set(BoundarySide::YLo, Symmetry);
-    bcs.set(BoundarySide::ZLo, Periodic);
-    bcs.set(BoundarySide::ZHi, Periodic);
-
-    let eps_grid: Vec<f64> = (0..ny)
-        .flat_map(|j| {
-            let por_ref = &por_init;
-            let mesh_ref = &mesh_for_pts;
-            (0..nx).map(move |i| por_ref.eps[mesh_ref.idx_raw(i + ng, j + ng, ng)])
-        })
-        .collect();
 
     let init_fn = move |x: [f64; 3]| {
         let i = (((x[0] - x_lo) / dx).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
@@ -1438,94 +1476,31 @@ fn run_cylinder_fraction(
 
     let h_stiff = 1.0e4 * k_g / (dx * dx);
     let k_imperm = 1.0e-12;
-
-    let mut app = App::new();
-    app.add_plugins(FieldDefaultPlugins { mesh: mesh_cfg })
-        .add_plugins(CfdStatePlugin::new(init_fn))
-        .add_plugins(IdealGasPlugin)
-        .add_plugins(PorosityPlugin::pure_gas())
-        .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
-        .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
-        .add_plugins(VolumeAveragedViscousPlugin::<UniformMesh>::new(
-            VolumeAveragedViscousConfig::with_subcell_closure(closure, true),
-        ))
-        .add_plugins(IntegratorPlugin::rk3())
-        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
-            cfl: 0.30,
-            fixed_dt: None,
-            viscous: false,
-        }));
-    app.add_resource(visc);
-    app.add_resource(pr);
-    app.add_resource(por_cfg);
-    app.add_resource(PeriPointSet { points });
-    app.add_resource(PeriPointThermal {
-        point_indices,
-        temps: solid_temps,
-    });
-    app.add_resource(HeatExchangeConfig {
-        correlation: HeatTransferCorrelation::ConstantSurface {
+    let mut app = build_viscous_fraction_app(
+        ViscousFractionAppSpec {
+            mesh_cfg,
+            bcs,
+            visc,
+            pr,
+            por_cfg,
+            points,
+            point_indices,
+            solid_temps,
+            closure,
+            sharpening,
             h_sf: h_stiff,
-            a_s: 1.0,
-        },
-    });
-    app.add_resource(InterphaseHeatTransfer::default());
-    app.add_resource(CfdEnergySourceField::default());
-    if sharpening.is_enabled() {
-        app.add_resource(sharpening);
-    }
-    app.add_plugins(DarcyForchheimerPlugin::uniform(
-        DragConfig {
-            viscosity: mu,
-            integration: DragIntegration::PointImplicit,
-            stage_weights: StageWeightScheme::TvdRk3,
-            include_pressure_grad: true,
-            include_drag_work: true,
-            phi_min: 1.0e-6,
-        },
-        PermeabilityLaw::Constant {
+            drag_mu: mu,
             permeability: k_imperm,
-            forchheimer: 0.0,
+            cfl: 0.30,
+            use_rk3: true,
         },
-    ));
-    app.add_update_system(
-        compute_heat_exchange_all_stages_system.label("peri_cfd_heat_exchange"),
-        MeshScheduleSet::PreFlux,
+        init_fn,
     );
-    app.add_update_system(cfd_energy_source_system::<UniformMesh>, MeshScheduleSet::PostFlux);
-    app.add_plugins(PointImplicitLtnePlugin::<UniformMesh>::new());
-    app.prepare();
-    if let Some(phi_th) = closure.phi_threshold() {
-        app.get_mut_resource(TypeId::of::<VolumeAveragedConfig>())
-            .unwrap()
-            .borrow_mut()
-            .downcast_mut::<VolumeAveragedConfig>()
-            .unwrap()
-            .impermeable_phi_threshold = Some(phi_th);
-    }
-
-    {
-        let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
-        let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
-        let pts = app.get_resource_ref::<PeriPointSet>().unwrap();
-        let mut por = reg.expect_mut::<PorosityField>("PorosityField");
-        deposit_solid_fraction(&mesh, &pts.points, &mut por, por_cfg);
-    }
 
     let t_ft = (x_hi - x_lo) / u_inf;
     let t_target = 5.0 * t_ft;
     let mut prev_t = Vec::new();
-    let default_max_steps = if nx >= 120 {
-        500_000usize
-    } else if nx >= 80 {
-        220_000usize
-    } else {
-        60_000usize
-    };
-    let max_steps = std::env::var("BENCH_F6_CYL_MAX_STEPS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(default_max_steps);
+    let max_steps = cyl_max_steps(nx, 60_000);
     let diag = std::env::var("BENCH_F6_DIAG").is_ok();
     let mut steps = 0usize;
     let debug_nan = std::env::var("BENCH_F6_DEBUG_NAN").is_ok();
@@ -1850,77 +1825,26 @@ fn run_energy_conservation() {
                 gas.prim_to_cons(&PrimVar::new(rho, u, 0.0, 0.0, P0, t)) * eps
             };
 
-            let mut app = App::new();
-            app.add_plugins(FieldDefaultPlugins { mesh: mesh_cfg.clone() })
-                .add_plugins(CfdStatePlugin::new(init_fn))
-                .add_plugins(IdealGasPlugin)
-                .add_plugins(PorosityPlugin::pure_gas())
-                .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
-                .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
-                .add_plugins(VolumeAveragedViscousPlugin::<UniformMesh>::new(
-                    VolumeAveragedViscousConfig::with_subcell_closure(closure, false),
-                ))
-                .add_plugins(IntegratorPlugin::euler())
-                .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
-                    cfl: 0.2,
-                    fixed_dt: None,
-                    viscous: false,
-                }));
-            app.add_resource(visc);
-            app.add_resource(pr);
-            app.add_resource(por_cfg);
-            app.add_resource(PeriPointSet { points });
-            app.add_resource(PeriPointThermal {
-                point_indices,
-                temps: solid_temps,
-            });
-            app.add_resource(HeatExchangeConfig {
-                correlation: HeatTransferCorrelation::ConstantSurface {
+            let mut app = build_viscous_fraction_app(
+                ViscousFractionAppSpec {
+                    mesh_cfg: mesh_cfg.clone(),
+                    bcs,
+                    visc,
+                    pr,
+                    por_cfg,
+                    points,
+                    point_indices,
+                    solid_temps,
+                    closure,
+                    sharpening,
                     h_sf: 1.0e5,
-                    a_s: 1.0,
-                },
-            });
-            app.add_resource(InterphaseHeatTransfer::default());
-            app.add_resource(CfdEnergySourceField::default());
-            if sharpening.is_enabled() {
-                app.add_resource(sharpening);
-            }
-            app.add_plugins(DarcyForchheimerPlugin::uniform(
-                DragConfig {
-                    viscosity: 0.05,
-                    integration: DragIntegration::PointImplicit,
-                    stage_weights: StageWeightScheme::TvdRk3,
-                    include_pressure_grad: true,
-                    include_drag_work: true,
-                    phi_min: 1.0e-6,
-                },
-                PermeabilityLaw::Constant {
+                    drag_mu: 0.05,
                     permeability: 1.0e-8,
-                    forchheimer: 0.0,
+                    cfl: 0.2,
+                    use_rk3: false,
                 },
-            ));
-            app.add_update_system(
-                compute_heat_exchange_all_stages_system.label("peri_cfd_heat_exchange"),
-                MeshScheduleSet::PreFlux,
+                init_fn,
             );
-            app.add_update_system(cfd_energy_source_system::<UniformMesh>, MeshScheduleSet::PostFlux);
-            app.prepare();
-            if let Some(phi_th) = closure.phi_threshold() {
-                app.get_mut_resource(TypeId::of::<VolumeAveragedConfig>())
-                    .unwrap()
-                    .borrow_mut()
-                    .downcast_mut::<VolumeAveragedConfig>()
-                    .unwrap()
-                    .impermeable_phi_threshold = Some(phi_th);
-            }
-
-            {
-                let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
-                let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
-                let pts = app.get_resource_ref::<PeriPointSet>().unwrap();
-                let mut por = reg.expect_mut::<PorosityField>("PorosityField");
-                deposit_solid_fraction(&mesh, &pts.points, &mut por, por_cfg);
-            }
 
             let e0 = {
                 let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
@@ -2099,17 +2023,11 @@ fn run_energy_conservation_sutherland() {
             }
         }
         let n_pts = points.len();
-        let domain = Domain {
-            boundaries_low: [0.0, 0.0, 0.0],
-            boundaries_high: [nx as f64 * dx, ny as f64 * dx, dx],
-            size: [nx as f64 * dx, ny as f64 * dx, dx],
-            boundary_type: [
-                BoundaryType::Periodic,
-                BoundaryType::Fixed,
-                BoundaryType::Fixed,
-            ],
-            ..Default::default()
-        };
+        let domain = make_box_domain(
+            [0.0, 0.0, 0.0],
+            [nx as f64 * dx, ny as f64 * dx, dx],
+            [true, false, false],
+        );
         let th_cfg = ThermalConfig {
             dim: Dim::Two,
             conductivity: k_s,
@@ -2121,22 +2039,8 @@ fn run_energy_conservation_sutherland() {
             ..Default::default()
         };
         let mut peri = build_peri_thermal_subapp(&points, rho_s, 1.0e-7, th_cfg, 2.51 * ds, domain);
-        {
-            let cell = peri
-                .get_mut_resource(TypeId::of::<PeriSolidFraction>())
-                .unwrap();
-            *cell
-                .borrow_mut()
-                .downcast_mut::<PeriSolidFraction>()
-                .unwrap() = PeriSolidFraction::uniform(phi_solid);
-        }
-        {
-            let reg = peri.get_resource_ref::<AtomDataRegistry>().unwrap();
-            let mut th = reg.expect_mut::<PeriThermalAtom>("energy_cons_sutherland");
-            for (i, &t) in solid_temps.iter().enumerate() {
-                th.temperature[i] = t;
-            }
-        }
+        set_peri_solid_fraction(&mut peri, PeriSolidFraction::uniform(phi_solid));
+        set_peri_temperatures(&mut peri, &solid_temps);
         peri.prepare();
 
         let por_cfg = PorosityConfig {
@@ -2171,79 +2075,26 @@ fn run_energy_conservation_sutherland() {
             gas.prim_to_cons(&PrimVar::new(rho, u, 0.0, 0.0, P0, t)) * eps
         };
 
-        let mut app = App::new();
-        app.add_plugins(FieldDefaultPlugins {
-            mesh: mesh_cfg.clone(),
-        })
-        .add_plugins(CfdStatePlugin::new(init_fn))
-        .add_plugins(IdealGasPlugin)
-        .add_plugins(PorosityPlugin::pure_gas())
-        .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
-        .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
-        .add_plugins(VolumeAveragedViscousPlugin::<UniformMesh>::new(
-            VolumeAveragedViscousConfig::with_subcell_closure(closure, false),
-        ))
-        .add_plugins(IntegratorPlugin::euler())
-        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
-            cfl: 0.2,
-            fixed_dt: None,
-            viscous: false,
-        }));
-        app.add_resource(visc);
-        app.add_resource(pr);
-        app.add_resource(por_cfg);
-        app.add_resource(PeriPointSet { points });
-        app.add_resource(PeriPointThermal {
-            point_indices,
-            temps: solid_temps,
-        });
-        app.add_resource(HeatExchangeConfig {
-            correlation: HeatTransferCorrelation::ConstantSurface {
+        let mut app = build_viscous_fraction_app(
+            ViscousFractionAppSpec {
+                mesh_cfg: mesh_cfg.clone(),
+                bcs,
+                visc,
+                pr,
+                por_cfg,
+                points,
+                point_indices,
+                solid_temps,
+                closure,
+                sharpening,
                 h_sf: 1.0e5,
-                a_s: 1.0,
-            },
-        });
-        app.add_resource(InterphaseHeatTransfer::default());
-        app.add_resource(CfdEnergySourceField::default());
-        app.add_resource(sharpening);
-        app.add_plugins(DarcyForchheimerPlugin::uniform(
-            DragConfig {
-                viscosity: sutherland_viscosity(300.0),
-                integration: DragIntegration::PointImplicit,
-                stage_weights: StageWeightScheme::TvdRk3,
-                include_pressure_grad: true,
-                include_drag_work: true,
-                phi_min: 1.0e-6,
-            },
-            PermeabilityLaw::Constant {
+                drag_mu: sutherland_viscosity(300.0),
                 permeability: 1.0e-8,
-                forchheimer: 0.0,
+                cfl: 0.2,
+                use_rk3: false,
             },
-        ));
-        app.add_update_system(
-            compute_heat_exchange_all_stages_system.label("peri_cfd_heat_exchange"),
-            MeshScheduleSet::PreFlux,
+            init_fn,
         );
-        app.add_update_system(
-            cfd_energy_source_system::<UniformMesh>,
-            MeshScheduleSet::PostFlux,
-        );
-        app.prepare();
-        if let Some(phi_th) = closure.phi_threshold() {
-            app.get_mut_resource(TypeId::of::<VolumeAveragedConfig>())
-                .unwrap()
-                .borrow_mut()
-                .downcast_mut::<VolumeAveragedConfig>()
-                .unwrap()
-                .impermeable_phi_threshold = Some(phi_th);
-        }
-        {
-            let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
-            let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
-            let pts = app.get_resource_ref::<PeriPointSet>().unwrap();
-            let mut por = reg.expect_mut::<PorosityField>("PorosityField");
-            deposit_solid_fraction(&mesh, &pts.points, &mut por, por_cfg);
-        }
         let _ = v_cell;
 
         let total_e = |cfd_app: &App, peri_app: &App| -> f64 {
@@ -2296,86 +2147,18 @@ fn run_energy_conservation_sutherland() {
 
 fn run_couette_suth_ref(ny: usize) {
     let t0 = Instant::now();
-    let gas = IdealGas::air();
-    let visc = Viscosity::Sutherland;
-    let pr = Prandtl(PR);
     let (q_ex, tau_ex) = couette_suth_exact(SUTH_COUETTE_T0);
-
-    let dy = SUTH_COUETTE_H / ny as f64;
-    let lx = 3.0 * dy;
-    let lz = dy;
-    let mesh_cfg = UniformMeshConfig {
-        nx: 3,
+    let (_app, q_lo, tau_lo, steps) = run_couette_sharp_impl(
         ny,
-        nz: 1,
-        bounds_lo: [0.0, 0.0, 0.0],
-        bounds_hi: [lx, SUTH_COUETTE_H, lz],
-        ng: 1,
-        ..Default::default()
-    };
-
-    let mut bcs = BoundaryRegistry::default();
-    bcs.set(BoundarySide::XLo, Periodic);
-    bcs.set(BoundarySide::XHi, Periodic);
-    bcs.set(BoundarySide::ZLo, Periodic);
-    bcs.set(BoundarySide::ZHi, Periodic);
-    bcs.set(BoundarySide::YLo, IsothermalWall::stationary(SUTH_COUETTE_T0));
-    bcs.set(
-        BoundarySide::YHi,
-        IsothermalWall::moving(SUTH_COUETTE_T1, [SUTH_COUETTE_U, 0.0, 0.0]),
+        SUTH_COUETTE_H,
+        SUTH_COUETTE_P0,
+        SUTH_COUETTE_T0,
+        SUTH_COUETTE_T1,
+        SUTH_COUETTE_U,
+        Viscosity::Sutherland,
+        400_000,
+        1.0e-5,
     );
-
-    let init_fn = move |x: [f64; 3]| {
-        let eta = (x[1] / SUTH_COUETTE_H).clamp(0.0, 1.0);
-        let u = SUTH_COUETTE_U * eta;
-        let t = SUTH_COUETTE_T0 + (SUTH_COUETTE_T1 - SUTH_COUETTE_T0) * eta;
-        let rho = SUTH_COUETTE_P0 / (R_GAS_AIR * t);
-        gas.prim_to_cons(&PrimVar::new(rho, u, 0.0, 0.0, SUTH_COUETTE_P0, t))
-    };
-
-    let mut app = App::new();
-    app.add_plugins(FieldDefaultPlugins { mesh: mesh_cfg })
-        .add_plugins(CfdStatePlugin::new(init_fn))
-        .add_plugins(IdealGasPlugin)
-        .add_plugins(StructuredBoundaryPlugin::<UniformMesh>::new(bcs))
-        .add_plugins(IntegratorPlugin::rk3())
-        .add_plugins(FluxPlugin::<UniformMesh>::hllc())
-        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
-            cfl: 0.4,
-            fixed_dt: None,
-            viscous: true,
-        }));
-    app.add_resource(visc);
-    app.add_resource(pr);
-    app.prepare();
-
-    let mut prev_t = Vec::new();
-    let max_steps = 400_000usize;
-    let mut steps = 0usize;
-    for s in 1..=max_steps {
-        app.run();
-        steps = s;
-        if s % 500 == 0 {
-            let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
-            let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
-            let state = reg.expect::<CfdState>("CfdState");
-            let dt_max = max_gas_temp_diff(&mesh, &state, None, &gas, &mut prev_t);
-            if dt_max < 1.0e-5 && s >= 2000 {
-                break;
-            }
-        }
-    }
-
-    let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
-    let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
-    let state = reg.expect::<CfdState>("CfdState");
-    let cells = viscous_cell_states_pr(&*mesh, &state.u, None, &gas, &visc, pr);
-    let ng = mesh.n_ghost();
-    let c_lo_ghost = mesh.idx_raw(ng + 1, ng - 1, ng);
-    let c_lo_int = mesh.idx_raw(ng + 1, ng, ng);
-    let f_lo = viscous_face_flux(1, &cells[c_lo_ghost], &cells[c_lo_int], dy);
-    let q_lo = -f_lo.heat;
-    let tau_lo = f_lo.stress[0];
     let q_rel_err = (q_lo - q_ex) / q_ex;
     let tau_rel_err = (tau_lo - tau_ex) / tau_ex;
 
@@ -2402,7 +2185,6 @@ fn run_couette_suth_frac(ny_gas: usize, kernel: DepositionKernel) {
     let lx = 3.0 * dy;
     let lz = dy;
     let area_wall = lx * lz;
-    let v_cell = dy * dy * lz;
 
     let mesh_cfg = UniformMeshConfig {
         nx: 3,
@@ -2413,30 +2195,8 @@ fn run_couette_suth_frac(ny_gas: usize, kernel: DepositionKernel) {
         ng: 1,
         ..Default::default()
     };
-    let mesh_for_pts = UniformMesh::from_config(&mesh_cfg);
-
-    let sub_y = 2usize;
-    let dsy = dy / sub_y as f64;
-    let mut points = Vec::new();
-    let mut solid_temps = Vec::new();
-    let mut point_indices = Vec::new();
-    let mut id = 0u64;
-    for j in 0..(ny_solid * sub_y) {
-        let y = -h_solid + (j as f64 + 0.5) * dsy;
-        for i in 0..3 {
-            let x = (i as f64 + 0.5) * dy;
-            points.push(PeriPoint {
-                id,
-                pos: [x, y, 0.5 * lz],
-                vel: [0.0, 0.0, 0.0],
-                volume: (1.0 - eps_min) * v_cell / sub_y as f64,
-            });
-            solid_temps.push(SUTH_COUETTE_T0);
-            point_indices.push(id as usize);
-            id += 1;
-        }
-    }
-
+    let (points, solid_temps, point_indices) =
+        make_couette_slab_points(ny_solid, 2, dy, lz, eps_min, SUTH_COUETTE_T0);
     let por_cfg = PorosityConfig {
         kernel,
         wrap: BoundaryWrap {
@@ -2444,23 +2204,13 @@ fn run_couette_suth_frac(ny_gas: usize, kernel: DepositionKernel) {
         },
         eps_min,
     };
+    let mesh_for_pts = UniformMesh::from_config(&mesh_cfg);
     let mut por_init = PorosityField::default();
     deposit_solid_fraction(&mesh_for_pts, &points, &mut por_init, por_cfg);
     let ng = mesh_for_pts.n_ghost();
     let eps_profile: Vec<f64> = (0..ny_total)
         .map(|j| por_init.eps[mesh_for_pts.idx_raw(ng, j + ng, ng)])
         .collect();
-
-    let mut bcs = BoundaryRegistry::default();
-    bcs.set(BoundarySide::XLo, Periodic);
-    bcs.set(BoundarySide::XHi, Periodic);
-    bcs.set(BoundarySide::ZLo, Periodic);
-    bcs.set(BoundarySide::ZHi, Periodic);
-    bcs.set(BoundarySide::YLo, NoSlipWall);
-    bcs.set(
-        BoundarySide::YHi,
-        IsothermalWall::moving(SUTH_COUETTE_T1, [SUTH_COUETTE_U, 0.0, 0.0]),
-    );
 
     let init_fn = move |x: [f64; 3]| {
         let y = x[1];
@@ -2478,99 +2228,28 @@ fn run_couette_suth_frac(ny_gas: usize, kernel: DepositionKernel) {
     };
 
     let k_ref = thermal_conductivity_pr(sutherland_viscosity(SUTH_COUETTE_T1), GAMMA, R_GAS_AIR, pr);
-    let h_stiff = 1.0e4 * k_ref / (dy * dy);
-    let k_imperm = (1.0e-5 * SUTH_COUETTE_H).powi(2);
-
-    let mut app = App::new();
-    app.add_plugins(FieldDefaultPlugins { mesh: mesh_cfg })
-        .add_plugins(CfdStatePlugin::new(init_fn))
-        .add_plugins(IdealGasPlugin)
-        .add_plugins(PorosityPlugin::pure_gas())
-        .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
-        .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
-        .add_plugins(VolumeAveragedViscousPlugin::<UniformMesh>::new(
-            VolumeAveragedViscousConfig::with_subcell_closure(closure, true),
-        ))
-        .add_plugins(IntegratorPlugin::rk3())
-        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+    let mut app = build_viscous_fraction_app(
+        ViscousFractionAppSpec {
+            mesh_cfg,
+            bcs: couette_bcs(SUTH_COUETTE_T1, SUTH_COUETTE_U, None),
+            visc,
+            pr,
+            por_cfg,
+            points,
+            point_indices,
+            solid_temps,
+            closure,
+            sharpening,
+            h_sf: 1.0e4 * k_ref / (dy * dy),
+            drag_mu: sutherland_viscosity(SUTH_COUETTE_T0),
+            permeability: (1.0e-5 * SUTH_COUETTE_H).powi(2),
             cfl: 0.35,
-            fixed_dt: None,
-            viscous: false,
-        }));
-    app.add_resource(visc);
-    app.add_resource(pr);
-    app.add_resource(por_cfg);
-    app.add_resource(PeriPointSet { points });
-    app.add_resource(PeriPointThermal {
-        point_indices,
-        temps: solid_temps,
-    });
-    app.add_resource(HeatExchangeConfig {
-        correlation: HeatTransferCorrelation::ConstantSurface {
-            h_sf: h_stiff,
-            a_s: 1.0,
+            use_rk3: true,
         },
-    });
-    app.add_resource(InterphaseHeatTransfer::default());
-    app.add_resource(CfdEnergySourceField::default());
-    app.add_resource(sharpening);
-    app.add_plugins(DarcyForchheimerPlugin::uniform(
-        DragConfig {
-            viscosity: sutherland_viscosity(SUTH_COUETTE_T0),
-            integration: DragIntegration::PointImplicit,
-            stage_weights: StageWeightScheme::TvdRk3,
-            include_pressure_grad: true,
-            include_drag_work: true,
-            phi_min: 1.0e-6,
-        },
-        PermeabilityLaw::Constant {
-            permeability: k_imperm,
-            forchheimer: 0.0,
-        },
-    ));
-    app.add_update_system(
-        compute_heat_exchange_all_stages_system.label("peri_cfd_heat_exchange"),
-        MeshScheduleSet::PreFlux,
+        init_fn,
     );
-    app.add_update_system(
-        cfd_energy_source_system::<UniformMesh>,
-        MeshScheduleSet::PostFlux,
-    );
-    app.add_plugins(PointImplicitLtnePlugin::<UniformMesh>::new());
-    app.prepare();
-    if let Some(phi_th) = closure.phi_threshold() {
-        app.get_mut_resource(TypeId::of::<VolumeAveragedConfig>())
-            .unwrap()
-            .borrow_mut()
-            .downcast_mut::<VolumeAveragedConfig>()
-            .unwrap()
-            .impermeable_phi_threshold = Some(phi_th);
-    }
-    {
-        let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
-        let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
-        let pts = app.get_resource_ref::<PeriPointSet>().unwrap();
-        let mut por = reg.expect_mut::<PorosityField>("PorosityField");
-        deposit_solid_fraction(&mesh, &pts.points, &mut por, por_cfg);
-    }
 
-    let mut prev_t = Vec::new();
-    let max_steps = 400_000usize;
-    let mut steps = 0usize;
-    for s in 1..=max_steps {
-        app.run();
-        steps = s;
-        if s % 500 == 0 {
-            let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
-            let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
-            let state = reg.expect::<CfdState>("CfdState");
-            let por = reg.expect::<PorosityField>("PorosityField");
-            let dt_max = max_gas_temp_diff(&mesh, &state, Some(&por), &gas, &mut prev_t);
-            if !dt_max.is_finite() || (dt_max < 1.0e-5 && s >= 2000) {
-                break;
-            }
-        }
-    }
+    let steps = run_to_steady_temp(&mut app, &gas, true, 400_000, 1.0e-5, 2000, 0.0);
 
     let heat_out = app.get_resource_ref::<InterphaseHeatTransfer>().unwrap();
     let cfd_src = app.get_resource_ref::<CfdEnergySourceField>().unwrap();
@@ -2628,45 +2307,12 @@ fn run_cylinder_suth_ibm_ref(nx: usize, ny: usize) {
     let (rho_inf, p_inf, u_inf, q_fr, _t_stag) = cyl_suth_freestream_and_fay_riddell();
     let visc = Viscosity::Sutherland;
     let pr = Prandtl(PR);
-
     let x_lo = -0.15;
     let x_hi = 0.10;
-    let y_lo = 0.0;
-    let y_hi = 0.15;
-    let dx = (x_hi - x_lo) / nx as f64;
-    let dy = (y_hi - y_lo) / ny as f64;
-    let lz = dx;
-
-    let mesh_cfg = UniformMeshConfig {
-        nx,
-        ny,
-        nz: 1,
-        bounds_lo: [x_lo, y_lo, 0.0],
-        bounds_hi: [x_hi, y_hi, lz],
-        ng: 1,
-        ..Default::default()
-    };
-
+    let (mesh_cfg, dx, dy, lz, bcs) = cyl_mesh_and_bcs(nx, ny, rho_inf, u_inf, p_inf);
     let u_inf_cons = gas.prim_to_cons(&PrimVar::new(
         rho_inf, u_inf, 0.0, 0.0, p_inf, CYL_T_INF,
     ));
-
-    let mut bcs = BoundaryRegistry::default();
-    bcs.set(
-        BoundarySide::XLo,
-        SupersonicInflow {
-            rho: rho_inf,
-            u: u_inf,
-            v: 0.0,
-            w: 0.0,
-            p: p_inf,
-        },
-    );
-    bcs.set(BoundarySide::XHi, SupersonicOutflow);
-    bcs.set(BoundarySide::YHi, SupersonicOutflow);
-    bcs.set(BoundarySide::YLo, Symmetry);
-    bcs.set(BoundarySide::ZLo, Periodic);
-    bcs.set(BoundarySide::ZHi, Periodic);
 
     let cyl = Cylinder {
         center_xy: [0.0, 0.0],
@@ -2692,35 +2338,16 @@ fn run_cylinder_suth_ibm_ref(nx: usize, ny: usize) {
     app.add_resource(pr);
     app.prepare();
 
-    let t_ft = (x_hi - x_lo) / u_inf;
-    let t_target = 5.0 * t_ft;
-    let mut prev_t = Vec::new();
-    let default_max_steps = if nx >= 120 {
-        500_000usize
-    } else if nx >= 80 {
-        220_000usize
-    } else {
-        60_000usize
-    };
-    let max_steps = std::env::var("BENCH_F6_CYL_MAX_STEPS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(default_max_steps);
-    let mut steps = 0usize;
-    for s in 1..=max_steps {
-        app.run();
-        steps = s;
-        if s % 500 == 0 {
-            let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
-            let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
-            let state = reg.expect::<CfdState>("CfdState");
-            let solver = app.get_resource_ref::<SolverState>().unwrap();
-            let dt_max = max_gas_temp_diff(&mesh, &state, None, &gas, &mut prev_t);
-            if solver.time >= t_target && dt_max < 1.0e-3 && s >= 2000 {
-                break;
-            }
-        }
-    }
+    let t_target = 5.0 * (x_hi - x_lo) / u_inf;
+    let steps = run_to_steady_temp(
+        &mut app,
+        &gas,
+        false,
+        cyl_max_steps(nx, 60_000),
+        1.0e-3,
+        2000,
+        t_target,
+    );
 
     let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
     let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
@@ -2782,51 +2409,9 @@ fn run_cylinder_suth_fraction(nx: usize, ny: usize, kernel: DepositionKernel) {
     let x_lo = -0.15;
     let x_hi = 0.10;
     let y_lo = 0.0;
-    let y_hi = 0.15;
-    let dx = (x_hi - x_lo) / nx as f64;
-    let dy = (y_hi - y_lo) / ny as f64;
-    let lz = dx;
-
-    let mesh_cfg = UniformMeshConfig {
-        nx,
-        ny,
-        nz: 1,
-        bounds_lo: [x_lo, y_lo, 0.0],
-        bounds_hi: [x_hi, y_hi, lz],
-        ng: 1,
-        ..Default::default()
-    };
-    let mesh_for_pts = UniformMesh::from_config(&mesh_cfg);
-
-    let sub = 2usize;
-    let dsx = dx / sub as f64;
-    let dsy = dy / sub as f64;
-    let v_sub = dsx * dsy * lz;
-    let mut points = Vec::new();
-    let mut solid_temps = Vec::new();
-    let mut point_indices = Vec::new();
-    let mut id = 0u64;
-    for j in 0..(ny * sub) {
-        let y = y_lo + (j as f64 + 0.5) * dsy;
-        if y > CYL_R + dy {
-            continue;
-        }
-        for i in 0..(nx * sub) {
-            let x = x_lo + (i as f64 + 0.5) * dsx;
-            if x * x + y * y <= CYL_R * CYL_R {
-                points.push(PeriPoint {
-                    id,
-                    pos: [x, y, 0.5 * lz],
-                    vel: [0.0, 0.0, 0.0],
-                    volume: (1.0 - eps_min) * v_sub,
-                });
-                solid_temps.push(cyl_t_wall());
-                point_indices.push(id as usize);
-                id += 1;
-            }
-        }
-    }
-
+    let (mesh_cfg, dx, dy, lz, bcs) = cyl_mesh_and_bcs(nx, ny, rho_inf, u_inf, p_inf);
+    let (points, solid_temps, point_indices) =
+        make_cyl_points(nx, ny, dx, dy, lz, eps_min, cyl_t_wall());
     let por_cfg = PorosityConfig {
         kernel,
         wrap: BoundaryWrap {
@@ -2834,38 +2419,10 @@ fn run_cylinder_suth_fraction(nx: usize, ny: usize, kernel: DepositionKernel) {
         },
         eps_min,
     };
-    let mut por_init = PorosityField::default();
-    deposit_solid_fraction(&mesh_for_pts, &points, &mut por_init, por_cfg);
-    let ng = mesh_for_pts.n_ghost();
-
+    let eps_grid = cyl_eps_grid(&mesh_cfg, &points, por_cfg);
     let u_inf_cons = gas.prim_to_cons(&PrimVar::new(
         rho_inf, u_inf, 0.0, 0.0, p_inf, CYL_T_INF,
     ));
-
-    let mut bcs = BoundaryRegistry::default();
-    bcs.set(
-        BoundarySide::XLo,
-        SupersonicInflow {
-            rho: rho_inf,
-            u: u_inf,
-            v: 0.0,
-            w: 0.0,
-            p: p_inf,
-        },
-    );
-    bcs.set(BoundarySide::XHi, SupersonicOutflow);
-    bcs.set(BoundarySide::YHi, SupersonicOutflow);
-    bcs.set(BoundarySide::YLo, Symmetry);
-    bcs.set(BoundarySide::ZLo, Periodic);
-    bcs.set(BoundarySide::ZHi, Periodic);
-
-    let eps_grid: Vec<f64> = (0..ny)
-        .flat_map(|j| {
-            let por_ref = &por_init;
-            let mesh_ref = &mesh_for_pts;
-            (0..nx).map(move |i| por_ref.eps[mesh_ref.idx_raw(i + ng, j + ng, ng)])
-        })
-        .collect();
 
     let init_fn = move |x: [f64; 3]| {
         let i = (((x[0] - x_lo) / dx).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
@@ -2884,112 +2441,37 @@ fn run_cylinder_suth_fraction(nx: usize, ny: usize, kernel: DepositionKernel) {
     };
 
     let k_stag = thermal_conductivity_pr(visc.mu(t_stag), GAMMA, R_GAS_AIR, pr);
-    let h_stiff = 1.0e4 * k_stag / (dx * dx);
-    let k_imperm = 1.0e-12;
-
-    let mut app = App::new();
-    app.add_plugins(FieldDefaultPlugins { mesh: mesh_cfg })
-        .add_plugins(CfdStatePlugin::new(init_fn))
-        .add_plugins(IdealGasPlugin)
-        .add_plugins(PorosityPlugin::pure_gas())
-        .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
-        .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
-        .add_plugins(VolumeAveragedViscousPlugin::<UniformMesh>::new(
-            VolumeAveragedViscousConfig::with_subcell_closure(closure, true),
-        ))
-        .add_plugins(IntegratorPlugin::rk3())
-        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+    let mut app = build_viscous_fraction_app(
+        ViscousFractionAppSpec {
+            mesh_cfg,
+            bcs,
+            visc,
+            pr,
+            por_cfg,
+            points,
+            point_indices,
+            solid_temps,
+            closure,
+            sharpening,
+            h_sf: 1.0e4 * k_stag / (dx * dx),
+            drag_mu: visc.mu(CYL_T_INF),
+            permeability: 1.0e-12,
             cfl: 0.30,
-            fixed_dt: None,
-            viscous: false,
-        }));
-    app.add_resource(visc);
-    app.add_resource(pr);
-    app.add_resource(por_cfg);
-    app.add_resource(PeriPointSet { points });
-    app.add_resource(PeriPointThermal {
-        point_indices,
-        temps: solid_temps,
-    });
-    app.add_resource(HeatExchangeConfig {
-        correlation: HeatTransferCorrelation::ConstantSurface {
-            h_sf: h_stiff,
-            a_s: 1.0,
+            use_rk3: true,
         },
-    });
-    app.add_resource(InterphaseHeatTransfer::default());
-    app.add_resource(CfdEnergySourceField::default());
-    app.add_resource(sharpening);
-    app.add_plugins(DarcyForchheimerPlugin::uniform(
-        DragConfig {
-            viscosity: visc.mu(CYL_T_INF),
-            integration: DragIntegration::PointImplicit,
-            stage_weights: StageWeightScheme::TvdRk3,
-            include_pressure_grad: true,
-            include_drag_work: true,
-            phi_min: 1.0e-6,
-        },
-        PermeabilityLaw::Constant {
-            permeability: k_imperm,
-            forchheimer: 0.0,
-        },
-    ));
-    app.add_update_system(
-        compute_heat_exchange_all_stages_system.label("peri_cfd_heat_exchange"),
-        MeshScheduleSet::PreFlux,
+        init_fn,
     );
-    app.add_update_system(
-        cfd_energy_source_system::<UniformMesh>,
-        MeshScheduleSet::PostFlux,
-    );
-    app.add_plugins(PointImplicitLtnePlugin::<UniformMesh>::new());
-    app.prepare();
-    if let Some(phi_th) = closure.phi_threshold() {
-        app.get_mut_resource(TypeId::of::<VolumeAveragedConfig>())
-            .unwrap()
-            .borrow_mut()
-            .downcast_mut::<VolumeAveragedConfig>()
-            .unwrap()
-            .impermeable_phi_threshold = Some(phi_th);
-    }
-    {
-        let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
-        let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
-        let pts = app.get_resource_ref::<PeriPointSet>().unwrap();
-        let mut por = reg.expect_mut::<PorosityField>("PorosityField");
-        deposit_solid_fraction(&mesh, &pts.points, &mut por, por_cfg);
-    }
 
-    let t_ft = (x_hi - x_lo) / u_inf;
-    let t_target = 5.0 * t_ft;
-    let mut prev_t = Vec::new();
-    let default_max_steps = if nx >= 120 {
-        500_000usize
-    } else if nx >= 80 {
-        220_000usize
-    } else {
-        60_000usize
-    };
-    let max_steps = std::env::var("BENCH_F6_CYL_MAX_STEPS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(default_max_steps);
-    let mut steps = 0usize;
-    for s in 1..=max_steps {
-        app.run();
-        steps = s;
-        if s % 500 == 0 {
-            let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
-            let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
-            let state = reg.expect::<CfdState>("CfdState");
-            let por = reg.expect::<PorosityField>("PorosityField");
-            let solver = app.get_resource_ref::<SolverState>().unwrap();
-            let dt_max = max_gas_temp_diff(&mesh, &state, Some(&por), &gas, &mut prev_t);
-            if solver.time >= t_target && dt_max < 1.0e-3 && s >= 2000 {
-                break;
-            }
-        }
-    }
+    let t_target = 5.0 * (x_hi - x_lo) / u_inf;
+    let steps = run_to_steady_temp(
+        &mut app,
+        &gas,
+        true,
+        cyl_max_steps(nx, 60_000),
+        1.0e-3,
+        2000,
+        t_target,
+    );
 
     let pts = app.get_resource_ref::<PeriPointSet>().unwrap();
     let heat_out = app.get_resource_ref::<InterphaseHeatTransfer>().unwrap();
@@ -3258,17 +2740,11 @@ fn run_conjugate_couette_frac(ny_gas: usize, kernel: DepositionKernel) {
     let rho_s_cs = 25.0 * (ny_gas as f64 / 16.0).max(1.0);
     let rho_s = rho_s_cs;
     let horizon = 2.51 * ds;
-    let domain = Domain {
-        boundaries_low: [0.0, -h_solid - collar_depth - ds, 0.0],
-        boundaries_high: [lx, ds, lz],
-        size: [lx, h_solid + collar_depth + 2.0 * ds, lz],
-        boundary_type: [
-            BoundaryType::Periodic,
-            BoundaryType::Fixed,
-            BoundaryType::Fixed,
-        ],
-        ..Default::default()
-    };
+    let domain = make_box_domain(
+        [0.0, -h_solid - collar_depth - ds, 0.0],
+        [lx, ds, lz],
+        [true, false, false],
+    );
     let th_cfg = ThermalConfig {
         dim: Dim::Two,
         conductivity: CONJ_COUETTE_KS,
@@ -3285,19 +2761,8 @@ fn run_conjugate_couette_frac(ny_gas: usize, kernel: DepositionKernel) {
         )],
         ..Default::default()
     };
-    let mut peri = build_peri_thermal_subapp(&peri_points, rho_s, 1.0e-7, th_cfg, horizon, domain);
-    peri.add_plugins(SolidPointImplicitLtnePlugin);
-    {
-        let cell = peri
-            .get_mut_resource(TypeId::of::<PeriSolidFraction>())
-            .unwrap();
-        *cell
-            .borrow_mut()
-            .downcast_mut::<PeriSolidFraction>()
-            .unwrap() = PeriSolidFraction::uniform(phi_solid);
-    }
-    peri.prepare();
-    let dt_pd_stable = peri_thermal_stable_dt(&peri);
+    let (mut peri, dt_pd_stable) =
+        build_conjugate_thermal_subapp(&peri_points, rho_s, 1.0e-7, th_cfg, horizon, domain, phi_solid);
 
     let por_cfg = PorosityConfig {
         kernel,
@@ -3312,17 +2777,6 @@ fn run_conjugate_couette_frac(ny_gas: usize, kernel: DepositionKernel) {
     let eps_profile: Vec<f64> = (0..ny_total)
         .map(|j| por_init.eps[mesh_for_pts.idx_raw(ng, j + ng, ng)])
         .collect();
-
-    let mut bcs = BoundaryRegistry::default();
-    bcs.set(BoundarySide::XLo, Periodic);
-    bcs.set(BoundarySide::XHi, Periodic);
-    bcs.set(BoundarySide::ZLo, Periodic);
-    bcs.set(BoundarySide::ZHi, Periodic);
-    bcs.set(BoundarySide::YLo, NoSlipWall);
-    bcs.set(
-        BoundarySide::YHi,
-        IsothermalWall::moving(SUTH_COUETTE_T1, [SUTH_COUETTE_U, 0.0, 0.0]),
-    );
 
     let init_fn = move |x: [f64; 3]| {
         let y = x[1];
@@ -3340,112 +2794,38 @@ fn run_conjugate_couette_frac(ny_gas: usize, kernel: DepositionKernel) {
     };
 
     let k_ref = thermal_conductivity_pr(sutherland_viscosity(SUTH_COUETTE_T1), GAMMA, R_GAS_AIR, pr);
-    // Bi_cell = 25 gives < 0.16% LTNE series resistance while keeping explicit
-    // solid-side LTNE coupling `dt_cfd * h_sf / rho_s_cs <= 0.25 << 1`.
-    let h_stiff = 25.0 * k_ref / (dy * dy);
-    let k_imperm = (1.0e-5 * SUTH_COUETTE_H).powi(2);
-
-    let mut app = App::new();
-    app.add_plugins(FieldDefaultPlugins { mesh: mesh_cfg })
-        .add_plugins(CfdStatePlugin::new(init_fn))
-        .add_plugins(IdealGasPlugin)
-        .add_plugins(PorosityPlugin::pure_gas())
-        .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
-        .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
-        .add_plugins(VolumeAveragedViscousPlugin::<UniformMesh>::new(
-            VolumeAveragedViscousConfig::with_subcell_closure(closure, true),
-        ))
-        .add_plugins(IntegratorPlugin::rk3())
-        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+    let mut app = build_viscous_fraction_app(
+        ViscousFractionAppSpec {
+            mesh_cfg,
+            bcs: couette_bcs(SUTH_COUETTE_T1, SUTH_COUETTE_U, None),
+            visc,
+            pr,
+            por_cfg,
+            points: cfd_points,
+            point_indices,
+            solid_temps,
+            closure,
+            sharpening,
+            h_sf: 25.0 * k_ref / (dy * dy),
+            drag_mu: sutherland_viscosity(SUTH_COUETTE_T0),
+            permeability: (1.0e-5 * SUTH_COUETTE_H).powi(2),
             cfl: 0.35,
-            fixed_dt: None,
-            viscous: false,
-        }));
-    app.add_resource(visc);
-    app.add_resource(pr);
-    app.add_resource(por_cfg);
-    app.add_resource(PeriPointSet { points: cfd_points });
-    app.add_resource(PeriPointThermal {
-        point_indices,
-        temps: solid_temps,
-    });
-    app.add_resource(HeatExchangeConfig {
-        correlation: HeatTransferCorrelation::ConstantSurface {
-            h_sf: h_stiff,
-            a_s: 1.0,
+            use_rk3: true,
         },
-    });
-    app.add_resource(InterphaseHeatTransfer::default());
-    app.add_resource(CfdEnergySourceField::default());
-    app.add_resource(sharpening);
-    app.add_plugins(DarcyForchheimerPlugin::uniform(
-        DragConfig {
-            viscosity: sutherland_viscosity(SUTH_COUETTE_T0),
-            integration: DragIntegration::PointImplicit,
-            stage_weights: StageWeightScheme::TvdRk3,
-            include_pressure_grad: true,
-            include_drag_work: true,
-            phi_min: 1.0e-6,
-        },
-        PermeabilityLaw::Constant {
-            permeability: k_imperm,
-            forchheimer: 0.0,
-        },
-    ));
-    app.add_update_system(
-        compute_heat_exchange_all_stages_system.label("peri_cfd_heat_exchange"),
-        MeshScheduleSet::PreFlux,
+        init_fn,
     );
-    app.add_update_system(
-        cfd_energy_source_system::<UniformMesh>,
-        MeshScheduleSet::PostFlux,
-    );
-    app.add_plugins(PointImplicitLtnePlugin::<UniformMesh>::new());
-    app.prepare();
-    if let Some(phi_th) = closure.phi_threshold() {
-        app.get_mut_resource(TypeId::of::<VolumeAveragedConfig>())
-            .unwrap()
-            .borrow_mut()
-            .downcast_mut::<VolumeAveragedConfig>()
-            .unwrap()
-            .impermeable_phi_threshold = Some(phi_th);
-    }
-    {
-        let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
-        let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
-        let pts = app.get_resource_ref::<PeriPointSet>().unwrap();
-        let mut por = reg.expect_mut::<PorosityField>("PorosityField");
-        deposit_solid_fraction(&mesh, &pts.points, &mut por, por_cfg);
-    }
 
     let mut prev_t = Vec::new();
     let mut heat_snap = InterphaseHeatTransfer::default();
     let max_steps = 500_000usize;
-    let k_sub = 1usize;
     let mut dt_acc = 0.0f64;
     let mut steps = 0usize;
     for s in 1..=max_steps {
         app.run();
         steps = s;
         dt_acc += app.get_resource_ref::<SolverState>().unwrap().dt;
-        if s % k_sub == 0 {
-            {
-                let h = app.get_resource_ref::<InterphaseHeatTransfer>().unwrap();
-                heat_snap.copy_from(&h);
-            }
-            step_peri_thermal_subcycled(&mut peri, &heat_snap, dt_acc, dt_pd_stable, |_, _| {});
-            dt_acc = 0.0;
-            {
-                let preg = peri.get_resource_ref::<AtomDataRegistry>().unwrap();
-                let th_p = preg.expect::<PeriThermalAtom>("conjugate_couette_frac");
-                let cell = app
-                    .get_mut_resource(TypeId::of::<PeriPointThermal>())
-                    .unwrap();
-                let mut guard = cell.borrow_mut();
-                let th_c = guard.downcast_mut::<PeriPointThermal>().unwrap();
-                th_c.temps.copy_from_slice(&th_p.temperature[..n_phys]);
-            }
-        }
+        step_conjugate_thermal_and_sync(&mut app, &mut peri, &mut heat_snap, dt_acc, dt_pd_stable, n_phys);
+        dt_acc = 0.0;
         if s % 1000 == 0 {
             let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
             let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
@@ -3817,68 +3197,18 @@ fn run_conjugate_cyl_fraction(nx: usize, ny: usize, kernel: DepositionKernel) {
     let x_hi = 0.10;
     let y_lo = 0.0;
     let y_hi = 0.15;
-    let dx = (x_hi - x_lo) / nx as f64;
-    let dy = (y_hi - y_lo) / ny as f64;
-    let lz = dx;
-
-    let mesh_cfg = UniformMeshConfig {
-        nx,
-        ny,
-        nz: 1,
-        bounds_lo: [x_lo, y_lo, 0.0],
-        bounds_hi: [x_hi, y_hi, lz],
-        ng: 1,
-        ..Default::default()
-    };
-    let mesh_for_pts = UniformMesh::from_config(&mesh_cfg);
-
-    let sub = 2usize;
-    let dsx = dx / sub as f64;
-    let dsy = dy / sub as f64;
+    let (mesh_cfg, dx, dy, lz, bcs) = cyl_mesh_and_bcs(nx, ny, rho_inf, u_inf, p_inf);
+    let dsx = dx / 2.0;
+    let dsy = dy / 2.0;
     let v_sub = dsx * dsy * lz;
-    let mut points = Vec::new();
-    let mut solid_temps = Vec::new();
-    let mut point_indices = Vec::new();
-    let mut id = 0u64;
-    for j in 0..(ny * sub) {
-        let y = y_lo + (j as f64 + 0.5) * dsy;
-        if y > CYL_R + dy {
-            continue;
-        }
-        for i in 0..(nx * sub) {
-            let x = x_lo + (i as f64 + 0.5) * dsx;
-            if x * x + y * y <= CYL_R * CYL_R {
-                points.push(PeriPoint {
-                    id,
-                    pos: [x, y, 0.5 * lz],
-                    vel: [0.0, 0.0, 0.0],
-                    volume: phi_solid * v_sub,
-                });
-                solid_temps.push(CONJ_CYL_T_CORE);
-                point_indices.push(id as usize);
-                id += 1;
-            }
-        }
-    }
+    let (points, solid_temps, point_indices) =
+        make_cyl_points(nx, ny, dx, dy, lz, eps_min, CONJ_CYL_T_CORE);
     let n_pts = points.len();
 
     let rho_s = 0.20;
     let rho_s_cs = 0.20;
     let horizon = 2.51 * dsx.max(dsy);
-    let domain = Domain {
-        boundaries_low: [x_lo, y_lo, 0.0],
-        boundaries_high: [x_hi, y_hi, lz],
-        size: [x_hi - x_lo, y_hi - y_lo, lz],
-        boundary_type: [
-            BoundaryType::Fixed,
-            BoundaryType::Fixed,
-            BoundaryType::Fixed,
-        ],
-        ..Default::default()
-    };
-    // Horizon-thick radial mirror-collar BC on `r = CONJ_CYL_R_CORE` for O(delta^2)
-    // isothermal core accuracy, plus constant clamping of the deep core
-    // (`r < CONJ_CYL_R_CORE - collar_depth`) that has no bonds to the shell.
+    let domain = make_box_domain([x_lo, y_lo, 0.0], [x_hi, y_hi, lz], [false, false, false]);
     let collar_depth = horizon + 0.1 * dsx.max(dsy);
     let inner_core_r = (CONJ_CYL_R_CORE - collar_depth).max(0.0);
     let mut radial_fixed_layers = vec![RadialFixedLayer::mirror(
@@ -3910,19 +3240,8 @@ fn run_conjugate_cyl_fraction(nx: usize, ny: usize, kernel: DepositionKernel) {
         radial_fixed_layers,
         ..Default::default()
     };
-    let mut peri = build_peri_thermal_subapp(&points, rho_s, 1.0e-8, th_cfg, horizon, domain);
-    peri.add_plugins(SolidPointImplicitLtnePlugin);
-    {
-        let cell = peri
-            .get_mut_resource(TypeId::of::<PeriSolidFraction>())
-            .unwrap();
-        *cell
-            .borrow_mut()
-            .downcast_mut::<PeriSolidFraction>()
-            .unwrap() = PeriSolidFraction::uniform(phi_solid);
-    }
-    peri.prepare();
-    let dt_pd_stable = peri_thermal_stable_dt(&peri);
+    let (mut peri, dt_pd_stable) =
+        build_conjugate_thermal_subapp(&points, rho_s, 1.0e-8, th_cfg, horizon, domain, phi_solid);
 
     let por_cfg = PorosityConfig {
         kernel,
@@ -3931,38 +3250,10 @@ fn run_conjugate_cyl_fraction(nx: usize, ny: usize, kernel: DepositionKernel) {
         },
         eps_min,
     };
-    let mut por_init = PorosityField::default();
-    deposit_solid_fraction(&mesh_for_pts, &points, &mut por_init, por_cfg);
-    let ng = mesh_for_pts.n_ghost();
-
+    let eps_grid = cyl_eps_grid(&mesh_cfg, &points, por_cfg);
     let u_inf_cons = gas.prim_to_cons(&PrimVar::new(
         rho_inf, u_inf, 0.0, 0.0, p_inf, CYL_T_INF,
     ));
-
-    let mut bcs = BoundaryRegistry::default();
-    bcs.set(
-        BoundarySide::XLo,
-        SupersonicInflow {
-            rho: rho_inf,
-            u: u_inf,
-            v: 0.0,
-            w: 0.0,
-            p: p_inf,
-        },
-    );
-    bcs.set(BoundarySide::XHi, SupersonicOutflow);
-    bcs.set(BoundarySide::YHi, SupersonicOutflow);
-    bcs.set(BoundarySide::YLo, Symmetry);
-    bcs.set(BoundarySide::ZLo, Periodic);
-    bcs.set(BoundarySide::ZHi, Periodic);
-
-    let eps_grid: Vec<f64> = (0..ny)
-        .flat_map(|j| {
-            let por_ref = &por_init;
-            let mesh_ref = &mesh_for_pts;
-            (0..nx).map(move |i| por_ref.eps[mesh_ref.idx_raw(i + ng, j + ng, ng)])
-        })
-        .collect();
 
     let init_fn = move |x: [f64; 3]| {
         let i = (((x[0] - x_lo) / dx).floor() as isize).clamp(0, (nx - 1) as isize) as usize;
@@ -3980,101 +3271,31 @@ fn run_conjugate_cyl_fraction(nx: usize, ny: usize, kernel: DepositionKernel) {
     };
 
     let k_stag = thermal_conductivity_pr(visc.mu(t_stag), GAMMA, R_GAS_AIR, pr);
-    // Bi_cell = 100 keeps LTNE series resistance < 0.06% while maintaining
-    // `dt_cfd * h_sf / rho_s_cs <= 0.07 << 1` for explicit solid coupling.
-    let h_stiff = 100.0 * k_stag / (dx * dx);
-    let k_imperm = 1.0e-12;
-
-    let mut app = App::new();
-    app.add_plugins(FieldDefaultPlugins { mesh: mesh_cfg })
-        .add_plugins(CfdStatePlugin::new(init_fn))
-        .add_plugins(IdealGasPlugin)
-        .add_plugins(PorosityPlugin::pure_gas())
-        .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
-        .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
-        .add_plugins(VolumeAveragedViscousPlugin::<UniformMesh>::new(
-            VolumeAveragedViscousConfig::with_subcell_closure(closure, true),
-        ))
-        .add_plugins(IntegratorPlugin::rk3())
-        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+    let mut app = build_viscous_fraction_app(
+        ViscousFractionAppSpec {
+            mesh_cfg,
+            bcs,
+            visc,
+            pr,
+            por_cfg,
+            points,
+            point_indices,
+            solid_temps,
+            closure,
+            sharpening,
+            h_sf: 100.0 * k_stag / (dx * dx),
+            drag_mu: visc.mu(CYL_T_INF),
+            permeability: 1.0e-12,
             cfl: 0.30,
-            fixed_dt: None,
-            viscous: false,
-        }));
-    app.add_resource(visc);
-    app.add_resource(pr);
-    app.add_resource(por_cfg);
-    app.add_resource(PeriPointSet { points });
-    app.add_resource(PeriPointThermal {
-        point_indices,
-        temps: solid_temps,
-    });
-    app.add_resource(HeatExchangeConfig {
-        correlation: HeatTransferCorrelation::ConstantSurface {
-            h_sf: h_stiff,
-            a_s: 1.0,
+            use_rk3: true,
         },
-    });
-    app.add_resource(InterphaseHeatTransfer::default());
-    app.add_resource(CfdEnergySourceField::default());
-    app.add_resource(sharpening);
-    app.add_plugins(DarcyForchheimerPlugin::uniform(
-        DragConfig {
-            viscosity: visc.mu(CYL_T_INF),
-            integration: DragIntegration::PointImplicit,
-            stage_weights: StageWeightScheme::TvdRk3,
-            include_pressure_grad: true,
-            include_drag_work: true,
-            phi_min: 1.0e-6,
-        },
-        PermeabilityLaw::Constant {
-            permeability: k_imperm,
-            forchheimer: 0.0,
-        },
-    ));
-    app.add_update_system(
-        compute_heat_exchange_all_stages_system.label("peri_cfd_heat_exchange"),
-        MeshScheduleSet::PreFlux,
+        init_fn,
     );
-    app.add_update_system(
-        cfd_energy_source_system::<UniformMesh>,
-        MeshScheduleSet::PostFlux,
-    );
-    app.add_plugins(PointImplicitLtnePlugin::<UniformMesh>::new());
-    app.prepare();
-    if let Some(phi_th) = closure.phi_threshold() {
-        app.get_mut_resource(TypeId::of::<VolumeAveragedConfig>())
-            .unwrap()
-            .borrow_mut()
-            .downcast_mut::<VolumeAveragedConfig>()
-            .unwrap()
-            .impermeable_phi_threshold = Some(phi_th);
-    }
-    {
-        let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
-        let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
-        let pts = app.get_resource_ref::<PeriPointSet>().unwrap();
-        let mut por = reg.expect_mut::<PorosityField>("PorosityField");
-        deposit_solid_fraction(&mesh, &pts.points, &mut por, por_cfg);
-    }
 
     let t_ft = (x_hi - x_lo) / u_inf;
     let t_target = 10.0 * t_ft;
     let mut prev_t = Vec::new();
-    let default_max_steps = if nx >= 120 {
-        500_000usize
-    } else if nx >= 80 {
-        220_000usize
-    } else {
-        80_000usize
-    };
-    let max_steps = std::env::var("BENCH_F6_CYL_MAX_STEPS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(default_max_steps);
-    // Explicit solid-side LTNE rate `dt_cfd * h_stiff / rho_s_cs ~ 0.02`, so
-    // coupling every `k_sub = 10` CFD steps keeps `dt_acc * h_stiff / rho_s_cs ~ 0.2 << 1`
-    // while cutting `peri_thermal` sub-App invocation overhead by 10x.
+    let max_steps = cyl_max_steps(nx, 80_000);
     let k_sub = 10usize;
     let mut dt_acc = 0.0f64;
     let mut steps = 0usize;
@@ -4086,28 +3307,8 @@ fn run_conjugate_cyl_fraction(nx: usize, ny: usize, kernel: DepositionKernel) {
         dt_acc += app.get_resource_ref::<SolverState>().unwrap().dt;
 
         if s % k_sub == 0 {
-            {
-                let h = app.get_resource_ref::<InterphaseHeatTransfer>().unwrap();
-                heat_snap.copy_from(&h);
-            }
-            step_peri_thermal_subcycled(
-                &mut peri,
-                &heat_snap,
-                dt_acc,
-                dt_pd_stable,
-                |_, _| {},
-            );
+            step_conjugate_thermal_and_sync(&mut app, &mut peri, &mut heat_snap, dt_acc, dt_pd_stable, n_pts);
             dt_acc = 0.0;
-            {
-                let preg = peri.get_resource_ref::<AtomDataRegistry>().unwrap();
-                let th_p = preg.expect::<PeriThermalAtom>("conjugate_cyl_fraction");
-                let cell = app
-                    .get_mut_resource(TypeId::of::<PeriPointThermal>())
-                    .unwrap();
-                let mut guard = cell.borrow_mut();
-                let th_c = guard.downcast_mut::<PeriPointThermal>().unwrap();
-                th_c.temps.copy_from_slice(&th_p.temperature[..n_pts]);
-            }
         }
 
         if s % 500 == 0 {

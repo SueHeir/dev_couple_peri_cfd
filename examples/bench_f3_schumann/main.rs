@@ -49,7 +49,7 @@ use grass_app::prelude::*;
 use peri_cfd::prelude::*;
 use peri_thermal::kernel::Dim;
 use peri_thermal::{PeriThermalAtom, ThermalConfig};
-use soil_core::{AtomDataRegistry, BoundaryType, Domain};
+use soil_core::AtomDataRegistry;
 
 // ─── Analytical evaluator sanity check (implemented in peri_cfd::heat) ───────
 
@@ -116,50 +116,6 @@ struct SchumannCase {
     closure: ClosureMode,
     emit_profiles: bool,
     emit_breakthrough: bool,
-}
-
-fn make_slab_domain(length: f64) -> Domain {
-    Domain {
-        boundaries_low: [0.0, 0.0, 0.0],
-        boundaries_high: [length, 1.0, 1.0],
-        size: [length, 1.0, 1.0],
-        boundary_type: [
-            BoundaryType::Fixed,
-            BoundaryType::Periodic,
-            BoundaryType::Periodic,
-        ],
-        ..Default::default()
-    }
-}
-
-/// Solve for the equivalent sphere diameter `d_p` such that `WakaoKaguei`
-/// produces `bulk_hv == h_v_target` at `(rho_ref, u_ref, eps)`.
-fn solve_wakao_dp_for_hv(
-    h_v_target: f64,
-    rho_ref: f64,
-    u_ref: f64,
-    eps: f64,
-    mu_g: f64,
-    k_g: f64,
-    pr: f64,
-) -> f64 {
-    let mut lo = 1.0e-5_f64;
-    let mut hi = 1.0e-1_f64;
-    for _ in 0..80 {
-        let mid = 0.5 * (lo + hi);
-        let c = HeatTransferCorrelation::WakaoKaguei {
-            d_p: mid,
-            mu_g,
-            k_g,
-            pr,
-        };
-        if c.bulk_hv(rho_ref, u_ref, eps) > h_v_target {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    0.5 * (lo + hi)
 }
 
 fn run_schumann_case(case: &SchumannCase) {

@@ -24,7 +24,7 @@ use peri_thermal::{
     compute_min_stable_dt, plane_crossing_heat_flux, PeriThermalAtom, ThermalConfig,
     ThermalTagIndex,
 };
-use soil_core::{Atom, AtomDataRegistry, BondStore, BoundaryType, Domain};
+use soil_core::{Atom, AtomDataRegistry, BondStore, Domain};
 
 struct SlabCase {
     name: &'static str,
@@ -32,20 +32,6 @@ struct SlabCase {
     d_p: f64,
     k_eff_s: f64,
     emit_profile: bool,
-}
-
-fn make_slab_domain(length: f64, extra_hi: f64) -> Domain {
-    Domain {
-        boundaries_low: [0.0, 0.0, 0.0],
-        boundaries_high: [length + extra_hi, 1.0, 1.0],
-        size: [length + extra_hi, 1.0, 1.0],
-        boundary_type: [
-            BoundaryType::Fixed,
-            BoundaryType::Periodic,
-            BoundaryType::Periodic,
-        ],
-        ..Default::default()
-    }
 }
 
 fn run_slab_case(case: &SlabCase) {
@@ -119,7 +105,7 @@ fn run_slab_case(case: &SlabCase) {
         fixed_layers: vec![fixed_back],
         ..Default::default()
     };
-    let domain = make_slab_domain(length, (n_fict as f64 + 1.0) * dx);
+    let domain = make_slab_domain(length + (n_fict as f64 + 1.0) * dx);
     let peri = build_peri_thermal_subapp(&points, 1000.0, dt, th_cfg, horizon, domain);
     // Initialize solid with a generic linear ramp matching the endpoint temperatures
     // (independent of the analytic exponential profile) to shorten transient decay.

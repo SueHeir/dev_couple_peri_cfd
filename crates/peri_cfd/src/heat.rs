@@ -2163,6 +2163,120 @@ pub fn couple_peri_cfd_thermal(
     parent
 }
 
+/// Solve by bisection for the equivalent particle diameter `d_p` \[m\] such
+/// that [`HeatTransferCorrelation::WakaoKaguei`] produces
+/// `bulk_hv(rho_ref, u_ref, eps) == h_v_target`.
+pub fn solve_wakao_dp_for_hv(
+    h_v_target: f64,
+    rho_ref: f64,
+    u_ref: f64,
+    eps: f64,
+    mu_g: f64,
+    k_g: f64,
+    pr: f64,
+) -> f64 {
+    let mut lo = 1.0e-5_f64;
+    let mut hi = 1.0e-1_f64;
+    for _ in 0..80 {
+        let mid = 0.5 * (lo + hi);
+        let c = HeatTransferCorrelation::WakaoKaguei {
+            d_p: mid,
+            mu_g,
+            k_g,
+            pr,
+        };
+        if c.bulk_hv(rho_ref, u_ref, eps) > h_v_target {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
+/// Replace the [`PeriSolidFraction`] resource on a `peri_thermal` sub-App.
+pub fn set_peri_solid_fraction(peri: &mut App, frac: PeriSolidFraction) {
+    let cell = peri
+        .get_mut_resource(TypeId::of::<PeriSolidFraction>())
+        .expect("PeriSolidFraction resource must be registered on peri sub-App");
+    *cell
+        .borrow_mut()
+        .downcast_mut::<PeriSolidFraction>()
+        .unwrap() = frac;
+}
+
+/// Copy `temps` into the first `temps.len()` entries of `PeriThermalAtom.temperature`.
+pub fn set_peri_temperatures(peri: &mut App, temps: &[f64]) {
+    let reg = peri
+        .get_resource_ref::<AtomDataRegistry>()
+        .expect("AtomDataRegistry must be registered on peri sub-App");
+    let mut th = reg.expect_mut::<PeriThermalAtom>("set_peri_temperatures");
+    for (dst, &src) in th.temperature.iter_mut().zip(temps.iter()) {
+        *dst = src;
+    }
+}
+
+/// Read the first `n_points` entries of `PeriThermalAtom.temperature`.
+pub fn read_peri_temperatures(peri: &App, n_points: usize) -> Vec<f64> {
+    let reg = peri
+        .get_resource_ref::<AtomDataRegistry>()
+        .expect("AtomDataRegistry must be registered on peri sub-App");
+    let th = reg.expect::<PeriThermalAtom>("read_peri_temperatures");
+    th.temperature[..n_points].to_vec()
+}
+
+/// Build and prepare a conjugate `peri_thermal` sub-App with
+/// [`SolidPointImplicitLtnePlugin`] and uniform solid volume fraction
+/// `phi_solid`, returning `(app, dt_pd_stable)`.
+pub fn build_conjugate_thermal_subapp(
+    points: &[PeriPoint],
+    rho_s: f64,
+    dt: f64,
+    cfg: ThermalConfig,
+    horizon: f64,
+    domain: soil_core::Domain,
+    phi_solid: f64,
+) -> (App, f64) {
+    let mut peri = build_peri_thermal_subapp(points, rho_s, dt, cfg, horizon, domain);
+    peri.add_plugins(SolidPointImplicitLtnePlugin);
+    set_peri_solid_fraction(&mut peri, PeriSolidFraction::uniform(phi_solid));
+    peri.prepare();
+    let dt_pd_stable = peri_thermal_stable_dt(&peri);
+    (peri, dt_pd_stable)
+}
+
+/// Snapshot [`InterphaseHeatTransfer`] from `cfd`, advance `peri` via
+/// [`step_peri_thermal_subcycled`] over `dt_acc`, and copy the first `n_phys`
+/// solid temperatures back into `cfd`'s [`PeriPointThermal`] resource.
+pub fn step_conjugate_thermal_and_sync(
+    cfd: &mut App,
+    peri: &mut App,
+    heat_snap: &mut InterphaseHeatTransfer,
+    dt_acc: f64,
+    dt_pd_stable: f64,
+    n_phys: usize,
+) {
+    {
+        let h = cfd
+            .get_resource_ref::<InterphaseHeatTransfer>()
+            .expect("InterphaseHeatTransfer must be registered on cfd App");
+        heat_snap.copy_from(&h);
+    }
+    step_peri_thermal_subcycled(peri, heat_snap, dt_acc, dt_pd_stable, |_, _| {});
+    {
+        let preg = peri
+            .get_resource_ref::<AtomDataRegistry>()
+            .expect("AtomDataRegistry must be registered on peri App");
+        let th_p = preg.expect::<PeriThermalAtom>("step_conjugate_thermal_and_sync");
+        let cell = cfd
+            .get_mut_resource(TypeId::of::<PeriPointThermal>())
+            .expect("PeriPointThermal must be registered on cfd App");
+        let mut guard = cell.borrow_mut();
+        let th_c = guard.downcast_mut::<PeriPointThermal>().unwrap();
+        th_c.temps[..n_phys].copy_from_slice(&th_p.temperature[..n_phys]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

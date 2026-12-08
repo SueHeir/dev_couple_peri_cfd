@@ -2167,10 +2167,3 @@ pub fn darcy_forchheimer_relaxation_analytic(
         (a1 * w0 * e) / (a1 + a2 * w0 * (1.0 - e))
     }
 }
-
-/// Cross-check bridge verifying bit-level agreement with `dem_cfd::drag`
-/// closures when the optional `dem-closures` feature is enabled.
-#[cfg(feature = "dem-closures")]
-pub fn ergun_beta_from_dem_cfd(eps: f64, rho: f64, mu: f64, d: f64, rel_speed: f64) -> f64 {
-    dem_cfd::drag::ergun_beta(eps, rho, mu, d, rel_speed)
-}

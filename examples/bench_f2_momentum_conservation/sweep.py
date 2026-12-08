@@ -8,6 +8,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from _common import run_binary as _run_example_binary
+
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -21,10 +24,6 @@ CSV_PATH = HERE / "results.csv"
 ROUNDOFF_GATE = 1e-13
 
 
-def run_binary():
-    cmd = ["cargo", "run", "--release", "--example", "bench_f2_momentum_conservation"]
-    proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, check=True)
-    return proc.stdout
 
 
 def main():
@@ -44,7 +43,7 @@ def main():
                 arch = tokens.get("arch", arch)
                 break
     else:
-        raw = run_binary()
+        raw = _run_example_binary("bench_f2_momentum_conservation")
         CSV_PATH.write_text(f"# host={host} arch={arch}\n" + raw)
 
     duality_rows, summary_rows, traj_rows = [], [], []

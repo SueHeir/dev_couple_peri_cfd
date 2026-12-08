@@ -497,36 +497,6 @@ thermo = 1000000
     }
 }
 
-/// Solve for equivalent sphere diameter `d_p` such that `WakaoKaguei` yields
-/// `bulk_hv == h_v_target` at `(rho_ref, u_ref, eps)`.
-fn solve_wakao_dp_for_hv(
-    h_v_target: f64,
-    rho_ref: f64,
-    u_ref: f64,
-    eps: f64,
-    mu_g: f64,
-    k_g: f64,
-    pr: f64,
-) -> f64 {
-    let mut lo = 1.0e-5_f64;
-    let mut hi = 1.0e-1_f64;
-    for _ in 0..80 {
-        let mid = 0.5 * (lo + hi);
-        let c = HeatTransferCorrelation::WakaoKaguei {
-            d_p: mid,
-            mu_g,
-            k_g,
-            pr,
-        };
-        if c.bulk_hv(rho_ref, u_ref, eps) > h_v_target {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    0.5 * (lo + hi)
-}
-
 /// Gate 2: Transient 2-D zero-conduction Schumann (1929) step-response
 /// benchmark (`NTU = 2.0`, `WakaoKaguei`, `z_max = 2.0`) on `1×1×1`, `2×1×1`,
 /// `2×2×1`.

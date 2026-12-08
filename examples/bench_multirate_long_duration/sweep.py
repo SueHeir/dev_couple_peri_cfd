@@ -47,6 +47,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from _common import run_binary as _run_example_binary
+
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -90,10 +93,6 @@ MAX_MPI_DP_REL_DIFF = 1.0e-7
 MAX_MPI_Y_SPREAD = 1.0e-5      # K
 
 
-def run_binary():
-    cmd = ["cargo", "run", "--release", "--example", "bench_multirate_long_duration"]
-    proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, check=True)
-    return proc.stdout
 
 
 def run_mpi_sweep():
@@ -123,7 +122,7 @@ def main():
     if args.from_csv is not None:
         raw = args.from_csv.read_text()
     else:
-        raw = run_binary()
+        raw = _run_example_binary("bench_multirate_long_duration")
         CSV_PATH.write_text(raw)
 
     if args.mpi_csv is not None:

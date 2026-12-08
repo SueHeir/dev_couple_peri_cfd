@@ -16,13 +16,9 @@ mpi-routing = [
     "soil_core/mpi_backend",
     "dep:grass_mpi",
 ]
-# Optional feature to pull in dev_couple_dem_cfd's `dem_cfd` crate directly.
-# Currently gated off by default because `dev_couple_dem_cfd` main (6b35fc44)
-# has not yet updated `crates/dem_cfd/src/config.rs:63` for the `x_edges` field
-# added to `field_core::UniformMeshConfig` on `field` main (4e1d1bfd). Once
-# `dev_couple_dem_cfd` adds `x_edges: None`, Rung F2 can make `dem_cfd` a
-# default dependency with zero `[patch]` and zero sibling paths.
-dem-closures = ["peri_cfd/dem-closures", "dep:dem_cfd"]
+# Note: optional `dem_cfd` cross-check bridge is omitted while
+# `dev_couple_dem_cfd` main (6b35fc44) still references pre-v0.1.0 `cfd_*`
+# crate names and lacks `field_core::UniformMeshConfig::x_edges`.
 
 # Own workspace root so cargo does not walk up into sibling tier workspaces.
 # The reusable coupling layer lives in crates/peri_cfd; examples ride on top.
@@ -36,28 +32,26 @@ members = ["crates/peri_cfd"]
 # dependencies.
 [workspace.dependencies]
 peri_cfd = { path = "crates/peri_cfd" }
-# Reusable DEM<->CFD coupling seam & closures (reused by git dependency).
-dem_cfd = { git = "https://github.com/SueHeir/dev_couple_dem_cfd.git", branch = "main" }
 # Peridynamics side (dev_soil_peri).
-peri_atom    = { git = "https://github.com/SueHeir/dev_soil_peri.git", branch = "main", default-features = false }
-peri_state   = { git = "https://github.com/SueHeir/dev_soil_peri.git", branch = "main", default-features = false }
-peri_thermal = { git = "https://github.com/SueHeir/dev_soil_peri.git", branch = "main", default-features = false, features = ["precision-double"] }
+peri_atom    = { package = "soil_peri_atom", git = "https://github.com/SueHeir/dev_soil_peri.git", branch = "main", default-features = false }
+peri_state   = { package = "soil_peri_state", git = "https://github.com/SueHeir/dev_soil_peri.git", branch = "main", default-features = false }
+peri_thermal = { package = "soil_peri_thermal", git = "https://github.com/SueHeir/dev_soil_peri.git", branch = "main", default-features = false, features = ["precision-double"] }
 # CFD side (dev_field_efvm).
-cfd_boundary = { git = "https://github.com/SueHeir/dev_field_efvm.git", branch = "main" }
-cfd_eos      = { git = "https://github.com/SueHeir/dev_field_efvm.git", branch = "main" }
-cfd_riemann  = { git = "https://github.com/SueHeir/dev_field_efvm.git", branch = "main" }
-cfd_solver   = { git = "https://github.com/SueHeir/dev_field_efvm.git", branch = "main" }
-cfd_state    = { git = "https://github.com/SueHeir/dev_field_efvm.git", branch = "main" }
-cfd_ibm      = { git = "https://github.com/SueHeir/dev_field_efvm.git", branch = "main" }
-# Shared substrates + framework (single source).
-soil_core       = { git = "https://github.com/SueHeir/soil.git", branch = "main", default-features = false, features = ["precision-double"] }
-soil_verlet     = { git = "https://github.com/SueHeir/soil.git", branch = "main", default-features = false, features = ["precision-double"] }
-field_core      = { git = "https://github.com/SueHeir/field.git", branch = "main" }
-grass_app       = { git = "https://github.com/SueHeir/grass.git", branch = "main" }
-grass_io        = { git = "https://github.com/SueHeir/grass.git", branch = "main" }
-grass_multi     = { git = "https://github.com/SueHeir/grass.git", branch = "main" }
-grass_mpi       = { git = "https://github.com/SueHeir/grass.git", branch = "main" }
-grass_scheduler = { git = "https://github.com/SueHeir/grass.git", branch = "main" }
+cfd_boundary = { package = "field_efvm_boundary", git = "https://github.com/SueHeir/dev_field_efvm.git", branch = "main" }
+cfd_eos      = { package = "field_efvm_eos", git = "https://github.com/SueHeir/dev_field_efvm.git", branch = "main" }
+cfd_riemann  = { package = "field_efvm_riemann", git = "https://github.com/SueHeir/dev_field_efvm.git", branch = "main" }
+cfd_solver   = { package = "field_efvm_solver", git = "https://github.com/SueHeir/dev_field_efvm.git", branch = "main" }
+cfd_state    = { package = "field_efvm_state", git = "https://github.com/SueHeir/dev_field_efvm.git", branch = "main" }
+cfd_ibm      = { package = "field_efvm_ibm", git = "https://github.com/SueHeir/dev_field_efvm.git", branch = "main" }
+# Shared substrates + framework (single source, matching dev_soil_peri & dev_field_efvm).
+soil_core       = { git = "https://github.com/SueHeir/soil.git", rev = "7316cc8bd9f1ad3573a7ac89b972689e46bd0bc0", default-features = false, features = ["precision-double"] }
+soil_verlet     = { git = "https://github.com/SueHeir/soil.git", rev = "7316cc8bd9f1ad3573a7ac89b972689e46bd0bc0", default-features = false, features = ["precision-double"] }
+field_core      = { git = "https://github.com/SueHeir/field.git", rev = "5c26fda8478ada20ab5886fe33b02f2cd82faca5" }
+grass_app       = { git = "https://github.com/SueHeir/grass.git", rev = "3e00781a357a0793c17dcadc61d418b4c849785e" }
+grass_io        = { git = "https://github.com/SueHeir/grass.git", rev = "3e00781a357a0793c17dcadc61d418b4c849785e" }
+grass_multi     = { git = "https://github.com/SueHeir/grass.git", rev = "3e00781a357a0793c17dcadc61d418b4c849785e" }
+grass_mpi       = { git = "https://github.com/SueHeir/grass.git", rev = "3e00781a357a0793c17dcadc61d418b4c849785e" }
+grass_scheduler = { git = "https://github.com/SueHeir/grass.git", rev = "3e00781a357a0793c17dcadc61d418b4c849785e" }
 serde = { version = "1", features = ["derive"] }
 
 [[example]]
@@ -130,7 +124,6 @@ path = "examples/bench_f6_fraction_interface_heatflux/main.rs"
 
 [dependencies]
 peri_cfd.workspace = true
-dem_cfd = { workspace = true, optional = true }
 peri_atom.workspace = true
 peri_state.workspace = true
 peri_thermal.workspace = true
