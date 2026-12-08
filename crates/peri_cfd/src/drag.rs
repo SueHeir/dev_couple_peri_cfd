@@ -1295,6 +1295,9 @@ impl KlinkenbergSlip {
         if w <= 0.0 {
             return 1.0;
         }
+        if pressure.is_infinite() && pressure.is_sign_positive() {
+            return 1.0;
+        }
         let p_floor = self.p_floor.max(1e-30);
         let p_eff = if pressure.is_finite() {
             pressure.max(p_floor)

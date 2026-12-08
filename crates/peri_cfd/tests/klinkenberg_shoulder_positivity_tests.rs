@@ -262,6 +262,12 @@ fn klinkenberg_slip_ramp_smoothness_and_limits() {
         prev = w;
     }
 
+    // Continuum limit (p -> +inf, also used as sentinel when EosResource is absent):
+    // f_slip(phi, +inf) == 1.0 identically.
+    assert_eq!(slip.slip_factor(0.15, f64::INFINITY), 1.0);
+    assert_eq!(slip.slip_factor(0.07, f64::INFINITY), 1.0);
+    assert_eq!(KlinkenbergSlip::new(200.0).slip_factor(0.15, f64::INFINITY), 1.0);
+
     // Pressure floor and max_slip_factor caps prevent singular 1/p blow-up.
     assert_eq!(slip.slip_factor(0.15, 1e-9), 500.0);
     assert_eq!(slip.slip_factor(0.15, -5.0), 500.0);
