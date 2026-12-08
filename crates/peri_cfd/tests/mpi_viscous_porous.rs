@@ -30,6 +30,14 @@
 //!    `enable_solid_cell_precond = false` (dense solid block confined to rank 0)
 //!    and `enable_solid_cell_precond = true` (asymmetric hot/fast gas pocket
 //!    confined to rank 0).
+//! 6. **Curved solid boundary straddling the MPI rank seam**: a circular solid
+//!    disk with a smooth transition band centered near `(Lx/2, Ly/2)` so its
+//!    curved `φ = 0.5` isosurface obliquely crosses both the X rank cut (2 and 4
+//!    ranks) and the Y rank cut (4 ranks). Verifies bitwise/roundoff rank-count
+//!    invariance of `assemble_volume_averaged_viscous_pr` RHS (`<= 1e-13`),
+//!    global discrete conservation across the seam (`<= 1e-13`), and multi-step
+//!    `App` integration (`dt <= 1e-13`, `state.u <= 1e-11`) for both
+//!    `enable_solid_cell_precond = false` and `true`.
 //!
 //! Run with:
 //! `mpirun --oversubscribe -np 4 cargo test --release -p peri_cfd --features mpi-routing --test mpi_viscous_porous`
@@ -37,15 +45,15 @@
 use std::f64::consts::TAU;
 
 use cfd_boundary::{BoundaryRegistry, Periodic, SlipWall};
-use cfd_eos::{Eos, IdealGas, Viscosity};
+use cfd_eos::{Eos, IdealGas, Prandtl, Viscosity};
 use cfd_riemann::Hllc;
 use cfd_solver::{
     CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin, SolverState,
 };
 use cfd_state::{CfdState, ConsVar, PrimVar};
 use field_core::{
-    BoundarySide, CommPlugin, FieldRegistry, FieldRegistryPlugin, HaloPeriodicity, StructuredMesh,
-    UniformMesh, UniformMeshConfig, UniformMeshPlugin, Vec3,
+    BoundarySide, CommPlugin, FieldRegistry, FieldRegistryPlugin, FvMesh, HaloPeriodicity,
+    StructuredMesh, UniformMesh, UniformMeshConfig, UniformMeshPlugin, Vec3,
 };
 use grass_app::prelude::*;
 use grass_mpi::{CommResource, SingleProcessComm};
@@ -60,6 +68,28 @@ impl Plugin for SerialCommPlugin {
 
     fn build(&self, app: &mut App) {
         app.add_resource(CommResource(Box::new(SingleProcessComm::new())));
+    }
+}
+
+/// Satisfies `SolverPlugin`'s `riemann_flux` capability and initializes
+/// `PorosityField` without adding inviscid fluxes so pure conductive/viscous
+/// RK3 stepping keeps velocity identically zero across all stages.
+struct NoInviscidFluxPlugin;
+
+impl Plugin for NoInviscidFluxPlugin {
+    fn provides(&self) -> Vec<&str> {
+        vec!["riemann_flux"]
+    }
+
+    fn build(&self, app: &mut App) {
+        app.add_setup_system(
+            init_porosity_system::<UniformMesh>,
+            grass_app::ScheduleSetupSet::Setup,
+        );
+        app.add_update_system(
+            porosity_boundary_system::<UniformMesh>,
+            field_core::MeshScheduleSet::Boundary,
+        );
     }
 }
 
@@ -586,6 +616,218 @@ fn run_asymmetric_subcell_closure_cfl_reduction_mpi(
     );
 }
 
+fn run_curved_solid_straddling_seam_mpi(
+    comm: &CommHandle,
+    enable_solid_cell_precond: bool,
+) {
+    let gas = IdealGas::air();
+    let visc = Viscosity::Constant(4.0e-3);
+    let pr = Prandtl::AIR;
+    let p_inf = 101_325.0;
+
+    let mesh_cfg = UniformMeshConfig {
+        nx: 16,
+        ny: 16,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [0.016, 0.016, 0.001],
+        ..Default::default()
+    };
+
+    // Curved circular solid disk with a diffuse transition band centered slightly
+    // off (Lx/2, Ly/2) = (0.008, 0.008) so its phi = 0.5 isosurface obliquely
+    // straddles both the X rank seam (i = 7|8) and the Y rank seam (j = 7|8),
+    // exercising both `face_normal_proj` (via `build_eps_gradients`) and
+    // `face_diffusive_weight_projected` (via `build_solid_adjacent_flags`) on
+    // the first ghost ring.
+    let eps_fn = |x: Vec3| -> f64 {
+        let dx = x[0] - 0.0082;
+        let dy = x[1] - 0.0077;
+        let r = (dx * dx + dy * dy).sqrt();
+        let r_solid = 0.0035;
+        let w = 0.0015;
+        if r <= r_solid - 0.5 * w {
+            0.05
+        } else if r >= r_solid + 0.5 * w {
+            1.0
+        } else {
+            let s = (r - (r_solid - 0.5 * w)) / w;
+            0.05 + 0.95 * s
+        }
+    };
+
+    // Quiescent gas with 2-D temperature variation across the curved solid
+    // boundary so conductive heat flux directly probes `chi_f` on every face
+    // straddling or adjacent to the rank seams.
+    let init_fn = move |x: Vec3| -> ConsVar {
+        let t = 300.0
+            + 120.0 * (TAU * x[0] / 0.016).sin()
+            + 80.0 * (TAU * x[1] / 0.016).cos();
+        let rho = p_inf / (gas.r_gas * t);
+        gas.prim_to_cons(&PrimVar::new(rho, 0.0, 0.0, 0.0, p_inf, t)) * eps_fn(x)
+    };
+
+    let build_app = |use_mpi: bool| -> App {
+        let mut bcs = BoundaryRegistry::default();
+        bcs.set(BoundarySide::XLo, Periodic);
+        bcs.set(BoundarySide::XHi, Periodic);
+        bcs.set(BoundarySide::YLo, Periodic);
+        bcs.set(BoundarySide::YHi, Periodic);
+        bcs.set(BoundarySide::ZLo, SlipWall);
+        bcs.set(BoundarySide::ZHi, SlipWall);
+
+        let mesh_plugin = UniformMeshPlugin::new(mesh_cfg.clone())
+            .with_halo_periodicity(HaloPeriodicity::on([true, true, false]));
+        let mut app = App::new();
+        if use_mpi {
+            app.add_plugins(CommPlugin)
+                .add_plugins(FieldRegistryPlugin)
+                .add_plugins(mesh_plugin);
+        } else {
+            app.add_plugins(SerialCommPlugin)
+                .add_plugins(FieldRegistryPlugin)
+                .add_plugins(mesh_plugin);
+        }
+
+        let vcfg = VolumeAveragedViscousConfig::with_subcell_closure(
+            InterfaceDiffusiveClosure::SUBCELL_DEFAULT,
+            enable_solid_cell_precond,
+        );
+
+        // Omit VolumeAveragedFluxPlugin so velocity remains identically zero
+        // across all RK stages (avoiding cfd_solver's documented one-sided
+        // tangential velocity gradient at rank cuts) while 2-D Fourier heat
+        // conduction and diffusive CFL/preconditioning directly exercise
+        // `face_normal_proj` and `face_diffusive_weight_projected` across the
+        // curved solid boundary straddling both X and Y rank seams.
+        app.add_plugins(IdealGasPlugin)
+            .add_plugins(CfdStatePlugin::new(init_fn))
+            .add_plugins(PorosityPlugin::prescribed(eps_fn))
+            .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
+            .add_plugins(IntegratorPlugin::rk3())
+            .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+                cfl: 0.35,
+                fixed_dt: None,
+                viscous: false,
+            }))
+            .add_plugins(NoInviscidFluxPlugin)
+            .add_plugins(VolumeAveragedViscousPlugin::<UniformMesh>::new(vcfg));
+        app.add_resource(visc);
+        app.prepare();
+        app
+    };
+
+    // Part A: direct single-evaluation operator invariance and global discrete
+    // conservation of `assemble_volume_averaged_viscous_pr` on the curved solid
+    // straddling the rank seam (only needed once, when precond = false).
+    if !enable_solid_cell_precond {
+        let mpi_app = build_app(true);
+        let ser_app = build_app(false);
+
+        let mpi_mesh = mpi_app.get_resource_ref::<UniformMesh>().unwrap();
+        let mpi_reg = mpi_app.get_resource_ref::<FieldRegistry>().unwrap();
+        let mpi_por = mpi_reg.expect::<PorosityField>("PorosityField");
+        let mut mpi_st = mpi_reg.expect_mut::<CfdState>("CfdState");
+        mpi_st.rhs.fill(ConsVar::ZERO);
+        assemble_volume_averaged_viscous_pr(
+            &*mpi_mesh,
+            &mut mpi_st,
+            &mpi_por,
+            &gas,
+            &visc,
+            pr,
+            InterfaceDiffusiveClosure::SUBCELL_DEFAULT,
+        );
+
+        let ser_mesh = ser_app.get_resource_ref::<UniformMesh>().unwrap();
+        let ser_reg = ser_app.get_resource_ref::<FieldRegistry>().unwrap();
+        let ser_por = ser_reg.expect::<PorosityField>("PorosityField");
+        let mut ser_st = ser_reg.expect_mut::<CfdState>("CfdState");
+        ser_st.rhs.fill(ConsVar::ZERO);
+        assemble_volume_averaged_viscous_pr(
+            &*ser_mesh,
+            &mut ser_st,
+            &ser_por,
+            &gas,
+            &visc,
+            pr,
+            InterfaceDiffusiveClosure::SUBCELL_DEFAULT,
+        );
+
+        let global = GlobalUniformGrid::from_mesh_config(&mesh_cfg);
+        let offset = global.local_offset(&mpi_mesh);
+        let ldims = mpi_mesh.dims();
+        let ng = mpi_mesh.n_ghost();
+        let ng_ser = ser_mesh.n_ghost();
+
+        let mut local_max_rhs_diff = 0.0_f64;
+        let mut local_sum_e = 0.0_f64;
+        let mut local_scale_e = 0.0_f64;
+        for k in 0..ldims[2] {
+            for j in 0..ldims[1] {
+                for i in 0..ldims[0] {
+                    let gi = offset[0] + i;
+                    let gj = offset[1] + j;
+                    let gk = offset[2] + k;
+                    let c_mpi = mpi_mesh.idx_raw(i + ng, j + ng, k + ng);
+                    let c_ser = ser_mesh.idx_raw(gi + ng_ser, gj + ng_ser, gk + ng_ser);
+                    local_max_rhs_diff = local_max_rhs_diff
+                        .max(max_cons_rel_diff(mpi_st.rhs[c_mpi], ser_st.rhs[c_ser]));
+                    let v = mpi_mesh.cell_volume(c_mpi);
+                    local_sum_e += v * mpi_st.rhs[c_mpi].rho_e;
+                    local_scale_e += (v * mpi_st.rhs[c_mpi].rho_e).abs();
+                }
+            }
+        }
+        let global_rhs_diff = comm.all_reduce_max(local_max_rhs_diff);
+        assert!(
+            global_rhs_diff <= 1e-13,
+            "rank {}/{}: curved_solid_seam operator rhs rel diff = {global_rhs_diff:.3e} > 1e-13",
+            comm.rank(),
+            comm.size()
+        );
+        let global_sum_e = comm.all_reduce_sum(local_sum_e);
+        let global_scale_e = comm.all_reduce_sum(local_scale_e);
+        let cons_err = global_sum_e.abs() / global_scale_e.max(1.0);
+        assert!(
+            cons_err <= 1e-13,
+            "rank {}/{}: curved_solid_seam global energy conservation err = {cons_err:.3e} > 1e-13",
+            comm.rank(),
+            comm.size()
+        );
+    }
+
+    // Part B: multi-step RK3 integration invariance across 1/2/4 ranks.
+    let mut mpi_app = build_app(true);
+    let mut ser_app = build_app(false);
+    for _ in 0..4 {
+        mpi_app.run();
+        ser_app.run();
+    }
+
+    let mpi_dt = mpi_app.get_resource_ref::<SolverState>().unwrap().dt;
+    let dt_min = comm.all_reduce_min(mpi_dt);
+    let dt_max = comm.all_reduce_max(mpi_dt);
+    let rank_spread = (dt_max - dt_min).abs() / dt_min.abs().max(1e-30);
+    assert!(
+        rank_spread <= 1e-15,
+        "rank {}/{}: curved_solid_seam (precond={enable_solid_cell_precond}) dt diverged across ranks: min={dt_min:.12e} max={dt_max:.12e} spread={rank_spread:.3e}",
+        comm.rank(),
+        comm.size()
+    );
+
+    compare_mpi_vs_serial(
+        comm,
+        &format!("curved_solid_straddling_seam_precond_{enable_solid_cell_precond}"),
+        &mesh_cfg,
+        &mpi_app,
+        &ser_app,
+        1e-11,
+        1e-13,
+    );
+}
+
 #[test]
 fn mpi_viscous_porous_invariance() {
     let comm = CommHandle::new();
@@ -596,6 +838,8 @@ fn mpi_viscous_porous_invariance() {
     run_asymmetric_porous_cfl_reduction_mpi(&comm);
     run_asymmetric_subcell_closure_cfl_reduction_mpi(&comm, false);
     run_asymmetric_subcell_closure_cfl_reduction_mpi(&comm, true);
+    run_curved_solid_straddling_seam_mpi(&comm, false);
+    run_curved_solid_straddling_seam_mpi(&comm, true);
     comm.barrier();
     comm.finalize();
 }

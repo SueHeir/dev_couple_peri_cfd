@@ -815,8 +815,13 @@ pub fn volume_averaged_viscous_cell_states_pr<M: StructuredMesh>(
     cells
 }
 
-/// Mark every cell that has `phi < phi_threshold` and at least one axis-adjacent
-/// neighbour with `phi >= phi_threshold`.
+/// Mark every interior cell — and, when `ng >= 2`, the first ghost ring — that
+/// has `phi < phi_threshold` and at least one axis-adjacent neighbour with
+/// `phi >= phi_threshold`.
+///
+/// Populating the first ghost ring keeps `face_diffusive_weight_projected`
+/// rank-count invariant when a curved or corner solid isosurface coincides with
+/// an MPI subdomain cut.
 fn build_solid_adjacent_flags<M: StructuredMesh>(
     mesh: &M,
     por: &PorosityField,
@@ -829,10 +834,11 @@ fn build_solid_adjacent_flags<M: StructuredMesh>(
     };
     let [ni, nj, nk] = mesh.dims();
     let ng = mesh.n_ghost();
-    for k in 0..nk {
-        for j in 0..nj {
-            for i in 0..ni {
-                let raw = [i + ng, j + ng, k + ng];
+    let pad = usize::from(ng >= 2);
+    for kr in (ng - pad)..(ng + nk + pad) {
+        for jr in (ng - pad)..(ng + nj + pad) {
+            for ir in (ng - pad)..(ng + ni + pad) {
+                let raw = [ir, jr, kr];
                 let c = mesh.idx_raw(raw[0], raw[1], raw[2]);
                 if 1.0 - por.eps[c] >= th {
                     continue;
@@ -855,9 +861,13 @@ fn build_solid_adjacent_flags<M: StructuredMesh>(
     adj
 }
 
-/// Compute central cell-centered `∇ε` for every interior cell so straddling
-/// faces can evaluate the geometric normal-projection factor
-/// `|n_axis| / (|n_x| + |n_y| + |n_z|)`.
+/// Compute central cell-centered `∇ε` for every interior cell — and, when
+/// `ng >= 2`, the first ghost ring — so straddling faces can evaluate the
+/// geometric normal-projection factor `|n_axis| / (|n_x| + |n_y| + |n_z|)`.
+///
+/// Populating the first ghost ring keeps `face_normal_proj` rank-count
+/// invariant when a curved or corner solid isosurface coincides with an MPI
+/// subdomain cut.
 fn build_eps_gradients<M: StructuredMesh>(
     mesh: &M,
     por: &PorosityField,
@@ -871,10 +881,11 @@ fn build_eps_gradients<M: StructuredMesh>(
     }
     let [ni, nj, nk] = mesh.dims();
     let ng = mesh.n_ghost();
-    for k in 0..nk {
-        for j in 0..nj {
-            for i in 0..ni {
-                let raw = [i + ng, j + ng, k + ng];
+    let pad = usize::from(ng >= 2);
+    for kr in (ng - pad)..(ng + nk + pad) {
+        for jr in (ng - pad)..(ng + nj + pad) {
+            for ir in (ng - pad)..(ng + ni + pad) {
+                let raw = [ir, jr, kr];
                 let c = mesh.idx_raw(raw[0], raw[1], raw[2]);
                 let mut g = [0.0f64; 3];
                 for axis in 0..3 {
@@ -1814,5 +1825,135 @@ mod tests {
             max_rhs < 1e-9,
             "quiescent uniform-pressure state must be preserved to round-off, max_rhs = {max_rhs:.3e}"
         );
+    }
+
+    #[test]
+    fn ghost_ring_eps_gradients_and_solid_adjacent_flags_populated_when_ng_ge_2() {
+        let closure = InterfaceDiffusiveClosure::SUBCELL_DEFAULT;
+        let eps_fn = |x: [f64; 3]| -> f64 {
+            let dx = x[0] - 0.0042;
+            let dy = x[1] - 0.0038;
+            let r = (dx * dx + dy * dy).sqrt();
+            if r <= 0.0015 {
+                0.05
+            } else if r >= 0.0035 {
+                1.0
+            } else {
+                0.05 + 0.95 * (r - 0.0015) / 0.0020
+            }
+        };
+
+        // Full 8x8x1 mesh (ng = 2) vs left/right 4x8x1 split subdomains (ng = 2):
+        // first-ghost-ring gradients and solid-adjacent flags across the split
+        // seam (i = 3 | 4) must match the unsplit mesh identically.
+        let full_mesh = UniformMesh::from_config(&UniformMeshConfig {
+            nx: 8,
+            ny: 8,
+            nz: 1,
+            bounds_lo: [0.0, 0.0, 0.0],
+            bounds_hi: [0.008, 0.008, 0.001],
+            ng: 2,
+            ..Default::default()
+        });
+        let left_mesh = UniformMesh::from_config(&UniformMeshConfig {
+            nx: 4,
+            ny: 8,
+            nz: 1,
+            bounds_lo: [0.0, 0.0, 0.0],
+            bounds_hi: [0.004, 0.008, 0.001],
+            ng: 2,
+            ..Default::default()
+        });
+
+        let mut full_por = PorosityField::default();
+        full_por.set_prescribed(&full_mesh, eps_fn);
+        let mut left_por = PorosityField::default();
+        left_por.set_prescribed(&left_mesh, eps_fn);
+
+        let full_coord = axis_centre_coords(&full_mesh);
+        let left_coord = axis_centre_coords(&left_mesh);
+        let full_grad = build_eps_gradients(&full_mesh, &full_por, &full_coord, closure);
+        let left_grad = build_eps_gradients(&left_mesh, &left_por, &left_coord, closure);
+        let full_adj = build_solid_adjacent_flags(&full_mesh, &full_por, closure);
+        let left_adj = build_solid_adjacent_flags(&left_mesh, &left_por, closure);
+
+        let ng = 2usize;
+        let mut saw_nonzero_ghost_grad = false;
+        let mut saw_true_ghost_adj = false;
+        for j in 0..8 {
+            // Seam ghost cell on left_mesh is raw i = ng + 4 (= 6), which
+            // corresponds to interior cell i = 4 (raw 6) on full_mesh.
+            let c_full = full_mesh.idx_raw(4 + ng, j + ng, ng);
+            let c_left_ghost = left_mesh.idx_raw(4 + ng, j + ng, ng);
+            let c_full_lo = full_mesh.idx_raw(3 + ng, j + ng, ng);
+            let c_left_lo = left_mesh.idx_raw(3 + ng, j + ng, ng);
+
+            assert_eq!(left_adj[c_left_ghost], full_adj[c_full]);
+            if left_adj[c_left_ghost] {
+                saw_true_ghost_adj = true;
+            }
+            for axis in 0..3 {
+                let diff = (left_grad[c_left_ghost][axis] - full_grad[c_full][axis]).abs();
+                assert!(
+                    diff < 1e-12,
+                    "j={j} axis={axis}: ghost grad mismatch {diff:.3e}"
+                );
+                if left_grad[c_left_ghost][axis].abs() > 1e-6 {
+                    saw_nonzero_ghost_grad = true;
+                }
+            }
+
+            let np_full = face_normal_proj(&full_grad, c_full_lo, c_full, 0);
+            let np_left = face_normal_proj(&left_grad, c_left_lo, c_left_ghost, 0);
+            assert!(
+                (np_left - np_full).abs() < 1e-14,
+                "j={j}: face_normal_proj mismatch {np_left} vs {np_full}"
+            );
+            let (chi_full, s_full) = face_diffusive_weight_projected(
+                full_por.eps[c_full_lo],
+                full_por.eps[c_full],
+                full_adj[c_full_lo],
+                full_adj[c_full],
+                np_full,
+                closure,
+            );
+            let (chi_left, s_left) = face_diffusive_weight_projected(
+                left_por.eps[c_left_lo],
+                left_por.eps[c_left_ghost],
+                left_adj[c_left_lo],
+                left_adj[c_left_ghost],
+                np_left,
+                closure,
+            );
+            assert_eq!(s_left, s_full);
+            assert!(
+                (chi_left - chi_full).abs() < 1e-14,
+                "j={j}: chi mismatch {chi_left} vs {chi_full}"
+            );
+        }
+        assert!(
+            saw_nonzero_ghost_grad,
+            "expected non-zero ghost-ring eps gradient on curved seam"
+        );
+        assert!(
+            saw_true_ghost_adj,
+            "expected solid-adjacent gas cell in first ghost ring on curved seam"
+        );
+
+        // Verify ng == 1 stays safely in bounds (interior-only).
+        let ng1_mesh = UniformMesh::from_config(&UniformMeshConfig {
+            nx: 4,
+            ny: 4,
+            nz: 1,
+            bounds_lo: [0.0, 0.0, 0.0],
+            bounds_hi: [0.004, 0.004, 0.001],
+            ng: 1,
+            ..Default::default()
+        });
+        let mut ng1_por = PorosityField::default();
+        ng1_por.set_prescribed(&ng1_mesh, eps_fn);
+        let ng1_coord = axis_centre_coords(&ng1_mesh);
+        let _ = build_eps_gradients(&ng1_mesh, &ng1_por, &ng1_coord, closure);
+        let _ = build_solid_adjacent_flags(&ng1_mesh, &ng1_por, closure);
     }
 }
