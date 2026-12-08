@@ -43,6 +43,7 @@ impl Plugin for SerialCommPlugin {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_2d_slab_points(
     nx: usize,
     ny: usize,
