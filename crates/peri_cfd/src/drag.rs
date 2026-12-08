@@ -602,6 +602,52 @@ impl TabulatedPermeability {
     }
 }
 
+/// Opt-in diagonal anisotropic permeability and Forchheimer tensor parameters
+/// with principal axes aligned to the global Cartesian `(x, y, z)` axes.
+///
+/// Stored behind an [`Arc`] inside [`PermeabilityLaw::Anisotropic`] so
+/// `PermeabilityLaw` stays compact (`<= 32` bytes) and cloning shares immutable
+/// parameters with zero heap duplication.
+///
+/// For relative velocity `r = u_g - u_s`, the bulk interphase drag force
+/// density is the gradient of the strictly convex dissipation potential
+/// `J(r) = (1/2) Σ_d β_{D,d} r_d² + (1/3) (Σ_d b_d r_d²)^(3/2)` with
+/// `β_{D,d} = ε² μ / K_d`, `β_{I,d} = ε³ ρ β_{F,d}`, and `b_d = β_{I,d}^(2/3)`:
+///
+/// ```text
+///   f_{d,i} = (β_{D,i} + s b_i) r_i,    s = sqrt(Σ_k b_k r_k²).
+/// ```
+///
+/// Along any principal axis `i`, this reduces identically to the 1-D
+/// Darcy–Forchheimer law `f_{d,i} = (β_{D,i} + β_{I,i} |r_i|) r_i`. Setting
+/// equal values across all three axes recovers the corresponding isotropic
+/// [`PermeabilityLaw`] identically for all 3-D velocities.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AnisotropicPermeability {
+    /// Diagonal constant permeability `K = diag(K_x, K_y, K_z)` \[m²\] and
+    /// Forchheimer inertial resistance `β_F = diag(β_F,x, β_F,y, β_F,z)` [m⁻¹].
+    Constant {
+        /// Per-axis intrinsic permeability `[K_x, K_y, K_z]` \[m²\] (each `> 0`).
+        permeability: [f64; 3],
+        /// Per-axis Forchheimer inertial resistance `[β_F,x, β_F,y, β_F,z]` [m⁻¹] (each `>= 0`).
+        forchheimer: [f64; 3],
+    },
+    /// Diagonal Kozeny–Carman porosity-scaled Darcy–Forchheimer law around
+    /// reference per-axis permeabilities `[K_ref,x, K_ref,y, K_ref,z]` and
+    /// Forchheimer coefficients `[β_F,ref,x, β_F,ref,y, β_F,ref,z]` at `ε = ε_ref`.
+    KozenyCarman {
+        /// Per-axis reference permeability `[K_ref,x, K_ref,y, K_ref,z]` \[m²\] at `ε = ε_ref`.
+        k_ref: [f64; 3],
+        /// Reference void fraction `ε_ref ∈ (0, 1)`.
+        eps_ref: f64,
+        /// Per-axis reference Forchheimer coefficient `[β_F,ref,x, β_F,ref,y, β_F,ref,z]` [m⁻¹].
+        forchheimer_ref: [f64; 3],
+    },
+    /// Per-axis piecewise-monotone `(φ -> K_d, β_{F,d})` lookup tables, one
+    /// [`TabulatedPermeability`] per principal axis `[x, y, z]`.
+    Tabulated([Arc<TabulatedPermeability>; 3]),
+}
+
 /// Per-point porous permeability and Forchheimer resistance law.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum PermeabilityLaw {
@@ -662,6 +708,41 @@ pub enum PermeabilityLaw {
     /// Stored behind an [`Arc`] so per-point storage and cloning share the flat
     /// SoA table with zero heap duplication and keep `PermeabilityLaw` compact.
     Tabulated(Arc<TabulatedPermeability>),
+    /// Opt-in diagonal anisotropic tensor permeability and Forchheimer law.
+    ///
+    /// Stored behind an [`Arc`] so `PermeabilityLaw` remains `<= 32` bytes and
+    /// cloning shares immutable tensor parameters with zero heap duplication.
+    Anisotropic(Arc<AnisotropicPermeability>),
+}
+
+/// Convert per-axis inertial drag coefficients `β_{I,d} >= 0` into the symmetric
+/// Forchheimer tensor weights `b_d = β_{I,d}^(2/3)`.
+#[inline]
+pub(crate) fn anisotropic_forchheimer_b(bi: [f64; 3]) -> [f64; 3] {
+    let c0 = bi[0].max(0.0).cbrt();
+    let c1 = bi[1].max(0.0).cbrt();
+    let c2 = bi[2].max(0.0).cbrt();
+    [c0 * c0, c1 * c1, c2 * c2]
+}
+
+/// Compute per-axis secant drag coefficients `[β_x, β_y, β_z]` from diagonal
+/// Darcy coefficients `bd` and inertial coefficients `bi` at relative velocity `r`.
+///
+/// Uses the exact isotropic expression when `bi[0] == bi[1] == bi[2]` so scalar
+/// parity holds without `cbrt` rounding.
+#[inline]
+pub(crate) fn anisotropic_beta_sec(bd: [f64; 3], bi: [f64; 3], r: Vec3) -> [f64; 3] {
+    if bi[0] <= 0.0 && bi[1] <= 0.0 && bi[2] <= 0.0 {
+        return bd;
+    }
+    if bi[0] == bi[1] && bi[1] == bi[2] {
+        let speed = (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt();
+        let add = bi[0] * speed;
+        return [bd[0] + add, bd[1] + add, bd[2] + add];
+    }
+    let b = anisotropic_forchheimer_b(bi);
+    let s = (b[0] * r[0] * r[0] + b[1] * r[1] * r[1] + b[2] * r[2] * r[2]).sqrt();
+    [bd[0] + s * b[0], bd[1] + s * b[1], bd[2] + s * b[2]]
 }
 
 impl PermeabilityLaw {
@@ -719,7 +800,109 @@ impl PermeabilityLaw {
         )))
     }
 
-    /// Evaluate `(1 / K, β_F)` at local gas void fraction `ε`.
+    /// Construct an opt-in diagonal anisotropic constant permeability law.
+    #[inline]
+    pub fn anisotropic_constant(permeability: [f64; 3], forchheimer: [f64; 3]) -> Self {
+        Self::Anisotropic(Arc::new(AnisotropicPermeability::Constant {
+            permeability,
+            forchheimer,
+        }))
+    }
+
+    /// Construct an opt-in diagonal anisotropic Kozeny–Carman permeability law.
+    #[inline]
+    pub fn anisotropic_kozeny_carman(
+        k_ref: [f64; 3],
+        eps_ref: f64,
+        forchheimer_ref: [f64; 3],
+    ) -> Self {
+        Self::Anisotropic(Arc::new(AnisotropicPermeability::KozenyCarman {
+            k_ref,
+            eps_ref,
+            forchheimer_ref,
+        }))
+    }
+
+    /// Construct an opt-in diagonal anisotropic tabulated permeability law from
+    /// per-axis tables `[x, y, z]`.
+    #[inline]
+    pub fn anisotropic_tabulated(tables: [Arc<TabulatedPermeability>; 3]) -> Self {
+        Self::Anisotropic(Arc::new(AnisotropicPermeability::Tabulated(tables)))
+    }
+
+    /// Return `true` if this law uses a diagonal anisotropic permeability /
+    /// Forchheimer tensor.
+    #[inline]
+    pub fn is_anisotropic(&self) -> bool {
+        matches!(self, Self::Anisotropic(_))
+    }
+
+    /// Evaluate per-axis `([1/K_x, 1/K_y, 1/K_z], [β_{F,x}, β_{F,y}, β_{F,z}])`
+    /// at local gas void fraction `ε` with zero heap allocations.
+    #[inline]
+    pub fn inv_k_and_beta_f_tensor(&self, eps: f64) -> ([f64; 3], [f64; 3]) {
+        let eps = eps.clamp(1e-6, 1.0);
+        let phi = (1.0 - eps).max(0.0);
+        match self {
+            Self::Anisotropic(aniso) => match aniso.as_ref() {
+                &AnisotropicPermeability::Constant {
+                    permeability,
+                    forchheimer,
+                } => (
+                    [
+                        1.0 / permeability[0],
+                        1.0 / permeability[1],
+                        1.0 / permeability[2],
+                    ],
+                    forchheimer,
+                ),
+                &AnisotropicPermeability::KozenyCarman {
+                    k_ref,
+                    eps_ref,
+                    forchheimer_ref,
+                } => {
+                    let phi_ref = (1.0 - eps_ref).max(1e-12);
+                    let eps3 = eps * eps * eps;
+                    let eps_ref3 = eps_ref * eps_ref * eps_ref;
+                    let k_scale = (eps_ref3 / eps3) * (phi * phi) / (phi_ref * phi_ref);
+                    let bf_scale = (phi / phi_ref) * (eps_ref3 / eps3);
+                    (
+                        [k_scale / k_ref[0], k_scale / k_ref[1], k_scale / k_ref[2]],
+                        [
+                            forchheimer_ref[0] * bf_scale,
+                            forchheimer_ref[1] * bf_scale,
+                            forchheimer_ref[2] * bf_scale,
+                        ],
+                    )
+                }
+                AnisotropicPermeability::Tabulated(tables) => {
+                    let (ik0, bf0) = tables[0].inv_k_and_beta_f_at_phi(phi);
+                    let (ik1, bf1) = tables[1].inv_k_and_beta_f_at_phi(phi);
+                    let (ik2, bf2) = tables[2].inv_k_and_beta_f_at_phi(phi);
+                    ([ik0, ik1, ik2], [bf0, bf1, bf2])
+                }
+            },
+            _ => {
+                let (ik, bf) = self.inv_k_and_beta_f(eps);
+                ([ik, ik, ik], [bf, bf, bf])
+            }
+        }
+    }
+
+    /// Evaluate `(1 / K_d, β_{F,d})` for principal axis `axis ∈ {0, 1, 2}`
+    /// (`x = 0, y = 1, z = 2`) at local gas void fraction `ε`.
+    #[inline]
+    pub fn inv_k_and_beta_f_axis(&self, eps: f64, axis: usize) -> (f64, f64) {
+        assert!(axis < 3, "axis out of range: {axis} (expected 0, 1, or 2)");
+        let (inv_k, beta_f) = self.inv_k_and_beta_f_tensor(eps);
+        (inv_k[axis], beta_f[axis])
+    }
+
+    /// Evaluate scalar `(1 / K, β_F)` at local gas void fraction `ε`.
+    ///
+    /// For anisotropic tensor variants, returns the conservative stiffest-axis
+    /// pair `(max_d(1/K_d), max_d(β_{F,d}))`. Use [`Self::inv_k_and_beta_f_tensor`]
+    /// or [`Self::inv_k_and_beta_f_axis`] for per-axis values.
     #[inline]
     pub fn inv_k_and_beta_f(&self, eps: f64) -> (f64, f64) {
         let eps = eps.clamp(1e-6, 1.0);
@@ -765,6 +948,41 @@ impl PermeabilityLaw {
                 (inv_k, beta_f)
             }
             Self::Tabulated(table) => table.inv_k_and_beta_f_at_phi(phi),
+            Self::Anisotropic(_) => {
+                let (ik, bf) = self.inv_k_and_beta_f_tensor(eps);
+                (ik[0].max(ik[1]).max(ik[2]), bf[0].max(bf[1]).max(bf[2]))
+            }
+        }
+    }
+
+    /// Allocation-free SoA batch evaluation of per-axis `(1/K_d, β_{F,d})` over
+    /// a slice of local void fractions `eps`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_inv_k_and_beta_f_tensor_soa(
+        &self,
+        eps: &[f64],
+        out_inv_k_x: &mut [f64],
+        out_inv_k_y: &mut [f64],
+        out_inv_k_z: &mut [f64],
+        out_beta_f_x: &mut [f64],
+        out_beta_f_y: &mut [f64],
+        out_beta_f_z: &mut [f64],
+    ) {
+        let n = eps.len();
+        assert_eq!(out_inv_k_x.len(), n, "out_inv_k_x length mismatch");
+        assert_eq!(out_inv_k_y.len(), n, "out_inv_k_y length mismatch");
+        assert_eq!(out_inv_k_z.len(), n, "out_inv_k_z length mismatch");
+        assert_eq!(out_beta_f_x.len(), n, "out_beta_f_x length mismatch");
+        assert_eq!(out_beta_f_y.len(), n, "out_beta_f_y length mismatch");
+        assert_eq!(out_beta_f_z.len(), n, "out_beta_f_z length mismatch");
+        for i in 0..n {
+            let (ik, bf) = self.inv_k_and_beta_f_tensor(eps[i]);
+            out_inv_k_x[i] = ik[0];
+            out_inv_k_y[i] = ik[1];
+            out_inv_k_z[i] = ik[2];
+            out_beta_f_x[i] = bf[0];
+            out_beta_f_y[i] = bf[1];
+            out_beta_f_z[i] = bf[2];
         }
     }
 
@@ -797,6 +1015,72 @@ impl PermeabilityLaw {
         let (inv_k, beta_f) = self.inv_k_and_beta_f(eps);
         let eps2 = eps * eps;
         eps2 * mu * inv_k + eps2 * eps * rho * beta_f * rel_speed
+    }
+
+    /// Per-axis secant interphase momentum-exchange coefficients `[β_x, β_y, β_z]`
+    /// [kg/(m³·s)] such that `f_{d,i} = β_i (u_g - u_s)_i` for relative velocity
+    /// `u_rel = u_g - u_s`.
+    ///
+    /// Reduces identically to `[beta_df, beta_df, beta_df]` for isotropic laws
+    /// and for anisotropic laws with equal per-axis components.
+    #[inline]
+    pub fn beta_df_tensor(&self, eps: f64, rho: f64, mu: f64, u_rel: Vec3) -> [f64; 3] {
+        if !self.is_anisotropic() {
+            let speed = (u_rel[0] * u_rel[0] + u_rel[1] * u_rel[1] + u_rel[2] * u_rel[2]).sqrt();
+            let b = self.beta_df(eps, rho, mu, speed);
+            return [b, b, b];
+        }
+        let eps = eps.clamp(1e-6, 1.0);
+        let (inv_k, beta_f) = self.inv_k_and_beta_f_tensor(eps);
+        let eps2 = eps * eps;
+        let eps3_rho = eps2 * eps * rho;
+        let bd = [
+            eps2 * mu * inv_k[0],
+            eps2 * mu * inv_k[1],
+            eps2 * mu * inv_k[2],
+        ];
+        let bi = [
+            eps3_rho * beta_f[0],
+            eps3_rho * beta_f[1],
+            eps3_rho * beta_f[2],
+        ];
+        anisotropic_beta_sec(bd, bi, u_rel)
+    }
+
+    /// Bulk interphase drag force density `f_d` [N/m³] for relative velocity
+    /// `u_rel = u_g - u_s`.
+    #[inline]
+    pub fn drag_force_density(&self, eps: f64, rho: f64, mu: f64, u_rel: Vec3) -> Vec3 {
+        let beta = self.beta_df_tensor(eps, rho, mu, u_rel);
+        [beta[0] * u_rel[0], beta[1] * u_rel[1], beta[2] * u_rel[2]]
+    }
+
+    /// Analytic steady incompressible Darcy–Forchheimer pressure gradient
+    /// `-dp/dx_d` [Pa/m] along principal axis `axis ∈ {0, 1, 2}` for 1-D
+    /// superficial velocity `u_sup = ε (u_g - u_s)` [m/s].
+    #[inline]
+    pub fn analytic_dp_dx_axis(
+        &self,
+        axis: usize,
+        eps: f64,
+        rho: f64,
+        mu: f64,
+        u_sup: f64,
+    ) -> f64 {
+        let (inv_k, beta_f) = self.inv_k_and_beta_f_axis(eps, axis);
+        mu * inv_k * u_sup + rho * beta_f * u_sup.abs() * u_sup
+    }
+
+    /// Analytic steady incompressible Darcy–Forchheimer negative pressure
+    /// gradient `-∇p = [-∂p/∂x, -∂p/∂y, -∂p/∂z]` [Pa/m] for a 3-D superficial
+    /// velocity `u_sup = ε (u_g - u_s)` [m/s].
+    #[inline]
+    pub fn analytic_grad_p(&self, eps: f64, rho: f64, mu: f64, u_sup: Vec3) -> Vec3 {
+        let eps_c = eps.clamp(1e-6, 1.0);
+        let inv_eps = 1.0 / eps_c;
+        let u_rel = [u_sup[0] * inv_eps, u_sup[1] * inv_eps, u_sup[2] * inv_eps];
+        let fd = self.drag_force_density(eps_c, rho, mu, u_rel);
+        [fd[0] * inv_eps, fd[1] * inv_eps, fd[2] * inv_eps]
     }
 
     /// Analytic steady incompressible Darcy–Forchheimer pressure gradient
@@ -1034,8 +1318,14 @@ pub fn point_implicit_darcy_forchheimer(
     u_rel_pred: Vec3,
     dt: f64,
 ) -> PointImplicitDrag {
+    let law_ref = law.borrow();
+    if law_ref.is_anisotropic() {
+        return point_implicit_darcy_forchheimer_anisotropic(
+            law_ref, eps, rho, mu, m_g_pred, u_rel_pred, dt,
+        );
+    }
     let eps = eps.clamp(1e-6, 1.0);
-    let (inv_k, beta_f) = law.borrow().inv_k_and_beta_f(eps);
+    let (inv_k, beta_f) = law_ref.inv_k_and_beta_f(eps);
     let eps2 = eps * eps;
     let beta_d = eps2 * mu * inv_k;
     let beta_i = eps2 * eps * rho * beta_f;
@@ -1075,6 +1365,176 @@ pub fn point_implicit_darcy_forchheimer(
         force_density,
         rel_vel,
         beta,
+    }
+}
+
+/// Solve the exact single-point implicit update for a diagonal anisotropic
+/// Darcy–Forchheimer tensor law:
+///
+/// ```text
+///   (m_g_pred + dt (β_{D,i} + s b_i)) w_i^* = m_g_pred w_{pred,i},
+///   s = sqrt(Σ_k b_k (w_k^*)²),   b_k = β_{I,k}^(2/3).
+/// ```
+///
+/// Reduces identically to the isotropic Citardauq formula when all three axes
+/// share the same `(K, β_F)`, to the exact closed-form per-axis linear update
+/// when `β_F == 0`, and solves the strictly monotone 1-D scalar equation for
+/// `s ∈ [0, s_0]` by safeguarded Newton with zero heap allocations otherwise.
+#[inline]
+fn point_implicit_darcy_forchheimer_anisotropic(
+    law: &PermeabilityLaw,
+    eps: f64,
+    rho: f64,
+    mu: f64,
+    m_g_pred: f64,
+    u_rel_pred: Vec3,
+    dt: f64,
+) -> PointImplicitDrag {
+    let eps = eps.clamp(1e-6, 1.0);
+    let (inv_k, beta_f) = law.inv_k_and_beta_f_tensor(eps);
+    let eps2 = eps * eps;
+    let eps3_rho = eps2 * eps * rho;
+    let bd = [
+        eps2 * mu * inv_k[0],
+        eps2 * mu * inv_k[1],
+        eps2 * mu * inv_k[2],
+    ];
+    let bi = [
+        eps3_rho * beta_f[0],
+        eps3_rho * beta_f[1],
+        eps3_rho * beta_f[2],
+    ];
+
+    // Exact isotropic fast path (guarantees bit-for-bit scalar-K parity).
+    if bd[0] == bd[1] && bd[1] == bd[2] && bi[0] == bi[1] && bi[1] == bi[2] {
+        let beta_d = bd[0];
+        let beta_i = bi[0];
+        let w_pred = (u_rel_pred[0] * u_rel_pred[0]
+            + u_rel_pred[1] * u_rel_pred[1]
+            + u_rel_pred[2] * u_rel_pred[2])
+            .sqrt();
+        if w_pred == 0.0 || (beta_d <= 0.0 && beta_i <= 0.0) {
+            return PointImplicitDrag {
+                force_density: [0.0; 3],
+                rel_vel: u_rel_pred,
+                beta: beta_d + beta_i * w_pred,
+            };
+        }
+        let w_new = if dt <= 0.0 {
+            w_pred
+        } else {
+            let m = m_g_pred.max(1e-30);
+            let b = m + dt * beta_d;
+            let disc = (b * b + 4.0 * dt * beta_i * m * w_pred).sqrt();
+            (2.0 * m * w_pred) / (b + disc)
+        };
+        let beta = beta_d + beta_i * w_new;
+        let scale = w_new / w_pred;
+        let rel_vel = [
+            scale * u_rel_pred[0],
+            scale * u_rel_pred[1],
+            scale * u_rel_pred[2],
+        ];
+        return PointImplicitDrag {
+            force_density: [beta * rel_vel[0], beta * rel_vel[1], beta * rel_vel[2]],
+            rel_vel,
+            beta,
+        };
+    }
+
+    if dt <= 0.0 {
+        let beta = anisotropic_beta_sec(bd, bi, u_rel_pred);
+        return PointImplicitDrag {
+            force_density: [
+                beta[0] * u_rel_pred[0],
+                beta[1] * u_rel_pred[1],
+                beta[2] * u_rel_pred[2],
+            ],
+            rel_vel: u_rel_pred,
+            beta: beta[0].max(beta[1]).max(beta[2]),
+        };
+    }
+
+    let m = m_g_pred.max(1e-30);
+    // Pure linear anisotropic Darcy (β_F == 0 on all axes): exact closed form.
+    if bi[0] <= 0.0 && bi[1] <= 0.0 && bi[2] <= 0.0 {
+        let mut rel_vel = [0.0; 3];
+        let mut force_density = [0.0; 3];
+        for d in 0..3 {
+            rel_vel[d] = (m * u_rel_pred[d]) / (m + dt * bd[d]);
+            force_density[d] = bd[d] * rel_vel[d];
+        }
+        return PointImplicitDrag {
+            force_density,
+            rel_vel,
+            beta: bd[0].max(bd[1]).max(bd[2]),
+        };
+    }
+
+    // Nonlinear anisotropic Darcy–Forchheimer: solve strictly increasing
+    // h(s) = s - sqrt(Σ_d b_d (m u_pred_d / (m + dt (bd_d + s b_d)))²) = 0
+    // on [0, s0] via safeguarded Newton.
+    let b = anisotropic_forchheimer_b(bi);
+    let mut s0_sq = 0.0;
+    for d in 0..3 {
+        let w0 = (m * u_rel_pred[d]) / (m + dt * bd[d]);
+        s0_sq += b[d] * w0 * w0;
+    }
+    let s0 = s0_sq.sqrt();
+    let s = if s0 <= 1e-30 {
+        0.0
+    } else {
+        let mut lo = 0.0_f64;
+        let mut hi = s0;
+        let mut sc = 0.5 * s0;
+        for _ in 0..32 {
+            let mut phi_sq = 0.0;
+            let mut dphi_sq_ds = 0.0;
+            for d in 0..3 {
+                let denom = m + dt * (bd[d] + sc * b[d]);
+                let w = (m * u_rel_pred[d]) / denom;
+                let term = b[d] * w * w;
+                phi_sq += term;
+                dphi_sq_ds -= 2.0 * dt * b[d] * term / denom;
+            }
+            let phi = phi_sq.sqrt();
+            let h = sc - phi;
+            if h.abs() <= 1e-14 * s0 {
+                break;
+            }
+            if h < 0.0 {
+                lo = sc;
+            } else {
+                hi = sc;
+            }
+            let dh = if phi > 1e-30 {
+                1.0 - 0.5 * dphi_sq_ds / phi
+            } else {
+                1.0
+            };
+            let next = sc - h / dh;
+            sc = if next > lo && next < hi {
+                next
+            } else {
+                0.5 * (lo + hi)
+            };
+        }
+        sc
+    };
+
+    let mut rel_vel = [0.0; 3];
+    let mut force_density = [0.0; 3];
+    let mut beta_max = 0.0_f64;
+    for d in 0..3 {
+        let beta_d = bd[d] + s * b[d];
+        rel_vel[d] = (m * u_rel_pred[d]) / (m + dt * beta_d);
+        force_density[d] = beta_d * rel_vel[d];
+        beta_max = beta_max.max(beta_d);
+    }
+    PointImplicitDrag {
+        force_density,
+        rel_vel,
+        beta: beta_max,
     }
 }
 
@@ -1304,9 +1764,15 @@ pub struct DragScratchBuffers {
     pub drag_rhs_w: Vec<f64>,
     /// Buffered cell-local drag work energy sink [W/m³].
     pub drag_rhs_e: Vec<f64>,
-    /// Cell-local cumulative drag conductance `γ_c` [kg/(m³·s)] for
+    /// Cell-local cumulative x-axis drag conductance `γ_{c,x}` [kg/(m³·s)] for
     /// [`DragIntegration::CellExactPointImplicit`].
     pub gamma_cell: Vec<f64>,
+    /// Cell-local cumulative y-axis drag conductance `γ_{c,y}` [kg/(m³·s)] for
+    /// [`DragIntegration::CellExactPointImplicit`].
+    pub gamma_cell_y: Vec<f64>,
+    /// Cell-local cumulative z-axis drag conductance `γ_{c,z}` [kg/(m³·s)] for
+    /// [`DragIntegration::CellExactPointImplicit`].
+    pub gamma_cell_z: Vec<f64>,
     /// Reusable per-stage point-force buffer for [`darcy_forchheimer_source_system`].
     pub stage_forces: Vec<PointForce>,
 
@@ -1348,9 +1814,15 @@ pub struct DragScratchBuffers {
     pub(crate) cg_dfree_x: Vec<f64>,
     pub(crate) cg_dfree_y: Vec<f64>,
     pub(crate) cg_dfree_z: Vec<f64>,
-    pub(crate) pt_beta_d: Vec<f64>,
-    pub(crate) pt_beta_i: Vec<f64>,
-    pub(crate) pt_beta_sec: Vec<f64>,
+    pub(crate) pt_beta_dx: Vec<f64>,
+    pub(crate) pt_beta_dy: Vec<f64>,
+    pub(crate) pt_beta_dz: Vec<f64>,
+    pub(crate) pt_beta_bx: Vec<f64>,
+    pub(crate) pt_beta_by: Vec<f64>,
+    pub(crate) pt_beta_bz: Vec<f64>,
+    pub(crate) pt_beta_sec_x: Vec<f64>,
+    pub(crate) pt_beta_sec_y: Vec<f64>,
+    pub(crate) pt_beta_sec_z: Vec<f64>,
     pub(crate) pt_beta_tan_extra: Vec<f64>,
     pub(crate) pt_dir_x: Vec<f64>,
     pub(crate) pt_dir_y: Vec<f64>,
@@ -1390,8 +1862,12 @@ impl DragScratchBuffers {
         if need_gamma {
             if self.gamma_cell.len() != n_cells {
                 self.gamma_cell.resize(n_cells, 0.0);
+                self.gamma_cell_y.resize(n_cells, 0.0);
+                self.gamma_cell_z.resize(n_cells, 0.0);
             } else {
                 self.gamma_cell.fill(0.0);
+                self.gamma_cell_y.fill(0.0);
+                self.gamma_cell_z.fill(0.0);
             }
         }
     }
@@ -1444,9 +1920,15 @@ impl DragScratchBuffers {
             self.cg_dfree_z.resize(n_cells, 0.0);
         }
         self.active_cells.clear();
-        self.pt_beta_d.resize(n_pts, 0.0);
-        self.pt_beta_i.resize(n_pts, 0.0);
-        self.pt_beta_sec.resize(n_pts, 0.0);
+        self.pt_beta_dx.resize(n_pts, 0.0);
+        self.pt_beta_dy.resize(n_pts, 0.0);
+        self.pt_beta_dz.resize(n_pts, 0.0);
+        self.pt_beta_bx.resize(n_pts, 0.0);
+        self.pt_beta_by.resize(n_pts, 0.0);
+        self.pt_beta_bz.resize(n_pts, 0.0);
+        self.pt_beta_sec_x.resize(n_pts, 0.0);
+        self.pt_beta_sec_y.resize(n_pts, 0.0);
+        self.pt_beta_sec_z.resize(n_pts, 0.0);
         self.pt_beta_tan_extra.resize(n_pts, 0.0);
         self.pt_dir_x.resize(n_pts, 0.0);
         self.pt_dir_y.resize(n_pts, 0.0);
@@ -1473,7 +1955,7 @@ impl DragScratchBuffers {
     pub fn coupled_scratch_capacities(&self) -> (usize, usize, usize, usize) {
         (
             self.cell_mv.capacity(),
-            self.pt_beta_d.capacity(),
+            self.pt_beta_dx.capacity(),
             self.stencil_cells.capacity(),
             self.active_cells.capacity(),
         )
@@ -1637,9 +2119,11 @@ pub fn assemble_darcy_forchheimer_exchange_global_sharpened_with_scratch(
                     let ux = (state.u[c].rho_u + dt * state.rhs[c].rho_u) * inv_m - p.vel[0];
                     let uy = (state.u[c].rho_v + dt * state.rhs[c].rho_v) * inv_m - p.vel[1];
                     let uz = (state.u[c].rho_w + dt * state.rhs[c].rho_w) * inv_m - p.vel[2];
-                    let speed = (ux * ux + uy * uy + uz * uz).sqrt();
-                    let beta = law.beta_df(ec, rho_c, drag_cfg.viscosity, speed);
-                    scratch.gamma_cell[c] += w * (v_bulk / mesh.cell_volume(c)) * beta;
+                    let beta = law.beta_df_tensor(ec, rho_c, drag_cfg.viscosity, [ux, uy, uz]);
+                    let factor = w * (v_bulk / mesh.cell_volume(c));
+                    scratch.gamma_cell[c] += factor * beta[0];
+                    scratch.gamma_cell_y[c] += factor * beta[1];
+                    scratch.gamma_cell_z[c] += factor * beta[2];
                 }
             }
         }
@@ -1776,12 +2260,11 @@ pub fn assemble_darcy_forchheimer_exchange_global_sharpened_with_scratch(
                 let ux = (state.u[c].rho_u + dt * state.rhs[c].rho_u) * inv_m - p.vel[0];
                 let uy = (state.u[c].rho_v + dt * state.rhs[c].rho_v) * inv_m - p.vel[1];
                 let uz = (state.u[c].rho_w + dt * state.rhs[c].rho_w) * inv_m - p.vel[2];
-                let speed = (ux * ux + uy * uy + uz * uz).sqrt();
-                let beta = law.beta_df(ec, rho_c, drag_cfg.viscosity, speed);
-                let coeff = (w * v_bulk * beta) / (1.0 + dt * scratch.gamma_cell[c] * inv_m);
-                let fx = coeff * ux;
-                let fy = coeff * uy;
-                let fz = coeff * uz;
+                let beta = law.beta_df_tensor(ec, rho_c, drag_cfg.viscosity, [ux, uy, uz]);
+                let w_vb = w * v_bulk;
+                let fx = ((w_vb * beta[0]) / (1.0 + dt * scratch.gamma_cell[c] * inv_m)) * ux;
+                let fy = ((w_vb * beta[1]) / (1.0 + dt * scratch.gamma_cell_y[c] * inv_m)) * uy;
+                let fz = ((w_vb * beta[2]) / (1.0 + dt * scratch.gamma_cell_z[c] * inv_m)) * uz;
                 f_sum[0] += fx;
                 f_sum[1] += fy;
                 f_sum[2] += fz;
@@ -1820,11 +2303,12 @@ pub fn assemble_darcy_forchheimer_exchange_global_sharpened_with_scratch(
                 ]
             } else {
                 let u_rel = [u_g[0] - p.vel[0], u_g[1] - p.vel[1], u_g[2] - p.vel[2]];
-                let rel_speed =
-                    (u_rel[0] * u_rel[0] + u_rel[1] * u_rel[1] + u_rel[2] * u_rel[2]).sqrt();
-                let beta = law.beta_df(eps, rho, drag_cfg.viscosity, rel_speed);
-                let coeff = v_bulk * beta;
-                [coeff * u_rel[0], coeff * u_rel[1], coeff * u_rel[2]]
+                let beta = law.beta_df_tensor(eps, rho, drag_cfg.viscosity, u_rel);
+                [
+                    v_bulk * beta[0] * u_rel[0],
+                    v_bulk * beta[1] * u_rel[1],
+                    v_bulk * beta[2] * u_rel[2],
+                ]
             };
 
             let drag_work = if drag_cfg.include_drag_work {
@@ -1933,7 +2417,9 @@ fn eval_coupled_pi_state(
             scratch.pt_f_x[p] = 0.0;
             scratch.pt_f_y[p] = 0.0;
             scratch.pt_f_z[p] = 0.0;
-            scratch.pt_beta_sec[p] = 0.0;
+            scratch.pt_beta_sec_x[p] = 0.0;
+            scratch.pt_beta_sec_y[p] = 0.0;
+            scratch.pt_beta_sec_z[p] = 0.0;
             scratch.pt_beta_tan_extra[p] = 0.0;
             scratch.pt_dir_x[p] = 0.0;
             scratch.pt_dir_y[p] = 0.0;
@@ -1953,31 +2439,40 @@ fn eval_coupled_pi_state(
         let rx = ugx - scratch.pt_us_x[p];
         let ry = ugy - scratch.pt_us_y[p];
         let rz = ugz - scratch.pt_us_z[p];
-        let speed_sq = rx * rx + ry * ry + rz * rz;
-        let speed = speed_sq.sqrt();
-        let bd = scratch.pt_beta_d[p];
-        let bi = scratch.pt_beta_i[p];
-        let beta_sec = bd + bi * speed;
-        let fx = beta_sec * rx;
-        let fy = beta_sec * ry;
-        let fz = beta_sec * rz;
+        let bdx = scratch.pt_beta_dx[p];
+        let bdy = scratch.pt_beta_dy[p];
+        let bdz = scratch.pt_beta_dz[p];
+        let bx = scratch.pt_beta_bx[p];
+        let by = scratch.pt_beta_by[p];
+        let bz = scratch.pt_beta_bz[p];
+        let s_sq = bx * rx * rx + by * ry * ry + bz * rz * rz;
+        let s_val = s_sq.sqrt();
+        let bsec_x = bdx + s_val * bx;
+        let bsec_y = bdy + s_val * by;
+        let bsec_z = bdz + s_val * bz;
+        let fx = bsec_x * rx;
+        let fy = bsec_y * ry;
+        let fz = bsec_z * rz;
 
         scratch.pt_f_x[p] = fx;
         scratch.pt_f_y[p] = fy;
         scratch.pt_f_z[p] = fz;
-        scratch.pt_beta_sec[p] = beta_sec;
-        scratch.pt_beta_tan_extra[p] = bi * speed;
-        if speed > 1.0e-30 {
-            let inv_s = 1.0 / speed;
-            scratch.pt_dir_x[p] = rx * inv_s;
-            scratch.pt_dir_y[p] = ry * inv_s;
-            scratch.pt_dir_z[p] = rz * inv_s;
+        scratch.pt_beta_sec_x[p] = bsec_x;
+        scratch.pt_beta_sec_y[p] = bsec_y;
+        scratch.pt_beta_sec_z[p] = bsec_z;
+        scratch.pt_beta_tan_extra[p] = s_val;
+        if s_val > 1.0e-30 {
+            let inv_s = 1.0 / s_val;
+            scratch.pt_dir_x[p] = bx * rx * inv_s;
+            scratch.pt_dir_y[p] = by * ry * inv_s;
+            scratch.pt_dir_z[p] = bz * rz * inv_s;
         } else {
             scratch.pt_dir_x[p] = 0.0;
             scratch.pt_dir_y[p] = 0.0;
             scratch.pt_dir_z[p] = 0.0;
         }
-        j_pts += 0.5 * bd * speed_sq + (1.0 / 3.0) * bi * speed_sq * speed;
+        j_pts += 0.5 * (bdx * rx * rx + bdy * ry * ry + bdz * rz * rz)
+            + (1.0 / 3.0) * s_sq * s_val;
 
         for s in s0..s1 {
             let c = s_cells[s];
@@ -2147,8 +2642,12 @@ fn assemble_coupled_point_implicit_drag(
         scratch.stencil_offsets.push(scratch.stencil_cells.len());
 
         if scratch.stencil_cells.len() == s_start {
-            scratch.pt_beta_d[idx] = 0.0;
-            scratch.pt_beta_i[idx] = 0.0;
+            scratch.pt_beta_dx[idx] = 0.0;
+            scratch.pt_beta_dy[idx] = 0.0;
+            scratch.pt_beta_dz[idx] = 0.0;
+            scratch.pt_beta_bx[idx] = 0.0;
+            scratch.pt_beta_by[idx] = 0.0;
+            scratch.pt_beta_bz[idx] = 0.0;
             scratch.pt_us_x[idx] = p.vel[0];
             scratch.pt_us_y[idx] = p.vel[1];
             scratch.pt_us_z[idx] = p.vel[2];
@@ -2163,15 +2662,22 @@ fn assemble_coupled_point_implicit_drag(
         let phi_p = (1.0 - eps).max(drag_cfg.phi_min);
         let v_bulk = p.volume / phi_p;
         let eps_c = eps.clamp(1e-6, 1.0);
-        let (inv_k, beta_f) = law.inv_k_and_beta_f(eps_c);
+        let (inv_k, beta_f) = law.inv_k_and_beta_f_tensor(eps_c);
         let eps2 = eps_c * eps_c;
-        let bd = v_bulk * eps2 * drag_cfg.viscosity * inv_k;
-        let bi = v_bulk * eps2 * eps_c * rho * beta_f;
-        if bd > 0.0 || bi > 0.0 {
+        let d_scale = v_bulk * eps2 * drag_cfg.viscosity;
+        let i_scale = v_bulk * eps2 * eps_c * rho;
+        let bd = [d_scale * inv_k[0], d_scale * inv_k[1], d_scale * inv_k[2]];
+        let bi = [i_scale * beta_f[0], i_scale * beta_f[1], i_scale * beta_f[2]];
+        if bd[0] > 0.0 || bd[1] > 0.0 || bd[2] > 0.0 || bi[0] > 0.0 || bi[1] > 0.0 || bi[2] > 0.0 {
             any_drag = true;
         }
-        scratch.pt_beta_d[idx] = bd;
-        scratch.pt_beta_i[idx] = bi;
+        let b_forch = anisotropic_forchheimer_b(bi);
+        scratch.pt_beta_dx[idx] = bd[0];
+        scratch.pt_beta_dy[idx] = bd[1];
+        scratch.pt_beta_dz[idx] = bd[2];
+        scratch.pt_beta_bx[idx] = b_forch[0];
+        scratch.pt_beta_by[idx] = b_forch[1];
+        scratch.pt_beta_bz[idx] = b_forch[2];
         scratch.pt_us_x[idx] = p.vel[0];
         scratch.pt_us_y[idx] = p.vel[1];
         scratch.pt_us_z[idx] = p.vel[2];
@@ -2352,14 +2858,16 @@ fn assemble_coupled_point_implicit_drag(
                     qy += w * scratch.cg_dfree_y[c];
                     qz += w * scratch.cg_dfree_z[c];
                 }
-                let bsec = scratch.pt_beta_sec[p];
+                let bsec_x = scratch.pt_beta_sec_x[p];
+                let bsec_y = scratch.pt_beta_sec_y[p];
+                let bsec_z = scratch.pt_beta_sec_z[p];
                 let bext = scratch.pt_beta_tan_extra[p];
                 let dq = scratch.pt_dir_x[p] * qx
                     + scratch.pt_dir_y[p] * qy
                     + scratch.pt_dir_z[p] * qz;
-                let gx = -dt * (bsec * qx + bext * dq * scratch.pt_dir_x[p]);
-                let gy = -dt * (bsec * qy + bext * dq * scratch.pt_dir_y[p]);
-                let gz = -dt * (bsec * qz + bext * dq * scratch.pt_dir_z[p]);
+                let gx = -dt * (bsec_x * qx + bext * dq * scratch.pt_dir_x[p]);
+                let gy = -dt * (bsec_y * qy + bext * dq * scratch.pt_dir_y[p]);
+                let gz = -dt * (bsec_z * qz + bext * dq * scratch.pt_dir_z[p]);
                 for s in s0..s1 {
                     let c = scratch.stencil_cells[s];
                     let w = scratch.stencil_weights[s];
@@ -2412,14 +2920,16 @@ fn assemble_coupled_point_implicit_drag(
                             qy += w * scratch.cg_p_y[c];
                             qz += w * scratch.cg_p_z[c];
                         }
-                        let bsec = scratch.pt_beta_sec[p];
+                        let bsec_x = scratch.pt_beta_sec_x[p];
+                        let bsec_y = scratch.pt_beta_sec_y[p];
+                        let bsec_z = scratch.pt_beta_sec_z[p];
                         let bext = scratch.pt_beta_tan_extra[p];
                         let dq = scratch.pt_dir_x[p] * qx
                             + scratch.pt_dir_y[p] * qy
                             + scratch.pt_dir_z[p] * qz;
-                        let gx = dt * (bsec * qx + bext * dq * scratch.pt_dir_x[p]);
-                        let gy = dt * (bsec * qy + bext * dq * scratch.pt_dir_y[p]);
-                        let gz = dt * (bsec * qz + bext * dq * scratch.pt_dir_z[p]);
+                        let gx = dt * (bsec_x * qx + bext * dq * scratch.pt_dir_x[p]);
+                        let gy = dt * (bsec_y * qy + bext * dq * scratch.pt_dir_y[p]);
+                        let gz = dt * (bsec_z * qz + bext * dq * scratch.pt_dir_z[p]);
                         for s in s0..s1 {
                             let c = scratch.stencil_cells[s];
                             let w = scratch.stencil_weights[s];
@@ -2701,6 +3211,62 @@ impl DragPrecondLaw {
     }
 }
 
+/// Apply the cell-local diagonal anisotropic point-implicit Darcy–Forchheimer
+/// momentum preconditioner to a cell's conserved residual `rhs_in`.
+///
+/// Damps each velocity-space momentum residual component `dv_d = r_mom,d - u_d r_rho`
+/// by `scale_d = 1 / (1 + alpha_drag[d])` while preserving `r_rho` and the
+/// internal-energy / temperature residual `w_T^T r` identically.
+#[inline]
+pub fn apply_point_implicit_drag_precond_anisotropic(
+    rhs_in: ConsVar,
+    u_bulk: &ConsVar,
+    alpha_drag: [f64; 3],
+) -> ConsVar {
+    if u_bulk.rho <= 0.0 || !u_bulk.rho.is_finite() {
+        return rhs_in;
+    }
+    let ax = if alpha_drag[0] > 0.0 && alpha_drag[0].is_finite() {
+        alpha_drag[0]
+    } else {
+        0.0
+    };
+    let ay = if alpha_drag[1] > 0.0 && alpha_drag[1].is_finite() {
+        alpha_drag[1]
+    } else {
+        0.0
+    };
+    let az = if alpha_drag[2] > 0.0 && alpha_drag[2].is_finite() {
+        alpha_drag[2]
+    } else {
+        0.0
+    };
+    if ax == 0.0 && ay == 0.0 && az == 0.0 {
+        return rhs_in;
+    }
+    let inv_rho_bulk = 1.0 / u_bulk.rho;
+    let ux = u_bulk.rho_u * inv_rho_bulk;
+    let uy = u_bulk.rho_v * inv_rho_bulk;
+    let uz = u_bulk.rho_w * inv_rho_bulk;
+
+    let dv_x = rhs_in.rho_u - ux * rhs_in.rho;
+    let dv_y = rhs_in.rho_v - uy * rhs_in.rho;
+    let dv_z = rhs_in.rho_w - uz * rhs_in.rho;
+    let new_ru = ux * rhs_in.rho + dv_x / (1.0 + ax);
+    let new_rv = uy * rhs_in.rho + dv_y / (1.0 + ay);
+    let new_rw = uz * rhs_in.rho + dv_z / (1.0 + az);
+    let d_ke = ux * (new_ru - rhs_in.rho_u)
+        + uy * (new_rv - rhs_in.rho_v)
+        + uz * (new_rw - rhs_in.rho_w);
+    ConsVar {
+        rho: rhs_in.rho,
+        rho_u: new_ru,
+        rho_v: new_rv,
+        rho_w: new_rw,
+        rho_e: rhs_in.rho_e + d_ke,
+    }
+}
+
 /// Apply the cell-local point-implicit Darcy–Forchheimer momentum
 /// preconditioner to a cell's conserved residual `rhs_in`.
 ///
@@ -2857,22 +3423,48 @@ pub fn point_implicit_drag_pre_update_system<M: FvMesh>(
         let ux = u_bulk.rho_u * inv_rho_bulk;
         let uy = u_bulk.rho_v * inv_rho_bulk;
         let uz = u_bulk.rho_w * inv_rho_bulk;
-        let speed = (ux * ux + uy * uy + uz * uz).sqrt();
-
-        let (inv_k, beta_f) = law.0.inv_k_and_beta_f(eps);
-        let eps2 = eps * eps;
-        let beta_d = eps2 * drag_cfg.viscosity * inv_k;
-        let beta_i = eps2 * eps * rho_intr * beta_f;
-        let beta_tan = beta_d + 2.0 * beta_i * speed;
-        if beta_tan <= 0.0 || !beta_tan.is_finite() {
-            continue;
-        }
 
         let lts = lts_slice.map_or(1.0, |s| s[c]);
         let dt_c = dt * lts;
         let sigma = if use_pi { a0 * dt_c / dt_solid } else { 0.0 };
-        let alpha_drag = (dt_c * beta_tan * inv_rho_bulk) / (1.0 + sigma);
-        rhs_slice[c] = apply_point_implicit_drag_precond(rhs_slice[c], &u_bulk, alpha_drag);
+        let scale_fac = (dt_c * inv_rho_bulk) / (1.0 + sigma);
+
+        if law.0.is_anisotropic() {
+            let (inv_k, beta_f) = law.0.inv_k_and_beta_f_tensor(eps);
+            let eps2 = eps * eps;
+            let eps3_rho = eps2 * eps * rho_intr;
+            let bd = [
+                eps2 * drag_cfg.viscosity * inv_k[0],
+                eps2 * drag_cfg.viscosity * inv_k[1],
+                eps2 * drag_cfg.viscosity * inv_k[2],
+            ];
+            let bi = [
+                eps3_rho * beta_f[0],
+                eps3_rho * beta_f[1],
+                eps3_rho * beta_f[2],
+            ];
+            let b_forch = anisotropic_forchheimer_b(bi);
+            let s = (b_forch[0] * ux * ux + b_forch[1] * uy * uy + b_forch[2] * uz * uz).sqrt();
+            let alpha_drag = [
+                scale_fac * (bd[0] + 2.0 * s * b_forch[0]),
+                scale_fac * (bd[1] + 2.0 * s * b_forch[1]),
+                scale_fac * (bd[2] + 2.0 * s * b_forch[2]),
+            ];
+            rhs_slice[c] =
+                apply_point_implicit_drag_precond_anisotropic(rhs_slice[c], &u_bulk, alpha_drag);
+        } else {
+            let speed = (ux * ux + uy * uy + uz * uz).sqrt();
+            let (inv_k, beta_f) = law.0.inv_k_and_beta_f(eps);
+            let eps2 = eps * eps;
+            let beta_d = eps2 * drag_cfg.viscosity * inv_k;
+            let beta_i = eps2 * eps * rho_intr * beta_f;
+            let beta_tan = beta_d + 2.0 * beta_i * speed;
+            if beta_tan <= 0.0 || !beta_tan.is_finite() {
+                continue;
+            }
+            let alpha_drag = scale_fac * beta_tan;
+            rhs_slice[c] = apply_point_implicit_drag_precond(rhs_slice[c], &u_bulk, alpha_drag);
+        }
     }
 }
 
@@ -2968,7 +3560,26 @@ pub fn compressible_darcy_forchheimer_dp(
     t0: f64,
     p_out: f64,
 ) -> f64 {
-    let (inv_k, beta_f) = law.borrow().inv_k_and_beta_f(eps);
+    compressible_darcy_forchheimer_dp_axis(law, 0, eps, length, mass_flux, mu, t0, p_out)
+}
+
+/// Exact analytic steady compressible isothermal Darcy–Forchheimer pressure
+/// drop `Δp = p_in - p_out` \[Pa\] along principal axis `axis ∈ {0, 1, 2}`
+/// for a uniform porous slab of length `L` \[m\], void fraction `ε`, mass flux
+/// `G = ρ u_sup` [kg/(m²·s)], temperature `T_0` \[K\], and downstream pressure
+/// `p_out` \[Pa\].
+#[allow(clippy::too_many_arguments)]
+pub fn compressible_darcy_forchheimer_dp_axis(
+    law: impl Borrow<PermeabilityLaw>,
+    axis: usize,
+    eps: f64,
+    length: f64,
+    mass_flux: f64,
+    mu: f64,
+    t0: f64,
+    p_out: f64,
+) -> f64 {
+    let (inv_k, beta_f) = law.borrow().inv_k_and_beta_f_axis(eps, axis);
     let rhs = length * (mu * inv_k * mass_flux + beta_f * mass_flux.abs() * mass_flux);
     if rhs.abs() <= 1e-30 {
         return 0.0;
