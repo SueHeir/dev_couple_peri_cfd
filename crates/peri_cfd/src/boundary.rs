@@ -846,6 +846,6 @@ impl<M: StructuredMesh> Plugin for VolumeAveragedBoundaryPlugin<M> {
     }
 
     fn requires(&self) -> Vec<&str> {
-        vec!["cfd_state", "eos", "mesh"]
+        vec!["field_efvm_state", "eos", "mesh"]
     }
 }

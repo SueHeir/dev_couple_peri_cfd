@@ -18,9 +18,6 @@
 //! README (this crate currently implements Rungs F1–F3).
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "dem-closures")]
-pub use dem_cfd;
-
 pub mod axisym;
 pub mod boundary;
 pub mod deposit;
@@ -54,9 +51,10 @@ pub mod prelude {
     pub use crate::deposit::{
         axis_stencil, axis_stencil_stretched, deposit_solid_fraction,
         deposit_solid_fraction_global, deposit_solid_fraction_soa,
-        deposit_solid_fraction_soa_global, relative_volume_error, total_solid_volume, AxisStencil,
-        BoundaryWrap, DepositionKernel, DepositionStats, GlobalUniformGrid, PeriPoint,
-        PeriPointSet, PorosityConfig, PorosityField,
+        deposit_solid_fraction_soa_global, make_block_points, make_box_domain, make_mesh_cfg,
+        make_slab_domain, relative_volume_error, total_solid_volume, AxisStencil, BoundaryWrap,
+        DepositionKernel, DepositionStats, GlobalUniformGrid, PeriPoint, PeriPointSet,
+        PorosityConfig, PorosityField,
     };
     pub use crate::drag::{
         apply_point_implicit_drag_precond, assemble_darcy_forchheimer_exchange,
@@ -85,19 +83,20 @@ pub mod prelude {
     pub use crate::heat::{
         apply_interphase_heat_source_system, apply_point_implicit_ltne_precond,
         apply_solid_point_implicit_ltne_soa, apply_solid_point_implicit_ltne_system,
-        bessel_i_scaled_all, build_peri_thermal_plugin_subapp, build_peri_thermal_subapp,
-        cfd_energy_source_system, compute_heat_exchange_all_stages_system,
-        compute_heat_exchange_system, compute_interphase_heat_exchange,
-        compute_interphase_heat_exchange_global, couple_peri_cfd_thermal, equilibration_analytic,
-        export_peri_points_thermal, import_heat_exchange, peri_thermal_stable_dt,
-        peri_thermal_stable_dt_from_resources, point_implicit_ltne_pre_update_system,
-        record_back_plane_flux, schumann_analytic, steady_ltne_slab_analytic,
-        step_peri_thermal_subcycled, sync_solid_point_implicit_ltne_system, total_gas_energy,
-        total_solid_energy, try_peri_thermal_stable_dt, try_subapp_peri_thermal_stable_dt,
-        BackPlaneFlux, CfdEnergySourceField, HeatExchangeConfig, HeatTransferCorrelation,
-        InterphaseHeatTransfer, PeriPointThermal, PointImplicitLtnePlugin,
-        SolidPointImplicitLtnePlugin, SolidPointImplicitLtneSoa,
-        APPLY_INTERPHASE_HEAT_SOURCE_LABEL, PERI_THERMAL_SUBCYCLE_CFL,
+        bessel_i_scaled_all, build_conjugate_thermal_subapp, build_peri_thermal_plugin_subapp,
+        build_peri_thermal_subapp, cfd_energy_source_system,
+        compute_heat_exchange_all_stages_system, compute_heat_exchange_system,
+        compute_interphase_heat_exchange, compute_interphase_heat_exchange_global,
+        couple_peri_cfd_thermal, equilibration_analytic, export_peri_points_thermal,
+        import_heat_exchange, peri_thermal_stable_dt, peri_thermal_stable_dt_from_resources,
+        point_implicit_ltne_pre_update_system, read_peri_temperatures, record_back_plane_flux,
+        schumann_analytic, set_peri_solid_fraction, set_peri_temperatures, solve_wakao_dp_for_hv,
+        steady_ltne_slab_analytic, step_conjugate_thermal_and_sync, step_peri_thermal_subcycled,
+        sync_solid_point_implicit_ltne_system, total_gas_energy, total_solid_energy,
+        try_peri_thermal_stable_dt, try_subapp_peri_thermal_stable_dt, BackPlaneFlux,
+        CfdEnergySourceField, HeatExchangeConfig, HeatTransferCorrelation, InterphaseHeatTransfer,
+        PeriPointThermal, PointImplicitLtnePlugin, SolidPointImplicitLtnePlugin,
+        SolidPointImplicitLtneSoa, APPLY_INTERPHASE_HEAT_SOURCE_LABEL, PERI_THERMAL_SUBCYCLE_CFL,
         POINT_IMPLICIT_LTNE_PRE_UPDATE_LABEL, SOLID_POINT_IMPLICIT_LTNE_LABEL,
     };
     pub use crate::interp::{

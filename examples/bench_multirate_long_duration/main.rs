@@ -30,7 +30,6 @@
 
 use std::time::Instant;
 
-#[cfg(feature = "mpi-routing")]
 use cfd_boundary::SlipWall;
 use cfd_boundary::{BoundaryRegistry, Periodic, StructuredBoundaryPlugin};
 use cfd_eos::{Eos, IdealGas};
@@ -50,7 +49,7 @@ use peri_cfd::prelude::*;
 use peri_state::{StateConfig, SurfaceCorrection, WeightedVolumeMode};
 use peri_thermal::kernel::Dim;
 use peri_thermal::{PeriThermalAtom, ThermalConfig};
-use soil_core::{Atom, AtomDataRegistry, BoundaryType, Domain, ParticleSimScheduleSet};
+use soil_core::{Atom, AtomDataRegistry, ParticleSimScheduleSet};
 
 // ─── Shared physical configuration (generic porous slab) ─────────────────────
 
@@ -125,28 +124,12 @@ fn update_generic_mass_source_system(
 
 fn make_slab_points() -> Vec<PeriPoint> {
     let dx = LX / NX as f64;
-    (SLAB_I0..SLAB_I1)
-        .map(|i| PeriPoint {
-            id: (i - SLAB_I0 + 1) as u64,
-            pos: [(i as f64 + 0.5) * dx, 0.5, 0.5],
-            vel: [0.0; 3],
-            volume: PHI * dx,
-        })
-        .collect()
-}
-
-fn make_slab_domain() -> Domain {
-    Domain {
-        boundaries_low: [0.0, 0.0, 0.0],
-        boundaries_high: [LX, 1.0, 1.0],
-        size: [LX, 1.0, 1.0],
-        boundary_type: [
-            BoundaryType::Fixed,
-            BoundaryType::Periodic,
-            BoundaryType::Periodic,
-        ],
-        ..Default::default()
-    }
+    make_block_points(
+        [SLAB_I0 as f64 * dx, 0.0, 0.0],
+        [SLAB_I1 as f64 * dx, 1.0, 1.0],
+        [N_PTS, 1, 1],
+        PHI,
+    )
 }
 
 fn make_porosity_cfg() -> PorosityConfig {
@@ -207,7 +190,7 @@ fn build_peri_app(dt_init: f64, enable_mass_source: bool) -> App {
         fixed_layers: Vec::new(),
         ..Default::default()
     };
-    let mut peri = build_peri_thermal_subapp(&points, RHO_S, dt_init, th_cfg, 2.01 * dx, make_slab_domain());
+    let mut peri = build_peri_thermal_subapp(&points, RHO_S, dt_init, th_cfg, 2.01 * dx, make_slab_domain(LX));
     if enable_mass_source {
         peri.add_resource(PeriPointMassSource::with_capacity(N_PTS));
         peri.add_update_system(
@@ -218,22 +201,18 @@ fn build_peri_app(dt_init: f64, enable_mass_source: bool) -> App {
     peri
 }
 
-fn build_cfd_app(fixed_dt: Option<f64>) -> App {
-    let dx = LX / NX as f64;
-    let x0 = SLAB_I0 as f64 * dx;
-    let x1 = SLAB_I1 as f64 * dx;
-    let (p0, t0) = inflow_stagnation();
-    let rho_in = P_OUT / (R_GAS * T_IN);
-
-    let mesh_cfg = UniformMeshConfig {
-        nx: NX,
-        ny: 1,
-        nz: 1,
-        ng: 2,
-        bounds_lo: [0.0, 0.0, 0.0],
-        bounds_hi: [LX, 1.0, 1.0],
-        ..Default::default()
-    };
+#[allow(clippy::too_many_arguments)]
+fn build_porous_channel_cfd_app(
+    mesh_cfg: UniformMeshConfig,
+    x_slab_lo: f64,
+    x_slab_hi: f64,
+    p0: f64,
+    t0: f64,
+    t_in: f64,
+    periodic_yz: bool,
+    fixed_dt: Option<f64>,
+) -> App {
+    let rho_in = P_OUT / (R_GAS * t_in);
     let mut bcs = BoundaryRegistry::default();
     bcs.set(
         BoundarySide::XLo,
@@ -243,21 +222,28 @@ fn build_cfd_app(fixed_dt: Option<f64>) -> App {
         BoundarySide::XHi,
         CharacteristicPressureOutlet::new(P_OUT, R_GAS, 0.25),
     );
-    bcs.set(BoundarySide::YLo, Periodic);
-    bcs.set(BoundarySide::YHi, Periodic);
-    bcs.set(BoundarySide::ZLo, Periodic);
-    bcs.set(BoundarySide::ZHi, Periodic);
+    if periodic_yz {
+        bcs.set(BoundarySide::YLo, Periodic);
+        bcs.set(BoundarySide::YHi, Periodic);
+        bcs.set(BoundarySide::ZLo, Periodic);
+        bcs.set(BoundarySide::ZHi, Periodic);
+    } else {
+        bcs.set(BoundarySide::YLo, SlipWall);
+        bcs.set(BoundarySide::YHi, SlipWall);
+        bcs.set(BoundarySide::ZLo, SlipWall);
+        bcs.set(BoundarySide::ZHi, SlipWall);
+    }
 
     let mut cfd = App::new();
     cfd.add_plugins(FieldDefaultPlugins { mesh: mesh_cfg })
         .add_plugins(CfdStatePlugin::new(move |x: Vec3| {
             let eos = IdealGas::air();
-            let e = if x[0] >= x0 && x[0] <= x1 {
+            let e = if x[0] >= x_slab_lo && x[0] <= x_slab_hi {
                 EPS_SLAB
             } else {
                 1.0
             };
-            eos.prim_to_cons(&PrimVar::new(rho_in, U_IN_NOM / e, 0.0, 0.0, P_OUT, T_IN)) * e
+            eos.prim_to_cons(&PrimVar::new(rho_in, U_IN_NOM / e, 0.0, 0.0, P_OUT, t_in)) * e
         }))
         .add_plugins(IdealGasPlugin)
         .add_plugins(PorosityPlugin::pure_gas())
@@ -273,6 +259,21 @@ fn build_cfd_app(fixed_dt: Option<f64>) -> App {
             IntrinsicLimiter::VanAlbada,
         ));
     cfd
+}
+
+fn build_cfd_app(fixed_dt: Option<f64>) -> App {
+    let dx = LX / NX as f64;
+    let (p0, t0) = inflow_stagnation();
+    build_porous_channel_cfd_app(
+        make_mesh_cfg(NX, 1, 1, [LX, 1.0, 1.0]),
+        SLAB_I0 as f64 * dx,
+        SLAB_I1 as f64 * dx,
+        p0,
+        t0,
+        T_IN,
+        true,
+        fixed_dt,
+    )
 }
 
 fn default_qs_cfg() -> QuasiSteadyConfig {
@@ -656,13 +657,11 @@ fn run_deforming_thermo_mechanical_sweep(
     let slab_i1 = (3 * nx) / 4;
     let clamp_layers = 2usize;
     let phi0 = PHI;
-    let eps0 = 1.0 - phi0;
     let cp = cp_air();
     let t_in_def = 550.0;
     let dp_drive_def = 1500.0;
     let t0 = t_in_def + 0.5 * U_IN_NOM * U_IN_NOM / cp;
     let p0 = P_OUT * (t0 / t_in_def).powf(GAMMA / (GAMMA - 1.0)) + dp_drive_def;
-    let rho_in = P_OUT / (R_GAS * t_in_def);
 
     let mut points = Vec::new();
     let mut clamped = Vec::new();
@@ -730,49 +729,16 @@ fn run_deforming_thermo_mechanical_sweep(
 
     let x0 = slab_i0 as f64 * dx;
     let x1 = slab_i1 as f64 * dx;
-    let mesh_cfg = UniformMeshConfig {
-        nx,
-        ny,
-        nz,
-        ng: 2,
-        bounds_lo: [0.0, 0.0, 0.0],
-        bounds_hi: [lx, ly, lz],
-        ..Default::default()
-    };
-    let mut bcs = BoundaryRegistry::default();
-    bcs.set(
-        BoundarySide::XLo,
-        CharacteristicSubsonicInflow::isentropic(p0, t0, GAMMA, R_GAS),
+    let cfd = build_porous_channel_cfd_app(
+        make_mesh_cfg(nx, ny, nz, [lx, ly, lz]),
+        x0,
+        x1,
+        p0,
+        t0,
+        t_in_def,
+        true,
+        None,
     );
-    bcs.set(
-        BoundarySide::XHi,
-        CharacteristicPressureOutlet::new(P_OUT, R_GAS, 0.25),
-    );
-    bcs.set(BoundarySide::YLo, Periodic);
-    bcs.set(BoundarySide::YHi, Periodic);
-    bcs.set(BoundarySide::ZLo, Periodic);
-    bcs.set(BoundarySide::ZHi, Periodic);
-
-    let mut cfd = App::new();
-    cfd.add_plugins(FieldDefaultPlugins { mesh: mesh_cfg })
-        .add_plugins(CfdStatePlugin::new(move |x: Vec3| {
-            let eos = IdealGas::air();
-            let e = if x[0] >= x0 && x[0] <= x1 { eps0 } else { 1.0 };
-            eos.prim_to_cons(&PrimVar::new(rho_in, U_IN_NOM / e, 0.0, 0.0, P_OUT, t_in_def)) * e
-        }))
-        .add_plugins(IdealGasPlugin)
-        .add_plugins(PorosityPlugin::pure_gas())
-        .add_plugins(StructuredBoundaryPlugin::<UniformMesh>::new(bcs))
-        .add_plugins(IntegratorPlugin::rk3())
-        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
-            cfl: 0.4,
-            fixed_dt: None,
-            viscous: false,
-        }))
-        .add_plugins(VolumeAveragedMusclPlugin::<UniformMesh>::new(
-            Hllc,
-            IntrinsicLimiter::VanAlbada,
-        ));
 
     let mut qs_cfg = default_qs_cfg();
     qs_cfg.zero_porosity_rate = zero_porosity_rate;
@@ -1126,7 +1092,6 @@ fn run_gate7_mpi_invariance(host: &str) {
     let x_slab_lo = slab_i0 as f64 * dx;
     let x_slab_hi = slab_i1 as f64 * dx;
     let (p0, t0) = inflow_stagnation();
-    let rho_in = P_OUT / (R_GAS * T_IN);
     let horizon = 2.01 * dx;
     let bin_size = horizon * 1.15;
     let dt_solid_max = 0.05;
@@ -1195,55 +1160,17 @@ thermo = 1000000
         ParticleSimScheduleSet::PostFinalIntegration,
     );
 
-    let mesh_cfg = UniformMeshConfig {
-        nx,
-        ny,
-        nz,
-        ng: 2,
-        bounds_lo: [0.0, 0.0, 0.0],
-        bounds_hi: [lx, ly, lz],
-        ..Default::default()
-    };
-    let mut bcs = BoundaryRegistry::default();
-    bcs.set(
-        BoundarySide::XLo,
-        CharacteristicSubsonicInflow::isentropic(p0, t0, GAMMA, R_GAS),
+    let mesh_cfg = make_mesh_cfg(nx, ny, nz, [lx, ly, lz]);
+    let cfd = build_porous_channel_cfd_app(
+        mesh_cfg.clone(),
+        x_slab_lo,
+        x_slab_hi,
+        p0,
+        t0,
+        T_IN,
+        false,
+        None,
     );
-    bcs.set(
-        BoundarySide::XHi,
-        CharacteristicPressureOutlet::new(P_OUT, R_GAS, 0.25),
-    );
-    bcs.set(BoundarySide::YLo, SlipWall);
-    bcs.set(BoundarySide::YHi, SlipWall);
-    bcs.set(BoundarySide::ZLo, SlipWall);
-    bcs.set(BoundarySide::ZHi, SlipWall);
-
-    let mut cfd = App::new();
-    cfd.add_plugins(FieldDefaultPlugins {
-        mesh: mesh_cfg.clone(),
-    })
-    .add_plugins(CfdStatePlugin::new(move |x: Vec3| {
-        let eos = IdealGas::air();
-        let e = if x[0] >= x_slab_lo && x[0] <= x_slab_hi {
-            EPS_SLAB
-        } else {
-            1.0
-        };
-        eos.prim_to_cons(&PrimVar::new(rho_in, U_IN_NOM / e, 0.0, 0.0, P_OUT, T_IN)) * e
-    }))
-    .add_plugins(IdealGasPlugin)
-    .add_plugins(PorosityPlugin::pure_gas())
-    .add_plugins(StructuredBoundaryPlugin::<UniformMesh>::new(bcs))
-    .add_plugins(IntegratorPlugin::rk3())
-    .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
-        cfl: 0.4,
-        fixed_dt: None,
-        viscous: false,
-    }))
-    .add_plugins(VolumeAveragedMusclPlugin::<UniformMesh>::new(
-        Hllc,
-        IntrinsicLimiter::VanAlbada,
-    ));
 
     let mut qs_cfg = default_qs_cfg();
     qs_cfg.max_substeps = 12_000;

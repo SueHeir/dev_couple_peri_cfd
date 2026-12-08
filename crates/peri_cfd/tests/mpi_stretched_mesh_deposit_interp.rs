@@ -329,13 +329,12 @@ fn mpi_stretched_mesh_deposit_interp_conservation_and_freestream() {
             assert!((g.vel[2] - w0).abs() < 1e-12);
             assert!((g.p - p0).abs() < 1e-12 * p0);
             assert!((g.temp - prim0.t).abs() < 1e-12 * prim0.t);
-            for d in 0..3 {
+            for (d, &gp) in g.grad_p.iter().enumerate() {
                 let scale = p0 / global.min_spacing(d);
                 assert!(
-                    g.grad_p[d].abs() < 1e-13 * scale,
-                    "pt {k} axis {d}: grad_p={} (rel={:.3e})",
-                    g.grad_p[d],
-                    g.grad_p[d].abs() / scale
+                    gp.abs() < 1e-13 * scale,
+                    "pt {k} axis {d}: grad_p={gp} (rel={:.3e})",
+                    gp.abs() / scale
                 );
             }
         }
@@ -548,9 +547,14 @@ fn mpi_stretched_mesh_deposit_interp_conservation_and_freestream() {
 
         let q_pd_local: f64 = mpi_heat.q_watts.iter().sum();
         let mut q_cfd_local = 0.0;
-        for c in 0..sub_mesh.n_cells_total() {
+        for (c, &se) in mpi_esrc
+            .s_e
+            .iter()
+            .enumerate()
+            .take(sub_mesh.n_cells_total())
+        {
             if sub_mesh.is_local_cell(c) {
-                q_cfd_local += mpi_esrc.s_e[c] * sub_mesh.cell_volume(c);
+                q_cfd_local += se * sub_mesh.cell_volume(c);
             }
         }
         let q_pd_global = comm.all_reduce_sum_f64(q_pd_local);

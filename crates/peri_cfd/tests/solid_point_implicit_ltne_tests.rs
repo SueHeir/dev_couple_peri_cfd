@@ -13,6 +13,7 @@ use peri_thermal::kernel::Dim;
 use peri_thermal::{PeriThermalAtom, ThermalConfig};
 use soil_core::{Atom, AtomDataRegistry, BoundaryType, Domain};
 
+#[allow(clippy::too_many_arguments)]
 fn make_2d_slab_subapp(
     nx: usize,
     ny: usize,
@@ -249,8 +250,7 @@ fn solid_point_implicit_ltne_plugin_removes_explicit_stability_limit_and_matches
         let atoms = peri.get_resource_ref::<Atom>().unwrap();
         assert_eq!(atoms.nlocal() as usize, n_pts);
 
-        for idx in 0..n_pts {
-            let t = th.temperature[idx];
+        for (idx, &t) in th.temperature.iter().enumerate().take(n_pts) {
             assert!(
                 t.is_finite() && t >= t_cold - 1e-12 && t <= t_gas + 1e-12,
                 "point {idx}: T={t} out of physical bounds [{t_cold}, {t_gas}]"

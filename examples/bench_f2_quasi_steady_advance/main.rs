@@ -32,7 +32,7 @@ use peri_cfd::prelude::*;
 use peri_thermal::boundary::{FixedLayer, Side};
 use peri_thermal::kernel::Dim;
 use peri_thermal::{plane_crossing_heat_flux, PeriThermalAtom, ThermalConfig};
-use soil_core::{AtomDataRegistry, BoundaryType, Domain, ParticleSimScheduleSet};
+use soil_core::{AtomDataRegistry, ParticleSimScheduleSet};
 
 // ─── Gate 1: 1-D Darcy–Forchheimer porous slab ───────────────────────────────
 
@@ -381,20 +381,6 @@ struct LtneSlabOut {
     ts_analytic: Vec<f64>,
 }
 
-fn make_slab_domain(length: f64, extra_hi: f64) -> Domain {
-    Domain {
-        boundaries_low: [0.0, 0.0, 0.0],
-        boundaries_high: [length + extra_hi, 1.0, 1.0],
-        size: [length + extra_hi, 1.0, 1.0],
-        boundary_type: [
-            BoundaryType::Fixed,
-            BoundaryType::Periodic,
-            BoundaryType::Periodic,
-        ],
-        ..Default::default()
-    }
-}
-
 fn run_ltne_slab(nx: usize, ratio_target: Option<f64>) -> LtneSlabOut {
     let length = 0.1;
     let dx = length / nx as f64;
@@ -463,7 +449,7 @@ fn run_ltne_slab(nx: usize, ratio_target: Option<f64>) -> LtneSlabOut {
         fixed_layers: vec![fixed_back],
         ..Default::default()
     };
-    let domain = make_slab_domain(length, (n_fict as f64 + 1.0) * dx);
+    let domain = make_slab_domain(length + (n_fict as f64 + 1.0) * dx);
     let peri = build_peri_thermal_subapp(&points, 1000.0, dt_solid, th_cfg, horizon, domain);
     {
         let reg_c = peri

@@ -8,8 +8,11 @@ solver.
 
 Numerical verification — volume conservation, MPI decomposition invariance,
 adjoint interpolation accuracy, free-stream preservation (`p ∇ε` well-balancing),
+quasi-steady / dual-time BDF1/BDF2 advance (`bench_f2_quasi_steady_advance`),
 and Method of Manufactured Solutions (MMS) order-of-accuracy gates — is tracked
-separately in [`VERIFICATION.md`](VERIFICATION.md).
+separately in [`VERIFICATION.md`](VERIFICATION.md). The runnable CI validation
+driver and sweep manifest live in [`ci_validation.py`](ci_validation.py)
+(`python3 examples/ci_validation.py --suite smoke|full` or `--list`).
 
 ## Evidence tiers (DIRT standard)
 

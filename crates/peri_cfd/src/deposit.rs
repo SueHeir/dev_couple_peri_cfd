@@ -18,6 +18,7 @@
 //! discrete adjoints.
 
 use field_core::{extent_offset, FvMesh, StructuredMesh, UniformMesh, UniformMeshConfig, Vec3};
+use soil_core::{BoundaryType, Domain};
 
 /// Kinematics and solid volume of one PD material point crossing the
 /// PD → CFD seam.
@@ -1007,4 +1008,103 @@ pub fn total_solid_volume<M: FvMesh>(mesh: &M, porosity: &PorosityField) -> f64 
 /// Relative volume conservation error `|V_deposited - V_points| / max(V_points, 1e-30)`.
 pub fn relative_volume_error(deposited_volume: f64, point_volume: f64) -> f64 {
     (deposited_volume - point_volume).abs() / point_volume.abs().max(1e-30)
+}
+
+/// Build a standard 2-ghost [`UniformMeshConfig`] spanning `[0, hi]`.
+pub fn make_mesh_cfg(nx: usize, ny: usize, nz: usize, hi: Vec3) -> UniformMeshConfig {
+    UniformMeshConfig {
+        nx,
+        ny,
+        nz,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: hi,
+        ..Default::default()
+    }
+}
+
+/// Build a uniform cell-centered `n[0] × n[1] × n[2]` block of [`PeriPoint`]s
+/// spanning `[lo, hi]` with total solid volume `target_phi * block_volume`.
+pub fn make_block_points(lo: Vec3, hi: Vec3, n: [usize; 3], target_phi: f64) -> Vec<PeriPoint> {
+    let total_block_vol = (hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2]);
+    let count = n[0] * n[1] * n[2];
+    let vp = target_phi * total_block_vol / count as f64;
+    let dx = [
+        (hi[0] - lo[0]) / n[0] as f64,
+        (hi[1] - lo[1]) / n[1] as f64,
+        (hi[2] - lo[2]) / n[2] as f64,
+    ];
+    let mut pts = Vec::with_capacity(count);
+    let mut id = 1u64;
+    for k in 0..n[2] {
+        for j in 0..n[1] {
+            for i in 0..n[0] {
+                pts.push(PeriPoint {
+                    id,
+                    pos: [
+                        lo[0] + (i as f64 + 0.5) * dx[0],
+                        lo[1] + (j as f64 + 0.5) * dx[1],
+                        lo[2] + (k as f64 + 0.5) * dx[2],
+                    ],
+                    vel: [0.0, 0.0, 0.0],
+                    volume: vp,
+                });
+                id += 1;
+            }
+        }
+    }
+    pts
+}
+
+/// Build a box [`Domain`] spanning `[lo, hi]` with per-axis periodicity.
+pub fn make_box_domain(lo: Vec3, hi: Vec3, periodic: [bool; 3]) -> Domain {
+    let bt = |is_p| {
+        if is_p {
+            BoundaryType::Periodic
+        } else {
+            BoundaryType::Fixed
+        }
+    };
+    Domain {
+        boundaries_low: lo,
+        boundaries_high: hi,
+        size: [hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]],
+        boundary_type: [bt(periodic[0]), bt(periodic[1]), bt(periodic[2])],
+        ..Default::default()
+    }
+}
+
+/// Build a 1-D slab [`Domain`] spanning `[0, length_x] × [0, 1] × [0, 1]` with
+/// fixed `x` boundaries and periodic `y`/`z` boundaries.
+pub fn make_slab_domain(length_x: f64) -> Domain {
+    make_box_domain([0.0, 0.0, 0.0], [length_x, 1.0, 1.0], [false, true, true])
+}
+
+#[cfg(test)]
+mod builder_tests {
+    use super::*;
+
+    #[test]
+    fn slab_and_block_builders_preserve_volume_and_bounds() {
+        let cfg = make_mesh_cfg(8, 4, 2, [0.8, 0.4, 0.2]);
+        assert_eq!((cfg.nx, cfg.ny, cfg.nz, cfg.ng), (8, 4, 2, 2));
+        assert_eq!(cfg.bounds_hi, [0.8, 0.4, 0.2]);
+
+        let pts = make_block_points([0.1, 0.0, 0.0], [0.5, 0.4, 0.2], [4, 2, 2], 0.25);
+        assert_eq!(pts.len(), 16);
+        let v_sum: f64 = pts.iter().map(|p| p.volume).sum();
+        let expected = 0.25 * 0.4 * 0.4 * 0.2;
+        assert!((v_sum - expected).abs() < 1e-15);
+
+        let dom = make_slab_domain(0.24);
+        assert_eq!(dom.boundaries_high, [0.24, 1.0, 1.0]);
+        assert_eq!(
+            dom.boundary_type,
+            [
+                BoundaryType::Fixed,
+                BoundaryType::Periodic,
+                BoundaryType::Periodic
+            ]
+        );
+    }
 }

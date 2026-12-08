@@ -169,5 +169,7 @@ jobs:
         run: |
           timeout 180 cargo doc --no-deps --workspace
           timeout 180 cargo doc --no-deps --workspace --features mpi-routing
+      - name: Check CI validation manifest
+        run: python3 examples/ci_validation.py --list
       - name: Build verification examples
         run: timeout 180 cargo build --examples

@@ -715,7 +715,7 @@ fn verify_asymmetric_deposition_redeposit_mpi(comm: &MpiCommBackend) {
             let bufs_c = p.resource_cell(TypeId::of::<MpiCouplingBuffers>()).unwrap();
             let mut bufs_b = bufs_c.borrow_mut();
             let bufs = bufs_b.downcast_mut::<MpiCouplingBuffers>().unwrap();
-            bufs.configure_subdomain(mesh, global, pcfg);
+            bufs.configure_subdomain(mesh, &global, pcfg);
             bufs.sync_points(comm, &pts.points);
             deposit_solid_fraction_global(mesh, &global, bufs.global_points(), &mut por, pcfg)
         } else {

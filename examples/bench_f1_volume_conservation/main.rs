@@ -11,7 +11,7 @@ use cfd_eos::{Eos, IdealGas};
 use cfd_solver::{CfdStatePlugin, IdealGasPlugin};
 use cfd_state::{CfdState, PrimVar};
 use field_core::{
-    FieldData, FieldDefaultPlugins, FvMesh, StructuredMesh, UniformMesh, UniformMeshConfig, Vec3,
+    FieldData, FieldDefaultPlugins, FvMesh, StructuredMesh, UniformMesh, Vec3,
 };
 use grass_app::prelude::*;
 use grass_scheduler::ResMut;
@@ -21,49 +21,6 @@ use soil_verlet::VelocityVerletPlugin;
 
 fn rank_pos(rank: i32, d: [i32; 3]) -> [i32; 3] {
     [rank % d[0], (rank / d[0]) % d[1], rank / (d[0] * d[1])]
-}
-
-fn make_mesh_cfg(nx: usize, ny: usize, nz: usize, hi: Vec3) -> UniformMeshConfig {
-    UniformMeshConfig {
-        nx,
-        ny,
-        nz,
-        ng: 2,
-        bounds_lo: [0.0, 0.0, 0.0],
-        bounds_hi: hi,
-        ..Default::default()
-    }
-}
-
-fn make_block_points(lo: Vec3, hi: Vec3, n: [usize; 3], target_phi: f64) -> Vec<PeriPoint> {
-    let total_block_vol = (hi[0] - lo[0]) * (hi[1] - lo[1]) * (hi[2] - lo[2]);
-    let count = n[0] * n[1] * n[2];
-    let vp = target_phi * total_block_vol / count as f64;
-    let dx = [
-        (hi[0] - lo[0]) / n[0] as f64,
-        (hi[1] - lo[1]) / n[1] as f64,
-        (hi[2] - lo[2]) / n[2] as f64,
-    ];
-    let mut pts = Vec::with_capacity(count);
-    let mut id = 1u64;
-    for k in 0..n[2] {
-        for j in 0..n[1] {
-            for i in 0..n[0] {
-                pts.push(PeriPoint {
-                    id,
-                    pos: [
-                        lo[0] + (i as f64 + 0.5) * dx[0],
-                        lo[1] + (j as f64 + 0.5) * dx[1],
-                        lo[2] + (k as f64 + 0.5) * dx[2],
-                    ],
-                    vel: [0.0; 3],
-                    volume: vp,
-                });
-                id += 1;
-            }
-        }
-    }
-    pts
 }
 
 fn run_deforming_host_sweep() {

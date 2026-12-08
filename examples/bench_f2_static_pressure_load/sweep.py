@@ -10,6 +10,9 @@ import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from _common import run_binary as _run_example_binary
+
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -24,10 +27,6 @@ LOAD_ERR_GATE = 0.02  # 2.0 % relative load balance error
 VEL_ERR_GATE = 0.02   # 2.0 % steady velocity error
 
 
-def run_binary():
-    cmd = ["cargo", "run", "--release", "--example", "bench_f2_static_pressure_load"]
-    proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, check=True)
-    return proc.stdout
 
 
 def main():
@@ -47,7 +46,7 @@ def main():
                 arch = tokens.get("arch", arch)
                 break
     else:
-        raw = run_binary()
+        raw = _run_example_binary("bench_f2_static_pressure_load")
         CSV_PATH.write_text(f"# host={host} arch={arch}\n" + raw)
 
     rows = []
