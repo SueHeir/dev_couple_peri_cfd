@@ -75,7 +75,7 @@ use std::marker::PhantomData;
 
 use cfd_eos::{thermal_conductivity_cp, Eos, EosResource, Prandtl, Viscosity};
 use cfd_solver::{RkStage, SolverConfig, SolverState};
-use cfd_state::{CfdState, ConsVar, SolidMask};
+use cfd_state::{CfdState, ConsVar, SolidMask, SolidWallThermal};
 use field_core::{FieldRegistry, MeshScheduleSet, StructuredMesh, UniformMesh};
 use grass_app::prelude::*;
 use grass_scheduler::{Res, ResMut, SystemExt};
@@ -750,16 +750,43 @@ pub fn axisym_inviscid_source_system<M: StructuredMesh>(
 }
 
 /// Pure-reference core of [`axisym_tp_viscous_system`] and
-/// [`axisym_porous_viscous_system`]: accumulates the 2-D axisymmetric
-/// `(x = axial, y = r >= 0)` Navier–Stokes viscous stress divergence, shear
-/// work, Fourier heat conduction (`k(T) = μ(T) c_p(T) / Pr`), and cylindrical
-/// hoop-stress source into `state.rhs` for any [`Eos`].
+/// [`axisym_porous_viscous_system`] with explicit [`SolidWallThermal`] wall
+/// policy: accumulates the 2-D axisymmetric `(x = axial, y = r >= 0)`
+/// Navier–Stokes viscous stress divergence, shear work, Fourier heat
+/// conduction (`k(T) = μ(T) c_p(T) / Pr`), and cylindrical hoop-stress source
+/// into `state.rhs` for any [`Eos`].
 ///
 /// Supports both:
 /// - **Volume-fraction porous flow** (`scaling = Some(sc)`): face fluxes and
 ///   hoop stress are weighted by [`face_viscous_factor`]`(ε_lo, ε_hi, sc)`.
 /// - **Pure-fluid / sharp-wall immersed-boundary flow** (`scaling = None`):
 ///   unit face weight (`f_ε = 1`), skipping owned cells flagged by `mask`.
+///
+/// ## Immersed-boundary thermal wall policy (`solid_thermal`)
+///
+/// When `solid_thermal` is `Some(st)` and a fluid cell borders a cell with
+/// `mask.solid[c_nb] == true`:
+/// - [`SolidWallThermal::Isothermal`] / [`SolidWallThermal::Field`]: applies a
+///   2nd-order face-centered wall-gradient mirror directly in the face flux,
+///   `∂T/∂n = ±2 (T_fluid - T_wall) / w_fluid`, which is exact on both uniform
+///   and stretched meshes without writing a mirrored ghost temperature into
+///   `state.u[c_nb]` (safe even when `T_fluid >> 2 T_wall`, with zero
+///   ghost-temperature underflow). Wall-side transport properties `(μ_w, k_w)`
+///   are evaluated at `T_wall` (`k_w = μ(T_wall) c_p(T_wall) / Pr`) and
+///   averaged with the fluid cell (`0.5 (μ_fluid + μ_w)`,
+///   `0.5 (k_fluid + k_w)`), matching `cfd_solver::assemble_viscous_pr_thermal`.
+///   Velocity is read from the solid ghost cell (e.g., no-slip mirrored
+///   velocity) and tangential velocity gradients are taken one-sided from the
+///   fluid cell.
+/// - [`SolidWallThermal::Adiabatic`]: stationary no-slip (`u_nb = 0`) and zero
+///   wall-normal conductive flux (`∂T/∂n = 0`), using fluid-cell transport and
+///   one-sided tangential velocity gradients.
+/// - [`SolidWallThermal::MovingAdiabatic`]: keeps the solid ghost cell's
+///   mirrored velocity with zero wall-normal conductive flux (`∂T/∂n = 0`).
+/// - [`SolidWallThermal::RadiativeEquilibrium`]: reads the solid ghost cell's
+///   velocity, temperature, and transport properties with one-sided tangential
+///   velocity gradients.
+/// - `None`: preserves legacy direct neighbor evaluation bit-for-bit.
 ///
 /// Uses:
 /// - Allocation-free SoA scratch columns in `bufs` (resized once, reused
@@ -772,11 +799,12 @@ pub fn axisym_inviscid_source_system<M: StructuredMesh>(
 ///   `r_- = 0`) and hoop stress `-f_ε(ε, ε) τ_θθ / r_m`.
 /// - Zero `f64` atomics (each owned cell writes exclusively to `state.rhs[c]`).
 #[allow(clippy::too_many_arguments)]
-pub fn assemble_axisym_tp_viscous<M: StructuredMesh>(
+pub fn assemble_axisym_tp_viscous_thermal<M: StructuredMesh>(
     mesh: &M,
     state: &mut CfdState,
     por: Option<&PorosityField>,
     mask: Option<&SolidMask>,
+    solid_thermal: Option<&SolidWallThermal>,
     eos: &dyn Eos,
     visc: &Viscosity,
     pr: Prandtl,
@@ -794,6 +822,21 @@ pub fn assemble_axisym_tp_viscous<M: StructuredMesh>(
 
     let pad = ng.min(2);
     let gpad = if ng >= 2 { 1 } else { 0 };
+
+    let is_solid = |c: usize| mask.is_some_and(|m| m.solid[c]);
+
+    let uniform_wall_transport = match solid_thermal {
+        Some(SolidWallThermal::Isothermal(t_wall)) => {
+            assert!(
+                *t_wall > 0.0 && t_wall.is_finite(),
+                "SolidWallThermal::Isothermal temperature must be positive and finite, got {t_wall}"
+            );
+            let mu_w = visc.mu(*t_wall);
+            let kappa_w = thermal_conductivity_cp(mu_w, eos.cp(*t_wall), pr);
+            Some((*t_wall, mu_w, kappa_w))
+        }
+        _ => None,
+    };
 
     let face_scale = |el: f64, er: f64| -> f64 {
         match scaling {
@@ -891,21 +934,106 @@ pub fn assemble_axisym_tp_viscous<M: StructuredMesh>(
             }
         };
 
-        // Axial face flux: F_x = f_eps * (0, tau_xx, tau_xr, 0, tau_xx*ux + tau_xr*ur - q_x)
-        let axial_flux = |cl: usize, cr: usize, dx_f: f64| -> ConsVar {
-            let f_eps = face_scale(eps_v[cl], eps_v[cr]);
-            let mu = 0.5 * (mu_v[cl] + mu_v[cr]);
-            let k_th = 0.5 * (k_v[cl] + k_v[cr]);
-            let ux_f = 0.5 * (ux[cl] + ux[cr]);
-            let ur_f = 0.5 * (ur[cl] + ur[cr]);
-            let r_f = 0.5 * (r_v[cl] + r_v[cr]);
-            let inv_dx_f = 1.0 / dx_f;
+        // Resolve solid-neighbour effective (ux_nb, ur_nb, mu_nb, k_nb, dt_dn_f)
+        // when `solid_thermal` is `Some(st)` and `c_nb` is solid.
+        let resolve_solid_nb = |c_fl: usize,
+                                c_nb: usize,
+                                st: &SolidWallThermal,
+                                inv_h_face: f64,
+                                w_fluid: f64,
+                                nb_is_lo: bool|
+         -> (f64, f64, f64, f64, f64) {
+            match st {
+                SolidWallThermal::Adiabatic => (0.0, 0.0, mu_v[c_fl], k_v[c_fl], 0.0),
+                SolidWallThermal::MovingAdiabatic => (ux[c_nb], ur[c_nb], mu_v[c_fl], k_v[c_fl], 0.0),
+                SolidWallThermal::Isothermal(_) | SolidWallThermal::Field(_) => {
+                    let (t_wall, mu_w, k_w) = if let Some(pair) = uniform_wall_transport {
+                        pair
+                    } else {
+                        let tw = st.wall_temperature(c_nb).unwrap();
+                        assert!(
+                            tw > 0.0 && tw.is_finite(),
+                            "SolidWallThermal::Field temperature at cell {c_nb} must be positive and finite, got {tw}"
+                        );
+                        let mw = visc.mu(tw);
+                        let kw = thermal_conductivity_cp(mw, eos.cp(tw), pr);
+                        (tw, mw, kw)
+                    };
+                    // 2nd-order face-centered wall-gradient mirror:
+                    //   T_face = T_wall at distance 0.5 * w_fluid from c_fl.
+                    // Safe for arbitrary T_fluid / T_wall >> 2 without forming
+                    // or storing a negative ghost temperature.
+                    let dt_dn = if nb_is_lo {
+                        2.0 * (temp[c_fl] - t_wall) / w_fluid
+                    } else {
+                        2.0 * (t_wall - temp[c_fl]) / w_fluid
+                    };
+                    (ux[c_nb], ur[c_nb], mu_w, k_w, dt_dn)
+                }
+                SolidWallThermal::RadiativeEquilibrium { .. } => {
+                    let dt_dn = if nb_is_lo {
+                        (temp[c_fl] - temp[c_nb]) * inv_h_face
+                    } else {
+                        (temp[c_nb] - temp[c_fl]) * inv_h_face
+                    };
+                    (ux[c_nb], ur[c_nb], mu_v[c_nb], k_v[c_nb], dt_dn)
+                }
+            }
+        };
 
-            let dux_dx_f = (ux[cr] - ux[cl]) * inv_dx_f;
-            let dur_dx_f = (ur[cr] - ur[cl]) * inv_dx_f;
-            let dt_dx_f = (temp[cr] - temp[cl]) * inv_dx_f;
-            let dux_dr_f = avg_tan(cl, cr, dux_dr);
-            let dur_dr_f = avg_tan(cl, cr, dur_dr);
+        // Axial face flux: F_x = f_eps * (0, tau_xx, tau_xr, 0, tau_xx*ux + tau_xr*ur - q_x)
+        let axial_flux = |cl: usize, cr: usize, dx_f: f64, w_fluid: f64, nb_is_lo: bool| -> ConsVar {
+            let f_eps = face_scale(eps_v[cl], eps_v[cr]);
+            let inv_dx_f = 1.0 / dx_f;
+            let r_f = 0.5 * (r_v[cl] + r_v[cr]);
+
+            let c_nb = if nb_is_lo { cl } else { cr };
+            let c_fl = if nb_is_lo { cr } else { cl };
+
+            let (mu, k_th, ux_f, ur_f, dux_dx_f, dur_dx_f, dt_dx_f, dux_dr_f, dur_dr_f) =
+                if let Some(st) = solid_thermal.filter(|_| is_solid(c_nb)) {
+                    let (ux_nb, ur_nb, mu_nb, k_nb, dt_dx) =
+                        resolve_solid_nb(c_fl, c_nb, st, inv_dx_f, w_fluid, nb_is_lo);
+                    let (ux_l, ux_r) = if nb_is_lo {
+                        (ux_nb, ux[c_fl])
+                    } else {
+                        (ux[c_fl], ux_nb)
+                    };
+                    let (ur_l, ur_r) = if nb_is_lo {
+                        (ur_nb, ur[c_fl])
+                    } else {
+                        (ur[c_fl], ur_nb)
+                    };
+                    let (g_ux_dr, g_ur_dr) = if has_grad[c_fl] != 0 {
+                        (dux_dr[c_fl], dur_dr[c_fl])
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    (
+                        0.5 * (mu_v[c_fl] + mu_nb),
+                        0.5 * (k_v[c_fl] + k_nb),
+                        0.5 * (ux_l + ux_r),
+                        0.5 * (ur_l + ur_r),
+                        (ux_r - ux_l) * inv_dx_f,
+                        (ur_r - ur_l) * inv_dx_f,
+                        dt_dx,
+                        g_ux_dr,
+                        g_ur_dr,
+                    )
+                } else {
+                    (
+                        0.5 * (mu_v[cl] + mu_v[cr]),
+                        0.5 * (k_v[cl] + k_v[cr]),
+                        0.5 * (ux[cl] + ux[cr]),
+                        0.5 * (ur[cl] + ur[cr]),
+                        (ux[cr] - ux[cl]) * inv_dx_f,
+                        (ur[cr] - ur[cl]) * inv_dx_f,
+                        (temp[cr] - temp[cl]) * inv_dx_f,
+                        avg_tan(cl, cr, dux_dr),
+                        avg_tan(cl, cr, dur_dr),
+                    )
+                };
+
             let ur_over_r = if r_f > 1e-12 { ur_f / r_f } else { dur_dr_f };
             let div_u = dux_dx_f + dur_dr_f + ur_over_r;
 
@@ -924,22 +1052,66 @@ pub fn assemble_axisym_tp_viscous<M: StructuredMesh>(
         };
 
         // Radial face flux: F_r = f_eps * (0, tau_rx, tau_rr, 0, tau_rx*ux + tau_rr*ur - q_r)
-        let radial_flux = |cb: usize, ct: usize, r_face: f64, dy_f: f64| -> ConsVar {
+        let radial_flux = |cb: usize,
+                           ct: usize,
+                           r_face: f64,
+                           dy_f: f64,
+                           w_fluid: f64,
+                           nb_is_lo: bool|
+         -> ConsVar {
             if r_face <= 1e-15 {
                 return ConsVar::ZERO;
             }
             let f_eps = face_scale(eps_v[cb], eps_v[ct]);
-            let mu = 0.5 * (mu_v[cb] + mu_v[ct]);
-            let k_th = 0.5 * (k_v[cb] + k_v[ct]);
-            let ux_f = 0.5 * (ux[cb] + ux[ct]);
-            let ur_f = 0.5 * (ur[cb] + ur[ct]);
             let inv_dy_f = 1.0 / dy_f;
 
-            let dux_dr_f = (ux[ct] - ux[cb]) * inv_dy_f;
-            let dur_dr_f = (ur[ct] - ur[cb]) * inv_dy_f;
-            let dt_dr_f = (temp[ct] - temp[cb]) * inv_dy_f;
-            let dux_dx_f = avg_tan(cb, ct, dux_dx);
-            let dur_dx_f = avg_tan(cb, ct, dur_dx);
+            let c_nb = if nb_is_lo { cb } else { ct };
+            let c_fl = if nb_is_lo { ct } else { cb };
+
+            let (mu, k_th, ux_f, ur_f, dux_dr_f, dur_dr_f, dt_dr_f, dux_dx_f, dur_dx_f) =
+                if let Some(st) = solid_thermal.filter(|_| is_solid(c_nb)) {
+                    let (ux_nb, ur_nb, mu_nb, k_nb, dt_dr) =
+                        resolve_solid_nb(c_fl, c_nb, st, inv_dy_f, w_fluid, nb_is_lo);
+                    let (ux_b, ux_t) = if nb_is_lo {
+                        (ux_nb, ux[c_fl])
+                    } else {
+                        (ux[c_fl], ux_nb)
+                    };
+                    let (ur_b, ur_t) = if nb_is_lo {
+                        (ur_nb, ur[c_fl])
+                    } else {
+                        (ur[c_fl], ur_nb)
+                    };
+                    let (g_ux_dx, g_ur_dx) = if has_grad[c_fl] != 0 {
+                        (dux_dx[c_fl], dur_dx[c_fl])
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    (
+                        0.5 * (mu_v[c_fl] + mu_nb),
+                        0.5 * (k_v[c_fl] + k_nb),
+                        0.5 * (ux_b + ux_t),
+                        0.5 * (ur_b + ur_t),
+                        (ux_t - ux_b) * inv_dy_f,
+                        (ur_t - ur_b) * inv_dy_f,
+                        dt_dr,
+                        g_ux_dx,
+                        g_ur_dx,
+                    )
+                } else {
+                    (
+                        0.5 * (mu_v[cb] + mu_v[ct]),
+                        0.5 * (k_v[cb] + k_v[ct]),
+                        0.5 * (ux[cb] + ux[ct]),
+                        0.5 * (ur[cb] + ur[ct]),
+                        (ux[ct] - ux[cb]) * inv_dy_f,
+                        (ur[ct] - ur[cb]) * inv_dy_f,
+                        (temp[ct] - temp[cb]) * inv_dy_f,
+                        avg_tan(cb, ct, dux_dx),
+                        avg_tan(cb, ct, dur_dx),
+                    )
+                };
+
             let ur_over_r = ur_f / r_face;
             let div_u = dux_dx_f + dur_dr_f + ur_over_r;
 
@@ -971,7 +1143,7 @@ pub fn assemble_axisym_tp_viscous<M: StructuredMesh>(
             for i in 0..ni {
                 let ir = i + ng;
                 let c = mesh.idx_raw(ir, jr, kr);
-                if mask.is_some_and(|m| m.solid[c]) {
+                if is_solid(c) {
                     continue;
                 }
                 let dx_i = mesh.spacing(0, i);
@@ -984,10 +1156,10 @@ pub fn assemble_axisym_tp_viscous<M: StructuredMesh>(
                 let cmy = mesh.idx_raw(ir, jr - 1, kr);
                 let cpy = mesh.idx_raw(ir, jr + 1, kr);
 
-                let fx_lo = axial_flux(cmx, c, dx_lo);
-                let fx_hi = axial_flux(c, cpx, dx_hi);
-                let fr_lo = radial_flux(cmy, c, r_lo, dy_lo);
-                let fr_hi = radial_flux(c, cpy, r_hi, dy_hi);
+                let fx_lo = axial_flux(cmx, c, dx_lo, dx_i, true);
+                let fx_hi = axial_flux(c, cpx, dx_hi, dx_i, false);
+                let fr_lo = radial_flux(cmy, c, r_lo, dy_lo, dy_j, true);
+                let fr_hi = radial_flux(c, cpy, r_hi, dy_hi, dy_j, false);
 
                 state.rhs[c].rho_u += (fx_hi.rho_u - fx_lo.rho_u) * inv_dx
                     + (r_hi * fr_hi.rho_u - r_lo * fr_lo.rho_u) * inv_rdy;
@@ -1007,6 +1179,27 @@ pub fn assemble_axisym_tp_viscous<M: StructuredMesh>(
             }
         }
     }
+}
+
+/// Pure-reference core of [`axisym_tp_viscous_system`] and
+/// [`axisym_porous_viscous_system`] without an explicit [`SolidWallThermal`]
+/// override (delegates to [`assemble_axisym_tp_viscous_thermal`] with
+/// `solid_thermal = None`).
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_axisym_tp_viscous<M: StructuredMesh>(
+    mesh: &M,
+    state: &mut CfdState,
+    por: Option<&PorosityField>,
+    mask: Option<&SolidMask>,
+    eos: &dyn Eos,
+    visc: &Viscosity,
+    pr: Prandtl,
+    scaling: Option<ViscousPorosityScaling>,
+    bufs: &mut AxisymPorousSoaBuffers,
+) {
+    assemble_axisym_tp_viscous_thermal(
+        mesh, state, por, mask, None, eos, visc, pr, scaling, bufs,
+    );
 }
 
 /// Convenience wrapper around [`assemble_axisym_tp_viscous`] for
@@ -1041,17 +1234,20 @@ pub fn assemble_axisym_porous_viscous<M: StructuredMesh>(
 /// `CfdState.rhs` using [`EosResource`].
 ///
 /// Reads [`CfdState`], optional [`PorosityField`] (defaulting to `ε = 1`), and
-/// optional [`SolidMask`] from [`FieldRegistry`], equation of state and
+/// optional [`SolidMask`] from [`FieldRegistry`], optional [`SolidWallThermal`]
+/// resource for immersed-boundary wall faces, equation of state and
 /// transport properties from [`EosResource`], [`Viscosity`], and optional
 /// [`Prandtl`] (defaulting to [`Prandtl::AIR`]), scaling mode from
 /// [`AxisymPorousViscousConfig`], and reuses [`AxisymPorousSoaBuffers`] with
 /// zero per-step heap allocations.
+#[allow(clippy::too_many_arguments)]
 pub fn axisym_porous_viscous_system<M: StructuredMesh>(
     mesh: Res<M>,
     reg: Res<FieldRegistry>,
     eos: Res<EosResource>,
     visc: Res<Viscosity>,
     prandtl: Option<Res<Prandtl>>,
+    solid_thermal: Option<Res<SolidWallThermal>>,
     cfg: Res<AxisymPorousViscousConfig>,
     mut bufs: ResMut<AxisymPorousSoaBuffers>,
 ) {
@@ -1059,11 +1255,12 @@ pub fn axisym_porous_viscous_system<M: StructuredMesh>(
     let por = reg.get::<PorosityField>();
     let mask = reg.get::<SolidMask>();
     let pr = prandtl.as_deref().copied().unwrap_or(Prandtl::AIR);
-    assemble_axisym_tp_viscous(
+    assemble_axisym_tp_viscous_thermal(
         &*mesh,
         &mut state,
         por.as_deref(),
         mask.as_deref(),
+        solid_thermal.as_deref(),
         eos.0.as_ref(),
         &visc,
         pr,
@@ -1079,9 +1276,9 @@ pub fn axisym_porous_viscous_system<M: StructuredMesh>(
 ///
 /// Serves both volume-fraction porous solves (`cfg.scaling = Some(...)`) and
 /// pure-fluid / sharp-wall immersed-boundary solves (`cfg.scaling = None`,
-/// respecting [`SolidMask`]). Reuses [`AxisymPorousSoaBuffers`] with zero
-/// per-stage heap allocations when registered (automatically ensured by
-/// [`AxisymPorousPlugin`]).
+/// respecting [`SolidMask`] and optional [`SolidWallThermal`]). Reuses
+/// [`AxisymPorousSoaBuffers`] with zero per-stage heap allocations when
+/// registered (automatically ensured by [`AxisymPorousPlugin`]).
 #[allow(clippy::too_many_arguments)]
 pub fn axisym_tp_viscous_system<M: StructuredMesh>(
     mesh: Res<M>,
@@ -1089,6 +1286,7 @@ pub fn axisym_tp_viscous_system<M: StructuredMesh>(
     eos: Res<EosResource>,
     visc: Res<Viscosity>,
     prandtl: Option<Res<Prandtl>>,
+    solid_thermal: Option<Res<SolidWallThermal>>,
     cfg: Res<AxisymViscousConfig>,
     mut bufs: Option<ResMut<AxisymPorousSoaBuffers>>,
 ) {
@@ -1097,11 +1295,12 @@ pub fn axisym_tp_viscous_system<M: StructuredMesh>(
     let mask = reg.get::<SolidMask>();
     let pr = prandtl.as_deref().copied().unwrap_or(Prandtl::AIR);
     if let Some(ref mut shared_bufs) = bufs {
-        assemble_axisym_tp_viscous(
+        assemble_axisym_tp_viscous_thermal(
             &*mesh,
             &mut state,
             por.as_deref(),
             mask.as_deref(),
+            solid_thermal.as_deref(),
             eos.0.as_ref(),
             &visc,
             pr,
@@ -1110,11 +1309,12 @@ pub fn axisym_tp_viscous_system<M: StructuredMesh>(
         );
     } else {
         let mut local_bufs = AxisymPorousSoaBuffers::default();
-        assemble_axisym_tp_viscous(
+        assemble_axisym_tp_viscous_thermal(
             &*mesh,
             &mut state,
             por.as_deref(),
             mask.as_deref(),
+            solid_thermal.as_deref(),
             eos.0.as_ref(),
             &visc,
             pr,
