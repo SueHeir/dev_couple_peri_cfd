@@ -1432,7 +1432,9 @@ mod tests {
         let mut por = PorosityField::default();
         por.set_prescribed(&mesh, eps_fn);
 
-        let grad = compute_cell_eps_gradients(
+        let mut bufs = PorousEulerSoaBuffers::default();
+        bufs.prepare(mesh.n_cells_total(), true);
+        bufs.populate_ref_eps_gradients(
             &mesh,
             &por,
             #[cfg(feature = "mpi-routing")]
@@ -1452,9 +1454,11 @@ mod tests {
             let lo_solid = 1.0 - por.eps[c_lo] >= phi_th;
             let hi_solid = 1.0 - por.eps[c_hi] >= phi_th;
             if lo_solid != hi_solid {
-                let m_full = interface_reflection_normal(grad[c_lo], grad[c_hi], nhat, !lo_solid);
+                let g_lo = [bufs.ref_grad_x[c_lo], bufs.ref_grad_y[c_lo], bufs.ref_grad_z[c_lo]];
+                let g_hi = [bufs.ref_grad_x[c_hi], bufs.ref_grad_y[c_hi], bufs.ref_grad_z[c_hi]];
+                let m_full = interface_reflection_normal(g_lo, g_hi, nhat, !lo_solid);
                 let m_zero_ghost =
-                    interface_reflection_normal(grad[c_lo], [0.0; 3], nhat, !lo_solid);
+                    interface_reflection_normal(g_lo, [0.0; 3], nhat, !lo_solid);
                 let diff = ((m_full[0] - m_zero_ghost[0]).powi(2)
                     + (m_full[1] - m_zero_ghost[1]).powi(2)
                     + (m_full[2] - m_zero_ghost[2]).powi(2))
