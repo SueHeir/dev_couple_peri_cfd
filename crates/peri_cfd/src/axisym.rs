@@ -3,7 +3,7 @@
 //! operator for porous-overlap and immersed-boundary CFD on structured meshes.
 //!
 //! Supports any [`cfd_eos::Eos`] registered via [`cfd_eos::EosResource`]
-//! (calorically perfect [`IdealGas`], NASA-9 [`cfd_eos::ThermallyPerfectGas`],
+//! (calorically perfect [`cfd_eos::IdealGas`], NASA-9 [`cfd_eos::ThermallyPerfectGas`],
 //! equilibrium air, or custom equations of state) paired with variable
 //! [`Viscosity`] (including [`Viscosity::Sutherland`]) and [`Prandtl`]
 //! conductivity `k(T) = μ(T) c_p(T) / Pr`.
@@ -766,11 +766,11 @@ pub fn assemble_axisym_tp_viscous<M: StructuredMesh>(
 /// Convenience wrapper around [`assemble_axisym_tp_viscous`] for
 /// volume-averaged porous viscous/conductive assembly with any [`Eos`].
 #[allow(clippy::too_many_arguments)]
-pub fn assemble_axisym_porous_viscous<M: StructuredMesh, E: Eos + ?Sized>(
+pub fn assemble_axisym_porous_viscous<M: StructuredMesh>(
     mesh: &M,
     state: &mut CfdState,
     por: Option<&PorosityField>,
-    eos: &E,
+    eos: &dyn Eos,
     visc: &Viscosity,
     pr: Prandtl,
     scaling: ViscousPorosityScaling,
@@ -938,7 +938,7 @@ pub fn axisym_tp_viscous_cfl_dt<M: StructuredMesh>(
 /// Runs on `RkStage::First` whenever `SolverConfig::fixed_dt` is `None`,
 /// clamping `SolverState::dt` to the global minimum diffusive timestep across
 /// all MPI ranks (when `feature = "mpi-routing"` is enabled and a multi-rank
-/// [`CommResource`] is registered).
+/// `grass_mpi::CommResource` is registered).
 #[allow(clippy::too_many_arguments)]
 pub fn axisym_tp_viscous_cfl_system<M: StructuredMesh>(
     mesh: Res<M>,
