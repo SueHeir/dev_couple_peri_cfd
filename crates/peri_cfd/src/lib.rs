@@ -63,7 +63,8 @@ pub mod prelude {
     };
     pub use crate::drag::{
         apply_point_implicit_drag_precond, apply_point_implicit_drag_precond_anisotropic,
-        assemble_darcy_forchheimer_exchange, assemble_darcy_forchheimer_exchange_global,
+        apply_point_implicit_drag_precond_tensor, assemble_darcy_forchheimer_exchange,
+        assemble_darcy_forchheimer_exchange_global,
         assemble_darcy_forchheimer_exchange_global_sharpened,
         assemble_darcy_forchheimer_exchange_global_sharpened_with_scratch,
         assemble_darcy_forchheimer_exchange_global_with_dt,
@@ -71,12 +72,11 @@ pub mod prelude {
         compressible_darcy_forchheimer_dp_axis, darcy_forchheimer_relaxation_analytic,
         darcy_forchheimer_source_system, point_implicit_darcy_forchheimer,
         point_implicit_drag_pre_update_system, AnisotropicPermeability, DarcyForchheimerPlugin,
-        DragConfig,
-        DragExchangeTotals, DragIntegration, DragPrecondLaw, DragScratchBuffers,
+        DragConfig, DragExchangeTotals, DragIntegration, DragPrecondLaw, DragScratchBuffers,
         InterphaseForceField, PermeabilityLaw, PointForce, PointImplicitDrag,
-        PointImplicitDragPrecondPlugin, PointPermeability, PressureInlet, StageWeightScheme,
-        TabulatedInterpolation, TabulatedPermeability, TabulatedPermeabilityError,
-        POINT_IMPLICIT_DRAG_PRE_UPDATE_LABEL,
+        PointImplicitDragPrecondPlugin, PointPermeability, PressureInlet, PrincipalRotation,
+        PrincipalRotationError, StageWeightScheme, TabulatedInterpolation, TabulatedPermeability,
+        TabulatedPermeabilityError, POINT_IMPLICIT_DRAG_PRE_UPDATE_LABEL,
     };
     pub use crate::euler_porous::{
         init_porosity_system, mms_source_system, porosity_boundary_system,

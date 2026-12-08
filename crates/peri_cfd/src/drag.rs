@@ -602,26 +602,448 @@ impl TabulatedPermeability {
     }
 }
 
-/// Opt-in diagonal anisotropic permeability and Forchheimer tensor parameters
-/// with principal axes aligned to the global Cartesian `(x, y, z)` axes.
+/// Validation errors returned when constructing a [`PrincipalRotation`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PrincipalRotationError {
+    /// One or more input entries are non-finite (`NaN` or `±∞`).
+    NonFinite,
+    /// Input axis vector has near-zero norm (`<= 1e-14`) or axes are collinear.
+    DegenerateAxis,
+    /// Matrix columns are not orthonormal (`max |R^T R - I| > tol`).
+    NotOrthonormal {
+        /// Maximum absolute entry of `R^T R - I`.
+        max_error: f64,
+    },
+    /// Matrix is improper (`det(R) <= 0`, reflection rather than proper rotation).
+    NotRightHanded {
+        /// Determinant of the input matrix.
+        det: f64,
+    },
+}
+
+impl fmt::Display for PrincipalRotationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::NonFinite => write!(f, "principal rotation contains non-finite values"),
+            Self::DegenerateAxis => write!(f, "principal rotation axis vector is zero or collinear"),
+            Self::NotOrthonormal { max_error } => write!(
+                f,
+                "principal rotation matrix is not orthonormal (max |R^T R - I| = {max_error:.3e})"
+            ),
+            Self::NotRightHanded { det } => write!(
+                f,
+                "principal rotation matrix is not right-handed (det(R) = {det:.6}, expected +1)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PrincipalRotationError {}
+
+/// Local-to-world proper orthonormal rotation `R ∈ SO(3)` defining the local
+/// principal axes `[e_0, e_1, e_2]` of an anisotropic porous medium in global
+/// Cartesian coordinates.
+///
+/// Columns of `R` are the local principal unit vectors expressed in the global
+/// frame:
+/// - `v_local  = R^T v_global` (`[e_0 · v, e_1 · v, e_2 · v]`)
+/// - `v_global = R v_local`
+/// - Global permeability tensor: `K = R diag(K_0, K_1, K_2) R^T` (3×3 SPD)
+/// - Global inverse permeability tensor: `K^{-1} = R diag(1/K_0, 1/K_1, 1/K_2) R^T`
+///
+/// Stored as a flat row-major `[f64; 9]` array (`r[3 * i + j] = R_{ij}`) for
+/// allocation-free CPU evaluation and direct SoA layout on future GPU paths.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PrincipalRotation {
+    r: [f64; 9],
+}
+
+impl Default for PrincipalRotation {
+    #[inline]
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+impl PrincipalRotation {
+    /// Identity rotation (`R = I`, principal axes aligned with global `(x, y, z)`).
+    pub const IDENTITY: Self = Self {
+        r: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+    };
+
+    /// Internal unchecked constructor from a validated row-major 3×3 matrix.
+    #[cfg(feature = "mpi-routing")]
+    #[inline]
+    pub(crate) const fn from_row_major_unchecked(r: [f64; 9]) -> Self {
+        Self { r }
+    }
+
+    /// Validate and construct a [`PrincipalRotation`] from a row-major 3×3
+    /// rotation matrix `R` whose columns are the local principal axes in global
+    /// coordinates.
+    pub fn try_from_matrix(matrix: [[f64; 3]; 3]) -> Result<Self, PrincipalRotationError> {
+        let r = [
+            matrix[0][0],
+            matrix[0][1],
+            matrix[0][2],
+            matrix[1][0],
+            matrix[1][1],
+            matrix[1][2],
+            matrix[2][0],
+            matrix[2][1],
+            matrix[2][2],
+        ];
+        if !r.iter().all(|v| v.is_finite()) {
+            return Err(PrincipalRotationError::NonFinite);
+        }
+        // Check R^T R == I
+        let mut max_err = 0.0_f64;
+        for i in 0..3 {
+            for j in 0..3 {
+                let dot = r[i] * r[j] + r[3 + i] * r[3 + j] + r[6 + i] * r[6 + j];
+                let target = if i == j { 1.0 } else { 0.0 };
+                max_err = max_err.max((dot - target).abs());
+            }
+        }
+        if max_err > 1.0e-10 {
+            return Err(PrincipalRotationError::NotOrthonormal { max_error: max_err });
+        }
+        let det = r[0] * (r[4] * r[8] - r[5] * r[7])
+            - r[1] * (r[3] * r[8] - r[5] * r[6])
+            + r[2] * (r[3] * r[7] - r[4] * r[6]);
+        if det <= 0.0 || (det - 1.0).abs() > 1.0e-10 {
+            return Err(PrincipalRotationError::NotRightHanded { det });
+        }
+        Ok(Self { r })
+    }
+
+    /// Construct a [`PrincipalRotation`] from a row-major 3×3 rotation matrix,
+    /// panicking if invalid.
+    pub fn from_matrix(matrix: [[f64; 3]; 3]) -> Self {
+        Self::try_from_matrix(matrix).expect("invalid PrincipalRotation matrix")
+    }
+
+    /// Construct a right-handed [`PrincipalRotation`] by Gram–Schmidt
+    /// orthonormalizing two non-collinear principal-axis vectors `(e0, e1)`
+    /// (`e2 = e0_hat × e1_hat`).
+    pub fn try_from_axes(e0: Vec3, e1: Vec3) -> Result<Self, PrincipalRotationError> {
+        if !e0.iter().all(|v| v.is_finite()) || !e1.iter().all(|v| v.is_finite()) {
+            return Err(PrincipalRotationError::NonFinite);
+        }
+        let n0 = (e0[0] * e0[0] + e0[1] * e0[1] + e0[2] * e0[2]).sqrt();
+        if n0 <= 1.0e-14 {
+            return Err(PrincipalRotationError::DegenerateAxis);
+        }
+        let u0 = [e0[0] / n0, e0[1] / n0, e0[2] / n0];
+        let dot01 = u0[0] * e1[0] + u0[1] * e1[1] + u0[2] * e1[2];
+        let p1 = [
+            e1[0] - dot01 * u0[0],
+            e1[1] - dot01 * u0[1],
+            e1[2] - dot01 * u0[2],
+        ];
+        let n1 = (p1[0] * p1[0] + p1[1] * p1[1] + p1[2] * p1[2]).sqrt();
+        if n1 <= 1.0e-14 {
+            return Err(PrincipalRotationError::DegenerateAxis);
+        }
+        let u1 = [p1[0] / n1, p1[1] / n1, p1[2] / n1];
+        let u2 = [
+            u0[1] * u1[2] - u0[2] * u1[1],
+            u0[2] * u1[0] - u0[0] * u1[2],
+            u0[0] * u1[1] - u0[1] * u1[0],
+        ];
+        Ok(Self {
+            r: [
+                u0[0], u1[0], u2[0], u0[1], u1[1], u2[1], u0[2], u1[2], u2[2],
+            ],
+        })
+    }
+
+    /// Construct a right-handed [`PrincipalRotation`] from two non-collinear
+    /// principal-axis vectors `(e0, e1)`, panicking on invalid input.
+    pub fn from_axes(e0: Vec3, e1: Vec3) -> Self {
+        Self::try_from_axes(e0, e1).expect("invalid PrincipalRotation axes")
+    }
+
+    /// Construct a [`PrincipalRotation`] from a rotation `axis` and angle
+    /// `angle_rad` [rad] via Rodrigues' rotation formula.
+    pub fn try_from_axis_angle(axis: Vec3, angle_rad: f64) -> Result<Self, PrincipalRotationError> {
+        if !axis.iter().all(|v| v.is_finite()) || !angle_rad.is_finite() {
+            return Err(PrincipalRotationError::NonFinite);
+        }
+        let n = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+        if n <= 1.0e-14 {
+            return Err(PrincipalRotationError::DegenerateAxis);
+        }
+        let kx = axis[0] / n;
+        let ky = axis[1] / n;
+        let kz = axis[2] / n;
+        let (s, c) = angle_rad.sin_cos();
+        let omc = 1.0 - c;
+        Ok(Self {
+            r: [
+                c + kx * kx * omc,
+                kx * ky * omc - kz * s,
+                kx * kz * omc + ky * s,
+                ky * kx * omc + kz * s,
+                c + ky * ky * omc,
+                ky * kz * omc - kx * s,
+                kz * kx * omc - ky * s,
+                kz * ky * omc + kx * s,
+                c + kz * kz * omc,
+            ],
+        })
+    }
+
+    /// Construct a [`PrincipalRotation`] from a rotation `axis` and angle
+    /// `angle_rad` [rad], panicking on invalid input.
+    pub fn from_axis_angle(axis: Vec3, angle_rad: f64) -> Self {
+        Self::try_from_axis_angle(axis, angle_rad).expect("invalid PrincipalRotation axis/angle")
+    }
+
+    /// Construct a [`PrincipalRotation`] from a quaternion `[w, x, y, z]`
+    /// (normalized automatically).
+    pub fn try_from_quaternion(q: [f64; 4]) -> Result<Self, PrincipalRotationError> {
+        if !q.iter().all(|v| v.is_finite()) {
+            return Err(PrincipalRotationError::NonFinite);
+        }
+        let n = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+        if n <= 1.0e-14 {
+            return Err(PrincipalRotationError::DegenerateAxis);
+        }
+        let w = q[0] / n;
+        let x = q[1] / n;
+        let y = q[2] / n;
+        let z = q[3] / n;
+        let xx = x * x;
+        let yy = y * y;
+        let zz = z * z;
+        let xy = x * y;
+        let xz = x * z;
+        let yz = y * z;
+        let wx = w * x;
+        let wy = w * y;
+        let wz = w * z;
+        Ok(Self {
+            r: [
+                1.0 - 2.0 * (yy + zz),
+                2.0 * (xy - wz),
+                2.0 * (xz + wy),
+                2.0 * (xy + wz),
+                1.0 - 2.0 * (xx + zz),
+                2.0 * (yz - wx),
+                2.0 * (xz - wy),
+                2.0 * (yz + wx),
+                1.0 - 2.0 * (xx + yy),
+            ],
+        })
+    }
+
+    /// Construct a [`PrincipalRotation`] from a quaternion `[w, x, y, z]`,
+    /// panicking on invalid input.
+    pub fn from_quaternion(q: [f64; 4]) -> Self {
+        Self::try_from_quaternion(q).expect("invalid PrincipalRotation quaternion")
+    }
+
+    /// Rotation about the global x-axis by `angle_rad` [rad].
+    #[inline]
+    pub fn from_rot_x(angle_rad: f64) -> Self {
+        assert!(angle_rad.is_finite(), "angle_rad must be finite");
+        let (s, c) = angle_rad.sin_cos();
+        Self {
+            r: [1.0, 0.0, 0.0, 0.0, c, -s, 0.0, s, c],
+        }
+    }
+
+    /// Rotation about the global y-axis by `angle_rad` [rad].
+    #[inline]
+    pub fn from_rot_y(angle_rad: f64) -> Self {
+        assert!(angle_rad.is_finite(), "angle_rad must be finite");
+        let (s, c) = angle_rad.sin_cos();
+        Self {
+            r: [c, 0.0, s, 0.0, 1.0, 0.0, -s, 0.0, c],
+        }
+    }
+
+    /// Rotation about the global z-axis by `angle_rad` [rad].
+    #[inline]
+    pub fn from_rot_z(angle_rad: f64) -> Self {
+        assert!(angle_rad.is_finite(), "angle_rad must be finite");
+        let (s, c) = angle_rad.sin_cos();
+        Self {
+            r: [c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0],
+        }
+    }
+
+    /// Intrinsic ZYX (yaw-pitch-roll) Euler rotation `R = R_z(yaw) R_y(pitch) R_x(roll)`.
+    #[inline]
+    pub fn from_euler_zyx(yaw: f64, pitch: f64, roll: f64) -> Self {
+        Self::from_rot_z(yaw)
+            .compose(&Self::from_rot_y(pitch))
+            .compose(&Self::from_rot_x(roll))
+    }
+
+    /// Return `true` if this rotation is the exact identity matrix.
+    #[inline]
+    pub fn is_identity(&self) -> bool {
+        self.r == Self::IDENTITY.r
+    }
+
+    /// Return the row-major 3×3 rotation matrix `R`.
+    #[inline]
+    pub fn matrix(&self) -> [[f64; 3]; 3] {
+        [
+            [self.r[0], self.r[1], self.r[2]],
+            [self.r[3], self.r[4], self.r[5]],
+            [self.r[6], self.r[7], self.r[8]],
+        ]
+    }
+
+    /// Return the flat row-major 9-element representation `[R_00, R_01, ..., R_22]`.
+    #[inline]
+    pub fn as_row_major(&self) -> [f64; 9] {
+        self.r
+    }
+
+    /// Return principal axis `axis ∈ {0, 1, 2}` (column `axis` of `R`) in global
+    /// coordinates.
+    #[inline]
+    pub fn axis(&self, axis: usize) -> Vec3 {
+        assert!(axis < 3, "axis out of range: {axis} (expected 0, 1, or 2)");
+        [self.r[axis], self.r[3 + axis], self.r[6 + axis]]
+    }
+
+    /// Return the inverse (transpose) rotation `R^T`.
+    #[inline]
+    pub fn transpose(&self) -> Self {
+        let r = &self.r;
+        Self {
+            r: [r[0], r[3], r[6], r[1], r[4], r[7], r[2], r[5], r[8]],
+        }
+    }
+
+    /// Compose two rotations: `R_self * R_rhs`.
+    #[inline]
+    pub fn compose(&self, rhs: &Self) -> Self {
+        let a = &self.r;
+        let b = &rhs.r;
+        let mut c = [0.0; 9];
+        for i in 0..3 {
+            for j in 0..3 {
+                c[3 * i + j] =
+                    a[3 * i] * b[j] + a[3 * i + 1] * b[3 + j] + a[3 * i + 2] * b[6 + j];
+            }
+        }
+        Self { r: c }
+    }
+
+    /// Transform a global vector into the local principal frame: `v_loc = R^T v`.
+    #[inline]
+    pub fn to_local(&self, v: Vec3) -> Vec3 {
+        let r = &self.r;
+        [
+            r[0] * v[0] + r[3] * v[1] + r[6] * v[2],
+            r[1] * v[0] + r[4] * v[1] + r[7] * v[2],
+            r[2] * v[0] + r[5] * v[1] + r[8] * v[2],
+        ]
+    }
+
+    /// Transform a local principal-frame vector into the global frame: `v_glob = R v_loc`.
+    #[inline]
+    pub fn to_global(&self, v_loc: Vec3) -> Vec3 {
+        let r = &self.r;
+        [
+            r[0] * v_loc[0] + r[1] * v_loc[1] + r[2] * v_loc[2],
+            r[3] * v_loc[0] + r[4] * v_loc[1] + r[5] * v_loc[2],
+            r[6] * v_loc[0] + r[7] * v_loc[1] + r[8] * v_loc[2],
+        ]
+    }
+
+    /// Rotate a principal-frame diagonal tensor `diag(d0, d1, d2)` into the
+    /// global 3×3 symmetric tensor `T = R diag(d0, d1, d2) R^T`, returned in
+    /// compact symmetric order `[T_xx, T_yy, T_zz, T_xy, T_xz, T_yz]`.
+    #[inline]
+    pub fn rotate_diag_tensor(&self, d: [f64; 3]) -> [f64; 6] {
+        let r = &self.r;
+        let t_xx = d[0] * r[0] * r[0] + d[1] * r[1] * r[1] + d[2] * r[2] * r[2];
+        let t_yy = d[0] * r[3] * r[3] + d[1] * r[4] * r[4] + d[2] * r[5] * r[5];
+        let t_zz = d[0] * r[6] * r[6] + d[1] * r[7] * r[7] + d[2] * r[8] * r[8];
+        let t_xy = d[0] * r[0] * r[3] + d[1] * r[1] * r[4] + d[2] * r[2] * r[5];
+        let t_xz = d[0] * r[0] * r[6] + d[1] * r[1] * r[7] + d[2] * r[2] * r[8];
+        let t_yz = d[0] * r[3] * r[6] + d[1] * r[4] * r[7] + d[2] * r[5] * r[8];
+        [t_xx, t_yy, t_zz, t_xy, t_xz, t_yz]
+    }
+}
+
+/// Matrix-vector product `A v` for a 3×3 symmetric matrix stored in compact
+/// order `[A_xx, A_yy, A_zz, A_xy, A_xz, A_yz]`.
+#[inline]
+pub(crate) fn sym3_matvec(a: [f64; 6], v: Vec3) -> Vec3 {
+    [
+        a[0] * v[0] + a[3] * v[1] + a[4] * v[2],
+        a[3] * v[0] + a[1] * v[1] + a[5] * v[2],
+        a[4] * v[0] + a[5] * v[1] + a[2] * v[2],
+    ]
+}
+
+/// Solve `A x = b` for a 3×3 symmetric positive definite (SPD) matrix stored in
+/// compact order `[A_xx, A_yy, A_zz, A_xy, A_xz, A_yz]` via closed-form
+/// Cholesky factorization (`L L^T = A`), with a zero-overhead diagonal fast
+/// path when off-diagonals are zero.
+#[inline]
+pub(crate) fn solve_spd_3x3(a: [f64; 6], b: Vec3) -> Vec3 {
+    if a[3] == 0.0 && a[4] == 0.0 && a[5] == 0.0 {
+        return [b[0] / a[0], b[1] / a[1], b[2] / a[2]];
+    }
+    let l00 = a[0].max(1.0e-30).sqrt();
+    let inv_l00 = 1.0 / l00;
+    let l10 = a[3] * inv_l00;
+    let l20 = a[4] * inv_l00;
+
+    let l11 = (a[1] - l10 * l10).max(1.0e-30).sqrt();
+    let inv_l11 = 1.0 / l11;
+    let l21 = (a[5] - l20 * l10) * inv_l11;
+
+    let l22 = (a[2] - l20 * l20 - l21 * l21).max(1.0e-30).sqrt();
+    let inv_l22 = 1.0 / l22;
+
+    // Forward substitution: L y = b
+    let y0 = b[0] * inv_l00;
+    let y1 = (b[1] - l10 * y0) * inv_l11;
+    let y2 = (b[2] - l20 * y0 - l21 * y1) * inv_l22;
+
+    // Backward substitution: L^T x = y
+    let x2 = y2 * inv_l22;
+    let x1 = (y1 - l21 * x2) * inv_l11;
+    let x0 = (y0 - l10 * x1 - l20 * x2) * inv_l00;
+    [x0, x1, x2]
+}
+
+/// Opt-in anisotropic permeability and Forchheimer tensor parameters, either
+/// aligned to the global Cartesian `(x, y, z)` axes or rotated by an optional
+/// local principal-axis frame [`PrincipalRotation`] (`R ∈ SO(3)`).
 ///
 /// Stored behind an [`Arc`] inside [`PermeabilityLaw::Anisotropic`] so
 /// `PermeabilityLaw` stays compact (`<= 32` bytes) and cloning shares immutable
 /// parameters with zero heap duplication.
 ///
-/// For relative velocity `r = u_g - u_s`, the bulk interphase drag force
-/// density is the gradient of the strictly convex dissipation potential
-/// `J(r) = (1/2) Σ_d β_{D,d} r_d² + (1/3) (Σ_d b_d r_d²)^(3/2)` with
-/// `β_{D,d} = ε² μ / K_d`, `β_{I,d} = ε³ ρ β_{F,d}`, and `b_d = β_{I,d}^(2/3)`:
+/// For relative velocity `r = u_g - u_s` and local-frame velocity
+/// `r_loc = R^T r`, the bulk interphase drag force density is the gradient of
+/// the strictly convex, frame-indifferent dissipation potential
+/// `J(r) = (1/2) Σ_d β_{D,d} r_{loc,d}² + (1/3) (Σ_d b_d r_{loc,d}²)^(3/2)`
+/// with `β_{D,d} = ε² μ / K_d`, `β_{I,d} = ε³ ρ β_{F,d}`, and
+/// `b_d = β_{I,d}^(2/3)`:
 ///
 /// ```text
-///   f_{d,i} = (β_{D,i} + s b_i) r_i,    s = sqrt(Σ_k b_k r_k²).
+///   f_d(r) = R [ (β_{D,i} + s b_i) r_{loc,i} ] = B_sec(r) r,
+///   s = sqrt(Σ_k b_k r_{loc,k}²),
+///   B_sec(r) = R diag(β_{D,i} + s b_i) R^T.
 /// ```
 ///
-/// Along any principal axis `i`, this reduces identically to the 1-D
-/// Darcy–Forchheimer law `f_{d,i} = (β_{D,i} + β_{I,i} |r_i|) r_i`. Setting
-/// equal values across all three axes recovers the corresponding isotropic
-/// [`PermeabilityLaw`] identically for all 3-D velocities.
+/// Along any principal axis `e_i`, this reduces identically to the 1-D
+/// Darcy–Forchheimer law `f_d · e_i = (β_{D,i} + β_{I,i} |r · e_i|) (r · e_i)`.
+/// Setting equal values across all three axes recovers the corresponding
+/// isotropic [`PermeabilityLaw`] identically for all 3-D velocities and
+/// rotations.
 #[derive(Clone, Debug, PartialEq)]
 pub enum AnisotropicPermeability {
     /// Diagonal constant permeability `K = diag(K_x, K_y, K_z)` \[m²\] and
@@ -644,8 +1066,90 @@ pub enum AnisotropicPermeability {
         forchheimer_ref: [f64; 3],
     },
     /// Per-axis piecewise-monotone `(φ -> K_d, β_{F,d})` lookup tables, one
-    /// [`TabulatedPermeability`] per principal axis `[x, y, z]`.
+    /// [`TabulatedPermeability`] per principal axis `[0, 1, 2]`.
     Tabulated([Arc<TabulatedPermeability>; 3]),
+    /// Rotated anisotropic permeability and Forchheimer tensor with local
+    /// principal-axis frame `rotation` (`K_global = R diag(K_0, K_1, K_2) R^T`).
+    ///
+    /// Shares the underlying principal-axis law via [`Arc`] so curved or
+    /// large-rotation porous bodies with spatially varying local frames avoid
+    /// duplicating material tables or parameters.
+    Rotated {
+        /// Base principal-axis anisotropic permeability / Forchheimer law.
+        base: Arc<AnisotropicPermeability>,
+        /// Local-to-world orthonormal rotation `R ∈ SO(3)`.
+        rotation: PrincipalRotation,
+    },
+}
+
+impl AnisotropicPermeability {
+    /// Return the underlying unrotated principal-axis law (peeling any
+    /// [`Self::Rotated`] wrapper).
+    #[inline]
+    pub fn unrotated_base(&self) -> &Self {
+        match self {
+            Self::Rotated { base, .. } => base.unrotated_base(),
+            other => other,
+        }
+    }
+
+    /// Return the local-to-world principal-axis rotation if this law is wrapped
+    /// in [`Self::Rotated`], composing nested rotations if present.
+    #[inline]
+    pub fn principal_rotation(&self) -> Option<PrincipalRotation> {
+        match self {
+            Self::Rotated { base, rotation } => match base.principal_rotation() {
+                Some(inner) => Some(rotation.compose(&inner)),
+                None => Some(*rotation),
+            },
+            _ => None,
+        }
+    }
+
+    /// Evaluate principal-axis `([1/K_0, 1/K_1, 1/K_2], [β_{F,0}, β_{F,1}, β_{F,2}])`
+    /// at clamped void fraction `eps` and solid fraction `phi = 1 - eps`.
+    #[inline]
+    pub(crate) fn eval_principal_inv_k_and_beta_f(&self, eps: f64, phi: f64) -> ([f64; 3], [f64; 3]) {
+        match self.unrotated_base() {
+            &Self::Constant {
+                permeability,
+                forchheimer,
+            } => (
+                [
+                    1.0 / permeability[0],
+                    1.0 / permeability[1],
+                    1.0 / permeability[2],
+                ],
+                forchheimer,
+            ),
+            &Self::KozenyCarman {
+                k_ref,
+                eps_ref,
+                forchheimer_ref,
+            } => {
+                let phi_ref = (1.0 - eps_ref).max(1e-12);
+                let eps3 = eps * eps * eps;
+                let eps_ref3 = eps_ref * eps_ref * eps_ref;
+                let k_scale = (eps_ref3 / eps3) * (phi * phi) / (phi_ref * phi_ref);
+                let bf_scale = (phi / phi_ref) * (eps_ref3 / eps3);
+                (
+                    [k_scale / k_ref[0], k_scale / k_ref[1], k_scale / k_ref[2]],
+                    [
+                        forchheimer_ref[0] * bf_scale,
+                        forchheimer_ref[1] * bf_scale,
+                        forchheimer_ref[2] * bf_scale,
+                    ],
+                )
+            }
+            Self::Tabulated(tables) => {
+                let (ik0, bf0) = tables[0].inv_k_and_beta_f_at_phi(phi);
+                let (ik1, bf1) = tables[1].inv_k_and_beta_f_at_phi(phi);
+                let (ik2, bf2) = tables[2].inv_k_and_beta_f_at_phi(phi);
+                ([ik0, ik1, ik2], [bf0, bf1, bf2])
+            }
+            Self::Rotated { .. } => unreachable!("unrotated_base peels Rotated"),
+        }
+    }
 }
 
 /// Per-point porous permeability and Forchheimer resistance law.
@@ -830,62 +1334,131 @@ impl PermeabilityLaw {
         Self::Anisotropic(Arc::new(AnisotropicPermeability::Tabulated(tables)))
     }
 
-    /// Return `true` if this law uses a diagonal anisotropic permeability /
-    /// Forchheimer tensor.
+    /// Construct a rotated anisotropic constant permeability law with local
+    /// principal-axis frame `rotation` (`K = R diag(K_0, K_1, K_2) R^T`).
+    #[inline]
+    pub fn anisotropic_constant_rotated(
+        permeability: [f64; 3],
+        forchheimer: [f64; 3],
+        rotation: PrincipalRotation,
+    ) -> Self {
+        Self::anisotropic_constant(permeability, forchheimer).with_principal_rotation(rotation)
+    }
+
+    /// Construct a rotated anisotropic Kozeny–Carman permeability law with
+    /// local principal-axis frame `rotation`.
+    #[inline]
+    pub fn anisotropic_kozeny_carman_rotated(
+        k_ref: [f64; 3],
+        eps_ref: f64,
+        forchheimer_ref: [f64; 3],
+        rotation: PrincipalRotation,
+    ) -> Self {
+        Self::anisotropic_kozeny_carman(k_ref, eps_ref, forchheimer_ref)
+            .with_principal_rotation(rotation)
+    }
+
+    /// Construct a rotated anisotropic tabulated permeability law with local
+    /// principal-axis frame `rotation`.
+    #[inline]
+    pub fn anisotropic_tabulated_rotated(
+        tables: [Arc<TabulatedPermeability>; 3],
+        rotation: PrincipalRotation,
+    ) -> Self {
+        Self::anisotropic_tabulated(tables).with_principal_rotation(rotation)
+    }
+
+    /// Attach or replace the local principal-axis rotation `R ∈ SO(3)` on an
+    /// anisotropic permeability law.
+    ///
+    /// - For [`Self::Anisotropic`], wraps the underlying base law with
+    ///   `rotation` (sharing the base law via [`Arc`]). If `rotation` is the
+    ///   exact identity, returns the unrotated base law so axis-aligned fast
+    ///   paths incur zero overhead.
+    /// - For isotropic laws, returns `self` unchanged (isotropic tensors are
+    ///   rotationally invariant).
+    #[inline]
+    pub fn with_principal_rotation(self, rotation: PrincipalRotation) -> Self {
+        match self {
+            Self::Anisotropic(aniso) => {
+                let base = match aniso.as_ref() {
+                    AnisotropicPermeability::Rotated { base, .. } => Arc::clone(base),
+                    _ => aniso,
+                };
+                if rotation.is_identity() {
+                    Self::Anisotropic(base)
+                } else {
+                    Self::Anisotropic(Arc::new(AnisotropicPermeability::Rotated {
+                        base,
+                        rotation,
+                    }))
+                }
+            }
+            isotropic => isotropic,
+        }
+    }
+
+    /// Return the optional local principal-axis rotation `R ∈ SO(3)` if this
+    /// law is a rotated [`Self::Anisotropic`] tensor.
+    #[inline]
+    pub fn principal_rotation(&self) -> Option<PrincipalRotation> {
+        match self {
+            Self::Anisotropic(aniso) => aniso.principal_rotation(),
+            _ => None,
+        }
+    }
+
+    /// Return `true` if this law has a non-identity local principal-axis
+    /// rotation.
+    #[inline]
+    pub fn has_rotation(&self) -> bool {
+        self.principal_rotation().is_some_and(|r| !r.is_identity())
+    }
+
+    /// Return `true` if this law uses an anisotropic permeability / Forchheimer
+    /// tensor (axis-aligned or rotated).
     #[inline]
     pub fn is_anisotropic(&self) -> bool {
         matches!(self, Self::Anisotropic(_))
     }
 
-    /// Evaluate per-axis `([1/K_x, 1/K_y, 1/K_z], [β_{F,x}, β_{F,y}, β_{F,z}])`
+    /// Evaluate principal-axis `([1/K_0, 1/K_1, 1/K_2], [β_{F,0}, β_{F,1}, β_{F,2}])`
     /// at local gas void fraction `ε` with zero heap allocations.
     #[inline]
     pub fn inv_k_and_beta_f_tensor(&self, eps: f64) -> ([f64; 3], [f64; 3]) {
         let eps = eps.clamp(1e-6, 1.0);
         let phi = (1.0 - eps).max(0.0);
         match self {
-            Self::Anisotropic(aniso) => match aniso.as_ref() {
-                &AnisotropicPermeability::Constant {
-                    permeability,
-                    forchheimer,
-                } => (
-                    [
-                        1.0 / permeability[0],
-                        1.0 / permeability[1],
-                        1.0 / permeability[2],
-                    ],
-                    forchheimer,
-                ),
-                &AnisotropicPermeability::KozenyCarman {
-                    k_ref,
-                    eps_ref,
-                    forchheimer_ref,
-                } => {
-                    let phi_ref = (1.0 - eps_ref).max(1e-12);
-                    let eps3 = eps * eps * eps;
-                    let eps_ref3 = eps_ref * eps_ref * eps_ref;
-                    let k_scale = (eps_ref3 / eps3) * (phi * phi) / (phi_ref * phi_ref);
-                    let bf_scale = (phi / phi_ref) * (eps_ref3 / eps3);
-                    (
-                        [k_scale / k_ref[0], k_scale / k_ref[1], k_scale / k_ref[2]],
-                        [
-                            forchheimer_ref[0] * bf_scale,
-                            forchheimer_ref[1] * bf_scale,
-                            forchheimer_ref[2] * bf_scale,
-                        ],
-                    )
-                }
-                AnisotropicPermeability::Tabulated(tables) => {
-                    let (ik0, bf0) = tables[0].inv_k_and_beta_f_at_phi(phi);
-                    let (ik1, bf1) = tables[1].inv_k_and_beta_f_at_phi(phi);
-                    let (ik2, bf2) = tables[2].inv_k_and_beta_f_at_phi(phi);
-                    ([ik0, ik1, ik2], [bf0, bf1, bf2])
-                }
-            },
+            Self::Anisotropic(aniso) => aniso.eval_principal_inv_k_and_beta_f(eps, phi),
             _ => {
                 let (ik, bf) = self.inv_k_and_beta_f(eps);
                 ([ik, ik, ik], [bf, bf, bf])
             }
+        }
+    }
+
+    /// Evaluate the global 3×3 symmetric inverse permeability tensor
+    /// `K^{-1} = R diag(1/K_0, 1/K_1, 1/K_2) R^T` [m⁻²] at void fraction `ε`,
+    /// returned in compact symmetric order `[xx, yy, zz, xy, xz, yz]`.
+    #[inline]
+    pub fn inv_k_tensor_global(&self, eps: f64) -> [f64; 6] {
+        let (inv_k, _) = self.inv_k_and_beta_f_tensor(eps);
+        match self.principal_rotation() {
+            Some(rot) if !rot.is_identity() => rot.rotate_diag_tensor(inv_k),
+            _ => [inv_k[0], inv_k[1], inv_k[2], 0.0, 0.0, 0.0],
+        }
+    }
+
+    /// Evaluate the global 3×3 symmetric permeability tensor
+    /// `K = R diag(K_0, K_1, K_2) R^T` \[m²\] at void fraction `ε`, returned in
+    /// compact symmetric order `[xx, yy, zz, xy, xz, yz]`.
+    #[inline]
+    pub fn k_tensor_global(&self, eps: f64) -> [f64; 6] {
+        let (inv_k, _) = self.inv_k_and_beta_f_tensor(eps);
+        let k = [1.0 / inv_k[0], 1.0 / inv_k[1], 1.0 / inv_k[2]];
+        match self.principal_rotation() {
+            Some(rot) if !rot.is_identity() => rot.rotate_diag_tensor(k),
+            _ => [k[0], k[1], k[2], 0.0, 0.0, 0.0],
         }
     }
 
@@ -986,6 +1559,38 @@ impl PermeabilityLaw {
         }
     }
 
+    /// Allocation-free SoA batch evaluation of the global 3×3 symmetric inverse
+    /// permeability tensor `K^{-1} = R diag(1/K_0, 1/K_1, 1/K_2) R^T` over a
+    /// slice of local void fractions `eps`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_inv_k_tensor_global_soa(
+        &self,
+        eps: &[f64],
+        out_xx: &mut [f64],
+        out_yy: &mut [f64],
+        out_zz: &mut [f64],
+        out_xy: &mut [f64],
+        out_xz: &mut [f64],
+        out_yz: &mut [f64],
+    ) {
+        let n = eps.len();
+        assert_eq!(out_xx.len(), n, "out_xx length mismatch");
+        assert_eq!(out_yy.len(), n, "out_yy length mismatch");
+        assert_eq!(out_zz.len(), n, "out_zz length mismatch");
+        assert_eq!(out_xy.len(), n, "out_xy length mismatch");
+        assert_eq!(out_xz.len(), n, "out_xz length mismatch");
+        assert_eq!(out_yz.len(), n, "out_yz length mismatch");
+        for i in 0..n {
+            let t = self.inv_k_tensor_global(eps[i]);
+            out_xx[i] = t[0];
+            out_yy[i] = t[1];
+            out_zz[i] = t[2];
+            out_xy[i] = t[3];
+            out_xz[i] = t[4];
+            out_yz[i] = t[5];
+        }
+    }
+
     /// Allocation-free SoA batch evaluation of `(1 / K, β_F)` over a slice of
     /// local void fractions `eps`.
     pub fn eval_inv_k_and_beta_f_soa(
@@ -1017,16 +1622,22 @@ impl PermeabilityLaw {
         eps2 * mu * inv_k + eps2 * eps * rho * beta_f * rel_speed
     }
 
-    /// Per-axis secant interphase momentum-exchange coefficients `[β_x, β_y, β_z]`
-    /// [kg/(m³·s)] such that `f_{d,i} = β_i (u_g - u_s)_i` for relative velocity
-    /// `u_rel = u_g - u_s`.
-    ///
-    /// Reduces identically to `[beta_df, beta_df, beta_df]` for isotropic laws
-    /// and for anisotropic laws with equal per-axis components.
+    /// Principal-axis secant interphase momentum-exchange coefficients
+    /// `[β_0, β_1, β_2]` [kg/(m³·s)] evaluated at local-frame relative velocity
+    /// `u_rel_local`.
     #[inline]
-    pub fn beta_df_tensor(&self, eps: f64, rho: f64, mu: f64, u_rel: Vec3) -> [f64; 3] {
+    pub(crate) fn beta_df_principal(
+        &self,
+        eps: f64,
+        rho: f64,
+        mu: f64,
+        u_rel_local: Vec3,
+    ) -> [f64; 3] {
         if !self.is_anisotropic() {
-            let speed = (u_rel[0] * u_rel[0] + u_rel[1] * u_rel[1] + u_rel[2] * u_rel[2]).sqrt();
+            let speed = (u_rel_local[0] * u_rel_local[0]
+                + u_rel_local[1] * u_rel_local[1]
+                + u_rel_local[2] * u_rel_local[2])
+                .sqrt();
             let b = self.beta_df(eps, rho, mu, speed);
             return [b, b, b];
         }
@@ -1044,15 +1655,67 @@ impl PermeabilityLaw {
             eps3_rho * beta_f[1],
             eps3_rho * beta_f[2],
         ];
-        anisotropic_beta_sec(bd, bi, u_rel)
+        anisotropic_beta_sec(bd, bi, u_rel_local)
     }
 
-    /// Bulk interphase drag force density `f_d` [N/m³] for relative velocity
+    /// Principal-axis secant interphase momentum-exchange coefficients
+    /// `[β_0, β_1, β_2]` [kg/(m³·s)] for global relative velocity
     /// `u_rel = u_g - u_s`.
+    ///
+    /// For axis-aligned laws, `f_{d,i} = β_i u_{rel,i}`. For rotated laws,
+    /// `u_rel` is first projected into the local principal frame (`R^T u_rel`)
+    /// so `f_d = R diag(β) R^T u_rel`; use [`Self::beta_df_tensor_global`] for
+    /// the full 3×3 symmetric global secant tensor.
+    ///
+    /// Reduces identically to `[beta_df, beta_df, beta_df]` for isotropic laws
+    /// and for anisotropic laws with equal per-axis components.
+    #[inline]
+    pub fn beta_df_tensor(&self, eps: f64, rho: f64, mu: f64, u_rel: Vec3) -> [f64; 3] {
+        let u_loc = match self.principal_rotation() {
+            Some(rot) if !rot.is_identity() => rot.to_local(u_rel),
+            _ => u_rel,
+        };
+        self.beta_df_principal(eps, rho, mu, u_loc)
+    }
+
+    /// Global 3×3 symmetric secant drag tensor
+    /// `B_sec(u_rel) = R diag(β_0, β_1, β_2) R^T` [kg/(m³·s)] in compact
+    /// symmetric order `[xx, yy, zz, xy, xz, yz]` such that
+    /// `f_d = B_sec(u_rel) u_rel`.
+    #[inline]
+    pub fn beta_df_tensor_global(&self, eps: f64, rho: f64, mu: f64, u_rel: Vec3) -> [f64; 6] {
+        match self.principal_rotation() {
+            Some(rot) if !rot.is_identity() => {
+                let u_loc = rot.to_local(u_rel);
+                let beta_loc = self.beta_df_principal(eps, rho, mu, u_loc);
+                rot.rotate_diag_tensor(beta_loc)
+            }
+            _ => {
+                let beta = self.beta_df_principal(eps, rho, mu, u_rel);
+                [beta[0], beta[1], beta[2], 0.0, 0.0, 0.0]
+            }
+        }
+    }
+
+    /// Bulk interphase drag force density `f_d` [N/m³] for global relative
+    /// velocity `u_rel = u_g - u_s`.
     #[inline]
     pub fn drag_force_density(&self, eps: f64, rho: f64, mu: f64, u_rel: Vec3) -> Vec3 {
-        let beta = self.beta_df_tensor(eps, rho, mu, u_rel);
-        [beta[0] * u_rel[0], beta[1] * u_rel[1], beta[2] * u_rel[2]]
+        match self.principal_rotation() {
+            Some(rot) if !rot.is_identity() => {
+                let u_loc = rot.to_local(u_rel);
+                let beta_loc = self.beta_df_principal(eps, rho, mu, u_loc);
+                rot.to_global([
+                    beta_loc[0] * u_loc[0],
+                    beta_loc[1] * u_loc[1],
+                    beta_loc[2] * u_loc[2],
+                ])
+            }
+            _ => {
+                let beta = self.beta_df_principal(eps, rho, mu, u_rel);
+                [beta[0] * u_rel[0], beta[1] * u_rel[1], beta[2] * u_rel[2]]
+            }
+        }
     }
 
     /// Analytic steady incompressible Darcy–Forchheimer pressure gradient
@@ -1368,14 +2031,17 @@ pub fn point_implicit_darcy_forchheimer(
     }
 }
 
-/// Solve the exact single-point implicit update for a diagonal anisotropic
-/// Darcy–Forchheimer tensor law:
+/// Solve the exact single-point implicit update for an anisotropic (axis-aligned
+/// or locally rotated) Darcy–Forchheimer tensor law:
 ///
 /// ```text
-///   (m_g_pred + dt (β_{D,i} + s b_i)) w_i^* = m_g_pred w_{pred,i},
-///   s = sqrt(Σ_k b_k (w_k^*)²),   b_k = β_{I,k}^(2/3).
+///   (m_g_pred I + dt B_sec(w*)) w* = m_g_pred w_pred,
+///   B_sec(w) = R diag(β_{D,i} + s b_i) R^T,
+///   s = sqrt(Σ_k b_k (R^T w)_k²),   b_k = β_{I,k}^(2/3).
 /// ```
 ///
+/// Because `R^T (m_g_pred I + dt B_sec) R = m_g_pred I + dt diag(β_{D,i} + s b_i)`,
+/// the system decouples exactly in the local principal frame `w_loc = R^T w`.
 /// Reduces identically to the isotropic Citardauq formula when all three axes
 /// share the same `(K, β_F)`, to the exact closed-form per-axis linear update
 /// when `β_F == 0`, and solves the strictly monotone 1-D scalar equation for
@@ -1390,6 +2056,12 @@ fn point_implicit_darcy_forchheimer_anisotropic(
     u_rel_pred: Vec3,
     dt: f64,
 ) -> PointImplicitDrag {
+    let rot_opt = law.principal_rotation().filter(|r| !r.is_identity());
+    let u_loc_pred = match rot_opt {
+        Some(rot) => rot.to_local(u_rel_pred),
+        None => u_rel_pred,
+    };
+
     let eps = eps.clamp(1e-6, 1.0);
     let (inv_k, beta_f) = law.inv_k_and_beta_f_tensor(eps);
     let eps2 = eps * eps;
@@ -1443,13 +2115,18 @@ fn point_implicit_darcy_forchheimer_anisotropic(
     }
 
     if dt <= 0.0 {
-        let beta = anisotropic_beta_sec(bd, bi, u_rel_pred);
+        let beta = anisotropic_beta_sec(bd, bi, u_loc_pred);
+        let f_loc = [
+            beta[0] * u_loc_pred[0],
+            beta[1] * u_loc_pred[1],
+            beta[2] * u_loc_pred[2],
+        ];
+        let force_density = match rot_opt {
+            Some(rot) => rot.to_global(f_loc),
+            None => f_loc,
+        };
         return PointImplicitDrag {
-            force_density: [
-                beta[0] * u_rel_pred[0],
-                beta[1] * u_rel_pred[1],
-                beta[2] * u_rel_pred[2],
-            ],
+            force_density,
             rel_vel: u_rel_pred,
             beta: beta[0].max(beta[1]).max(beta[2]),
         };
@@ -1458,12 +2135,16 @@ fn point_implicit_darcy_forchheimer_anisotropic(
     let m = m_g_pred.max(1e-30);
     // Pure linear anisotropic Darcy (β_F == 0 on all axes): exact closed form.
     if bi[0] <= 0.0 && bi[1] <= 0.0 && bi[2] <= 0.0 {
-        let mut rel_vel = [0.0; 3];
-        let mut force_density = [0.0; 3];
+        let mut rel_loc = [0.0; 3];
+        let mut f_loc = [0.0; 3];
         for d in 0..3 {
-            rel_vel[d] = (m * u_rel_pred[d]) / (m + dt * bd[d]);
-            force_density[d] = bd[d] * rel_vel[d];
+            rel_loc[d] = (m * u_loc_pred[d]) / (m + dt * bd[d]);
+            f_loc[d] = bd[d] * rel_loc[d];
         }
+        let (rel_vel, force_density) = match rot_opt {
+            Some(rot) => (rot.to_global(rel_loc), rot.to_global(f_loc)),
+            None => (rel_loc, f_loc),
+        };
         return PointImplicitDrag {
             force_density,
             rel_vel,
@@ -1472,12 +2153,12 @@ fn point_implicit_darcy_forchheimer_anisotropic(
     }
 
     // Nonlinear anisotropic Darcy–Forchheimer: solve strictly increasing
-    // h(s) = s - sqrt(Σ_d b_d (m u_pred_d / (m + dt (bd_d + s b_d)))²) = 0
+    // h(s) = s - sqrt(Σ_d b_d (m u_loc_pred_d / (m + dt (bd_d + s b_d)))²) = 0
     // on [0, s0] via safeguarded Newton.
     let b = anisotropic_forchheimer_b(bi);
     let mut s0_sq = 0.0;
     for d in 0..3 {
-        let w0 = (m * u_rel_pred[d]) / (m + dt * bd[d]);
+        let w0 = (m * u_loc_pred[d]) / (m + dt * bd[d]);
         s0_sq += b[d] * w0 * w0;
     }
     let s0 = s0_sq.sqrt();
@@ -1492,7 +2173,7 @@ fn point_implicit_darcy_forchheimer_anisotropic(
             let mut dphi_sq_ds = 0.0;
             for d in 0..3 {
                 let denom = m + dt * (bd[d] + sc * b[d]);
-                let w = (m * u_rel_pred[d]) / denom;
+                let w = (m * u_loc_pred[d]) / denom;
                 let term = b[d] * w * w;
                 phi_sq += term;
                 dphi_sq_ds -= 2.0 * dt * b[d] * term / denom;
@@ -1522,15 +2203,19 @@ fn point_implicit_darcy_forchheimer_anisotropic(
         sc
     };
 
-    let mut rel_vel = [0.0; 3];
-    let mut force_density = [0.0; 3];
+    let mut rel_loc = [0.0; 3];
+    let mut f_loc = [0.0; 3];
     let mut beta_max = 0.0_f64;
     for d in 0..3 {
         let beta_d = bd[d] + s * b[d];
-        rel_vel[d] = (m * u_rel_pred[d]) / (m + dt * beta_d);
-        force_density[d] = beta_d * rel_vel[d];
+        rel_loc[d] = (m * u_loc_pred[d]) / (m + dt * beta_d);
+        f_loc[d] = beta_d * rel_loc[d];
         beta_max = beta_max.max(beta_d);
     }
+    let (rel_vel, force_density) = match rot_opt {
+        Some(rot) => (rot.to_global(rel_loc), rot.to_global(f_loc)),
+        None => (rel_loc, f_loc),
+    };
     PointImplicitDrag {
         force_density,
         rel_vel,
@@ -1764,15 +2449,24 @@ pub struct DragScratchBuffers {
     pub drag_rhs_w: Vec<f64>,
     /// Buffered cell-local drag work energy sink [W/m³].
     pub drag_rhs_e: Vec<f64>,
-    /// Cell-local cumulative x-axis drag conductance `γ_{c,x}` [kg/(m³·s)] for
+    /// Cell-local cumulative x-axis drag conductance `γ_{c,xx}` [kg/(m³·s)] for
     /// [`DragIntegration::CellExactPointImplicit`].
     pub gamma_cell: Vec<f64>,
-    /// Cell-local cumulative y-axis drag conductance `γ_{c,y}` [kg/(m³·s)] for
+    /// Cell-local cumulative y-axis drag conductance `γ_{c,yy}` [kg/(m³·s)] for
     /// [`DragIntegration::CellExactPointImplicit`].
     pub gamma_cell_y: Vec<f64>,
-    /// Cell-local cumulative z-axis drag conductance `γ_{c,z}` [kg/(m³·s)] for
+    /// Cell-local cumulative z-axis drag conductance `γ_{c,zz}` [kg/(m³·s)] for
     /// [`DragIntegration::CellExactPointImplicit`].
     pub gamma_cell_z: Vec<f64>,
+    /// Cell-local cumulative off-diagonal `γ_{c,xy}` [kg/(m³·s)] for rotated
+    /// 3×3 SPD [`DragIntegration::CellExactPointImplicit`].
+    pub gamma_cell_xy: Vec<f64>,
+    /// Cell-local cumulative off-diagonal `γ_{c,xz}` [kg/(m³·s)] for rotated
+    /// 3×3 SPD [`DragIntegration::CellExactPointImplicit`].
+    pub gamma_cell_xz: Vec<f64>,
+    /// Cell-local cumulative off-diagonal `γ_{c,yz}` [kg/(m³·s)] for rotated
+    /// 3×3 SPD [`DragIntegration::CellExactPointImplicit`].
+    pub gamma_cell_yz: Vec<f64>,
     /// Reusable per-stage point-force buffer for [`darcy_forchheimer_source_system`].
     pub stage_forces: Vec<PointForce>,
 
@@ -1836,6 +2530,16 @@ pub struct DragScratchBuffers {
     pub(crate) pt_us_x: Vec<f64>,
     pub(crate) pt_us_y: Vec<f64>,
     pub(crate) pt_us_z: Vec<f64>,
+    pub(crate) pt_rotated: Vec<u8>,
+    pub(crate) pt_r00: Vec<f64>,
+    pub(crate) pt_r01: Vec<f64>,
+    pub(crate) pt_r02: Vec<f64>,
+    pub(crate) pt_r10: Vec<f64>,
+    pub(crate) pt_r11: Vec<f64>,
+    pub(crate) pt_r12: Vec<f64>,
+    pub(crate) pt_r20: Vec<f64>,
+    pub(crate) pt_r21: Vec<f64>,
+    pub(crate) pt_r22: Vec<f64>,
     pub(crate) stencil_offsets: Vec<usize>,
     pub(crate) stencil_cells: Vec<usize>,
     pub(crate) stencil_weights: Vec<f64>,
@@ -1864,10 +2568,16 @@ impl DragScratchBuffers {
                 self.gamma_cell.resize(n_cells, 0.0);
                 self.gamma_cell_y.resize(n_cells, 0.0);
                 self.gamma_cell_z.resize(n_cells, 0.0);
+                self.gamma_cell_xy.resize(n_cells, 0.0);
+                self.gamma_cell_xz.resize(n_cells, 0.0);
+                self.gamma_cell_yz.resize(n_cells, 0.0);
             } else {
                 self.gamma_cell.fill(0.0);
                 self.gamma_cell_y.fill(0.0);
                 self.gamma_cell_z.fill(0.0);
+                self.gamma_cell_xy.fill(0.0);
+                self.gamma_cell_xz.fill(0.0);
+                self.gamma_cell_yz.fill(0.0);
             }
         }
     }
@@ -1942,6 +2652,16 @@ impl DragScratchBuffers {
         self.pt_us_x.resize(n_pts, 0.0);
         self.pt_us_y.resize(n_pts, 0.0);
         self.pt_us_z.resize(n_pts, 0.0);
+        self.pt_rotated.resize(n_pts, 0);
+        self.pt_r00.resize(n_pts, 1.0);
+        self.pt_r01.resize(n_pts, 0.0);
+        self.pt_r02.resize(n_pts, 0.0);
+        self.pt_r10.resize(n_pts, 0.0);
+        self.pt_r11.resize(n_pts, 1.0);
+        self.pt_r12.resize(n_pts, 0.0);
+        self.pt_r20.resize(n_pts, 0.0);
+        self.pt_r21.resize(n_pts, 0.0);
+        self.pt_r22.resize(n_pts, 1.0);
         self.stencil_offsets.clear();
         self.stencil_offsets.reserve(n_pts + 1);
         self.stencil_cells.clear();
@@ -2119,11 +2839,15 @@ pub fn assemble_darcy_forchheimer_exchange_global_sharpened_with_scratch(
                     let ux = (state.u[c].rho_u + dt * state.rhs[c].rho_u) * inv_m - p.vel[0];
                     let uy = (state.u[c].rho_v + dt * state.rhs[c].rho_v) * inv_m - p.vel[1];
                     let uz = (state.u[c].rho_w + dt * state.rhs[c].rho_w) * inv_m - p.vel[2];
-                    let beta = law.beta_df_tensor(ec, rho_c, drag_cfg.viscosity, [ux, uy, uz]);
+                    let beta_sym =
+                        law.beta_df_tensor_global(ec, rho_c, drag_cfg.viscosity, [ux, uy, uz]);
                     let factor = w * (v_bulk / mesh.cell_volume(c));
-                    scratch.gamma_cell[c] += factor * beta[0];
-                    scratch.gamma_cell_y[c] += factor * beta[1];
-                    scratch.gamma_cell_z[c] += factor * beta[2];
+                    scratch.gamma_cell[c] += factor * beta_sym[0];
+                    scratch.gamma_cell_y[c] += factor * beta_sym[1];
+                    scratch.gamma_cell_z[c] += factor * beta_sym[2];
+                    scratch.gamma_cell_xy[c] += factor * beta_sym[3];
+                    scratch.gamma_cell_xz[c] += factor * beta_sym[4];
+                    scratch.gamma_cell_yz[c] += factor * beta_sym[5];
                 }
             }
         }
@@ -2260,11 +2984,23 @@ pub fn assemble_darcy_forchheimer_exchange_global_sharpened_with_scratch(
                 let ux = (state.u[c].rho_u + dt * state.rhs[c].rho_u) * inv_m - p.vel[0];
                 let uy = (state.u[c].rho_v + dt * state.rhs[c].rho_v) * inv_m - p.vel[1];
                 let uz = (state.u[c].rho_w + dt * state.rhs[c].rho_w) * inv_m - p.vel[2];
-                let beta = law.beta_df_tensor(ec, rho_c, drag_cfg.viscosity, [ux, uy, uz]);
+                let beta_sym =
+                    law.beta_df_tensor_global(ec, rho_c, drag_cfg.viscosity, [ux, uy, uz]);
                 let w_vb = w * v_bulk;
-                let fx = ((w_vb * beta[0]) / (1.0 + dt * scratch.gamma_cell[c] * inv_m)) * ux;
-                let fy = ((w_vb * beta[1]) / (1.0 + dt * scratch.gamma_cell_y[c] * inv_m)) * uy;
-                let fz = ((w_vb * beta[2]) / (1.0 + dt * scratch.gamma_cell_z[c] * inv_m)) * uz;
+                let rhs_v = sym3_matvec(beta_sym, [ux, uy, uz]);
+                let dt_inv_m = dt * inv_m;
+                let a_sym = [
+                    1.0 + dt_inv_m * scratch.gamma_cell[c],
+                    1.0 + dt_inv_m * scratch.gamma_cell_y[c],
+                    1.0 + dt_inv_m * scratch.gamma_cell_z[c],
+                    dt_inv_m * scratch.gamma_cell_xy[c],
+                    dt_inv_m * scratch.gamma_cell_xz[c],
+                    dt_inv_m * scratch.gamma_cell_yz[c],
+                ];
+                let [fx, fy, fz] = solve_spd_3x3(
+                    a_sym,
+                    [w_vb * rhs_v[0], w_vb * rhs_v[1], w_vb * rhs_v[2]],
+                );
                 f_sum[0] += fx;
                 f_sum[1] += fy;
                 f_sum[2] += fz;
@@ -2303,12 +3039,17 @@ pub fn assemble_darcy_forchheimer_exchange_global_sharpened_with_scratch(
                 ]
             } else {
                 let u_rel = [u_g[0] - p.vel[0], u_g[1] - p.vel[1], u_g[2] - p.vel[2]];
-                let beta = law.beta_df_tensor(eps, rho, drag_cfg.viscosity, u_rel);
-                [
-                    v_bulk * beta[0] * u_rel[0],
-                    v_bulk * beta[1] * u_rel[1],
-                    v_bulk * beta[2] * u_rel[2],
-                ]
+                if law.has_rotation() {
+                    let fd = law.drag_force_density(eps, rho, drag_cfg.viscosity, u_rel);
+                    [v_bulk * fd[0], v_bulk * fd[1], v_bulk * fd[2]]
+                } else {
+                    let beta = law.beta_df_tensor(eps, rho, drag_cfg.viscosity, u_rel);
+                    [
+                        v_bulk * beta[0] * u_rel[0],
+                        v_bulk * beta[1] * u_rel[1],
+                        v_bulk * beta[2] * u_rel[2],
+                    ]
+                }
             };
 
             let drag_work = if drag_cfg.include_drag_work {
@@ -2436,9 +3177,19 @@ fn eval_coupled_pi_state(
             ugy += w * (u0_y[c] + du_y[c]);
             ugz += w * (u0_z[c] + du_z[c]);
         }
-        let rx = ugx - scratch.pt_us_x[p];
-        let ry = ugy - scratch.pt_us_y[p];
-        let rz = ugz - scratch.pt_us_z[p];
+        let rx_g = ugx - scratch.pt_us_x[p];
+        let ry_g = ugy - scratch.pt_us_y[p];
+        let rz_g = ugz - scratch.pt_us_z[p];
+        let rotated = scratch.pt_rotated[p] != 0;
+        let (rx, ry, rz) = if rotated {
+            (
+                scratch.pt_r00[p] * rx_g + scratch.pt_r10[p] * ry_g + scratch.pt_r20[p] * rz_g,
+                scratch.pt_r01[p] * rx_g + scratch.pt_r11[p] * ry_g + scratch.pt_r21[p] * rz_g,
+                scratch.pt_r02[p] * rx_g + scratch.pt_r12[p] * ry_g + scratch.pt_r22[p] * rz_g,
+            )
+        } else {
+            (rx_g, ry_g, rz_g)
+        };
         let bdx = scratch.pt_beta_dx[p];
         let bdy = scratch.pt_beta_dy[p];
         let bdz = scratch.pt_beta_dz[p];
@@ -2450,9 +3201,18 @@ fn eval_coupled_pi_state(
         let bsec_x = bdx + s_val * bx;
         let bsec_y = bdy + s_val * by;
         let bsec_z = bdz + s_val * bz;
-        let fx = bsec_x * rx;
-        let fy = bsec_y * ry;
-        let fz = bsec_z * rz;
+        let fx_l = bsec_x * rx;
+        let fy_l = bsec_y * ry;
+        let fz_l = bsec_z * rz;
+        let (fx, fy, fz) = if rotated {
+            (
+                scratch.pt_r00[p] * fx_l + scratch.pt_r01[p] * fy_l + scratch.pt_r02[p] * fz_l,
+                scratch.pt_r10[p] * fx_l + scratch.pt_r11[p] * fy_l + scratch.pt_r12[p] * fz_l,
+                scratch.pt_r20[p] * fx_l + scratch.pt_r21[p] * fy_l + scratch.pt_r22[p] * fz_l,
+            )
+        } else {
+            (fx_l, fy_l, fz_l)
+        };
 
         scratch.pt_f_x[p] = fx;
         scratch.pt_f_y[p] = fy;
@@ -2651,6 +3411,7 @@ fn assemble_coupled_point_implicit_drag(
             scratch.pt_us_x[idx] = p.vel[0];
             scratch.pt_us_y[idx] = p.vel[1];
             scratch.pt_us_z[idx] = p.vel[2];
+            scratch.pt_rotated[idx] = 0;
             scratch.pt_f_pi_x[idx] = 0.0;
             scratch.pt_f_pi_y[idx] = 0.0;
             scratch.pt_f_pi_z[idx] = 0.0;
@@ -2681,6 +3442,21 @@ fn assemble_coupled_point_implicit_drag(
         scratch.pt_us_x[idx] = p.vel[0];
         scratch.pt_us_y[idx] = p.vel[1];
         scratch.pt_us_z[idx] = p.vel[2];
+        if let Some(rot) = law.principal_rotation().filter(|r| !r.is_identity()) {
+            let rm = rot.as_row_major();
+            scratch.pt_rotated[idx] = 1;
+            scratch.pt_r00[idx] = rm[0];
+            scratch.pt_r01[idx] = rm[1];
+            scratch.pt_r02[idx] = rm[2];
+            scratch.pt_r10[idx] = rm[3];
+            scratch.pt_r11[idx] = rm[4];
+            scratch.pt_r12[idx] = rm[5];
+            scratch.pt_r20[idx] = rm[6];
+            scratch.pt_r21[idx] = rm[7];
+            scratch.pt_r22[idx] = rm[8];
+        } else {
+            scratch.pt_rotated[idx] = 0;
+        }
 
         let u_rel_pred = [
             u_g_pred[0] - p.vel[0],
@@ -2862,12 +3638,34 @@ fn assemble_coupled_point_implicit_drag(
                 let bsec_y = scratch.pt_beta_sec_y[p];
                 let bsec_z = scratch.pt_beta_sec_z[p];
                 let bext = scratch.pt_beta_tan_extra[p];
-                let dq = scratch.pt_dir_x[p] * qx
-                    + scratch.pt_dir_y[p] * qy
-                    + scratch.pt_dir_z[p] * qz;
-                let gx = -dt * (bsec_x * qx + bext * dq * scratch.pt_dir_x[p]);
-                let gy = -dt * (bsec_y * qy + bext * dq * scratch.pt_dir_y[p]);
-                let gz = -dt * (bsec_z * qz + bext * dq * scratch.pt_dir_z[p]);
+                let (gx, gy, gz) = if scratch.pt_rotated[p] != 0 {
+                    let qlx =
+                        scratch.pt_r00[p] * qx + scratch.pt_r10[p] * qy + scratch.pt_r20[p] * qz;
+                    let qly =
+                        scratch.pt_r01[p] * qx + scratch.pt_r11[p] * qy + scratch.pt_r21[p] * qz;
+                    let qlz =
+                        scratch.pt_r02[p] * qx + scratch.pt_r12[p] * qy + scratch.pt_r22[p] * qz;
+                    let dq = scratch.pt_dir_x[p] * qlx
+                        + scratch.pt_dir_y[p] * qly
+                        + scratch.pt_dir_z[p] * qlz;
+                    let glx = -dt * (bsec_x * qlx + bext * dq * scratch.pt_dir_x[p]);
+                    let gly = -dt * (bsec_y * qly + bext * dq * scratch.pt_dir_y[p]);
+                    let glz = -dt * (bsec_z * qlz + bext * dq * scratch.pt_dir_z[p]);
+                    (
+                        scratch.pt_r00[p] * glx + scratch.pt_r01[p] * gly + scratch.pt_r02[p] * glz,
+                        scratch.pt_r10[p] * glx + scratch.pt_r11[p] * gly + scratch.pt_r12[p] * glz,
+                        scratch.pt_r20[p] * glx + scratch.pt_r21[p] * gly + scratch.pt_r22[p] * glz,
+                    )
+                } else {
+                    let dq = scratch.pt_dir_x[p] * qx
+                        + scratch.pt_dir_y[p] * qy
+                        + scratch.pt_dir_z[p] * qz;
+                    (
+                        -dt * (bsec_x * qx + bext * dq * scratch.pt_dir_x[p]),
+                        -dt * (bsec_y * qy + bext * dq * scratch.pt_dir_y[p]),
+                        -dt * (bsec_z * qz + bext * dq * scratch.pt_dir_z[p]),
+                    )
+                };
                 for s in s0..s1 {
                     let c = scratch.stencil_cells[s];
                     let w = scratch.stencil_weights[s];
@@ -2924,12 +3722,43 @@ fn assemble_coupled_point_implicit_drag(
                         let bsec_y = scratch.pt_beta_sec_y[p];
                         let bsec_z = scratch.pt_beta_sec_z[p];
                         let bext = scratch.pt_beta_tan_extra[p];
-                        let dq = scratch.pt_dir_x[p] * qx
-                            + scratch.pt_dir_y[p] * qy
-                            + scratch.pt_dir_z[p] * qz;
-                        let gx = dt * (bsec_x * qx + bext * dq * scratch.pt_dir_x[p]);
-                        let gy = dt * (bsec_y * qy + bext * dq * scratch.pt_dir_y[p]);
-                        let gz = dt * (bsec_z * qz + bext * dq * scratch.pt_dir_z[p]);
+                        let (gx, gy, gz) = if scratch.pt_rotated[p] != 0 {
+                            let qlx = scratch.pt_r00[p] * qx
+                                + scratch.pt_r10[p] * qy
+                                + scratch.pt_r20[p] * qz;
+                            let qly = scratch.pt_r01[p] * qx
+                                + scratch.pt_r11[p] * qy
+                                + scratch.pt_r21[p] * qz;
+                            let qlz = scratch.pt_r02[p] * qx
+                                + scratch.pt_r12[p] * qy
+                                + scratch.pt_r22[p] * qz;
+                            let dq = scratch.pt_dir_x[p] * qlx
+                                + scratch.pt_dir_y[p] * qly
+                                + scratch.pt_dir_z[p] * qlz;
+                            let glx = dt * (bsec_x * qlx + bext * dq * scratch.pt_dir_x[p]);
+                            let gly = dt * (bsec_y * qly + bext * dq * scratch.pt_dir_y[p]);
+                            let glz = dt * (bsec_z * qlz + bext * dq * scratch.pt_dir_z[p]);
+                            (
+                                scratch.pt_r00[p] * glx
+                                    + scratch.pt_r01[p] * gly
+                                    + scratch.pt_r02[p] * glz,
+                                scratch.pt_r10[p] * glx
+                                    + scratch.pt_r11[p] * gly
+                                    + scratch.pt_r12[p] * glz,
+                                scratch.pt_r20[p] * glx
+                                    + scratch.pt_r21[p] * gly
+                                    + scratch.pt_r22[p] * glz,
+                            )
+                        } else {
+                            let dq = scratch.pt_dir_x[p] * qx
+                                + scratch.pt_dir_y[p] * qy
+                                + scratch.pt_dir_z[p] * qz;
+                            (
+                                dt * (bsec_x * qx + bext * dq * scratch.pt_dir_x[p]),
+                                dt * (bsec_y * qy + bext * dq * scratch.pt_dir_y[p]),
+                                dt * (bsec_z * qz + bext * dq * scratch.pt_dir_z[p]),
+                            )
+                        };
                         for s in s0..s1 {
                             let c = scratch.stencil_cells[s];
                             let w = scratch.stencil_weights[s];
@@ -3211,6 +4040,66 @@ impl DragPrecondLaw {
     }
 }
 
+/// Apply the cell-local 3×3 SPD anisotropic point-implicit Darcy–Forchheimer
+/// momentum preconditioner to a cell's conserved residual `rhs_in`.
+///
+/// Solves `(I + alpha_sym) dv_new = r_mom - u r_rho` where `alpha_sym` is the
+/// compact symmetric positive semi-definite 3×3 drag stiffness tensor
+/// `[axx, ayy, azz, axy, axz, ayz]`, while preserving `r_rho` and the
+/// internal-energy / temperature residual `w_T^T r` identically.
+#[inline]
+pub fn apply_point_implicit_drag_precond_tensor(
+    rhs_in: ConsVar,
+    u_bulk: &ConsVar,
+    alpha_sym: [f64; 6],
+) -> ConsVar {
+    if u_bulk.rho <= 0.0 || !u_bulk.rho.is_finite() {
+        return rhs_in;
+    }
+    if !alpha_sym.iter().all(|v| v.is_finite()) {
+        return rhs_in;
+    }
+    if alpha_sym[3] == 0.0 && alpha_sym[4] == 0.0 && alpha_sym[5] == 0.0 {
+        return apply_point_implicit_drag_precond_anisotropic(
+            rhs_in,
+            u_bulk,
+            [alpha_sym[0], alpha_sym[1], alpha_sym[2]],
+        );
+    }
+    let inv_rho_bulk = 1.0 / u_bulk.rho;
+    let ux = u_bulk.rho_u * inv_rho_bulk;
+    let uy = u_bulk.rho_v * inv_rho_bulk;
+    let uz = u_bulk.rho_w * inv_rho_bulk;
+
+    let dv = [
+        rhs_in.rho_u - ux * rhs_in.rho,
+        rhs_in.rho_v - uy * rhs_in.rho,
+        rhs_in.rho_w - uz * rhs_in.rho,
+    ];
+    let a_sym = [
+        1.0 + alpha_sym[0].max(0.0),
+        1.0 + alpha_sym[1].max(0.0),
+        1.0 + alpha_sym[2].max(0.0),
+        alpha_sym[3],
+        alpha_sym[4],
+        alpha_sym[5],
+    ];
+    let dv_new = solve_spd_3x3(a_sym, dv);
+    let new_ru = ux * rhs_in.rho + dv_new[0];
+    let new_rv = uy * rhs_in.rho + dv_new[1];
+    let new_rw = uz * rhs_in.rho + dv_new[2];
+    let d_ke = ux * (new_ru - rhs_in.rho_u)
+        + uy * (new_rv - rhs_in.rho_v)
+        + uz * (new_rw - rhs_in.rho_w);
+    ConsVar {
+        rho: rhs_in.rho,
+        rho_u: new_ru,
+        rho_v: new_rv,
+        rho_w: new_rw,
+        rho_e: rhs_in.rho_e + d_ke,
+    }
+}
+
 /// Apply the cell-local diagonal anisotropic point-implicit Darcy–Forchheimer
 /// momentum preconditioner to a cell's conserved residual `rhs_in`.
 ///
@@ -3444,14 +4333,30 @@ pub fn point_implicit_drag_pre_update_system<M: FvMesh>(
                 eps3_rho * beta_f[2],
             ];
             let b_forch = anisotropic_forchheimer_b(bi);
-            let s = (b_forch[0] * ux * ux + b_forch[1] * uy * uy + b_forch[2] * uz * uz).sqrt();
-            let alpha_drag = [
-                scale_fac * (bd[0] + 2.0 * s * b_forch[0]),
-                scale_fac * (bd[1] + 2.0 * s * b_forch[1]),
-                scale_fac * (bd[2] + 2.0 * s * b_forch[2]),
-            ];
-            rhs_slice[c] =
-                apply_point_implicit_drag_precond_anisotropic(rhs_slice[c], &u_bulk, alpha_drag);
+            if let Some(rot) = law.0.principal_rotation().filter(|r| !r.is_identity()) {
+                let u_loc = rot.to_local([ux, uy, uz]);
+                let s = (b_forch[0] * u_loc[0] * u_loc[0]
+                    + b_forch[1] * u_loc[1] * u_loc[1]
+                    + b_forch[2] * u_loc[2] * u_loc[2])
+                    .sqrt();
+                let alpha_loc = [
+                    scale_fac * (bd[0] + 2.0 * s * b_forch[0]),
+                    scale_fac * (bd[1] + 2.0 * s * b_forch[1]),
+                    scale_fac * (bd[2] + 2.0 * s * b_forch[2]),
+                ];
+                let alpha_sym = rot.rotate_diag_tensor(alpha_loc);
+                rhs_slice[c] =
+                    apply_point_implicit_drag_precond_tensor(rhs_slice[c], &u_bulk, alpha_sym);
+            } else {
+                let s = (b_forch[0] * ux * ux + b_forch[1] * uy * uy + b_forch[2] * uz * uz).sqrt();
+                let alpha_drag = [
+                    scale_fac * (bd[0] + 2.0 * s * b_forch[0]),
+                    scale_fac * (bd[1] + 2.0 * s * b_forch[1]),
+                    scale_fac * (bd[2] + 2.0 * s * b_forch[2]),
+                ];
+                rhs_slice[c] =
+                    apply_point_implicit_drag_precond_anisotropic(rhs_slice[c], &u_bulk, alpha_drag);
+            }
         } else {
             let speed = (ux * ux + uy * uy + uz * uz).sqrt();
             let (inv_k, beta_f) = law.0.inv_k_and_beta_f(eps);
