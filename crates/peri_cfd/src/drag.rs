@@ -2987,7 +2987,6 @@ pub fn assemble_darcy_forchheimer_exchange_global_sharpened_with_scratch(
                 let beta_sym =
                     law.beta_df_tensor_global(ec, rho_c, drag_cfg.viscosity, [ux, uy, uz]);
                 let w_vb = w * v_bulk;
-                let rhs_v = sym3_matvec(beta_sym, [ux, uy, uz]);
                 let dt_inv_m = dt * inv_m;
                 let a_sym = [
                     1.0 + dt_inv_m * scratch.gamma_cell[c],
@@ -2997,10 +2996,9 @@ pub fn assemble_darcy_forchheimer_exchange_global_sharpened_with_scratch(
                     dt_inv_m * scratch.gamma_cell_xz[c],
                     dt_inv_m * scratch.gamma_cell_yz[c],
                 ];
-                let [fx, fy, fz] = solve_spd_3x3(
-                    a_sym,
-                    [w_vb * rhs_v[0], w_vb * rhs_v[1], w_vb * rhs_v[2]],
-                );
+                let u_rel_new = solve_spd_3x3(a_sym, [ux, uy, uz]);
+                let f_dens = sym3_matvec(beta_sym, u_rel_new);
+                let [fx, fy, fz] = [w_vb * f_dens[0], w_vb * f_dens[1], w_vb * f_dens[2]];
                 f_sum[0] += fx;
                 f_sum[1] += fy;
                 f_sum[2] += fz;

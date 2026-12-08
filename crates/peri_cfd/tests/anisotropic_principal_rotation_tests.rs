@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use cfd_eos::{Eos, IdealGas};
 use cfd_state::{CfdState, ConsVar, PrimVar};
-use field_core::{FvMesh, UniformMesh, UniformMeshConfig};
+use field_core::{FvMesh, StructuredMesh, UniformMesh, UniformMeshConfig};
 use peri_cfd::prelude::*;
 
 fn norm3(v: [f64; 3]) -> f64 {
@@ -988,4 +988,251 @@ fn cell_local_3x3_spd_drag_preconditioner_invariants() {
     // 4. Exact fixed point: zero residual maps to zero residual
     let out_zero = apply_point_implicit_drag_precond_tensor(ConsVar::ZERO, &u_bulk_glob, alpha_sym);
     assert_eq!(out_zero, ConsVar::ZERO);
+}
+
+/// Independent 3×3 symmetric linear solver (adjugate / Cramer's rule) used as
+/// an external analytical oracle for the heterogeneous-rotation single-cell
+/// `CellExactPointImplicit` test.
+fn solve_sym3_oracle(a: [f64; 6], b: [f64; 3]) -> [f64; 3] {
+    let [a00, a11, a22, a01, a02, a12] = a;
+    let c00 = a11 * a22 - a12 * a12;
+    let c01 = -(a01 * a22 - a12 * a02);
+    let c02 = a01 * a12 - a11 * a02;
+    let c11 = a00 * a22 - a02 * a02;
+    let c12 = -(a00 * a12 - a01 * a02);
+    let c22 = a00 * a11 - a01 * a01;
+    let det = a00 * c00 + a01 * c01 + a02 * c02;
+    assert!(det > 0.0, "expected SPD 3x3 matrix, got det={det:.3e}");
+    let inv_det = 1.0 / det;
+    [
+        (c00 * b[0] + c01 * b[1] + c02 * b[2]) * inv_det,
+        (c01 * b[0] + c11 * b[1] + c12 * b[2]) * inv_det,
+        (c02 * b[0] + c12 * b[1] + c22 * b[2]) * inv_det,
+    ]
+}
+
+/// Verify per-point `CellExactPointImplicit` drag forces, non-negative
+/// per-point dissipation, and updated cell velocity when a single cell
+/// contains multiple points with heterogeneous, non-commuting local
+/// principal-axis rotations.
+///
+/// For cell `c` containing stationary points `p` with conductance tensors
+/// `B_p = w_{p,c} v_{bulk,p} β_p` and cell operator
+/// `A_c = I + (dt / m_c) Σ_p B_p / V_c`, the exact implicit relative velocity
+/// is `u_rel^{n+1} = A_c^{-1} u_rel` and the exact per-point drag force is
+/// `f_p = B_p (A_c^{-1} u_rel)` — NOT `A_c^{-1} (B_p u_rel)`, because `B_p`
+/// and `A_c` do not commute when points in the same cell have distinct local
+/// frames.
+#[test]
+fn cell_exact_point_implicit_heterogeneous_rotation_single_cell() {
+    let cfg = UniformMeshConfig {
+        nx: 3,
+        ny: 3,
+        nz: 3,
+        ng: 1,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [0.03, 0.03, 0.03],
+        ..Default::default()
+    };
+    let mesh = UniformMesh::from_config(&cfg);
+    let global = GlobalUniformGrid::from_mesh_config(&cfg);
+    let eos = IdealGas::air();
+    let ng = mesh.n_ghost();
+    let c_mid = mesh.idx_raw(1 + ng, 1 + ng, 1 + ng);
+    let vc = mesh.cell_volume(c_mid);
+    let center = mesh.cell_centroid(c_mid);
+
+    // Place three stationary points strictly inside the center cell with
+    // distinct local principal-axis rotations and 100:1 permeability contrast.
+    let pts = vec![
+        PeriPoint {
+            id: 0,
+            pos: [center[0] - 1.5e-3, center[1] - 1.0e-3, center[2] + 0.5e-3],
+            vel: [0.0, 0.0, 0.0],
+            volume: 0.14 * vc,
+        },
+        PeriPoint {
+            id: 1,
+            pos: [center[0] + 1.2e-3, center[1] + 0.8e-3, center[2] - 0.7e-3],
+            vel: [0.0, 0.0, 0.0],
+            volume: 0.16 * vc,
+        },
+        PeriPoint {
+            id: 2,
+            pos: [center[0] + 0.3e-3, center[1] - 1.1e-3, center[2] + 1.2e-3],
+            vel: [0.0, 0.0, 0.0],
+            volume: 0.10 * vc,
+        },
+    ];
+
+    let rot0 = PrincipalRotation::from_euler_zyx(0.42, -0.31, 0.77);
+    let rot1 = PrincipalRotation::from_euler_zyx(-0.95, 0.63, -0.52);
+    let rot2 = PrincipalRotation::from_axis_angle([1.0, 2.0, -1.5], 1.18);
+
+    let por_cfg = PorosityConfig {
+        kernel: DepositionKernel::NearestCell,
+        wrap: BoundaryWrap::ALL,
+        eps_min: 1e-6,
+    };
+    let mut porosity = PorosityField::default();
+    deposit_solid_fraction_global(&mesh, &global, &pts, &mut porosity, por_cfg);
+    let eps_c = porosity.eps[c_mid];
+    assert!(
+        (eps_c - 0.60).abs() < 1e-12,
+        "expected center cell porosity 0.60, got {eps_c}"
+    );
+
+    let mu = 1.85e-5;
+    let rho_intr = 1.25;
+    let p_gas = 101_325.0;
+    let t_gas = p_gas / (rho_intr * R_GAS);
+    let u_rel = [4.5, -2.8, 1.9];
+    let dt = 2.5e-3;
+
+    // Test both pure Darcy (beta_f = 0) and Darcy–Forchheimer (beta_f > 0).
+    for (label, bf_list) in [
+        ("darcy", [[0.0; 3], [0.0; 3], [0.0; 3]]),
+        (
+            "darcy_forchheimer",
+            [
+                [120.0, 480.0, 25.0],
+                [310.0, 40.0, 620.0],
+                [75.0, 540.0, 190.0],
+            ],
+        ),
+    ] {
+        let laws = vec![
+            PermeabilityLaw::anisotropic_constant_rotated([1.0e-10, 1.0e-8, 8.0e-10], bf_list[0], rot0),
+            PermeabilityLaw::anisotropic_constant_rotated([2.0e-10, 5.0e-9, 1.5e-8], bf_list[1], rot1),
+            PermeabilityLaw::anisotropic_constant_rotated([6.0e-9, 1.2e-10, 1.8e-9], bf_list[2], rot2),
+        ];
+        let perm = PointPermeability::per_point(laws.clone());
+
+        let n_total = mesh.n_cells_total();
+        let mut state = CfdState {
+            u: vec![ConsVar::ZERO; n_total],
+            u0: vec![ConsVar::ZERO; n_total],
+            rhs: vec![ConsVar::ZERO; n_total],
+        };
+        for c in 0..n_total {
+            let u_intr = eos.prim_to_cons(&PrimVar::new(
+                rho_intr, u_rel[0], u_rel[1], u_rel[2], p_gas, t_gas,
+            ));
+            state.u[c] = u_intr * porosity.eps[c];
+        }
+        let m_c = state.u[c_mid].rho;
+
+        let drag_cfg = DragConfig {
+            viscosity: mu,
+            include_pressure_grad: false,
+            include_drag_work: false,
+            stage_weights: StageWeightScheme::ForwardEuler,
+            phi_min: 1e-12,
+            integration: DragIntegration::CellExactPointImplicit,
+        };
+        let mut forces = Vec::new();
+        let totals = assemble_darcy_forchheimer_exchange_global_with_dt(
+            &mesh,
+            &global,
+            &mut state,
+            &porosity,
+            &eos,
+            &pts,
+            &perm,
+            por_cfg,
+            drag_cfg,
+            dt,
+            &mut forces,
+        );
+
+        // Build independent analytical oracle for B_p, Gamma_c, A_c, and u_rel_new.
+        let phi_p = 1.0 - eps_c;
+        let mut b_tensors = [[0.0f64; 6]; 3];
+        let mut gamma_c = [0.0f64; 6];
+        for (p_idx, (pt, law)) in pts.iter().zip(laws.iter()).enumerate() {
+            let v_bulk = pt.volume / phi_p;
+            let beta_sym = law.beta_df_tensor_global(eps_c, rho_intr, mu, u_rel);
+            for k in 0..6 {
+                b_tensors[p_idx][k] = v_bulk * beta_sym[k];
+                gamma_c[k] += b_tensors[p_idx][k] / vc;
+            }
+        }
+        let dt_inv_m = dt / m_c;
+        let a_c = [
+            1.0 + dt_inv_m * gamma_c[0],
+            1.0 + dt_inv_m * gamma_c[1],
+            1.0 + dt_inv_m * gamma_c[2],
+            dt_inv_m * gamma_c[3],
+            dt_inv_m * gamma_c[4],
+            dt_inv_m * gamma_c[5],
+        ];
+        let u_rel_new = solve_sym3_oracle(a_c, u_rel);
+
+        // Verify that B_p and A_c genuinely do not commute (so wrong order
+        // A_c^{-1}(B_p u_rel) differs substantially from B_p(A_c^{-1} u_rel)).
+        let mut max_commutator_diff = 0.0_f64;
+        for (p_idx, b_p) in b_tensors.iter().enumerate() {
+            let f_exact = sym_matvec(*b_p, u_rel_new);
+            let f_wrong = solve_sym3_oracle(a_c, sym_matvec(*b_p, u_rel));
+            let diff = norm3([
+                f_exact[0] - f_wrong[0],
+                f_exact[1] - f_wrong[1],
+                f_exact[2] - f_wrong[2],
+            ]) / norm3(f_exact).max(1e-30);
+            max_commutator_diff = max_commutator_diff.max(diff);
+
+            // 1. Per-point drag force matches B_p (A_c^{-1} u_rel) to machine precision.
+            let got = forces[p_idx].drag;
+            let err = norm3([
+                got[0] - f_exact[0],
+                got[1] - f_exact[1],
+                got[2] - f_exact[2],
+            ]);
+            assert!(
+                err <= 1e-12 * norm3(f_exact).max(1.0),
+                "{label} point {p_idx}: CellExactPointImplicit force mismatch {err:.3e} (got {got:?}, expected {f_exact:?})"
+            );
+
+            // 2. Strict positive per-point dissipation: f_p · u_rel^{n+1} == (u_rel^{n+1})^T B_p u_rel^{n+1} > 0.
+            let diss = dot3(got, u_rel_new);
+            let diss_exact = dot3(f_exact, u_rel_new);
+            assert!(
+                diss > 0.0,
+                "{label} point {p_idx}: non-positive per-point dissipation {diss:.3e}"
+            );
+            assert!(
+                (diss - diss_exact).abs() <= 1e-12 * diss_exact.abs().max(1.0),
+                "{label} point {p_idx}: dissipation mismatch {diss:.6e} vs {diss_exact:.6e}"
+            );
+        }
+        assert!(
+            max_commutator_diff > 0.25,
+            "{label}: test setup did not produce strong non-commutation (rel diff = {max_commutator_diff:.3e})"
+        );
+
+        // 3. Exact cell velocity update: u_g^{n+1} == A_c^{-1} u_rel.
+        let u_c_new = [
+            (state.u[c_mid].rho_u + dt * state.rhs[c_mid].rho_u) / m_c,
+            (state.u[c_mid].rho_v + dt * state.rhs[c_mid].rho_v) / m_c,
+            (state.u[c_mid].rho_w + dt * state.rhs[c_mid].rho_w) / m_c,
+        ];
+        let vel_err = norm3([
+            u_c_new[0] - u_rel_new[0],
+            u_c_new[1] - u_rel_new[1],
+            u_c_new[2] - u_rel_new[2],
+        ]);
+        assert!(
+            vel_err <= 1e-12 * norm3(u_rel_new).max(1.0),
+            "{label}: cell velocity update mismatch {vel_err:.3e}"
+        );
+
+        // 4. Exact momentum conservation across the cell.
+        let f_scale = norm3(totals.pd_drag_force).max(1.0);
+        for d in 0..3 {
+            assert!(
+                (totals.cfd_drag_sink[d] + totals.pd_drag_force[d]).abs() <= 1e-13 * f_scale,
+                "{label}: momentum conservation error on axis {d}"
+            );
+        }
+    }
 }
