@@ -78,6 +78,9 @@ use field_core::{
 use grass_app::prelude::*;
 use grass_scheduler::{Res, ResMut};
 
+#[cfg(feature = "mpi-routing")]
+use grass_mpi::{CommBackend, CommResource};
+
 use crate::deposit::PorosityField;
 
 /// Configuration for the volume-averaged Euler flux operator.
@@ -138,7 +141,19 @@ pub fn reflect_normal_velocity(u: ConsVar, nhat: [f64; 3]) -> ConsVar {
 
 /// Compute cell-centered void-fraction gradients `∇ε_c` via the Green–Gauss
 /// divergence formula using arithmetic face averages `ε_f = 0.5 (ε_L + ε_R)`.
-fn compute_cell_eps_gradients<M: FvMesh>(mesh: &M, por: &PorosityField) -> Vec<[f64; 3]> {
+///
+/// Under `--features mpi-routing`, when a `grass_mpi::CommBackend` is provided
+/// and `mesh.halo_plan()` is non-serial, forward-exchanges the owned-cell
+/// gradients across every halo link so ghost cells across MPI subdomain cuts
+/// carry the exact owning-rank gradient. This keeps
+/// [`interface_reflection_normal`] rank-count invariant when a curved solid
+/// boundary coincides with an MPI subdomain cut (including at multi-rank corner
+/// intersections and for `ng == 1`).
+fn compute_cell_eps_gradients<M: FvMesh>(
+    mesh: &M,
+    por: &PorosityField,
+    #[cfg(feature = "mpi-routing")] comm: Option<&dyn CommBackend>,
+) -> Vec<[f64; 3]> {
     let n_total = mesh.n_cells_total();
     let mut grad = vec![[0.0f64; 3]; n_total];
     mesh.for_each_face(&mut |f| {
@@ -155,6 +170,23 @@ fn compute_cell_eps_gradients<M: FvMesh>(mesh: &M, por: &PorosityField) -> Vec<[
             grad[f.other][2] -= eps_f * an[2] * inv_vr;
         }
     });
+    #[cfg(feature = "mpi-routing")]
+    if let Some(comm) = comm {
+        let plan = mesh.halo_plan();
+        if !plan.is_serial() {
+            for link in &plan.links {
+                let mut send = Vec::with_capacity(link.send_cells.len() * 3);
+                for &c in &link.send_cells {
+                    send.extend_from_slice(&grad[c]);
+                }
+                let recv = comm.sendrecv_f64(link.rank, &send, link.rank);
+                debug_assert_eq!(recv.len(), link.recv_cells.len() * 3);
+                for (k, &c) in link.recv_cells.iter().enumerate() {
+                    grad[c] = [recv[3 * k], recv[3 * k + 1], recv[3 * k + 2]];
+                }
+            }
+        }
+    }
     grad
 }
 
@@ -427,6 +459,12 @@ pub fn porosity_boundary_system<M: FvMesh>(
 
 /// `Flux` system: 1st-order volume-averaged Euler flux divergence plus the
 /// consistent well-balanced `p ∇ε` nozzle source term.
+///
+/// Under `--features mpi-routing`, when `impermeable_phi_threshold` is `Some`
+/// and `grass_mpi::CommResource` is registered, cell-centered `∇ε` used by
+/// [`interface_reflection_normal`] is halo-exchanged across MPI rank cuts so
+/// curved impermeable interfaces remain rank-count invariant.
+#[allow(clippy::too_many_arguments)]
 pub fn volume_averaged_flux_system<M: FvMesh>(
     mesh: Res<M>,
     reg: Res<FieldRegistry>,
@@ -434,6 +472,7 @@ pub fn volume_averaged_flux_system<M: FvMesh>(
     flux: Res<RiemannFluxResource>,
     cfg: Res<VolumeAveragedConfig>,
     bcs: Option<Res<BoundaryRegistry>>,
+    #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
 ) {
     let mut state = reg.expect_mut::<CfdState>("CfdState not registered");
     let por = reg.expect::<PorosityField>("PorosityField not registered");
@@ -443,9 +482,14 @@ pub fn volume_averaged_flux_system<M: FvMesh>(
 
     let n_total = mesh.n_cells_total();
     let mut grad_eps = vec![[0.0f64; 3]; n_total];
-    let eps_grad_ref = cfg
-        .impermeable_phi_threshold
-        .map(|_| compute_cell_eps_gradients(&*mesh, &por));
+    let eps_grad_ref = cfg.impermeable_phi_threshold.map(|_| {
+        compute_cell_eps_gradients(
+            &*mesh,
+            &por,
+            #[cfg(feature = "mpi-routing")]
+            comm.as_deref().map(|c| c.0.as_ref()),
+        )
+    });
 
     mesh.for_each_face(&mut |f| {
         let an = f.area_normal;
@@ -867,6 +911,12 @@ pub fn compute_intrinsic_slopes_system<M: StructuredMesh + CartesianMesh>(
 
 /// `Flux` system: 2nd-order MUSCL volume-averaged Euler flux divergence plus
 /// consistent well-balanced `p ∇ε` nozzle source term.
+///
+/// Under `--features mpi-routing`, when `impermeable_phi_threshold` is `Some`
+/// and `grass_mpi::CommResource` is registered, cell-centered `∇ε` used by
+/// [`interface_reflection_normal`] is halo-exchanged across MPI rank cuts so
+/// curved impermeable interfaces remain rank-count invariant.
+#[allow(clippy::too_many_arguments)]
 pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
     mesh: Res<M>,
     reg: Res<FieldRegistry>,
@@ -875,6 +925,7 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
     slopes: Res<IntrinsicMusclSlopes>,
     cfg: Res<VolumeAveragedConfig>,
     bcs: Option<Res<BoundaryRegistry>>,
+    #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
 ) {
     let mut state = reg.expect_mut::<CfdState>("CfdState not registered");
     let por = reg.expect::<PorosityField>("PorosityField not registered");
@@ -885,9 +936,14 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
 
     let n_total = mesh.n_cells_total();
     let mut grad_eps = vec![[0.0f64; 3]; n_total];
-    let eps_grad_ref = cfg
-        .impermeable_phi_threshold
-        .map(|_| compute_cell_eps_gradients(&*mesh, &por));
+    let eps_grad_ref = cfg.impermeable_phi_threshold.map(|_| {
+        compute_cell_eps_gradients(
+            &*mesh,
+            &por,
+            #[cfg(feature = "mpi-routing")]
+            comm.as_deref().map(|c| c.0.as_ref()),
+        )
+    });
 
     mesh.for_each_face(&mut |f| {
         let an = f.area_normal;
@@ -1261,5 +1317,71 @@ mod tests {
             assert_eq!(f.rho_e, 0.0);
             assert!((f.rho_v - 0.75 * p0).abs() < 1e-10 * p0);
         }
+    }
+
+    #[test]
+    fn curved_interface_normal_depends_on_both_side_gradients() {
+        use field_core::{UniformMesh, UniformMeshConfig};
+
+        let mesh = UniformMesh::from_config(&UniformMeshConfig {
+            nx: 8,
+            ny: 8,
+            nz: 1,
+            bounds_lo: [0.0, 0.0, 0.0],
+            bounds_hi: [0.008, 0.008, 0.001],
+            ng: 2,
+            ..Default::default()
+        });
+        let eps_fn = |x: Vec3| -> f64 {
+            let dx = x[0] - 0.0020;
+            let dy = x[1] - 0.0038;
+            let r = (dx * dx + dy * dy).sqrt();
+            if r <= 0.0015 {
+                0.05
+            } else if r >= 0.0035 {
+                1.0
+            } else {
+                0.05 + 0.95 * (r - 0.0015) / 0.0020
+            }
+        };
+        let mut por = PorosityField::default();
+        por.set_prescribed(&mesh, eps_fn);
+
+        let grad = compute_cell_eps_gradients(
+            &mesh,
+            &por,
+            #[cfg(feature = "mpi-routing")]
+            None,
+        );
+
+        // Verify that along the curved phi = 0.5 boundary straddling x = 0.004
+        // (i = 3 | 4), dropping the opposite cell's gradient (as occurred across
+        // an MPI rank seam before halo exchange) perturbs `interface_reflection_normal`.
+        let phi_th = 0.5;
+        let ng = mesh.n_ghost();
+        let nhat = [1.0, 0.0, 0.0];
+        let mut saw_straddling_with_perturbation = false;
+        for j in 0..8 {
+            let c_lo = mesh.idx_raw(3 + ng, j + ng, ng);
+            let c_hi = mesh.idx_raw(4 + ng, j + ng, ng);
+            let lo_solid = 1.0 - por.eps[c_lo] >= phi_th;
+            let hi_solid = 1.0 - por.eps[c_hi] >= phi_th;
+            if lo_solid != hi_solid {
+                let m_full = interface_reflection_normal(grad[c_lo], grad[c_hi], nhat, !lo_solid);
+                let m_zero_ghost =
+                    interface_reflection_normal(grad[c_lo], [0.0; 3], nhat, !lo_solid);
+                let diff = ((m_full[0] - m_zero_ghost[0]).powi(2)
+                    + (m_full[1] - m_zero_ghost[1]).powi(2)
+                    + (m_full[2] - m_zero_ghost[2]).powi(2))
+                .sqrt();
+                if diff > 1e-3 {
+                    saw_straddling_with_perturbation = true;
+                }
+            }
+        }
+        assert!(
+            saw_straddling_with_perturbation,
+            "expected curved solid boundary at i=3|4 to have non-trivial ghost-gradient sensitivity"
+        );
     }
 }
