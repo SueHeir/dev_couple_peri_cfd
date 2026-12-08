@@ -49,6 +49,7 @@
 
 use std::borrow::Borrow;
 use std::fmt;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use cfd_boundary::BoundaryCondition;
@@ -57,12 +58,14 @@ use cfd_solver::{RkStage, SolverState};
 use cfd_state::{CfdState, ConsVar, PrimVar};
 use field_core::{BoundarySide, FieldRegistry, FvMesh, MeshScheduleSet, StructuredMesh, UniformMesh, Vec3};
 use grass_app::prelude::*;
-use grass_scheduler::{Res, ResMut};
+use grass_scheduler::{Res, ResMut, SystemExt};
 
 use crate::deposit::{
     GlobalUniformGrid, PeriPoint, PeriPointSet, PorosityConfig, PorosityField,
 };
+use crate::heat::POINT_IMPLICIT_LTNE_PRE_UPDATE_LABEL;
 use crate::interp::cell_pressure_gradient;
+use crate::quasi_steady::{LowMachPrecond, QuasiSteadySoaBuffers, DUAL_TIME_PRE_UPDATE_LABEL};
 use crate::seam::R_GAS;
 use crate::viscous_porous::InterfaceSharpeningConfig;
 
@@ -1822,6 +1825,245 @@ impl Plugin for DarcyForchheimerPlugin {
         }
         #[cfg(not(feature = "mpi-routing"))]
         app.add_update_system(darcy_forchheimer_source_system, MeshScheduleSet::PostFlux);
+    }
+}
+
+/// Schedule label for [`point_implicit_drag_pre_update_system`] in
+/// `MeshScheduleSet::PreUpdate`.
+pub const POINT_IMPLICIT_DRAG_PRE_UPDATE_LABEL: &str = "peri_cfd_point_implicit_drag_pre_update";
+
+/// Resource holding the cell-local [`PermeabilityLaw`] used by
+/// [`point_implicit_drag_pre_update_system`] to evaluate the Darcy–Forchheimer
+/// tangent drag Jacobian `β_tan = β_D + 2 β_I |u|`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DragPrecondLaw(pub PermeabilityLaw);
+
+impl DragPrecondLaw {
+    /// Wrap a [`PermeabilityLaw`] for use by [`point_implicit_drag_pre_update_system`].
+    pub fn new(law: PermeabilityLaw) -> Self {
+        Self(law)
+    }
+
+    /// Borrow the underlying [`PermeabilityLaw`].
+    #[inline]
+    pub fn law(&self) -> &PermeabilityLaw {
+        &self.0
+    }
+}
+
+/// Apply the cell-local point-implicit Darcy–Forchheimer momentum
+/// preconditioner to a cell's conserved residual `rhs_in`.
+///
+/// Given bulk conserved state `u_bulk = [m, m u_x, m u_y, m u_z, E]` with
+/// `m = ε ρ > 0`, velocity `u = (m u_x, m u_y, m u_z) / m`, and dimensionless
+/// drag stiffness `α_drag = (Δτ_c β_tan / m) / (1 + σ) >= 0`, this damps the
+/// velocity-space momentum residual `dv = r_mom - u r_rho` by
+/// `scale = 1 / (1 + α_drag)` while preserving both the continuity residual
+/// `r_rho` and the internal-energy / temperature residual `w_T^T r`
+/// identically:
+///
+/// ```text
+///   r_rho_new = r_rho,
+///   r_mom_new = u r_rho + scale (r_mom - u r_rho),
+///   r_e_new   = r_e + u · (r_mom_new - r_mom).
+/// ```
+///
+/// Key properties:
+/// - **Exact fixed point**: `r_new == 0 ⟺ r_in == 0` for all `α_drag >= 0`
+///   (`det = scale³ > 0`), so the steady / dual-time discrete fixed point is
+///   strictly independent of `Δτ_c`.
+/// - **Orthogonality to LTNE / temperature residual**:
+///   `w_T^T (r_new - r_in) = -u · Δr_mom + u · Δr_mom = 0` identically, so
+///   composing after [`crate::heat::point_implicit_ltne_pre_update_system`]
+///   does not perturb the preconditioned thermal residual.
+/// - **Unconditional L-stability**: for linear Darcy drag (`β_tan = β_D`),
+///   the single-step amplification factor is `1 / (1 + α_drag) ∈ (0, 1]` and
+///   vanishes as `α_drag -> ∞`; for nonlinear Darcy–Forchheimer drag
+///   (`β_tan = β_D + 2 β_I |u| >= β_DF`), the velocity update never reverses
+///   sign and strictly decays for all `Δτ_c > 0`.
+/// - **Identity limit**: returns `rhs_in` unchanged when `α_drag <= 0`.
+#[inline]
+pub fn apply_point_implicit_drag_precond(
+    rhs_in: ConsVar,
+    u_bulk: &ConsVar,
+    alpha_drag: f64,
+) -> ConsVar {
+    if alpha_drag <= 0.0 || !alpha_drag.is_finite() || u_bulk.rho <= 0.0 || !u_bulk.rho.is_finite()
+    {
+        return rhs_in;
+    }
+    let inv_rho_bulk = 1.0 / u_bulk.rho;
+    let ux = u_bulk.rho_u * inv_rho_bulk;
+    let uy = u_bulk.rho_v * inv_rho_bulk;
+    let uz = u_bulk.rho_w * inv_rho_bulk;
+    let scale = 1.0 / (1.0 + alpha_drag);
+
+    let dv_x = rhs_in.rho_u - ux * rhs_in.rho;
+    let dv_y = rhs_in.rho_v - uy * rhs_in.rho;
+    let dv_z = rhs_in.rho_w - uz * rhs_in.rho;
+    let new_ru = ux * rhs_in.rho + scale * dv_x;
+    let new_rv = uy * rhs_in.rho + scale * dv_y;
+    let new_rw = uz * rhs_in.rho + scale * dv_z;
+    // Preserve internal-energy / temperature residual w_T^T rhs identically.
+    let d_ke = ux * (new_ru - rhs_in.rho_u)
+        + uy * (new_rv - rhs_in.rho_v)
+        + uz * (new_rw - rhs_in.rho_w);
+    ConsVar {
+        rho: rhs_in.rho,
+        rho_u: new_ru,
+        rho_v: new_rv,
+        rho_w: new_rw,
+        rho_e: rhs_in.rho_e + d_ke,
+    }
+}
+
+/// CFD sub-App `MeshScheduleSet::PreUpdate` system: cell-local point-implicit
+/// Darcy–Forchheimer momentum preconditioning fused with
+/// [`LowMachPrecond::WeissSmith`], dual-time BDF diagonal scaling,
+/// [`crate::heat::PointImplicitLtnePlugin`], and local pseudo-time stepping.
+///
+/// Schedule strictly **after** [`DUAL_TIME_PRE_UPDATE_LABEL`] and
+/// [`POINT_IMPLICIT_LTNE_PRE_UPDATE_LABEL`] (automatic when registered via
+/// [`PointImplicitDragPrecondPlugin`]) so that:
+/// 1. [`crate::quasi_steady::dual_time_pre_update_system`] records the unscaled
+///    discrete PDE residual norm before any preconditioning and applies
+///    `lts * (P(β²) + σ I)^{-1}`;
+/// 2. [`crate::heat::point_implicit_ltne_pre_update_system`] (if active)
+///    applies the exact Sherman–Morrison rank-1 LTNE inverse; and
+/// 3. this system damps the stiff Darcy–Forchheimer momentum mode via
+///    [`apply_point_implicit_drag_precond`] without perturbing `rhs.rho` or
+///    `w_T^T rhs`.
+///
+/// Pair with [`DragIntegration::Explicit`] so the discrete steady / dual-time
+/// fixed point `R(U) == 0` is strictly independent of `dt_pseudo` (eliminating
+/// the `O(dt_pseudo * β / ρ)` multi-cell stencil overlap bias of
+/// [`DragIntegration::PointImplicit`] under large pseudo-time CFL) while
+/// preserving unconditional drag L-stability under local time stepping
+/// (`dt_c = dt * lts`).
+///
+/// Also operates standalone when [`QuasiSteadySoaBuffers`] is absent or
+/// [`LowMachPrecond::None`] is active (`σ = 0` or dual-time BDF `σ`, `lts = 1`).
+/// Operates purely cell-locally over flat SoA columns with zero heap
+/// allocations and no `f64` atomics, preserving exact MPI decomposition
+/// invariance.
+pub fn point_implicit_drag_pre_update_system<M: FvMesh>(
+    mesh: Res<M>,
+    reg: Res<FieldRegistry>,
+    solver: Res<SolverState>,
+    drag_cfg: Res<DragConfig>,
+    law: Res<DragPrecondLaw>,
+    qs_bufs: Option<Res<QuasiSteadySoaBuffers>>,
+) {
+    let dt = solver.dt;
+    if dt <= 0.0 || !dt.is_finite() {
+        return;
+    }
+    let mut state_guard = reg.expect_mut::<CfdState>("CfdState not registered");
+    let state = &mut *state_guard;
+    let por = reg.expect::<PorosityField>("PorosityField not registered");
+    let n_total = mesh.n_cells_total();
+
+    let (use_lts, use_pi, dt_solid, a0) = if let Some(bufs) = qs_bufs.as_deref() {
+        let use_dual =
+            bufs.active_dt_solid > 0.0 && bufs.has_u_n && bufs.u_n_rho.len() >= n_total;
+        let use_lts = match bufs.active_precond {
+            LowMachPrecond::WeissSmith(ws) => ws.local_time_stepping,
+            LowMachPrecond::None => false,
+        };
+        let use_pi = use_dual && bufs.active_point_implicit_scale;
+        (use_lts, use_pi, bufs.active_dt_solid, bufs.active_alpha[0])
+    } else {
+        (false, false, 0.0, 0.0)
+    };
+
+    let lts_slice: Option<&[f64]> = if use_lts {
+        qs_bufs
+            .as_deref()
+            .filter(|b| b.local_dt_scale.len() >= n_total)
+            .map(|b| b.local_dt_scale.as_slice())
+    } else {
+        None
+    };
+
+    let eps_slice = por.eps.as_slice();
+    let u_slice = state.u.as_slice();
+    let rhs_slice = state.rhs.as_mut_slice();
+
+    for c in 0..n_total {
+        if !mesh.is_local_cell(c) {
+            continue;
+        }
+        let eps = eps_slice[c];
+        let phi = 1.0 - eps;
+        if phi <= drag_cfg.phi_min || eps <= 1.0e-12 {
+            continue;
+        }
+        let u_bulk = u_slice[c];
+        if u_bulk.rho <= 0.0 || !u_bulk.rho.is_finite() {
+            continue;
+        }
+        let inv_rho_bulk = 1.0 / u_bulk.rho;
+        let rho_intr = u_bulk.rho * (1.0 / eps);
+        let ux = u_bulk.rho_u * inv_rho_bulk;
+        let uy = u_bulk.rho_v * inv_rho_bulk;
+        let uz = u_bulk.rho_w * inv_rho_bulk;
+        let speed = (ux * ux + uy * uy + uz * uz).sqrt();
+
+        let (inv_k, beta_f) = law.0.inv_k_and_beta_f(eps);
+        let eps2 = eps * eps;
+        let beta_d = eps2 * drag_cfg.viscosity * inv_k;
+        let beta_i = eps2 * eps * rho_intr * beta_f;
+        let beta_tan = beta_d + 2.0 * beta_i * speed;
+        if beta_tan <= 0.0 || !beta_tan.is_finite() {
+            continue;
+        }
+
+        let lts = lts_slice.map_or(1.0, |s| s[c]);
+        let dt_c = dt * lts;
+        let sigma = if use_pi { a0 * dt_c / dt_solid } else { 0.0 };
+        let alpha_drag = (dt_c * beta_tan * inv_rho_bulk) / (1.0 + sigma);
+        rhs_slice[c] = apply_point_implicit_drag_precond(rhs_slice[c], &u_bulk, alpha_drag);
+    }
+}
+
+/// Plugin registering [`DragPrecondLaw`] and
+/// [`point_implicit_drag_pre_update_system`] in `MeshScheduleSet::PreUpdate`
+/// strictly after [`DUAL_TIME_PRE_UPDATE_LABEL`] and
+/// [`POINT_IMPLICIT_LTNE_PRE_UPDATE_LABEL`].
+///
+/// Pair with [`DragIntegration::Explicit`] in [`DarcyForchheimerPlugin`] when
+/// marching stiff porous flows under [`LowMachPrecond::WeissSmith`] (with or
+/// without [`crate::heat::PointImplicitLtnePlugin`] and local time stepping) to
+/// obtain `dt_pseudo`-independent steady / dual-time fixed points and
+/// unconditional drag L-stability.
+pub struct PointImplicitDragPrecondPlugin<M: FvMesh> {
+    /// Permeability / Forchheimer law used for the cell-local drag tangent
+    /// Jacobian `β_tan = β_D + 2 β_I |u|`.
+    pub law: PermeabilityLaw,
+    _marker: PhantomData<M>,
+}
+
+impl<M: FvMesh> PointImplicitDragPrecondPlugin<M> {
+    /// Create a new [`PointImplicitDragPrecondPlugin`] for the given
+    /// [`PermeabilityLaw`].
+    pub fn new(law: PermeabilityLaw) -> Self {
+        Self {
+            law,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<M: FvMesh> Plugin for PointImplicitDragPrecondPlugin<M> {
+    fn build(&self, app: &mut App) {
+        app.add_resource(DragPrecondLaw(self.law.clone()));
+        app.add_update_system(
+            point_implicit_drag_pre_update_system::<M>
+                .after(DUAL_TIME_PRE_UPDATE_LABEL)
+                .after(POINT_IMPLICIT_LTNE_PRE_UPDATE_LABEL)
+                .label(POINT_IMPLICIT_DRAG_PRE_UPDATE_LABEL),
+            MeshScheduleSet::PreUpdate,
+        );
     }
 }
 
