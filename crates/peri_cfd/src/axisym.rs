@@ -102,6 +102,11 @@ const TEMP_FLOOR: f64 = 1e-6;
 /// Floor applied to intrinsic gas density `ρ` in diffusive CFL evaluation.
 const RHO_FLOOR_CFL: f64 = 1e-12;
 
+/// Schedule label for [`axisym_lts_clamp_porous_system`] in
+/// `MeshScheduleSet::PreUpdate` (registered strictly before
+/// [`AXISYM_LTS_PRE_UPDATE_LABEL`]).
+pub const AXISYM_LTS_CLAMP_POROUS_LABEL: &str = "peri_cfd::axisym_lts_clamp_porous";
+
 /// Schedule label for [`axisym_lts_pre_update_system`] in
 /// `MeshScheduleSet::PreUpdate`.
 pub const AXISYM_LTS_PRE_UPDATE_LABEL: &str = "peri_cfd::axisym_lts_pre_update";
@@ -147,6 +152,24 @@ pub struct AxisymLtsConfig {
     /// plugin's viscous mode (`Some(scaling)` for porous runs, `None` for
     /// pure-fluid `SolidMask` runs) unless explicitly set.
     pub scaling: Option<ViscousPorosityScaling>,
+    /// When `true`, clamp `AxisymPorousSoaBuffers::lts_scale[c]` to `1.0` in
+    /// every owned porous cell whose solid volume fraction exceeds
+    /// [`Self::porous_phi_threshold`] before [`axisym_lts_pre_update_system`]
+    /// scales `CfdState.rhs`.
+    ///
+    /// Keeps porous cells at the global minimum timestep `dt_min` so stiff
+    /// point-implicit interphase operators (such as
+    /// [`crate::drag::DragIntegration::CellExactPointImplicit`] and
+    /// [`crate::heat::PointImplicitLtnePlugin`], which stabilize against
+    /// `SolverState::dt`) never overshoot, while pure-fluid cells
+    /// (`φ <= porous_phi_threshold`) still march at full local CFL.
+    ///
+    /// Defaults to `false` (opt-in; zero behavior change for existing callers).
+    pub clamp_porous_cells: bool,
+    /// Solid volume fraction threshold `φ_thresh >= 0.0` above which a cell is
+    /// clamped to `lts_scale[c] = 1.0` when [`Self::clamp_porous_cells`] is
+    /// `true`. Defaults to `0.0` (every `φ > 0` cell is clamped).
+    pub porous_phi_threshold: f64,
 }
 
 impl Default for AxisymLtsConfig {
@@ -159,6 +182,8 @@ impl Default for AxisymLtsConfig {
             cfl_ramp_steps: 0,
             cfl_ramp_start: 0.25,
             scaling: None,
+            clamp_porous_cells: false,
+            porous_phi_threshold: 0.0,
         }
     }
 }
@@ -219,6 +244,28 @@ impl AxisymLtsConfig {
     /// (`Some(scaling)` for porous runs, `None` for pure-fluid `SolidMask` runs).
     pub fn with_scaling(mut self, scaling: Option<ViscousPorosityScaling>) -> Self {
         self.scaling = scaling;
+        self
+    }
+
+    /// Enable or disable clamping `lts_scale[c] = 1.0` in porous cells
+    /// (`φ > porous_phi_threshold`) before [`axisym_lts_pre_update_system`].
+    pub fn with_clamp_porous_cells(mut self, clamp: bool) -> Self {
+        self.clamp_porous_cells = clamp;
+        self
+    }
+
+    /// Set the solid volume fraction threshold `φ_thresh >= 0.0` used when
+    /// [`Self::clamp_porous_cells`] is `true`.
+    pub fn with_porous_phi_threshold(mut self, threshold: f64) -> Self {
+        self.porous_phi_threshold = threshold.max(0.0);
+        self
+    }
+
+    /// Enable porous-cell `lts_scale` clamping with an explicit solid volume
+    /// fraction threshold `φ_thresh >= 0.0`.
+    pub fn with_clamp_porous_above(mut self, threshold: f64) -> Self {
+        self.clamp_porous_cells = true;
+        self.porous_phi_threshold = threshold.max(0.0);
         self
     }
 
@@ -619,6 +666,12 @@ impl<M: StructuredMesh> Plugin for AxisymPorousPlugin<M> {
             }
             app.add_resource(lts_cfg);
             app.add_update_system(axisym_lts_cfl_system::<M>, MeshScheduleSet::PreFlux);
+            app.add_update_system(
+                axisym_lts_clamp_porous_system::<M>
+                    .label(AXISYM_LTS_CLAMP_POROUS_LABEL)
+                    .before(AXISYM_LTS_PRE_UPDATE_LABEL),
+                MeshScheduleSet::PreUpdate,
+            );
             app.add_update_system(
                 axisym_lts_pre_update_system::<M>.label(AXISYM_LTS_PRE_UPDATE_LABEL),
                 MeshScheduleSet::PreUpdate,
@@ -1553,6 +1606,102 @@ pub fn axisym_lts_cfl_system<M: StructuredMesh>(
     bufs.lts_dt_max = dt_max;
     bufs.lts_max_ratio = max_ratio;
     bufs.lts_step_count += 1;
+}
+
+/// Pure-reference core of [`axisym_lts_clamp_porous_system`]: clamps
+/// `bufs.lts_scale[c]` to `1.0` on every non-solid owned cell whose solid
+/// volume fraction exceeds `phi_threshold` (`φ_c > phi_threshold`), while
+/// leaving pure-fluid cells (`φ_c <= phi_threshold`) untouched.
+///
+/// Recomputes and returns the post-clamp maximum multiplier across all
+/// non-solid owned cells (at least `1.0`).
+///
+/// Allocation-free and atomic-free (each owned cell writes exclusively to its
+/// own `bufs.lts_scale[c]`).
+pub fn clamp_axisym_lts_porous_scales<M: StructuredMesh>(
+    mesh: &M,
+    por: &PorosityField,
+    mask: Option<&SolidMask>,
+    phi_threshold: f64,
+    bufs: &mut AxisymPorousSoaBuffers,
+) -> f64 {
+    let n_tot = mesh.n_cells_total();
+    if bufs.lts_scale.len() < n_tot {
+        return 1.0;
+    }
+    let thresh = phi_threshold.max(0.0);
+    let [ni, nj, nk] = mesh.dims();
+    let scale = bufs.lts_scale.as_mut_slice();
+    let mut max_ratio = 1.0_f64;
+
+    for k in 0..nk {
+        for j in 0..nj {
+            for i in 0..ni {
+                let c = mesh.idx(i, j, k);
+                if mask.is_some_and(|m| m.solid[c]) {
+                    continue;
+                }
+                let phi_field = por.phi.get(c).copied().unwrap_or(0.0);
+                let phi_eps = por.eps.get(c).map_or(0.0, |&e| 1.0 - e);
+                let phi = phi_field.max(phi_eps);
+                if phi > thresh {
+                    scale[c] = 1.0;
+                } else if scale[c] > max_ratio {
+                    max_ratio = scale[c];
+                }
+            }
+        }
+    }
+
+    max_ratio
+}
+
+/// `MeshScheduleSet::PreUpdate` system (registered strictly before
+/// [`AXISYM_LTS_PRE_UPDATE_LABEL`]): when [`AxisymLtsConfig::enabled`] and
+/// [`AxisymLtsConfig::clamp_porous_cells`] are both `true`, clamps
+/// `AxisymPorousSoaBuffers::lts_scale[c] = 1.0` on every owned porous cell
+/// (`φ_c > porous_phi_threshold`) so stiff point-implicit interphase operators
+/// (such as [`crate::drag::DragIntegration::CellExactPointImplicit`] and
+/// [`crate::heat::PointImplicitLtnePlugin`]) never overshoot, while pure-fluid
+/// cells still march at full local CFL.
+///
+/// On `RkStage::First`, updates `AxisymPorousSoaBuffers::lts_max_ratio` to the
+/// global post-clamp maximum (with MPI reduction under `feature = "mpi-routing"`).
+#[allow(clippy::too_many_arguments)]
+pub fn axisym_lts_clamp_porous_system<M: StructuredMesh>(
+    mesh: Res<M>,
+    reg: Res<FieldRegistry>,
+    solver: Res<SolverState>,
+    lts_cfg: Res<AxisymLtsConfig>,
+    mut bufs: ResMut<AxisymPorousSoaBuffers>,
+    #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
+) {
+    if !lts_cfg.enabled || !lts_cfg.clamp_porous_cells {
+        return;
+    }
+    let Some(por) = reg.get::<PorosityField>() else {
+        return;
+    };
+    let mask = reg.get::<SolidMask>();
+
+    #[allow(unused_mut)]
+    let mut max_ratio = clamp_axisym_lts_porous_scales(
+        &*mesh,
+        &por,
+        mask.as_deref(),
+        lts_cfg.porous_phi_threshold,
+        &mut bufs,
+    );
+
+    if solver.rk_stage == RkStage::First {
+        #[cfg(feature = "mpi-routing")]
+        if let Some(comm_res) = comm.as_deref() {
+            if comm_res.size() > 1 {
+                max_ratio = -comm_res.0.all_reduce_min_f64(-max_ratio);
+            }
+        }
+        bufs.lts_max_ratio = max_ratio;
+    }
 }
 
 /// `MeshScheduleSet::PreUpdate` system: records unscaled discrete PDE residual

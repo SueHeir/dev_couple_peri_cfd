@@ -1179,6 +1179,165 @@ fn run_axisym_lts_impermeable_limit_mpi(comm: &CommHandle) {
     );
 }
 
+fn run_axisym_lts_clamp_porous_mpi(comm: &CommHandle) {
+    // Machine-exact (< 1e-12) 1/2/4-rank MPI invariance check for opt-in
+    // AxisymLtsConfig::clamp_porous_cells (both default threshold 0.0 and
+    // explicit threshold 1e-2) on a stretched periodic axisymmetric annulus
+    // spanning X and Y rank cuts with ThermallyPerfectGas + Sutherland.
+    let lx = 0.08;
+    let r_lo = 0.02;
+    let r_hi = 0.06;
+    let lr = r_hi - r_lo;
+    let y_edges: Vec<f64> = stretched_wall_edges_mpi(12, lr, 8.0)
+        .into_iter()
+        .map(|y| r_lo + y)
+        .collect();
+    let mesh_cfg = UniformMeshConfig {
+        nx: 12,
+        ny: 12,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, r_lo, 0.0],
+        bounds_hi: [lx, r_hi, 0.01],
+        x_edges: None,
+        y_edges: Some(y_edges),
+        z_edges: None,
+    };
+
+    // Three radial bands:
+    // - r < r_lo + 0.35 * lr: strongly porous (phi = 0.35, eps = 0.65)
+    // - r_lo + 0.35 * lr <= r < r_lo + 0.55 * lr: low-phi tail (phi = 1e-4, eps = 1 - 1e-4)
+    // - r >= r_lo + 0.55 * lr: pure fluid (phi = 0.0, eps = 1.0, clustered near r_hi)
+    let r_por = r_lo + 0.35 * lr;
+    let r_tail = r_lo + 0.55 * lr;
+    let eps_fn = move |x: Vec3| -> f64 {
+        if x[1] < r_por {
+            0.65
+        } else if x[1] < r_tail {
+            1.0 - 1e-4
+        } else {
+            1.0
+        }
+    };
+
+    for (label, threshold) in [
+        ("axisym_lts_clamp_porous_zero_thresh", 0.0_f64),
+        ("axisym_lts_clamp_porous_nonzero_thresh", 1e-2_f64),
+    ] {
+        let build_app = |use_mpi: bool| -> App {
+            let eos_init = ThermallyPerfectGas::air();
+            let init_fn = move |x: Vec3| -> ConsVar {
+                let e = eps_fn(x);
+                let p = 25_000.0;
+                let t =
+                    1200.0 + 200.0 * (TAU * x[0] / lx).cos() * (TAU * (x[1] - r_lo) / lr).cos();
+                let rho = p / (eos_init.r_gas() * t);
+                let ux = 40.0 + 10.0 * (TAU * x[0] / lx).sin();
+                let ur = 5.0 * (TAU * (x[1] - r_lo) / lr).sin();
+                eos_init.prim_to_cons(&PrimVar::new(rho, ux, ur, 0.0, p, t)) * e
+            };
+
+            let mut bcs = BoundaryRegistry::default();
+            bcs.set(BoundarySide::XLo, Periodic);
+            bcs.set(BoundarySide::XHi, Periodic);
+            bcs.set(BoundarySide::YLo, Periodic);
+            bcs.set(BoundarySide::YHi, Periodic);
+            bcs.set(BoundarySide::ZLo, SlipWall);
+            bcs.set(BoundarySide::ZHi, SlipWall);
+
+            let mesh_plugin = UniformMeshPlugin::new(mesh_cfg.clone())
+                .with_halo_topology(HaloTopology::Full26)
+                .with_halo_periodicity(HaloPeriodicity::on([true, true, false]));
+            let mut app = App::new();
+            if use_mpi {
+                app.add_plugins(CommPlugin)
+                    .add_plugins(FieldRegistryPlugin)
+                    .add_plugins(mesh_plugin);
+            } else {
+                app.add_plugins(SerialCommPlugin)
+                    .add_plugins(FieldRegistryPlugin)
+                    .add_plugins(mesh_plugin);
+            }
+
+            let lts_cfg = if threshold == 0.0 {
+                AxisymLtsConfig::new(50.0)
+                    .with_cfl_ramp(4, 0.5)
+                    .with_clamp_porous_cells(true)
+            } else {
+                AxisymLtsConfig::new(50.0)
+                    .with_cfl_ramp(4, 0.5)
+                    .with_clamp_porous_above(threshold)
+            };
+
+            app.add_plugins(ThermallyPerfectGasPlugin::air())
+                .add_plugins(CfdStatePlugin::new(init_fn))
+                .add_plugins(PorosityPlugin::prescribed(eps_fn))
+                .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
+                .add_plugins(IntegratorPlugin::rk3())
+                .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+                    cfl: 0.3,
+                    fixed_dt: None,
+                    viscous: false,
+                }))
+                .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
+                .add_plugins(
+                    AxisymPorousPlugin::<UniformMesh>::thermally_perfect(
+                        AxisymViscousConfig::porous(ViscousPorosityScaling::FaceEps, 0.3),
+                    )
+                    .with_lts(lts_cfg),
+                );
+            app.add_resource(Viscosity::Sutherland);
+            app.add_resource(Prandtl(0.71));
+            app.prepare();
+            app
+        };
+
+        let mut mpi_app = build_app(true);
+        let mut ser_app = build_app(false);
+        for _ in 0..(3 * 6) {
+            mpi_app.run();
+            ser_app.run();
+        }
+
+        // Verify porous cells above threshold are clamped to 1.0 on every rank,
+        // while pure-fluid cells retain lts_scale > 1.0 and global max_ratio > 2.0.
+        {
+            let mesh = mpi_app.get_resource_ref::<UniformMesh>().unwrap();
+            let reg = mpi_app.get_resource_ref::<FieldRegistry>().unwrap();
+            let por = reg.expect::<PorosityField>("PorosityField");
+            let bufs = mpi_app
+                .get_resource_ref::<AxisymPorousSoaBuffers>()
+                .unwrap();
+            let [ni, nj, _] = mesh.dims();
+            for j in 0..nj {
+                for i in 0..ni {
+                    let c = mesh.idx(i, j, 0);
+                    if por.phi[c] > threshold {
+                        assert!(
+                            (bufs.lts_scale[c] - 1.0).abs() < 1e-14,
+                            "{label} rank {}/{}: porous cell ({i},{j}) phi={:.2e} > thresh={threshold:.2e} must have lts_scale==1.0, got {}",
+                            comm.rank(),
+                            comm.size(),
+                            por.phi[c],
+                            bufs.lts_scale[c]
+                        );
+                    }
+                }
+            }
+            assert!(
+                bufs.lts_max_ratio > 2.0,
+                "{label} rank {}/{}: post-clamp pure-fluid lts_max_ratio should exceed 2.0, got {:.2}",
+                comm.rank(),
+                comm.size(),
+                bufs.lts_max_ratio
+            );
+        }
+
+        compare_mpi_vs_serial(comm, label, &mesh_cfg, &mpi_app, &ser_app, 1e-12, 1e-13);
+        compare_lts_diagnostics(comm, label, &mpi_app, &ser_app, 1e-12, 1e-11);
+    }
+}
+
 #[test]
 fn mpi_axisym_porous_invariance() {
     let comm = CommHandle::new();
@@ -1192,6 +1351,7 @@ fn mpi_axisym_porous_invariance() {
     run_axisym_lts_stretched_periodic_exact_mpi(&comm);
     run_axisym_lts_stretched_porous_steady_state_mpi(&comm);
     run_axisym_lts_impermeable_limit_mpi(&comm);
+    run_axisym_lts_clamp_porous_mpi(&comm);
     comm.barrier();
     comm.finalize();
 }

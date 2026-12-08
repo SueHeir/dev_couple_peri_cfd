@@ -2145,3 +2145,547 @@ fn lts_pure_fluid_solid_mask_impermeable_steady_state() {
         "pure-fluid LTS should converge much faster than global explicit dt: rel_lts={rel_lts:.3e} vs rel_glob={rel_glob:.3e}"
     );
 }
+
+#[test]
+fn lts_clamp_porous_cells_config_and_threshold_unit() {
+    // Verify opt-in defaults and builder ergonomics (zero behavior change by default).
+    let def = AxisymLtsConfig::default();
+    assert!(!def.clamp_porous_cells);
+    assert_eq!(def.porous_phi_threshold, 0.0);
+
+    let enabled = AxisymLtsConfig::new(50.0).with_clamp_porous_cells(true);
+    assert!(enabled.clamp_porous_cells);
+    assert_eq!(enabled.porous_phi_threshold, 0.0);
+
+    let with_thresh = AxisymLtsConfig::new(50.0)
+        .with_clamp_porous_cells(true)
+        .with_porous_phi_threshold(1e-3);
+    assert!(with_thresh.clamp_porous_cells);
+    assert!((with_thresh.porous_phi_threshold - 1e-3).abs() < 1e-15);
+
+    let above = AxisymLtsConfig::new(50.0).with_clamp_porous_above(0.05);
+    assert!(above.clamp_porous_cells);
+    assert!((above.porous_phi_threshold - 0.05).abs() < 1e-15);
+
+    let clamped_neg = AxisymLtsConfig::new(50.0).with_clamp_porous_above(-0.5);
+    assert_eq!(clamped_neg.porous_phi_threshold, 0.0);
+
+    // Direct unit test of clamp_axisym_lts_porous_scales with mixed pure-fluid,
+    // tiny-tail, and porous cells.
+    let mesh = UniformMesh::from_config(&UniformMeshConfig {
+        nx: 4,
+        ny: 3,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [0.04, 0.03, 0.01],
+        ..Default::default()
+    });
+    let n_tot = mesh.n_cells_total();
+    let [ni, nj, _] = mesh.dims();
+    let ng = mesh.n_ghost();
+
+    let mut por = PorosityField::default();
+    por.reset_pure_gas(n_tot);
+    for j in 0..nj {
+        for i in 0..ni {
+            let c = mesh.idx(i, j, 0);
+            let phi = match j {
+                0 => 0.35,  // strongly porous
+                1 => 1e-4,  // low-phi tail
+                _ => 0.0,   // pure fluid
+            };
+            por.phi[c] = phi;
+            por.eps[c] = 1.0 - phi;
+        }
+    }
+
+    let mut bufs = AxisymPorousSoaBuffers::with_capacity(n_tot, ni + 2 * ng, nj + 2 * ng);
+    let init_scales = |b: &mut AxisymPorousSoaBuffers| {
+        for j in 0..nj {
+            for i in 0..ni {
+                let c = mesh.idx(i, j, 0);
+                b.lts_scale[c] = match j {
+                    0 => 25.0,
+                    1 => 18.0,
+                    _ => 12.0 + i as f64,
+                };
+            }
+        }
+    };
+
+    // Threshold = 0.0: clamps both j=0 (phi=0.35) and j=1 (phi=1e-4); j=2 stays untouched.
+    init_scales(&mut bufs);
+    let ptr_before = bufs.lts_scale.as_ptr();
+    let max_r0 = clamp_axisym_lts_porous_scales(&mesh, &por, None, 0.0, &mut bufs);
+    assert_eq!(
+        bufs.lts_scale.as_ptr(),
+        ptr_before,
+        "clamp_axisym_lts_porous_scales must not reallocate"
+    );
+    assert!((max_r0 - 15.0).abs() < 1e-14, "expected max pure-fluid scale 15.0, got {max_r0}");
+    for j in 0..nj {
+        for i in 0..ni {
+            let c = mesh.idx(i, j, 0);
+            let expected = if j < 2 { 1.0 } else { 12.0 + i as f64 };
+            assert!(
+                (bufs.lts_scale[c] - expected).abs() < 1e-14,
+                "thresh=0.0 cell ({i},{j}): expected {expected}, got {}",
+                bufs.lts_scale[c]
+            );
+        }
+    }
+
+    // Threshold = 1e-2: clamps only j=0 (phi=0.35); j=1 (phi=1e-4) and j=2 stay untouched.
+    init_scales(&mut bufs);
+    let max_r1 = clamp_axisym_lts_porous_scales(&mesh, &por, None, 1e-2, &mut bufs);
+    assert!((max_r1 - 18.0).abs() < 1e-14, "expected max scale 18.0, got {max_r1}");
+    for j in 0..nj {
+        for i in 0..ni {
+            let c = mesh.idx(i, j, 0);
+            let expected = match j {
+                0 => 1.0,
+                1 => 18.0,
+                _ => 12.0 + i as f64,
+            };
+            assert!(
+                (bufs.lts_scale[c] - expected).abs() < 1e-14,
+                "thresh=1e-2 cell ({i},{j}): expected {expected}, got {}",
+                bufs.lts_scale[c]
+            );
+        }
+    }
+}
+
+#[test]
+fn lts_clamp_porous_cells_stiff_cell_exact_drag_no_overshoot() {
+    // Stretched 2-D axisymmetric channel [0, Lx] x [0, R] clustered 15x near the
+    // pure-fluid outer wall r = R (so pure-fluid cells have fine spacing and set
+    // dt_min), with a coarser stationary porous core (r < 0.45 R, phi > 0) where
+    // pre-clamp lts_scale >> 1.
+    //
+    // With stiff CellExactPointImplicit drag (K = 1e-12, stationary u_s = 0,
+    // initial gas u_x = 10 m/s):
+    // - Without clamp_porous_cells, lts_scale >> 1 amplifies the cell-exact drag
+    //   RHS past -(u_x - u_s), causing severe velocity overshoot / sign reversal.
+    // - With clamp_porous_cells = true, every phi > 0 cell is clamped to
+    //   lts_scale == 1.0 before AXISYM_LTS_PRE_UPDATE_LABEL so u_x decays smoothly
+    //   without overshoot, while pure-fluid cells march at full local CFL
+    //   (lts_max_ratio > 5.0).
+    let gas = IdealGas::air();
+    let rho0 = 1.0;
+    let t0 = 300.0;
+    let p0 = rho0 * gas.r_gas * t0;
+    let ux_init = 10.0;
+    let lx = 0.04;
+    let r_pipe = 0.02;
+    let r_porous = 0.45 * r_pipe;
+    let lz = 0.01;
+    let mu_const = 1.85e-5;
+
+    let y_edges = stretched_wall_edges(16, r_pipe, 15.0);
+    let mesh_cfg = UniformMeshConfig {
+        nx: 4,
+        ny: 16,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [lx, r_pipe, lz],
+        x_edges: None,
+        y_edges: Some(y_edges.clone()),
+        z_edges: None,
+    };
+
+    // Place one stationary PD point at the centroid of every porous-core cell (r < r_porous).
+    let dx = lx / 4.0;
+    let mut pts = Vec::new();
+    for j in 0..16 {
+        let rc = 0.5 * (y_edges[j] + y_edges[j + 1]);
+        if rc < r_porous {
+            let dy = y_edges[j + 1] - y_edges[j];
+            let vol = 0.35 * dx * dy * lz;
+            for i in 0..4 {
+                let xc = (i as f64 + 0.5) * dx;
+                pts.push(PeriPoint {
+                    id: pts.len() as u64,
+                    pos: [xc, rc, 0.5 * lz],
+                    vel: [0.0, 0.0, 0.0],
+                    volume: vol,
+                });
+            }
+        }
+    }
+
+    let run_case = |clamp_porous: bool| -> (f64, f64, f64, bool, bool) {
+        let mut bcs = BoundaryRegistry::default();
+        bcs.set(BoundarySide::XLo, Periodic);
+        bcs.set(BoundarySide::XHi, Periodic);
+        bcs.set(BoundarySide::YLo, SlipWall);
+        bcs.set(BoundarySide::YHi, IsothermalWall::stationary(t0));
+        bcs.set(BoundarySide::ZLo, SlipWall);
+        bcs.set(BoundarySide::ZHi, SlipWall);
+
+        let u_intr = gas.prim_to_cons(&PrimVar::new(rho0, ux_init, 0.0, 0.0, p0, t0));
+        let por_cfg = PorosityConfig {
+            kernel: DepositionKernel::NearestCell,
+            eps_min: 0.05,
+            wrap: BoundaryWrap::default(),
+        };
+        let drag_cfg = DragConfig {
+            viscosity: mu_const,
+            include_pressure_grad: false,
+            include_drag_work: true,
+            stage_weights: StageWeightScheme::TvdRk3,
+            phi_min: 1e-12,
+            integration: DragIntegration::CellExactPointImplicit,
+        };
+        let perm_law = PermeabilityLaw::Constant {
+            permeability: 1e-12,
+            forchheimer: 0.0,
+        };
+
+        let mut app = App::new();
+        app.add_plugins(FieldDefaultPlugins {
+            mesh: mesh_cfg.clone(),
+        })
+        .add_plugins(IdealGasPlugin)
+        .add_plugins(CfdStatePlugin::new(move |_x: Vec3| u_intr))
+        .add_plugins(PorosityPlugin::pure_gas())
+        .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
+        .add_plugins(IntegratorPlugin::rk3())
+        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+            cfl: 0.35,
+            fixed_dt: None,
+            viscous: false,
+        }))
+        .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
+        .add_plugins(DarcyForchheimerPlugin::uniform(drag_cfg, perm_law))
+        .add_plugins(
+            AxisymPorousPlugin::<UniformMesh>::thermally_perfect(AxisymViscousConfig::porous(
+                ViscousPorosityScaling::FaceEps,
+                0.35,
+            ))
+            .with_lts(
+                AxisymLtsConfig::new(100.0)
+                    .with_cfl_inv(0.35)
+                    .with_cfl_visc(0.35)
+                    .with_clamp_porous_cells(clamp_porous),
+            ),
+        );
+        app.add_resource(Viscosity::Constant(mu_const));
+        app.add_resource(Prandtl::AIR);
+        app.add_resource(por_cfg);
+        app.add_resource(PeriPointSet {
+            points: pts.clone(),
+        });
+        app.add_resource(DepositionStats::default());
+        app.add_resource(PorosityRateTracker::default());
+        app.add_update_system(deposit_points_system, field_core::MeshScheduleSet::PreHalo);
+        app.prepare();
+
+        // Rescale initial conserved state to match deposited porosity so intrinsic state is uniform.
+        {
+            let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+            let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
+            let mut por = reg.expect_mut::<PorosityField>("PorosityField");
+            deposit_solid_fraction(&mesh, &pts, &mut por, por_cfg);
+            let mut st = reg.expect_mut::<CfdState>("CfdState");
+            for c in 0..mesh.n_cells_total() {
+                st.u[c] = u_intr * por.eps[c];
+            }
+        }
+
+        let mut min_porous_ux = f64::MAX;
+        let mut all_finite = true;
+        let mut porous_clamped = true;
+        let mut max_pure_fluid_scale = 1.0_f64;
+
+        // Run 4 full RK3 steps (12 stages).
+        for _ in 0..(3 * 4) {
+            app.run();
+            let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+            let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
+            let st = reg.expect::<CfdState>("CfdState");
+            let por = reg.expect::<PorosityField>("PorosityField");
+            let bufs = app.get_resource_ref::<AxisymPorousSoaBuffers>().unwrap();
+            let [ni, nj, _] = mesh.dims();
+            for j in 0..nj {
+                for i in 0..ni {
+                    let c = mesh.idx(i, j, 0);
+                    let u = st.u[c];
+                    if !u.rho.is_finite()
+                        || u.rho <= 0.0
+                        || !u.rho_u.is_finite()
+                        || !u.rho_e.is_finite()
+                    {
+                        all_finite = false;
+                        continue;
+                    }
+                    if por.phi[c] > 0.0 {
+                        let ux = u.rho_u / u.rho;
+                        min_porous_ux = min_porous_ux.min(ux);
+                        if (bufs.lts_scale[c] - 1.0).abs() > 1e-14 {
+                            porous_clamped = false;
+                        }
+                    } else {
+                        max_pure_fluid_scale = max_pure_fluid_scale.max(bufs.lts_scale[c]);
+                    }
+                }
+            }
+        }
+        let max_ratio = app
+            .get_resource_ref::<AxisymPorousSoaBuffers>()
+            .unwrap()
+            .lts_max_ratio;
+        (
+            min_porous_ux,
+            max_pure_fluid_scale,
+            max_ratio,
+            all_finite,
+            porous_clamped,
+        )
+    };
+
+    let (min_ux_clamped, pure_scale_clamped, max_ratio_clamped, finite_clamped, all_clamped) =
+        run_case(true);
+    let (min_ux_unclamped, _, _, finite_unclamped, _) = run_case(false);
+
+    assert!(
+        finite_clamped,
+        "clamped porous LTS with stiff CellExactPointImplicit drag must remain finite and positive"
+    );
+    assert!(
+        all_clamped,
+        "every phi > 0 cell must have lts_scale == 1.0 when clamp_porous_cells is enabled"
+    );
+    assert!(
+        min_ux_clamped >= -1e-6,
+        "clamped porous LTS must not overshoot u_s = 0: min_ux={min_ux_clamped:.3e}"
+    );
+    assert!(
+        pure_scale_clamped > 5.0 && max_ratio_clamped > 5.0,
+        "pure-fluid cells must still march at full local CFL: pure_scale={pure_scale_clamped:.2}, lts_max_ratio={max_ratio_clamped:.2}"
+    );
+    assert!(
+        !finite_unclamped || min_ux_unclamped < -1.0,
+        "sanity check: without clamp_porous_cells, stiff drag with lts_scale >> 1 should overshoot (finite={finite_unclamped}, min_ux={min_ux_unclamped:.3e})"
+    );
+}
+
+#[test]
+fn lts_clamp_porous_cells_stiff_point_implicit_ltne_no_overshoot() {
+    // Stretched 2-D axisymmetric channel [0, Lx] x [0, R] clustered 15x near the
+    // pure-fluid outer wall r = R, with a coarser porous core (r < 0.45 R, phi > 0)
+    // coupled to stiff PointImplicitLtnePlugin (h_v = 1e9 W/(m^3 K), T_s = 300 K,
+    // initial T_g = 900 K).
+    //
+    // With clamp_porous_cells = true:
+    // - Every porous cell has lts_scale == 1.0 so PointImplicitLtnePlugin never
+    //   undershoots T_s = 300 K (strictly bounded in [T_s - 1, T_g0 + 1]).
+    // - Pure-fluid cells still march at full local CFL (lts_scale > 5.0).
+    let gas = IdealGas::air();
+    let rho0 = 1.0;
+    let t_s = 300.0;
+    let t_g0 = 900.0;
+    let p0 = rho0 * gas.r_gas * t_g0;
+    let lx = 0.04;
+    let r_pipe = 0.02;
+    let r_porous = 0.45 * r_pipe;
+    let lz = 0.01;
+    let mu_const = 1.85e-5;
+
+    let y_edges = stretched_wall_edges(16, r_pipe, 15.0);
+    let mesh_cfg = UniformMeshConfig {
+        nx: 4,
+        ny: 16,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [lx, r_pipe, lz],
+        x_edges: None,
+        y_edges: Some(y_edges.clone()),
+        z_edges: None,
+    };
+
+    let dx = lx / 4.0;
+    let mut pts = Vec::new();
+    for j in 0..16 {
+        let rc = 0.5 * (y_edges[j] + y_edges[j + 1]);
+        if rc < r_porous {
+            let dy = y_edges[j + 1] - y_edges[j];
+            let vol = 0.35 * dx * dy * lz;
+            for i in 0..4 {
+                let xc = (i as f64 + 0.5) * dx;
+                pts.push(PeriPoint {
+                    id: pts.len() as u64,
+                    pos: [xc, rc, 0.5 * lz],
+                    vel: [0.0, 0.0, 0.0],
+                    volume: vol,
+                });
+            }
+        }
+    }
+    let n_pts = pts.len();
+
+    let run_case = |clamp_porous: bool| -> (f64, f64, f64, bool, bool) {
+        let mut bcs = BoundaryRegistry::default();
+        bcs.set(BoundarySide::XLo, Periodic);
+        bcs.set(BoundarySide::XHi, Periodic);
+        bcs.set(BoundarySide::YLo, SlipWall);
+        bcs.set(BoundarySide::YHi, IsothermalWall::stationary(t_g0));
+        bcs.set(BoundarySide::ZLo, SlipWall);
+        bcs.set(BoundarySide::ZHi, SlipWall);
+
+        let u_intr = gas.prim_to_cons(&PrimVar::new(rho0, 0.0, 0.0, 0.0, p0, t_g0));
+        let por_cfg = PorosityConfig {
+            kernel: DepositionKernel::NearestCell,
+            eps_min: 0.05,
+            wrap: BoundaryWrap::default(),
+        };
+
+        let mut app = App::new();
+        app.add_plugins(FieldDefaultPlugins {
+            mesh: mesh_cfg.clone(),
+        })
+        .add_plugins(IdealGasPlugin)
+        .add_plugins(CfdStatePlugin::new(move |_x: Vec3| u_intr))
+        .add_plugins(PorosityPlugin::pure_gas())
+        .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
+        .add_plugins(IntegratorPlugin::rk3())
+        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+            cfl: 0.35,
+            fixed_dt: None,
+            viscous: false,
+        }))
+        .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
+        .add_plugins(PointImplicitLtnePlugin::<UniformMesh>::new())
+        .add_plugins(
+            AxisymPorousPlugin::<UniformMesh>::thermally_perfect(AxisymViscousConfig::porous(
+                ViscousPorosityScaling::FaceEps,
+                0.35,
+            ))
+            .with_lts(
+                AxisymLtsConfig::new(100.0)
+                    .with_cfl_inv(0.35)
+                    .with_cfl_visc(0.35)
+                    .with_clamp_porous_cells(clamp_porous),
+            ),
+        );
+        app.add_resource(Viscosity::Constant(mu_const));
+        app.add_resource(Prandtl::AIR);
+        app.add_resource(por_cfg);
+        app.add_resource(HeatExchangeConfig {
+            correlation: HeatTransferCorrelation::ConstantSurface {
+                h_sf: 1e6,
+                a_s: 1e4,
+            },
+        });
+        app.add_resource(PeriPointSet {
+            points: pts.clone(),
+        });
+        app.add_resource(PeriPointThermal {
+            point_indices: (0..n_pts).collect(),
+            temps: vec![t_s; n_pts],
+        });
+        app.add_resource(InterphaseHeatTransfer::default());
+        app.add_resource(CfdEnergySourceField::default());
+        app.add_resource(DepositionStats::default());
+        app.add_resource(PorosityRateTracker::default());
+        app.add_update_system(deposit_points_system, field_core::MeshScheduleSet::PreHalo);
+        app.add_update_system(
+            compute_heat_exchange_all_stages_system,
+            field_core::MeshScheduleSet::PreFlux,
+        );
+        app.add_update_system(
+            cfd_energy_source_system::<UniformMesh>,
+            field_core::MeshScheduleSet::PostFlux,
+        );
+        app.prepare();
+
+        {
+            let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+            let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
+            let mut por = reg.expect_mut::<PorosityField>("PorosityField");
+            deposit_solid_fraction(&mesh, &pts, &mut por, por_cfg);
+            let mut st = reg.expect_mut::<CfdState>("CfdState");
+            for c in 0..mesh.n_cells_total() {
+                st.u[c] = u_intr * por.eps[c];
+            }
+        }
+
+        let mut min_porous_t = f64::MAX;
+        let mut all_finite = true;
+        let mut porous_clamped = true;
+        let mut max_pure_fluid_scale = 1.0_f64;
+
+        for _ in 0..(3 * 4) {
+            app.run();
+            let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+            let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
+            let st = reg.expect::<CfdState>("CfdState");
+            let por = reg.expect::<PorosityField>("PorosityField");
+            let bufs = app.get_resource_ref::<AxisymPorousSoaBuffers>().unwrap();
+            let [ni, nj, _] = mesh.dims();
+            for j in 0..nj {
+                for i in 0..ni {
+                    let c = mesh.idx(i, j, 0);
+                    let u = st.u[c];
+                    if !u.rho.is_finite() || u.rho <= 0.0 || !u.rho_e.is_finite() {
+                        all_finite = false;
+                        continue;
+                    }
+                    let u_i = u * (1.0 / por.eps[c].max(1e-12));
+                    let prm = gas.cons_to_prim(&u_i);
+                    if !prm.t.is_finite() || prm.t <= 0.0 {
+                        all_finite = false;
+                        continue;
+                    }
+                    if por.phi[c] > 0.0 {
+                        min_porous_t = min_porous_t.min(prm.t);
+                        if (bufs.lts_scale[c] - 1.0).abs() > 1e-14 {
+                            porous_clamped = false;
+                        }
+                    } else {
+                        max_pure_fluid_scale = max_pure_fluid_scale.max(bufs.lts_scale[c]);
+                    }
+                }
+            }
+        }
+        let max_ratio = app
+            .get_resource_ref::<AxisymPorousSoaBuffers>()
+            .unwrap()
+            .lts_max_ratio;
+        (
+            min_porous_t,
+            max_pure_fluid_scale,
+            max_ratio,
+            all_finite,
+            porous_clamped,
+        )
+    };
+
+    let (min_t_clamped, pure_scale_clamped, max_ratio_clamped, finite_clamped, all_clamped) =
+        run_case(true);
+    let (min_t_unclamped, _, _, finite_unclamped, _) = run_case(false);
+
+    assert!(
+        finite_clamped,
+        "clamped porous LTS with stiff PointImplicitLtnePlugin must remain finite and positive"
+    );
+    assert!(
+        all_clamped,
+        "every phi > 0 cell must have lts_scale == 1.0 when clamp_porous_cells is enabled"
+    );
+    assert!(
+        min_t_clamped >= t_s - 5.0,
+        "clamped porous LTS must not undershoot T_s = {t_s} K: min_T={min_t_clamped:.2} K"
+    );
+    assert!(
+        pure_scale_clamped > 5.0 && max_ratio_clamped > 5.0,
+        "pure-fluid cells must still march at full local CFL: pure_scale={pure_scale_clamped:.2}, lts_max_ratio={max_ratio_clamped:.2}"
+    );
+    assert!(
+        !finite_unclamped || min_t_unclamped < t_s - 50.0,
+        "sanity check: without clamp_porous_cells, stiff LTNE with lts_scale >> 1 should undershoot T_s (finite={finite_unclamped}, min_T={min_t_unclamped:.2} K)"
+    );
+}
