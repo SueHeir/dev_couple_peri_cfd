@@ -1152,6 +1152,197 @@ impl AnisotropicPermeability {
     }
 }
 
+/// Configuration for Klinkenberg (1941) gas-slip permeability enhancement with
+/// an optional `C¹`-smooth ramp across the transitional solid-fraction layer
+/// at porous–fluid interfaces:
+///
+/// ```text
+///   K_app(φ, p) = K_∞(φ) * f_slip(φ, p),
+///   f_slip(φ, p) = min(1 + w(φ) * b / max(p, p_floor), max_slip_factor),
+/// ```
+///
+/// where `w(φ) = s² (3 - 2 s)` is the `C¹` cubic smoothstep on
+/// `s = clamp((φ - phi_ramp_lo) / (phi_ramp_hi - phi_ramp_lo), 0, 1)`.
+///
+/// - Inside the bulk porous region (`φ >= phi_ramp_hi`), `w(φ) = 1` and the
+///   exact Klinkenberg relation `K_app = K_∞ (1 + b / p)` is recovered.
+/// - In the dilute outer transitional fringe (`φ <= phi_ramp_lo`), `w(φ) = 0`
+///   and `f_slip = 1`, preventing abrupt ~100× permeability jumps across
+///   partial-stencil porous–fluid shoulder cells at low pressure.
+/// - When `phi_ramp_hi <= phi_ramp_lo`, the ramp reduces to a step indicator
+///   (`w(φ) = 1` for `φ >= phi_ramp_hi`, `0` otherwise; set both to `0.0` for
+///   an unramped Klinkenberg law everywhere).
+///
+/// Reference:
+/// - L. J. Klinkenberg, *The Permeability of Porous Media to Liquids and Gases*,
+///   API Drilling and Production Practice (1941), pp. 200–213.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KlinkenbergSlip {
+    /// Klinkenberg slip pressure factor `b >= 0` [Pa].
+    pub b_klinkenberg: f64,
+    /// Lower solid-fraction ramp bound `φ_lo ∈ [0, 1]` where `w(φ) = 0`.
+    pub phi_ramp_lo: f64,
+    /// Upper solid-fraction ramp bound `φ_hi ∈ [φ_lo, 1]` where `w(φ) = 1`.
+    pub phi_ramp_hi: f64,
+    /// Strictly positive pressure floor `p_floor > 0` [Pa] preventing singular
+    /// `1 / p` blow-up during low-pressure expansion transients.
+    pub p_floor: f64,
+    /// Upper cap on the slip multiplier `f_slip >= 1` (`f64::INFINITY` for
+    /// uncapped).
+    pub max_slip_factor: f64,
+}
+
+impl Default for KlinkenbergSlip {
+    fn default() -> Self {
+        Self {
+            b_klinkenberg: 0.0,
+            phi_ramp_lo: 0.0,
+            phi_ramp_hi: 0.0,
+            p_floor: 1.0e-2,
+            max_slip_factor: f64::INFINITY,
+        }
+    }
+}
+
+impl KlinkenbergSlip {
+    /// Construct an unramped Klinkenberg slip model `K_app = K_∞ (1 + b / max(p, 1e-2))`.
+    #[inline]
+    pub fn new(b_klinkenberg: f64) -> Self {
+        assert!(
+            b_klinkenberg >= 0.0 && b_klinkenberg.is_finite(),
+            "b_klinkenberg must be finite and >= 0, got {b_klinkenberg}"
+        );
+        Self {
+            b_klinkenberg,
+            ..Self::default()
+        }
+    }
+
+    /// Construct a Klinkenberg slip model whose slip weight `w(φ)` ramps
+    /// `C¹`-smoothly from `0` at `φ <= phi_ramp_lo` to `1` at `φ >= phi_ramp_hi`.
+    #[inline]
+    pub fn with_solid_fraction_ramp(
+        b_klinkenberg: f64,
+        phi_ramp_lo: f64,
+        phi_ramp_hi: f64,
+    ) -> Self {
+        assert!(
+            b_klinkenberg >= 0.0 && b_klinkenberg.is_finite(),
+            "b_klinkenberg must be finite and >= 0, got {b_klinkenberg}"
+        );
+        assert!(
+            phi_ramp_lo.is_finite()
+                && phi_ramp_hi.is_finite()
+                && (0.0..=1.0).contains(&phi_ramp_lo)
+                && (0.0..=1.0).contains(&phi_ramp_hi)
+                && phi_ramp_lo <= phi_ramp_hi,
+            "invalid solid-fraction ramp bounds: [{phi_ramp_lo}, {phi_ramp_hi}]"
+        );
+        Self {
+            b_klinkenberg,
+            phi_ramp_lo,
+            phi_ramp_hi,
+            ..Self::default()
+        }
+    }
+
+    /// Override the positive pressure floor `p_floor > 0` [Pa].
+    #[inline]
+    pub fn with_pressure_floor(mut self, p_floor: f64) -> Self {
+        assert!(
+            p_floor > 0.0 && p_floor.is_finite(),
+            "p_floor must be finite and > 0, got {p_floor}"
+        );
+        self.p_floor = p_floor;
+        self
+    }
+
+    /// Override the upper cap `max_slip_factor >= 1` on `f_slip`.
+    #[inline]
+    pub fn with_max_slip_factor(mut self, max_slip_factor: f64) -> Self {
+        assert!(
+            max_slip_factor >= 1.0 && !max_slip_factor.is_nan(),
+            "max_slip_factor must be >= 1, got {max_slip_factor}"
+        );
+        self.max_slip_factor = max_slip_factor;
+        self
+    }
+
+    /// Evaluate the `C¹` cubic smoothstep solid-fraction ramp weight `w(φ) ∈ [0, 1]`.
+    #[inline]
+    pub fn ramp_weight(&self, phi: f64) -> f64 {
+        let phi = phi.clamp(0.0, 1.0);
+        let width = self.phi_ramp_hi - self.phi_ramp_lo;
+        if width <= 0.0 {
+            if phi >= self.phi_ramp_hi {
+                1.0
+            } else {
+                0.0
+            }
+        } else {
+            let s = ((phi - self.phi_ramp_lo) / width).clamp(0.0, 1.0);
+            s * s * (3.0 - 2.0 * s)
+        }
+    }
+
+    /// Evaluate the Klinkenberg permeability enhancement factor `f_slip(φ, p) >= 1`.
+    #[inline]
+    pub fn slip_factor(&self, phi: f64, pressure: f64) -> f64 {
+        if self.b_klinkenberg <= 0.0 {
+            return 1.0;
+        }
+        let w = self.ramp_weight(phi);
+        if w <= 0.0 {
+            return 1.0;
+        }
+        let p_floor = self.p_floor.max(1e-30);
+        let p_eff = if pressure.is_finite() {
+            pressure.max(p_floor)
+        } else {
+            p_floor
+        };
+        let f = 1.0 + w * (self.b_klinkenberg / p_eff);
+        if self.max_slip_factor.is_finite() {
+            f.min(self.max_slip_factor).max(1.0)
+        } else {
+            f.max(1.0)
+        }
+    }
+
+    /// Evaluate apparent inverse permeability `1 / K_app = (1 / K_∞) / f_slip(φ, p)`.
+    #[inline]
+    pub fn apparent_inv_k(&self, inv_k_inf: f64, phi: f64, pressure: f64) -> f64 {
+        inv_k_inf / self.slip_factor(phi, pressure)
+    }
+
+    /// Evaluate apparent permeability `K_app = K_∞ * f_slip(φ, p)`.
+    #[inline]
+    pub fn apparent_k(&self, k_inf: f64, phi: f64, pressure: f64) -> f64 {
+        k_inf * self.slip_factor(phi, pressure)
+    }
+
+    /// Allocation-free SoA batch evaluation of `f_slip(1 - ε_i, p_i)`.
+    pub fn eval_slip_factor_soa(&self, eps: &[f64], pressure: &[f64], out: &mut [f64]) {
+        let n = eps.len();
+        assert_eq!(pressure.len(), n, "pressure length mismatch");
+        assert_eq!(out.len(), n, "out length mismatch");
+        for i in 0..n {
+            let phi = (1.0 - eps[i]).max(0.0);
+            out[i] = self.slip_factor(phi, pressure[i]);
+        }
+    }
+}
+
+/// Wrapper pairing any continuum [`PermeabilityLaw`] with a [`KlinkenbergSlip`]
+/// gas-slip factor `K_app(φ, p) = K_∞(φ) * f_slip(φ, p)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KlinkenbergPermeability {
+    /// Continuum (`p -> ∞`) base permeability / Forchheimer law.
+    pub base: PermeabilityLaw,
+    /// Klinkenberg slip parameters and transitional solid-fraction ramp.
+    pub slip: KlinkenbergSlip,
+}
+
 /// Per-point porous permeability and Forchheimer resistance law.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum PermeabilityLaw {
@@ -1217,6 +1408,13 @@ pub enum PermeabilityLaw {
     /// Stored behind an [`Arc`] so `PermeabilityLaw` remains `<= 32` bytes and
     /// cloning shares immutable tensor parameters with zero heap duplication.
     Anisotropic(Arc<AnisotropicPermeability>),
+    /// Pressure-dependent Klinkenberg (1941) gas-slip wrapper around any
+    /// continuum [`PermeabilityLaw`], with an optional `C¹`-smooth ramp across
+    /// the transitional solid-fraction layer at porous–fluid interfaces.
+    ///
+    /// Stored behind an [`Arc`] so `PermeabilityLaw` remains compact and
+    /// cloning shares immutable parameters with zero heap duplication.
+    Klinkenberg(Arc<KlinkenbergPermeability>),
 }
 
 /// Convert per-axis inertial drag coefficients `β_{I,d} >= 0` into the symmetric
@@ -1368,6 +1566,51 @@ impl PermeabilityLaw {
         Self::anisotropic_tabulated(tables).with_principal_rotation(rotation)
     }
 
+    /// Attach or replace a [`KlinkenbergSlip`] gas-slip wrapper on this
+    /// permeability law.
+    ///
+    /// - Returns `Self::Zero` unchanged.
+    /// - If `slip.b_klinkenberg <= 0.0`, strips any existing Klinkenberg wrapper
+    ///   and returns the continuum base law directly (zero overhead).
+    #[inline]
+    pub fn with_klinkenberg(self, slip: KlinkenbergSlip) -> Self {
+        let base = match self {
+            Self::Klinkenberg(k) => k.base.clone(),
+            other => other,
+        };
+        if matches!(base, Self::Zero) || slip.b_klinkenberg <= 0.0 {
+            return base;
+        }
+        Self::Klinkenberg(Arc::new(KlinkenbergPermeability { base, slip }))
+    }
+
+    /// Return the attached [`KlinkenbergSlip`] parameters if this law is
+    /// pressure-dependent via Klinkenberg slip.
+    #[inline]
+    pub fn klinkenberg_slip(&self) -> Option<KlinkenbergSlip> {
+        match self {
+            Self::Klinkenberg(k) => Some(k.slip),
+            _ => None,
+        }
+    }
+
+    /// Return `true` if this law depends on local gas pressure (e.g.
+    /// [`Self::Klinkenberg`]).
+    #[inline]
+    pub fn has_pressure_dependence(&self) -> bool {
+        matches!(self, Self::Klinkenberg(k) if k.slip.b_klinkenberg > 0.0)
+    }
+
+    /// Borrow the underlying continuum base law with any [`Self::Klinkenberg`]
+    /// wrapper peeled off.
+    #[inline]
+    pub fn base_without_klinkenberg(&self) -> &Self {
+        match self {
+            Self::Klinkenberg(k) => k.base.base_without_klinkenberg(),
+            other => other,
+        }
+    }
+
     /// Attach or replace the local principal-axis rotation `R ∈ SO(3)` on an
     /// anisotropic permeability law.
     ///
@@ -1375,11 +1618,18 @@ impl PermeabilityLaw {
     ///   `rotation` (sharing the base law via [`Arc`]). If `rotation` is the
     ///   exact identity, returns the unrotated base law so axis-aligned fast
     ///   paths incur zero overhead.
+    /// - For [`Self::Klinkenberg`], applies `rotation` to the wrapped base law
+    ///   while preserving the [`KlinkenbergSlip`] wrapper.
     /// - For isotropic laws, returns `self` unchanged (isotropic tensors are
     ///   rotationally invariant).
     #[inline]
     pub fn with_principal_rotation(self, rotation: PrincipalRotation) -> Self {
         match self {
+            Self::Klinkenberg(k) => {
+                let slip = k.slip;
+                let base = k.base.clone().with_principal_rotation(rotation);
+                Self::Klinkenberg(Arc::new(KlinkenbergPermeability { base, slip }))
+            }
             Self::Anisotropic(aniso) => {
                 let base = match aniso.as_ref() {
                     AnisotropicPermeability::Rotated { base, .. } => Arc::clone(base),
@@ -1403,6 +1653,7 @@ impl PermeabilityLaw {
     #[inline]
     pub fn principal_rotation(&self) -> Option<PrincipalRotation> {
         match self {
+            Self::Klinkenberg(k) => k.base.principal_rotation(),
             Self::Anisotropic(aniso) => aniso.principal_rotation(),
             _ => None,
         }
@@ -1419,7 +1670,11 @@ impl PermeabilityLaw {
     /// tensor (axis-aligned or rotated).
     #[inline]
     pub fn is_anisotropic(&self) -> bool {
-        matches!(self, Self::Anisotropic(_))
+        match self {
+            Self::Klinkenberg(k) => k.base.is_anisotropic(),
+            Self::Anisotropic(_) => true,
+            _ => false,
+        }
     }
 
     /// Evaluate principal-axis `([1/K_0, 1/K_1, 1/K_2], [β_{F,0}, β_{F,1}, β_{F,2}])`
@@ -1429,11 +1684,51 @@ impl PermeabilityLaw {
         let eps = eps.clamp(1e-6, 1.0);
         let phi = (1.0 - eps).max(0.0);
         match self {
+            Self::Klinkenberg(k) => k.base.inv_k_and_beta_f_tensor(eps),
             Self::Anisotropic(aniso) => aniso.eval_principal_inv_k_and_beta_f(eps, phi),
             _ => {
                 let (ik, bf) = self.inv_k_and_beta_f(eps);
                 ([ik, ik, ik], [bf, bf, bf])
             }
+        }
+    }
+
+    /// Evaluate principal-axis `([1/K_app,0, 1/K_app,1, 1/K_app,2], [β_{F,0}, β_{F,1}, β_{F,2}])`
+    /// at local gas void fraction `ε` and static gas pressure `pressure` [Pa].
+    ///
+    /// For non-Klinkenberg laws, reduces identically to [`Self::inv_k_and_beta_f_tensor`].
+    #[inline]
+    pub fn inv_k_and_beta_f_tensor_at_pressure(
+        &self,
+        eps: f64,
+        pressure: f64,
+    ) -> ([f64; 3], [f64; 3]) {
+        match self {
+            Self::Klinkenberg(k) => {
+                let eps_c = eps.clamp(1e-6, 1.0);
+                let phi = (1.0 - eps_c).max(0.0);
+                let inv_slip = 1.0 / k.slip.slip_factor(phi, pressure);
+                let (ik, bf) = k.base.inv_k_and_beta_f_tensor_at_pressure(eps_c, pressure);
+                ([ik[0] * inv_slip, ik[1] * inv_slip, ik[2] * inv_slip], bf)
+            }
+            _ => self.inv_k_and_beta_f_tensor(eps),
+        }
+    }
+
+    /// Evaluate scalar `(1 / K_app, β_F)` at local gas void fraction `ε` and
+    /// static gas pressure `pressure` [Pa].
+    ///
+    /// For non-Klinkenberg laws, reduces identically to [`Self::inv_k_and_beta_f`].
+    #[inline]
+    pub fn inv_k_and_beta_f_at_pressure(&self, eps: f64, pressure: f64) -> (f64, f64) {
+        match self {
+            Self::Klinkenberg(k) => {
+                let eps_c = eps.clamp(1e-6, 1.0);
+                let phi = (1.0 - eps_c).max(0.0);
+                let (ik, bf) = k.base.inv_k_and_beta_f_at_pressure(eps_c, pressure);
+                (k.slip.apparent_inv_k(ik, phi, pressure), bf)
+            }
+            _ => self.inv_k_and_beta_f(eps),
         }
     }
 
@@ -1525,6 +1820,7 @@ impl PermeabilityLaw {
                 let (ik, bf) = self.inv_k_and_beta_f_tensor(eps);
                 (ik[0].max(ik[1]).max(ik[2]), bf[0].max(bf[1]).max(bf[2]))
             }
+            Self::Klinkenberg(k) => k.base.inv_k_and_beta_f(eps),
         }
     }
 
@@ -1609,6 +1905,211 @@ impl PermeabilityLaw {
             let (ik, bf) = self.inv_k_and_beta_f(eps[i]);
             out_inv_k[i] = ik;
             out_beta_f[i] = bf;
+        }
+    }
+
+    /// Interphase momentum-exchange coefficient `β_DF` [kg/(m³·s)] at local
+    /// static gas pressure `pressure` [Pa] such that `f_d = β_DF (u_g - u_s)`.
+    ///
+    /// Reduces identically to [`Self::beta_df`] for non-Klinkenberg laws.
+    #[inline]
+    pub fn beta_df_at_pressure(
+        &self,
+        eps: f64,
+        rho: f64,
+        pressure: f64,
+        mu: f64,
+        rel_speed: f64,
+    ) -> f64 {
+        let eps = eps.clamp(1e-6, 1.0);
+        let (inv_k, beta_f) = self.inv_k_and_beta_f_at_pressure(eps, pressure);
+        let eps2 = eps * eps;
+        eps2 * mu * inv_k + eps2 * eps * rho * beta_f * rel_speed
+    }
+
+    /// Principal-axis secant interphase momentum-exchange coefficients
+    /// `[β_0, β_1, β_2]` [kg/(m³·s)] at local static gas pressure `pressure`
+    /// [Pa] and local-frame relative velocity `u_rel_local`.
+    #[inline]
+    pub(crate) fn beta_df_principal_at_pressure(
+        &self,
+        eps: f64,
+        rho: f64,
+        pressure: f64,
+        mu: f64,
+        u_rel_local: Vec3,
+    ) -> [f64; 3] {
+        if !self.has_pressure_dependence() {
+            return self.beta_df_principal(eps, rho, mu, u_rel_local);
+        }
+        if !self.is_anisotropic() {
+            let speed = (u_rel_local[0] * u_rel_local[0]
+                + u_rel_local[1] * u_rel_local[1]
+                + u_rel_local[2] * u_rel_local[2])
+                .sqrt();
+            let b = self.beta_df_at_pressure(eps, rho, pressure, mu, speed);
+            return [b, b, b];
+        }
+        let eps = eps.clamp(1e-6, 1.0);
+        let (inv_k, beta_f) = self.inv_k_and_beta_f_tensor_at_pressure(eps, pressure);
+        let eps2 = eps * eps;
+        let eps3_rho = eps2 * eps * rho;
+        let bd = [
+            eps2 * mu * inv_k[0],
+            eps2 * mu * inv_k[1],
+            eps2 * mu * inv_k[2],
+        ];
+        let bi = [
+            eps3_rho * beta_f[0],
+            eps3_rho * beta_f[1],
+            eps3_rho * beta_f[2],
+        ];
+        anisotropic_beta_sec(bd, bi, u_rel_local)
+    }
+
+    /// Principal-axis secant interphase momentum-exchange coefficients
+    /// `[β_0, β_1, β_2]` [kg/(m³·s)] at local static gas pressure `pressure` [Pa].
+    #[inline]
+    pub fn beta_df_tensor_at_pressure(
+        &self,
+        eps: f64,
+        rho: f64,
+        pressure: f64,
+        mu: f64,
+        u_rel: Vec3,
+    ) -> [f64; 3] {
+        let u_loc = match self.principal_rotation() {
+            Some(rot) if !rot.is_identity() => rot.to_local(u_rel),
+            _ => u_rel,
+        };
+        self.beta_df_principal_at_pressure(eps, rho, pressure, mu, u_loc)
+    }
+
+    /// Global 3×3 symmetric secant drag tensor
+    /// `B_sec(u_rel) = R diag(β_0, β_1, β_2) R^T` [kg/(m³·s)] at local static
+    /// gas pressure `pressure` [Pa] in compact symmetric order
+    /// `[xx, yy, zz, xy, xz, yz]`.
+    #[inline]
+    pub fn beta_df_tensor_global_at_pressure(
+        &self,
+        eps: f64,
+        rho: f64,
+        pressure: f64,
+        mu: f64,
+        u_rel: Vec3,
+    ) -> [f64; 6] {
+        if !self.has_pressure_dependence() {
+            return self.beta_df_tensor_global(eps, rho, mu, u_rel);
+        }
+        match self.principal_rotation() {
+            Some(rot) if !rot.is_identity() => {
+                let u_loc = rot.to_local(u_rel);
+                let beta_loc = self.beta_df_principal_at_pressure(eps, rho, pressure, mu, u_loc);
+                rot.rotate_diag_tensor(beta_loc)
+            }
+            _ => {
+                let beta = self.beta_df_principal_at_pressure(eps, rho, pressure, mu, u_rel);
+                [beta[0], beta[1], beta[2], 0.0, 0.0, 0.0]
+            }
+        }
+    }
+
+    /// Global 3×3 symmetric tangent drag conductance tensor
+    /// `B_tan(u_rel) = R diag(β_{D,d} + 2 s b_d) R^T` [kg/(m³·s)] at local
+    /// static gas pressure `pressure` [Pa] in compact symmetric order
+    /// `[xx, yy, zz, xy, xz, yz]`.
+    #[inline]
+    pub fn beta_df_tangent_tensor_global_at_pressure(
+        &self,
+        eps: f64,
+        rho: f64,
+        pressure: f64,
+        mu: f64,
+        u_rel: Vec3,
+    ) -> [f64; 6] {
+        if !self.has_pressure_dependence() {
+            return self.beta_df_tangent_tensor_global(eps, rho, mu, u_rel);
+        }
+        let eps = eps.clamp(1e-6, 1.0);
+        let eps2 = eps * eps;
+        if !self.is_anisotropic() {
+            let speed = (u_rel[0] * u_rel[0] + u_rel[1] * u_rel[1] + u_rel[2] * u_rel[2]).sqrt();
+            let (inv_k, beta_f) = self.inv_k_and_beta_f_at_pressure(eps, pressure);
+            let beta_tan = eps2 * mu * inv_k + 2.0 * eps2 * eps * rho * beta_f * speed;
+            return [beta_tan, beta_tan, beta_tan, 0.0, 0.0, 0.0];
+        }
+        let (inv_k, beta_f) = self.inv_k_and_beta_f_tensor_at_pressure(eps, pressure);
+        let eps3_rho = eps2 * eps * rho;
+        let bd = [
+            eps2 * mu * inv_k[0],
+            eps2 * mu * inv_k[1],
+            eps2 * mu * inv_k[2],
+        ];
+        let bi = [
+            eps3_rho * beta_f[0],
+            eps3_rho * beta_f[1],
+            eps3_rho * beta_f[2],
+        ];
+        let b_forch = anisotropic_forchheimer_b(bi);
+        match self.principal_rotation() {
+            Some(rot) if !rot.is_identity() => {
+                let u_loc = rot.to_local(u_rel);
+                let s = (b_forch[0] * u_loc[0] * u_loc[0]
+                    + b_forch[1] * u_loc[1] * u_loc[1]
+                    + b_forch[2] * u_loc[2] * u_loc[2])
+                    .sqrt();
+                let beta_loc = [
+                    bd[0] + 2.0 * s * b_forch[0],
+                    bd[1] + 2.0 * s * b_forch[1],
+                    bd[2] + 2.0 * s * b_forch[2],
+                ];
+                rot.rotate_diag_tensor(beta_loc)
+            }
+            _ => {
+                let s = (b_forch[0] * u_rel[0] * u_rel[0]
+                    + b_forch[1] * u_rel[1] * u_rel[1]
+                    + b_forch[2] * u_rel[2] * u_rel[2])
+                    .sqrt();
+                [
+                    bd[0] + 2.0 * s * b_forch[0],
+                    bd[1] + 2.0 * s * b_forch[1],
+                    bd[2] + 2.0 * s * b_forch[2],
+                    0.0,
+                    0.0,
+                    0.0,
+                ]
+            }
+        }
+    }
+
+    /// Bulk interphase drag force density `f_d` [N/m³] at local static gas
+    /// pressure `pressure` [Pa] for global relative velocity `u_rel = u_g - u_s`.
+    #[inline]
+    pub fn drag_force_density_at_pressure(
+        &self,
+        eps: f64,
+        rho: f64,
+        pressure: f64,
+        mu: f64,
+        u_rel: Vec3,
+    ) -> Vec3 {
+        if !self.has_pressure_dependence() {
+            return self.drag_force_density(eps, rho, mu, u_rel);
+        }
+        match self.principal_rotation() {
+            Some(rot) if !rot.is_identity() => {
+                let u_loc = rot.to_local(u_rel);
+                let beta_loc = self.beta_df_principal_at_pressure(eps, rho, pressure, mu, u_loc);
+                rot.to_global([
+                    beta_loc[0] * u_loc[0],
+                    beta_loc[1] * u_loc[1],
+                    beta_loc[2] * u_loc[2],
+                ])
+            }
+            _ => {
+                let beta = self.beta_df_principal_at_pressure(eps, rho, pressure, mu, u_rel);
+                [beta[0] * u_rel[0], beta[1] * u_rel[1], beta[2] * u_rel[2]]
+            }
         }
     }
 
@@ -2010,6 +2511,98 @@ impl Default for DragConfig {
             phi_min: 1e-12,
             integration: DragIntegration::PointImplicit,
         }
+    }
+}
+
+/// Pressure-aware variant of [`point_implicit_darcy_forchheimer`] for
+/// [`PermeabilityLaw::Klinkenberg`] laws. Reduces identically to
+/// [`point_implicit_darcy_forchheimer`] when the law has no pressure dependence.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn point_implicit_darcy_forchheimer_at_pressure(
+    law: impl Borrow<PermeabilityLaw>,
+    eps: f64,
+    rho: f64,
+    pressure: f64,
+    mu: f64,
+    m_g_pred: f64,
+    u_rel_pred: Vec3,
+    dt: f64,
+) -> PointImplicitDrag {
+    let law_ref = law.borrow();
+    if !law_ref.has_pressure_dependence() {
+        return point_implicit_darcy_forchheimer(law_ref, eps, rho, mu, m_g_pred, u_rel_pred, dt);
+    }
+    let eps_c = eps.clamp(1e-6, 1.0);
+    let (inv_k, beta_f) = law_ref.inv_k_and_beta_f_tensor_at_pressure(eps_c, pressure);
+    let eff_law = if law_ref.is_anisotropic() {
+        let k = [
+            if inv_k[0] > 0.0 { 1.0 / inv_k[0] } else { f64::INFINITY },
+            if inv_k[1] > 0.0 { 1.0 / inv_k[1] } else { f64::INFINITY },
+            if inv_k[2] > 0.0 { 1.0 / inv_k[2] } else { f64::INFINITY },
+        ];
+        let base = PermeabilityLaw::anisotropic_constant(k, beta_f);
+        match law_ref.principal_rotation() {
+            Some(rot) if !rot.is_identity() => base.with_principal_rotation(rot),
+            _ => base,
+        }
+    } else if inv_k[0] > 0.0 {
+        PermeabilityLaw::Constant {
+            permeability: 1.0 / inv_k[0],
+            forchheimer: beta_f[0],
+        }
+    } else {
+        PermeabilityLaw::Zero
+    };
+    point_implicit_darcy_forchheimer(eff_law, eps_c, rho, mu, m_g_pred, u_rel_pred, dt)
+}
+
+/// Compute a positivity-guarded predictor bulk mass `m_pred_c` and velocity
+/// `u_pred_c` for point-implicit drag assembly.
+///
+/// When `m_raw + dt * rhs_rho >= 0.25 * m_raw` (every normal cell), returns
+/// the exact unguarded `(m_raw + dt * rhs_rho, (u_mom + dt * rhs_mom) / m_pred)`.
+/// When an extreme low-pressure expansion transient drives `m_raw + dt * rhs_rho`
+/// below `0.25 * m_raw`, floors `m_pred_c` at `0.25 * m_raw` (instead of `1e-30`)
+/// and evaluates the velocity-space predictor increment so `1 / m_pred_c` never
+/// blows up by 25 orders of magnitude.
+#[inline]
+pub(crate) fn safe_predictor_mass_and_vel(
+    u_c: &ConsVar,
+    rhs_c: &ConsVar,
+    dt: f64,
+) -> (f64, [f64; 3]) {
+    let m_raw = u_c.rho;
+    let m_pred_raw = m_raw + dt * rhs_c.rho;
+    let m_floor = if m_raw > 0.0 {
+        (0.25 * m_raw).max(1e-30)
+    } else {
+        1e-30
+    };
+    if m_pred_raw >= m_floor {
+        let inv_m = 1.0 / m_pred_raw;
+        (
+            m_pred_raw,
+            [
+                (u_c.rho_u + dt * rhs_c.rho_u) * inv_m,
+                (u_c.rho_v + dt * rhs_c.rho_v) * inv_m,
+                (u_c.rho_w + dt * rhs_c.rho_w) * inv_m,
+            ],
+        )
+    } else {
+        let inv_m_raw = 1.0 / m_raw.max(1e-30);
+        let ux0 = u_c.rho_u * inv_m_raw;
+        let uy0 = u_c.rho_v * inv_m_raw;
+        let uz0 = u_c.rho_w * inv_m_raw;
+        let dt_inv_m = dt / m_floor;
+        (
+            m_floor,
+            [
+                ux0 + dt_inv_m * (rhs_c.rho_u - ux0 * rhs_c.rho),
+                uy0 + dt_inv_m * (rhs_c.rho_v - uy0 * rhs_c.rho),
+                uz0 + dt_inv_m * (rhs_c.rho_w - uz0 * rhs_c.rho),
+            ],
+        )
     }
 }
 
@@ -3001,13 +3594,23 @@ fn assemble_darcy_forchheimer_exchange_inner(
                 if w > 0.0 {
                     let ec = porosity.eps[c];
                     let rho_c = (state.u[c].rho / ec).max(1e-30);
-                    let m_pred_c = (state.u[c].rho + dt * state.rhs[c].rho).max(1e-30);
-                    let inv_m = 1.0 / m_pred_c;
-                    let ux = (state.u[c].rho_u + dt * state.rhs[c].rho_u) * inv_m - p.vel[0];
-                    let uy = (state.u[c].rho_v + dt * state.rhs[c].rho_v) * inv_m - p.vel[1];
-                    let uz = (state.u[c].rho_w + dt * state.rhs[c].rho_w) * inv_m - p.vel[2];
-                    let beta_sym =
-                        law.beta_df_tensor_global(ec, rho_c, drag_cfg.viscosity, [ux, uy, uz]);
+                    let (_m_pred_c, u_pred_c) =
+                        safe_predictor_mass_and_vel(&state.u[c], &state.rhs[c], dt);
+                    let ux = u_pred_c[0] - p.vel[0];
+                    let uy = u_pred_c[1] - p.vel[1];
+                    let uz = u_pred_c[2] - p.vel[2];
+                    let beta_sym = if law.has_pressure_dependence() {
+                        let p_c = eos.pressure(&(state.u[c] * (1.0 / ec)));
+                        law.beta_df_tensor_global_at_pressure(
+                            ec,
+                            rho_c,
+                            p_c,
+                            drag_cfg.viscosity,
+                            [ux, uy, uz],
+                        )
+                    } else {
+                        law.beta_df_tensor_global(ec, rho_c, drag_cfg.viscosity, [ux, uy, uz])
+                    };
                     let factor = w * (v_bulk / mesh.cell_volume(c));
                     scratch.gamma_cell[c] += factor * beta_sym[0];
                     scratch.gamma_cell_y[c] += factor * beta_sym[1];
@@ -3081,6 +3684,7 @@ fn assemble_darcy_forchheimer_exchange_inner(
 
         // 1. Gather intrinsic gas state and pressure gradient using adjoint weights.
         let mut rho = 0.0;
+        let mut p_gas = 0.0;
         let mut u_g = [0.0; 3];
         let mut m_g_pred = 0.0;
         let mut u_g_pred = [0.0; 3];
@@ -3099,6 +3703,7 @@ fn assemble_darcy_forchheimer_exchange_inner(
             let gp = cell_pressure_gradient(mesh, state, porosity, eos, li, lj, lk);
 
             rho += w * prim.rho;
+            p_gas += w * prim.p;
             u_g[0] += w * prim.u;
             u_g[1] += w * prim.v;
             u_g[2] += w * prim.w;
@@ -3108,12 +3713,12 @@ fn assemble_darcy_forchheimer_exchange_inner(
             grad_p[2] += w * gp[2];
 
             if use_point_implicit {
-                let m_pred_c = (state.u[c].rho + dt * state.rhs[c].rho).max(1e-30);
-                let inv_m = 1.0 / m_pred_c;
+                let (m_pred_c, u_pred_c) =
+                    safe_predictor_mass_and_vel(&state.u[c], &state.rhs[c], dt);
                 m_g_pred += w * m_pred_c;
-                u_g_pred[0] += w * (state.u[c].rho_u + dt * state.rhs[c].rho_u) * inv_m;
-                u_g_pred[1] += w * (state.u[c].rho_v + dt * state.rhs[c].rho_v) * inv_m;
-                u_g_pred[2] += w * (state.u[c].rho_w + dt * state.rhs[c].rho_w) * inv_m;
+                u_g_pred[0] += w * u_pred_c[0];
+                u_g_pred[1] += w * u_pred_c[1];
+                u_g_pred[2] += w * u_pred_c[2];
             }
         }
 
@@ -3146,13 +3751,24 @@ fn assemble_darcy_forchheimer_exchange_inner(
                 let inv_vc = 1.0 / vc;
                 let ec = porosity.eps[c];
                 let rho_c = (state.u[c].rho / ec).max(1e-30);
-                let m_pred_c = (state.u[c].rho + dt * state.rhs[c].rho).max(1e-30);
+                let (m_pred_c, u_pred_c) =
+                    safe_predictor_mass_and_vel(&state.u[c], &state.rhs[c], dt);
                 let inv_m = 1.0 / m_pred_c;
-                let ux = (state.u[c].rho_u + dt * state.rhs[c].rho_u) * inv_m - p.vel[0];
-                let uy = (state.u[c].rho_v + dt * state.rhs[c].rho_v) * inv_m - p.vel[1];
-                let uz = (state.u[c].rho_w + dt * state.rhs[c].rho_w) * inv_m - p.vel[2];
-                let beta_sym =
-                    law.beta_df_tensor_global(ec, rho_c, drag_cfg.viscosity, [ux, uy, uz]);
+                let ux = u_pred_c[0] - p.vel[0];
+                let uy = u_pred_c[1] - p.vel[1];
+                let uz = u_pred_c[2] - p.vel[2];
+                let beta_sym = if law.has_pressure_dependence() {
+                    let p_c = eos.pressure(&(state.u[c] * (1.0 / ec)));
+                    law.beta_df_tensor_global_at_pressure(
+                        ec,
+                        rho_c,
+                        p_c,
+                        drag_cfg.viscosity,
+                        [ux, uy, uz],
+                    )
+                } else {
+                    law.beta_df_tensor_global(ec, rho_c, drag_cfg.viscosity, [ux, uy, uz])
+                };
                 let w_vb = w * v_bulk;
                 let dt_inv_m = dt * inv_m;
                 let a_sym = [
@@ -3188,10 +3804,11 @@ fn assemble_darcy_forchheimer_exchange_inner(
                     u_g_pred[1] - p.vel[1],
                     u_g_pred[2] - p.vel[2],
                 ];
-                let pi = point_implicit_darcy_forchheimer(
+                let pi = point_implicit_darcy_forchheimer_at_pressure(
                     law,
                     eps,
                     rho,
+                    p_gas,
                     drag_cfg.viscosity,
                     m_g_pred,
                     u_rel_pred,
@@ -3205,10 +3822,22 @@ fn assemble_darcy_forchheimer_exchange_inner(
             } else {
                 let u_rel = [u_g[0] - p.vel[0], u_g[1] - p.vel[1], u_g[2] - p.vel[2]];
                 if law.has_rotation() {
-                    let fd = law.drag_force_density(eps, rho, drag_cfg.viscosity, u_rel);
+                    let fd = law.drag_force_density_at_pressure(
+                        eps,
+                        rho,
+                        p_gas,
+                        drag_cfg.viscosity,
+                        u_rel,
+                    );
                     [v_bulk * fd[0], v_bulk * fd[1], v_bulk * fd[2]]
                 } else {
-                    let beta = law.beta_df_tensor(eps, rho, drag_cfg.viscosity, u_rel);
+                    let beta = law.beta_df_tensor_at_pressure(
+                        eps,
+                        rho,
+                        p_gas,
+                        drag_cfg.viscosity,
+                        u_rel,
+                    );
                     [
                         v_bulk * beta[0] * u_rel[0],
                         v_bulk * beta[1] * u_rel[1],
@@ -3228,7 +3857,13 @@ fn assemble_darcy_forchheimer_exchange_inner(
             //    drag conductance `gamma_cell[c] = Σ_p (w_{p,c} / V_c) v_bulk_p B_tan,p`.
             let beta_tan = if populate_gamma_cell {
                 let u_rel_tan = [u_g[0] - p.vel[0], u_g[1] - p.vel[1], u_g[2] - p.vel[2]];
-                law.beta_df_tangent_tensor_global(eps, rho, drag_cfg.viscosity, u_rel_tan)
+                law.beta_df_tangent_tensor_global_at_pressure(
+                    eps,
+                    rho,
+                    p_gas,
+                    drag_cfg.viscosity,
+                    u_rel_tan,
+                )
             } else {
                 [0.0; 6]
             };
@@ -3533,6 +4168,7 @@ fn assemble_coupled_point_implicit_drag(
 
         let s_start = scratch.stencil_cells.len();
         let mut rho = 0.0;
+        let mut p_gas = 0.0;
         let mut eps = 0.0;
         let mut grad_p = [0.0; 3];
         let mut m_g_pred = 0.0;
@@ -3572,17 +4208,18 @@ fn assemble_coupled_point_implicit_drag(
                     let gp = cell_pressure_gradient(mesh, state, porosity, eos, li, lj, lk);
 
                     rho += w * prim.rho;
+                    p_gas += w * prim.p;
                     eps += w * ec;
                     grad_p[0] += w * gp[0];
                     grad_p[1] += w * gp[1];
                     grad_p[2] += w * gp[2];
 
-                    let m_pred_c = (state.u[c].rho + dt * state.rhs[c].rho).max(1e-30);
-                    let inv_m = 1.0 / m_pred_c;
+                    let (m_pred_c, u_pred_c) =
+                        safe_predictor_mass_and_vel(&state.u[c], &state.rhs[c], dt);
                     m_g_pred += w * m_pred_c;
-                    u_g_pred[0] += w * (state.u[c].rho_u + dt * state.rhs[c].rho_u) * inv_m;
-                    u_g_pred[1] += w * (state.u[c].rho_v + dt * state.rhs[c].rho_v) * inv_m;
-                    u_g_pred[2] += w * (state.u[c].rho_w + dt * state.rhs[c].rho_w) * inv_m;
+                    u_g_pred[0] += w * u_pred_c[0];
+                    u_g_pred[1] += w * u_pred_c[1];
+                    u_g_pred[2] += w * u_pred_c[2];
                 }
             }
         }
@@ -3610,7 +4247,7 @@ fn assemble_coupled_point_implicit_drag(
         let phi_p = (1.0 - eps).max(drag_cfg.phi_min);
         let v_bulk = p.volume / phi_p;
         let eps_c = eps.clamp(1e-6, 1.0);
-        let (inv_k, beta_f) = law.inv_k_and_beta_f_tensor(eps_c);
+        let (inv_k, beta_f) = law.inv_k_and_beta_f_tensor_at_pressure(eps_c, p_gas);
         let eps2 = eps_c * eps_c;
         let d_scale = v_bulk * eps2 * drag_cfg.viscosity;
         let i_scale = v_bulk * eps2 * eps_c * rho;
@@ -3650,10 +4287,11 @@ fn assemble_coupled_point_implicit_drag(
             u_g_pred[1] - p.vel[1],
             u_g_pred[2] - p.vel[2],
         ];
-        let pi = point_implicit_darcy_forchheimer(
+        let pi = point_implicit_darcy_forchheimer_at_pressure(
             law,
             eps,
             rho,
+            p_gas,
             drag_cfg.viscosity,
             m_g_pred,
             u_rel_pred,
@@ -3700,7 +4338,12 @@ fn assemble_coupled_point_implicit_drag(
         let uz = state.u[c].rho_w * inv_mc;
 
         let m_pred_raw = m_raw + dt * state.rhs[c].rho;
-        let m_pred = m_pred_raw.max(1e-30);
+        let m_floor = if m_raw > 0.0 {
+            (0.25 * m_raw).max(1e-30)
+        } else {
+            1e-30
+        };
+        let m_pred = m_pred_raw.max(m_floor);
         let mv = m_pred * vc;
         scratch.cell_mv[c] = mv;
         scratch.cell_inv_mv[c] = 1.0 / mv;
@@ -3708,20 +4351,9 @@ fn assemble_coupled_point_implicit_drag(
         scratch.cell_u0_y[c] = uy;
         scratch.cell_u0_z[c] = uz;
 
-        if m_raw > 1e-30 && m_pred_raw > 1e-30 {
-            scratch.cell_rhs_fx[c] = vc * (state.rhs[c].rho_u - ux * state.rhs[c].rho);
-            scratch.cell_rhs_fy[c] = vc * (state.rhs[c].rho_v - uy * state.rhs[c].rho);
-            scratch.cell_rhs_fz[c] = vc * (state.rhs[c].rho_w - uz * state.rhs[c].rho);
-        } else {
-            let inv_mp = 1.0 / m_pred;
-            let upx = (state.u[c].rho_u + dt * state.rhs[c].rho_u) * inv_mp;
-            let upy = (state.u[c].rho_v + dt * state.rhs[c].rho_v) * inv_mp;
-            let upz = (state.u[c].rho_w + dt * state.rhs[c].rho_w) * inv_mp;
-            let mv_over_dt = mv / dt;
-            scratch.cell_rhs_fx[c] = mv_over_dt * (upx - ux);
-            scratch.cell_rhs_fy[c] = mv_over_dt * (upy - uy);
-            scratch.cell_rhs_fz[c] = mv_over_dt * (upz - uz);
-        }
+        scratch.cell_rhs_fx[c] = vc * (state.rhs[c].rho_u - ux * state.rhs[c].rho);
+        scratch.cell_rhs_fy[c] = vc * (state.rhs[c].rho_v - uy * state.rhs[c].rho);
+        scratch.cell_rhs_fz[c] = vc * (state.rhs[c].rho_w - uz * state.rhs[c].rho);
         scratch.cell_wt_fx[c] = 0.0;
         scratch.cell_wt_fy[c] = 0.0;
         scratch.cell_wt_fz[c] = 0.0;
@@ -4438,12 +5070,14 @@ pub fn apply_point_implicit_drag_precond(
 /// Operates purely cell-locally over flat SoA columns with zero heap
 /// allocations and no `f64` atomics, preserving exact MPI decomposition
 /// invariance.
+#[allow(clippy::too_many_arguments)]
 pub fn point_implicit_drag_pre_update_system<M: FvMesh>(
     mesh: Res<M>,
     reg: Res<FieldRegistry>,
     solver: Res<SolverState>,
     drag_cfg: Res<DragConfig>,
     law: Res<DragPrecondLaw>,
+    eos: Option<Res<EosResource>>,
     forces: Option<Res<InterphaseForceField>>,
     qs_bufs: Option<Res<QuasiSteadySoaBuffers>>,
 ) {
@@ -4580,8 +5214,20 @@ pub fn point_implicit_drag_pre_update_system<M: FvMesh>(
         let sigma = if use_pi { a0 * dt_c / dt_solid } else { 0.0 };
         let scale_fac = (dt_c * inv_rho_bulk) / (1.0 + sigma);
 
+        let law_has_p = law.0.has_pressure_dependence();
+        let p_cell = if law_has_p {
+            eos.as_deref()
+                .map_or(f64::INFINITY, |e| e.0.pressure(&(u_bulk * (1.0 / eps))))
+        } else {
+            f64::INFINITY
+        };
+
         if law.0.is_anisotropic() {
-            let (inv_k, beta_f) = law.0.inv_k_and_beta_f_tensor(eps);
+            let (inv_k, beta_f) = if law_has_p {
+                law.0.inv_k_and_beta_f_tensor_at_pressure(eps, p_cell)
+            } else {
+                law.0.inv_k_and_beta_f_tensor(eps)
+            };
             let eps2 = eps * eps;
             let eps3_rho = eps2 * eps * rho_intr;
             let bd = [
@@ -4621,7 +5267,11 @@ pub fn point_implicit_drag_pre_update_system<M: FvMesh>(
             }
         } else {
             let speed = (ux * ux + uy * uy + uz * uz).sqrt();
-            let (inv_k, beta_f) = law.0.inv_k_and_beta_f(eps);
+            let (inv_k, beta_f) = if law_has_p {
+                law.0.inv_k_and_beta_f_at_pressure(eps, p_cell)
+            } else {
+                law.0.inv_k_and_beta_f(eps)
+            };
             let eps2 = eps * eps;
             let beta_d = eps2 * drag_cfg.viscosity * inv_k;
             let beta_i = eps2 * eps * rho_intr * beta_f;

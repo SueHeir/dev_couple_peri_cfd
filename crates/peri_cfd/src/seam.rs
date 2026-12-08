@@ -717,9 +717,10 @@ mod mpi_routing {
         PorosityConfig, PorosityField,
     };
     use crate::drag::{
-        anisotropic_beta_sec, anisotropic_forchheimer_b, point_implicit_darcy_forchheimer,
-        solve_spd_3x3, sym3_matvec, AnisotropicPermeability, DragConfig, DragExchangeTotals,
-        DragIntegration, DragScratchBuffers, InterphaseForceField, PermeabilityLaw, PointForce,
+        anisotropic_beta_sec, anisotropic_forchheimer_b,
+        point_implicit_darcy_forchheimer_at_pressure, safe_predictor_mass_and_vel, solve_spd_3x3,
+        sym3_matvec, AnisotropicPermeability, DragConfig, DragExchangeTotals, DragIntegration,
+        DragScratchBuffers, InterphaseForceField, KlinkenbergSlip, PermeabilityLaw, PointForce,
         PointPermeability, PrincipalRotation,
     };
     use crate::heat::{
@@ -738,8 +739,8 @@ mod mpi_routing {
     const GAS_STATE_STRIDE: usize = 10;
 
     /// Stride (number of `f64`s) for flat SoA reduction of drag gather state:
-    /// `[rho, u, v, w, eps, gp_x, gp_y, gp_z, m_g_pred, u_pred_x, u_pred_y, u_pred_z]`.
-    const DRAG_GATHER_STRIDE: usize = 12;
+    /// `[rho, u, v, w, eps, gp_x, gp_y, gp_z, m_g_pred, u_pred_x, u_pred_y, u_pred_z, p_gas]`.
+    const DRAG_GATHER_STRIDE: usize = 13;
 
     /// Stride (number of `f64`s) for forward scatter of drag closure results:
     /// `[f_drag_x, f_drag_y, f_drag_z, drag_work]`.
@@ -751,19 +752,28 @@ mod mpi_routing {
     const DRAG_EXPLICIT_SCATTER_STRIDE: usize = 10;
 
     /// Stride (number of `f64`s) for forward scatter of cell-exact point-implicit
-    /// per-point parameters: `[v_bulk, law_tag, p0..p6, has_rot, r00..r22]`.
-    const CELL_EXACT_SCATTER_STRIDE: usize = 19;
+    /// per-point parameters: `[v_bulk, law_tag, p0..p6, has_rot, r00..r22, b_klink, phi_lo, phi_hi, p_floor, max_slip]`.
+    const CELL_EXACT_SCATTER_STRIDE: usize = 24;
 
-    /// Pack a [`PermeabilityLaw`] into 18 `f64`s
-    /// (`[tag, p0..p6, has_rot, r00..r22]`) for allocation-free MPI forward
-    /// scatter to overlapping CFD ranks.
+    /// Pack a [`PermeabilityLaw`] into 23 `f64`s
+    /// (`[tag, p0..p6, has_rot, r00..r22, b_klink, phi_lo, phi_hi, p_floor, max_slip]`)
+    /// for allocation-free MPI forward scatter to overlapping CFD ranks.
     #[inline]
     fn pack_cell_exact_law(
         law: &PermeabilityLaw,
         default_law: &PermeabilityLaw,
         eps_p: f64,
-    ) -> [f64; 18] {
-        let mut out = [0.0f64; 18];
+    ) -> [f64; 23] {
+        let mut out = [0.0f64; 23];
+        if let Some(slip) = law.klinkenberg_slip() {
+            out[18] = slip.b_klinkenberg;
+            out[19] = slip.phi_ramp_lo;
+            out[20] = slip.phi_ramp_hi;
+            out[21] = slip.p_floor;
+            out[22] = slip.max_slip_factor;
+        }
+        let law = law.base_without_klinkenberg();
+        let default_law = default_law.base_without_klinkenberg();
         let base_packed: [f64; 8] = match law {
             PermeabilityLaw::Zero => [0.0; 8],
             PermeabilityLaw::Constant {
@@ -855,23 +865,42 @@ mod mpi_routing {
                     }
                 }
             }
+            PermeabilityLaw::Klinkenberg(_) => {
+                unreachable!("base_without_klinkenberg peels Klinkenberg")
+            }
         };
         out[0..8].copy_from_slice(&base_packed);
         out
     }
 
     /// Evaluate principal-axis `beta_df_principal(ec, rho_c, mu, u_loc)` from
-    /// the first 8 entries `[tag, p0..p6]` of a packed descriptor with zero
-    /// heap allocations.
+    /// a packed 23-`f64` descriptor with optional Klinkenberg slip at `p_c`,
+    /// with zero heap allocations.
     #[inline]
     fn eval_packed_beta_df_principal(
         packed: &[f64],
         default_law: &PermeabilityLaw,
         ec: f64,
         rho_c: f64,
+        p_c: f64,
         mu: f64,
         u_loc: [f64; 3],
     ) -> [f64; 3] {
+        let inv_slip = if packed[18] > 0.0 {
+            let slip = KlinkenbergSlip {
+                b_klinkenberg: packed[18],
+                phi_ramp_lo: packed[19],
+                phi_ramp_hi: packed[20],
+                p_floor: packed[21],
+                max_slip_factor: packed[22],
+            };
+            let phi = (1.0 - ec.clamp(1e-6, 1.0)).max(0.0);
+            1.0 / slip.slip_factor(phi, p_c)
+        } else {
+            1.0
+        };
+        let mu_eff = mu * inv_slip;
+        let default_law = default_law.base_without_klinkenberg();
         match packed[0] as u8 {
             0 => [0.0; 3],
             1 => {
@@ -880,7 +909,7 @@ mod mpi_routing {
                     permeability: packed[1],
                     forchheimer: packed[2],
                 }
-                .beta_df(ec, rho_c, mu, speed);
+                .beta_df(ec, rho_c, mu_eff, speed);
                 [b, b, b]
             }
             2 => {
@@ -890,7 +919,7 @@ mod mpi_routing {
                     eps_ref: packed[2],
                     forchheimer_ref: packed[3],
                 }
-                .beta_df(ec, rho_c, mu, speed);
+                .beta_df(ec, rho_c, mu_eff, speed);
                 [b, b, b]
             }
             3 => {
@@ -898,7 +927,7 @@ mod mpi_routing {
                 let b = PermeabilityLaw::Ergun {
                     diameter: packed[1],
                 }
-                .beta_df(ec, rho_c, mu, speed);
+                .beta_df(ec, rho_c, mu_eff, speed);
                 [b, b, b]
             }
             4 => {
@@ -906,7 +935,7 @@ mod mpi_routing {
                 let b = PermeabilityLaw::MacDonald {
                     diameter: packed[1],
                 }
-                .beta_df(ec, rho_c, mu, speed);
+                .beta_df(ec, rho_c, mu_eff, speed);
                 [b, b, b]
             }
             5 => {
@@ -915,15 +944,15 @@ mod mpi_routing {
                     fiber_diameter: packed[1],
                     forchheimer_cf: packed[2],
                 }
-                .beta_df(ec, rho_c, mu, speed);
+                .beta_df(ec, rho_c, mu_eff, speed);
                 [b, b, b]
             }
-            6 | 10 => default_law.beta_df_principal(ec, rho_c, mu, u_loc),
+            6 | 10 => default_law.beta_df_principal(ec, rho_c, mu_eff, u_loc),
             7 => {
                 let e = ec.clamp(1e-6, 1.0);
                 let e2 = e * e;
                 let speed = (u_loc[0] * u_loc[0] + u_loc[1] * u_loc[1] + u_loc[2] * u_loc[2]).sqrt();
-                let b = e2 * mu * packed[1] + e2 * e * rho_c * packed[2] * speed;
+                let b = e2 * mu_eff * packed[1] + e2 * e * rho_c * packed[2] * speed;
                 [b, b, b]
             }
             8 => {
@@ -931,9 +960,9 @@ mod mpi_routing {
                 let e2 = e * e;
                 let e3_rho = e2 * e * rho_c;
                 let bd = [
-                    e2 * mu / packed[1],
-                    e2 * mu / packed[2],
-                    e2 * mu / packed[3],
+                    e2 * mu_eff / packed[1],
+                    e2 * mu_eff / packed[2],
+                    e2 * mu_eff / packed[3],
                 ];
                 let bi = [
                     e3_rho * packed[4],
@@ -951,7 +980,7 @@ mod mpi_routing {
                 let e_ref3 = eps_ref * eps_ref * eps_ref;
                 let k_scale = (e_ref3 / e3) * (phi * phi) / (phi_ref * phi_ref);
                 let bf_scale = (phi / phi_ref) * (e_ref3 / e3);
-                let e2_mu = e * e * mu;
+                let e2_mu = e * e * mu_eff;
                 let e3_rho = e3 * rho_c;
                 let bd = [
                     e2_mu * (k_scale / packed[1]),
@@ -969,7 +998,11 @@ mod mpi_routing {
                 let e = ec.clamp(1e-6, 1.0);
                 let e2 = e * e;
                 let e3_rho = e2 * e * rho_c;
-                let bd = [e2 * mu * packed[1], e2 * mu * packed[2], e2 * mu * packed[3]];
+                let bd = [
+                    e2 * mu_eff * packed[1],
+                    e2 * mu_eff * packed[2],
+                    e2 * mu_eff * packed[3],
+                ];
                 let bi = [e3_rho * packed[4], e3_rho * packed[5], e3_rho * packed[6]];
                 anisotropic_beta_sec(bd, bi, u_loc)
             }
@@ -977,13 +1010,14 @@ mod mpi_routing {
     }
 
     /// Evaluate the global 3×3 symmetric secant drag tensor `[xx, yy, zz, xy, xz, yz]`
-    /// from a packed 18-`f64` descriptor with zero heap allocations.
+    /// from a packed 23-`f64` descriptor with zero heap allocations.
     #[inline]
     fn eval_packed_beta_df_tensor_global(
         packed: &[f64],
         default_law: &PermeabilityLaw,
         ec: f64,
         rho_c: f64,
+        p_c: f64,
         mu: f64,
         u_rel: [f64; 3],
     ) -> [f64; 6] {
@@ -1001,10 +1035,11 @@ mod mpi_routing {
             ]);
             let u_loc = rot.to_local(u_rel);
             let beta_loc =
-                eval_packed_beta_df_principal(packed, default_law, ec, rho_c, mu, u_loc);
+                eval_packed_beta_df_principal(packed, default_law, ec, rho_c, p_c, mu, u_loc);
             rot.rotate_diag_tensor(beta_loc)
         } else {
-            let beta = eval_packed_beta_df_principal(packed, default_law, ec, rho_c, mu, u_rel);
+            let beta =
+                eval_packed_beta_df_principal(packed, default_law, ec, rho_c, p_c, mu, u_rel);
             [beta[0], beta[1], beta[2], 0.0, 0.0, 0.0]
         }
     }
@@ -2456,14 +2491,15 @@ mod mpi_routing {
                         acc[5] += w * gp[0];
                         acc[6] += w * gp[1];
                         acc[7] += w * gp[2];
+                        acc[12] += w * prim.p;
 
                         if use_point_implicit {
-                            let m_pred_c = (state.u[c].rho + dt * state.rhs[c].rho).max(1e-30);
-                            let inv_m = 1.0 / m_pred_c;
+                            let (m_pred_c, u_pred_c) =
+                                safe_predictor_mass_and_vel(&state.u[c], &state.rhs[c], dt);
                             acc[8] += w * m_pred_c;
-                            acc[9] += w * (state.u[c].rho_u + dt * state.rhs[c].rho_u) * inv_m;
-                            acc[10] += w * (state.u[c].rho_v + dt * state.rhs[c].rho_v) * inv_m;
-                            acc[11] += w * (state.u[c].rho_w + dt * state.rhs[c].rho_w) * inv_m;
+                            acc[9] += w * u_pred_c[0];
+                            acc[10] += w * u_pred_c[1];
+                            acc[11] += w * u_pred_c[2];
                         }
                     }
                 }
@@ -2580,19 +2616,22 @@ mod mpi_routing {
                             let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
                             let ec = porosity.eps[c];
                             let rho_c = (state.u[c].rho / ec).max(1e-30);
-                            let m_pred_c = (state.u[c].rho + dt * state.rhs[c].rho).max(1e-30);
-                            let inv_m = 1.0 / m_pred_c;
-                            let ux =
-                                (state.u[c].rho_u + dt * state.rhs[c].rho_u) * inv_m - p.vel[0];
-                            let uy =
-                                (state.u[c].rho_v + dt * state.rhs[c].rho_v) * inv_m - p.vel[1];
-                            let uz =
-                                (state.u[c].rho_w + dt * state.rhs[c].rho_w) * inv_m - p.vel[2];
+                            let (_m_pred_c, u_pred_c) =
+                                safe_predictor_mass_and_vel(&state.u[c], &state.rhs[c], dt);
+                            let ux = u_pred_c[0] - p.vel[0];
+                            let uy = u_pred_c[1] - p.vel[1];
+                            let uz = u_pred_c[2] - p.vel[2];
+                            let p_c = if packed[18] > 0.0 {
+                                eos.pressure(&(state.u[c] * (1.0 / ec)))
+                            } else {
+                                f64::INFINITY
+                            };
                             let beta_sym = eval_packed_beta_df_tensor_global(
                                 packed,
                                 &permeability.default_law,
                                 ec,
                                 rho_c,
+                                p_c,
                                 drag_cfg.viscosity,
                                 [ux, uy, uz],
                             );
@@ -2660,19 +2699,23 @@ mod mpi_routing {
                             let inv_vc = 1.0 / mesh.cell_volume(c);
                             let ec = porosity.eps[c];
                             let rho_c = (state.u[c].rho / ec).max(1e-30);
-                            let m_pred_c = (state.u[c].rho + dt * state.rhs[c].rho).max(1e-30);
+                            let (m_pred_c, u_pred_c) =
+                                safe_predictor_mass_and_vel(&state.u[c], &state.rhs[c], dt);
                             let inv_m = 1.0 / m_pred_c;
-                            let ux =
-                                (state.u[c].rho_u + dt * state.rhs[c].rho_u) * inv_m - p.vel[0];
-                            let uy =
-                                (state.u[c].rho_v + dt * state.rhs[c].rho_v) * inv_m - p.vel[1];
-                            let uz =
-                                (state.u[c].rho_w + dt * state.rhs[c].rho_w) * inv_m - p.vel[2];
+                            let ux = u_pred_c[0] - p.vel[0];
+                            let uy = u_pred_c[1] - p.vel[1];
+                            let uz = u_pred_c[2] - p.vel[2];
+                            let p_c = if packed[18] > 0.0 {
+                                eos.pressure(&(state.u[c] * (1.0 / ec)))
+                            } else {
+                                f64::INFINITY
+                            };
                             let beta_sym = eval_packed_beta_df_tensor_global(
                                 packed,
                                 &permeability.default_law,
                                 ec,
                                 rho_c,
+                                p_c,
                                 drag_cfg.viscosity,
                                 [ux, uy, uz],
                             );
@@ -2799,6 +2842,7 @@ mod mpi_routing {
             let u_g = [s[1], s[2], s[3]];
             let eps = s[4];
             let grad_p = [s[5], s[6], s[7]];
+            let p_gas = s[12];
 
             let law = bufs.law_ref_for_local(k, permeability);
             let phi_p = (1.0 - eps).max(drag_cfg.phi_min);
@@ -2807,10 +2851,11 @@ mod mpi_routing {
             let f_drag = if use_point_implicit {
                 let m_g_pred = s[8];
                 let u_rel_pred = [s[9] - p.vel[0], s[10] - p.vel[1], s[11] - p.vel[2]];
-                let pi = point_implicit_darcy_forchheimer(
+                let pi = point_implicit_darcy_forchheimer_at_pressure(
                     law,
                     eps,
                     rho,
+                    p_gas,
                     drag_cfg.viscosity,
                     m_g_pred,
                     u_rel_pred,
@@ -2822,18 +2867,25 @@ mod mpi_routing {
                     v_bulk * pi.force_density[2],
                 ]
             } else if law.has_rotation() {
-                let fd = law.drag_force_density(eps, rho, drag_cfg.viscosity, u_rel);
+                let fd =
+                    law.drag_force_density_at_pressure(eps, rho, p_gas, drag_cfg.viscosity, u_rel);
                 [v_bulk * fd[0], v_bulk * fd[1], v_bulk * fd[2]]
             } else {
-                let beta = law.beta_df_tensor(eps, rho, drag_cfg.viscosity, u_rel);
+                let beta =
+                    law.beta_df_tensor_at_pressure(eps, rho, p_gas, drag_cfg.viscosity, u_rel);
                 [
                     v_bulk * beta[0] * u_rel[0],
                     v_bulk * beta[1] * u_rel[1],
                     v_bulk * beta[2] * u_rel[2],
                 ]
             };
-            let beta_tan =
-                law.beta_df_tangent_tensor_global(eps, rho, drag_cfg.viscosity, u_rel);
+            let beta_tan = law.beta_df_tangent_tensor_global_at_pressure(
+                eps,
+                rho,
+                p_gas,
+                drag_cfg.viscosity,
+                u_rel,
+            );
 
             let f_pgrad = if drag_cfg.include_pressure_grad {
                 [
@@ -3300,12 +3352,13 @@ mod mpi_routing {
             let grad_p = [s[5], s[6], s[7]];
             let m_g_pred = s[8];
             let u_rel_pred = [s[9] - p.vel[0], s[10] - p.vel[1], s[11] - p.vel[2]];
+            let p_gas = s[12];
 
             let law = bufs.law_ref_for_local(k, permeability);
             let phi_p = (1.0 - eps).max(drag_cfg.phi_min);
             let v_bulk = p.volume / phi_p;
             let eps_c = eps.clamp(1e-6, 1.0);
-            let (inv_k, beta_f) = law.inv_k_and_beta_f_tensor(eps_c);
+            let (inv_k, beta_f) = law.inv_k_and_beta_f_tensor_at_pressure(eps_c, p_gas);
             let eps2 = eps_c * eps_c;
             let d_scale = v_bulk * eps2 * drag_cfg.viscosity;
             let i_scale = v_bulk * eps2 * eps_c * rho;
@@ -3346,10 +3399,11 @@ mod mpi_routing {
                 pi.pt_rotated[k] = 0;
             }
 
-            let pi_sol = point_implicit_darcy_forchheimer(
+            let pi_sol = point_implicit_darcy_forchheimer_at_pressure(
                 law,
                 eps,
                 rho,
+                p_gas,
                 drag_cfg.viscosity,
                 m_g_pred,
                 u_rel_pred,
@@ -3422,7 +3476,12 @@ mod mpi_routing {
             let uz = state.u[c].rho_w * inv_mc;
 
             let m_pred_raw = m_raw + dt * state.rhs[c].rho;
-            let m_pred = m_pred_raw.max(1e-30);
+            let m_floor = if m_raw > 0.0 {
+                (0.25 * m_raw).max(1e-30)
+            } else {
+                1e-30
+            };
+            let m_pred = m_pred_raw.max(m_floor);
             let mv = m_pred * vc;
             pi.cell_mv[c] = mv;
             pi.cell_inv_mv[c] = 1.0 / mv;
@@ -3430,20 +3489,9 @@ mod mpi_routing {
             pi.cell_u0_y[c] = uy;
             pi.cell_u0_z[c] = uz;
 
-            if m_raw > 1e-30 && m_pred_raw > 1e-30 {
-                pi.cell_rhs_fx[c] = vc * (state.rhs[c].rho_u - ux * state.rhs[c].rho);
-                pi.cell_rhs_fy[c] = vc * (state.rhs[c].rho_v - uy * state.rhs[c].rho);
-                pi.cell_rhs_fz[c] = vc * (state.rhs[c].rho_w - uz * state.rhs[c].rho);
-            } else {
-                let inv_mp = 1.0 / m_pred;
-                let upx = (state.u[c].rho_u + dt * state.rhs[c].rho_u) * inv_mp;
-                let upy = (state.u[c].rho_v + dt * state.rhs[c].rho_v) * inv_mp;
-                let upz = (state.u[c].rho_w + dt * state.rhs[c].rho_w) * inv_mp;
-                let mv_over_dt = mv / dt;
-                pi.cell_rhs_fx[c] = mv_over_dt * (upx - ux);
-                pi.cell_rhs_fy[c] = mv_over_dt * (upy - uy);
-                pi.cell_rhs_fz[c] = mv_over_dt * (upz - uz);
-            }
+            pi.cell_rhs_fx[c] = vc * (state.rhs[c].rho_u - ux * state.rhs[c].rho);
+            pi.cell_rhs_fy[c] = vc * (state.rhs[c].rho_v - uy * state.rhs[c].rho);
+            pi.cell_rhs_fz[c] = vc * (state.rhs[c].rho_w - uz * state.rhs[c].rho);
             pi.cell_wt_fx[c] = 0.0;
             pi.cell_wt_fy[c] = 0.0;
             pi.cell_wt_fz[c] = 0.0;

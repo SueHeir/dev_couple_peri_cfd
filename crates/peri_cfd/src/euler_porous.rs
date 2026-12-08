@@ -76,7 +76,7 @@ use field_core::{
     BoundarySide, CartesianMesh, FieldRegistry, FvMesh, MeshScheduleSet, StructuredMesh, Vec3,
 };
 use grass_app::prelude::*;
-use grass_scheduler::{Res, ResMut};
+use grass_scheduler::{Res, ResMut, SystemExt};
 
 #[cfg(feature = "mpi-routing")]
 use grass_mpi::{CommBackend, CommResource, SendRecvOp};
@@ -859,6 +859,114 @@ fn neighbor_mean_intrinsic(idx: &[usize], u: &[ConsVar], eps: &[f64]) -> Option<
     Some(sum * (1.0 / idx.len() as f64))
 }
 
+/// Exact analytical positivity-preserving scaling factor `α ∈ [0, 1]` for a
+/// conserved-variable increment `du` applied to a positive base state `u_base`:
+///
+/// ```text
+///   u(α) = u_base + α * du
+/// ```
+///
+/// Guarantees that the scaled state satisfies both:
+/// - `u(α).rho >= rho_floor_frac * u_base.rho`
+/// - `e_int(u(α)) >= e_int_floor_frac * e_int(u_base)`
+///
+/// where `e_int(u) = u.rho_e - 0.5 * |u.mom|² / u.rho` is the volumetric
+/// internal energy (concave on `{rho > 0}`).
+///
+/// Key properties:
+/// - **Bit-exact identity when benign**: returns `1.0` immediately whenever
+///   `u_base + du` already satisfies both floors.
+/// - **Closed-form, allocation-free, cancellation-free**: uses the exact
+///   quadratic root of `g(α) = ρ(α) (E(α) - e_target) - ½ |m(α)|² = 0` with
+///   zero iterations and zero `f64` atomics.
+/// - **Exact steady-state fixed point**: for `du == 0` returns `1.0`, and for
+///   any finite `du` with `u_base` strictly positive, returns `α > 0`.
+#[inline]
+pub fn positivity_preserving_increment_scale(
+    u_base: &ConsVar,
+    du: &ConsVar,
+    rho_floor_frac: f64,
+    e_int_floor_frac: f64,
+) -> f64 {
+    let rho0 = u_base.rho;
+    if rho0 <= 0.0 || !rho0.is_finite() {
+        return 1.0;
+    }
+    if !(du.rho.is_finite()
+        && du.rho_u.is_finite()
+        && du.rho_v.is_finite()
+        && du.rho_w.is_finite()
+        && du.rho_e.is_finite())
+    {
+        return 0.0;
+    }
+    let e_int0 = u_base.rho_e - u_base.kinetic_energy();
+    if e_int0 <= 0.0 || !e_int0.is_finite() {
+        return 1.0;
+    }
+
+    let eta_rho = rho_floor_frac.clamp(1e-6, 0.99);
+    let eta_e = e_int_floor_frac.clamp(1e-6, 0.99);
+    let rho_target = eta_rho * rho0;
+    let e_target = eta_e * e_int0;
+
+    // Fast path: check full increment (α = 1).
+    let rho1 = rho0 + du.rho;
+    if rho1 >= rho_target {
+        let u1 = *u_base + *du;
+        let e_int1 = u1.rho_e - u1.kinetic_energy();
+        if e_int1 >= e_target && e_int1.is_finite() {
+            return 1.0;
+        }
+    }
+
+    // 1. Density positivity cap α_rho ∈ (0, 1].
+    let alpha_rho = if rho1 >= rho_target {
+        1.0
+    } else {
+        // du.rho < -(1 - eta_rho) * rho0 < 0
+        (((1.0 - eta_rho) * rho0) / (-du.rho)).clamp(0.0, 1.0)
+    };
+
+    // Check internal energy at α = alpha_rho.
+    let u_r = *u_base + *du * alpha_rho;
+    let e_int_r = u_r.rho_e - u_r.kinetic_energy();
+    if e_int_r >= e_target && e_int_r.is_finite() {
+        return alpha_rho;
+    }
+
+    // 2. Solve g(α) = ρ(α) (E(α) - e_target) - ½ |m(α)|² = A α² + B α + C = 0
+    //    on (0, alpha_rho). Because e_int(u(α)) is concave and g(0) = C > 0 > g(alpha_rho),
+    //    there is a unique root in (0, alpha_rho).
+    let c_quad = (1.0 - eta_e) * rho0 * e_int0;
+    let b_quad = rho0 * du.rho_e + du.rho * (u_base.rho_e - e_target)
+        - (u_base.rho_u * du.rho_u + u_base.rho_v * du.rho_v + u_base.rho_w * du.rho_w);
+    let a_quad =
+        du.rho * du.rho_e - 0.5 * (du.rho_u * du.rho_u + du.rho_v * du.rho_v + du.rho_w * du.rho_w);
+
+    let alpha_e = if a_quad.abs() <= 1e-30 * (b_quad.abs() + c_quad) {
+        if b_quad < 0.0 {
+            -c_quad / b_quad
+        } else {
+            0.0
+        }
+    } else {
+        let disc = (b_quad * b_quad - 4.0 * a_quad * c_quad).max(0.0).sqrt();
+        if b_quad <= 0.0 {
+            // Cancellation-free Citardauq root (valid for both A > 0 and A < 0).
+            (2.0 * c_quad) / (-b_quad + disc)
+        } else if a_quad < 0.0 {
+            // B > 0, C > 0, A < 0: unique positive root is (B + sqrt(disc)) / (-2 A).
+            (b_quad + disc) / (-2.0 * a_quad)
+        } else {
+            0.0
+        }
+    };
+
+    // Apply 1% safety margin against floating-point round-off.
+    (0.99 * alpha_e).clamp(0.0, alpha_rho)
+}
+
 #[inline]
 fn reconstruct_intrinsic(
     u_cell: ConsVar,
@@ -880,7 +988,13 @@ fn reconstruct_intrinsic(
         }
     }
     let sign = if dx[axis] >= 0.0 { 0.5 } else { -0.5 };
-    u_cell + slopes[axis] * sign
+    let du = slopes[axis] * sign;
+    let theta = positivity_preserving_increment_scale(&u_cell, &du, 0.05, 0.05);
+    if theta == 1.0 {
+        u_cell + du
+    } else {
+        u_cell + du * theta
+    }
 }
 
 /// Compute limited MUSCL slopes on **intrinsic** conserved states `U_intr = U_ε / ε`,
@@ -1285,6 +1399,209 @@ impl<M: StructuredMesh + CartesianMesh> Plugin for VolumeAveragedMusclPlugin<M> 
         app.add_update_system(
             volume_averaged_muscl_flux_system::<M>,
             MeshScheduleSet::Flux,
+        );
+    }
+}
+
+// ─── Positivity-preserving porous RHS limiter ────────────────────────────────
+
+/// Schedule label for [`porous_positivity_pre_update_system`] in
+/// `MeshScheduleSet::PreUpdate`.
+pub const POROUS_POSITIVITY_PRE_UPDATE_LABEL: &str = "peri_cfd::porous_positivity_pre_update";
+
+/// Configuration for [`porous_positivity_pre_update_system`] and
+/// [`PorousPositivityPlugin`].
+///
+/// On each explicit RK substage (Forward Euler, RK2, Shu–Osher TVD-RK3),
+/// enforces that every owned cell's Euler trial update `U_c + dt * R_c` remains
+/// strictly inside the convex admissible set `{ρ > 0, e_int > 0}` by scaling
+/// `state.rhs[c]` by the exact analytical factor `α_c ∈ (0, 1]` from
+/// [`positivity_preserving_increment_scale`].
+///
+/// Because TVD-RK3 and RK2 stages are convex combinations of `U^n` and
+/// `U^(k) + dt * R(U^(k))`, keeping every substage trial update positive
+/// mathematically eliminates Stage-1, Stage-2, and Stage-3 positivity failures
+/// (`ρ <= 0` or `e_int <= 0`) across sharp low-pressure porous–fluid shoulder
+/// interfaces while:
+/// - leaving benign cells (`α_c == 1.0`) bit-for-bit unchanged;
+/// - preserving the exact discrete steady-state fixed point `R(U*) == 0`;
+/// - operating purely cell-locally with zero heap allocations and zero `f64`
+///   atomics (bit-for-bit MPI decomposition invariant).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PorousPositivityConfig {
+    /// Minimum retained bulk density fraction per RK substage
+    /// (`ρ_trial >= rho_floor_frac * ρ_c`, default `0.25`).
+    pub rho_floor_frac: f64,
+    /// Minimum retained bulk internal energy fraction per RK substage
+    /// (`e_int_trial >= e_int_floor_frac * e_int_c`, default `0.25`).
+    pub e_int_floor_frac: f64,
+    /// Whether to also verify `eos.pressure(&u_intr_trial) > 0` (useful for
+    /// non-ideal / thermally-perfect EOS with non-zero reference energy;
+    /// defaults to `true`).
+    pub check_eos_pressure: bool,
+}
+
+impl Default for PorousPositivityConfig {
+    fn default() -> Self {
+        Self {
+            rho_floor_frac: 0.25,
+            e_int_floor_frac: 0.25,
+            check_eos_pressure: true,
+        }
+    }
+}
+
+/// Per-stage and cumulative diagnostics recorded by
+/// [`porous_positivity_pre_update_system`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PorousPositivityStats {
+    /// Number of owned cells limited (`α_c < 1.0`) on the most recent RK stage.
+    pub stage_limited_cells: usize,
+    /// Minimum scaling factor `α_c ∈ [0, 1]` applied on the most recent RK stage.
+    pub stage_min_alpha: f64,
+    /// Cumulative number of `(cell, stage)` limit events since startup.
+    pub total_limited_cell_stages: u64,
+    /// Minimum scaling factor `α_c` observed across all stages since startup.
+    pub global_min_alpha: f64,
+}
+
+impl Default for PorousPositivityStats {
+    fn default() -> Self {
+        Self {
+            stage_limited_cells: 0,
+            stage_min_alpha: 1.0,
+            total_limited_cell_stages: 0,
+            global_min_alpha: 1.0,
+        }
+    }
+}
+
+/// `MeshScheduleSet::PreUpdate` system: cell-local positivity-preserving RHS
+/// limiter guaranteeing `ρ > 0` and `e_int > 0` (and `p > 0`) on every RK
+/// stage without altering benign cells or steady-state fixed points.
+#[allow(clippy::too_many_arguments)]
+pub fn porous_positivity_pre_update_system<M: FvMesh>(
+    mesh: Res<M>,
+    reg: Res<FieldRegistry>,
+    solver: Res<SolverState>,
+    cfg: Res<PorousPositivityConfig>,
+    eos: Option<Res<EosResource>>,
+    mut stats: Option<ResMut<PorousPositivityStats>>,
+) {
+    let dt = solver.dt;
+    if dt <= 0.0 || !dt.is_finite() {
+        return;
+    }
+    let mut state = reg.expect_mut::<CfdState>("CfdState not registered");
+    let por_opt = reg.get::<PorosityField>();
+    let eos_ref = if cfg.check_eos_pressure {
+        eos.as_deref().map(|e| &*e.0)
+    } else {
+        None
+    };
+
+    let n_total = mesh.n_cells_total();
+    let mut stage_limited = 0usize;
+    let mut stage_min_alpha = 1.0f64;
+
+    for c in 0..n_total {
+        if !mesh.is_local_cell(c) {
+            continue;
+        }
+        let u_c = state.u[c];
+        let du = state.rhs[c] * dt;
+        let mut alpha = positivity_preserving_increment_scale(
+            &u_c,
+            &du,
+            cfg.rho_floor_frac,
+            cfg.e_int_floor_frac,
+        );
+
+        if let Some(eos_r) = eos_ref {
+            let eps = por_opt
+                .as_deref()
+                .and_then(|p| p.eps.get(c).copied())
+                .unwrap_or(1.0)
+                .max(1e-12);
+            let inv_eps = 1.0 / eps;
+            let mut u_trial = if alpha == 1.0 {
+                u_c + du
+            } else {
+                u_c + du * alpha
+            };
+            if u_trial.rho > 0.0 {
+                let p_trial = eos_r.pressure(&(u_trial * inv_eps));
+                if !(p_trial > 0.0 && p_trial.is_finite()) {
+                    for _ in 0..16 {
+                        alpha *= 0.5;
+                        u_trial = u_c + du * alpha;
+                        let p_t = eos_r.pressure(&(u_trial * inv_eps));
+                        if p_t > 0.0 && p_t.is_finite() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if alpha < 1.0 {
+            state.rhs[c] = state.rhs[c] * alpha;
+            stage_limited += 1;
+            if alpha < stage_min_alpha {
+                stage_min_alpha = alpha;
+            }
+        }
+    }
+
+    if let Some(st) = stats.as_deref_mut() {
+        st.stage_limited_cells = stage_limited;
+        st.stage_min_alpha = stage_min_alpha;
+        st.total_limited_cell_stages += stage_limited as u64;
+        if stage_min_alpha < st.global_min_alpha {
+            st.global_min_alpha = stage_min_alpha;
+        }
+    }
+}
+
+/// Plugin registering [`PorousPositivityConfig`], [`PorousPositivityStats`],
+/// and [`porous_positivity_pre_update_system`] in `MeshScheduleSet::PreUpdate`
+/// strictly after all porous preconditioning and LTS systems.
+pub struct PorousPositivityPlugin<M: FvMesh> {
+    /// Positivity limiter configuration.
+    pub config: PorousPositivityConfig,
+    _marker: PhantomData<M>,
+}
+
+impl<M: FvMesh> Default for PorousPositivityPlugin<M> {
+    fn default() -> Self {
+        Self::new(PorousPositivityConfig::default())
+    }
+}
+
+impl<M: FvMesh> PorousPositivityPlugin<M> {
+    /// Construct with the given [`PorousPositivityConfig`].
+    pub fn new(config: PorousPositivityConfig) -> Self {
+        Self {
+            config,
+            _marker: PhantomData,
+        }
+    }
+}
+
+impl<M: FvMesh> Plugin for PorousPositivityPlugin<M> {
+    fn build(&self, app: &mut App) {
+        app.add_resource(self.config);
+        app.add_resource(PorousPositivityStats::default());
+        app.add_update_system(
+            porous_positivity_pre_update_system::<M>
+                .label(POROUS_POSITIVITY_PRE_UPDATE_LABEL)
+                .after(crate::quasi_steady::DUAL_TIME_PRE_UPDATE_LABEL)
+                .after(crate::heat::POINT_IMPLICIT_LTNE_PRE_UPDATE_LABEL)
+                .after(crate::drag::POINT_IMPLICIT_DRAG_PRE_UPDATE_LABEL)
+                .after(crate::quasi_steady::DARCY_PRESSURE_SMOOTHER_LABEL)
+                .after(crate::axisym::AXISYM_LTS_PRE_UPDATE_LABEL)
+                .after(crate::viscous_porous::SOLID_CELL_DIFFUSIVE_PRECOND_LABEL),
+            MeshScheduleSet::PreUpdate,
         );
     }
 }
