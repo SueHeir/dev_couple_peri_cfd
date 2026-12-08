@@ -383,6 +383,7 @@ impl ViscousPorousSoaBuffers {
 
     /// Populate intrinsic primitives, transport coefficients, and interior
     /// centred velocity gradients in place with zero heap allocations.
+    #[allow(clippy::too_many_arguments)]
     fn populate_cell_states<M: StructuredMesh, E: Eos + ?Sized>(
         &mut self,
         mesh: &M,

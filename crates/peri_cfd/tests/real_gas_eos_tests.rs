@@ -344,8 +344,8 @@ fn porous_viscous_conduction_matches_real_gas_cp_and_unscales_intrinsic_density(
             ViscousPorosityScaling::FaceEps,
             &mut bufs,
         );
-        for c in 0..n {
-            assert_eq!(state.rhs[c].rho_e, rhs_first[c].rho_e);
+        for (r_now, r_prev) in state.rhs.iter().zip(rhs_first.iter()) {
+            assert_eq!(r_now.rho_e, r_prev.rho_e);
         }
 
         // Check an interior cell against exact discrete Fourier divergence
