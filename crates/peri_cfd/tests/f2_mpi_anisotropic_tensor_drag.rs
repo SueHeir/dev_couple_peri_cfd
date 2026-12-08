@@ -550,4 +550,5 @@ fn mpi_anisotropic_tensor_drag_invariance_1_2_4_ranks() {
             );
         }
     }
+    grass_mpi::finalize_mpi();
 }

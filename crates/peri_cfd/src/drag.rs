@@ -1697,6 +1697,74 @@ impl PermeabilityLaw {
         }
     }
 
+    /// Global 3×3 symmetric tangent drag conductance tensor
+    /// `B_tan(u_rel) = R diag(β_{D,d} + 2 s b_d) R^T` [kg/(m³·s)] in compact
+    /// symmetric order `[xx, yy, zz, xy, xz, yz]` used by point-implicit drag
+    /// preconditioning.
+    ///
+    /// For isotropic laws this reduces identically to
+    /// `β_tan = ε² μ / K + 2 ε³ ρ β_F |u_rel|` on the diagonal with zero
+    /// off-diagonals.
+    #[inline]
+    pub fn beta_df_tangent_tensor_global(
+        &self,
+        eps: f64,
+        rho: f64,
+        mu: f64,
+        u_rel: Vec3,
+    ) -> [f64; 6] {
+        let eps = eps.clamp(1e-6, 1.0);
+        let eps2 = eps * eps;
+        if !self.is_anisotropic() {
+            let speed = (u_rel[0] * u_rel[0] + u_rel[1] * u_rel[1] + u_rel[2] * u_rel[2]).sqrt();
+            let (inv_k, beta_f) = self.inv_k_and_beta_f(eps);
+            let beta_tan = eps2 * mu * inv_k + 2.0 * eps2 * eps * rho * beta_f * speed;
+            return [beta_tan, beta_tan, beta_tan, 0.0, 0.0, 0.0];
+        }
+        let (inv_k, beta_f) = self.inv_k_and_beta_f_tensor(eps);
+        let eps3_rho = eps2 * eps * rho;
+        let bd = [
+            eps2 * mu * inv_k[0],
+            eps2 * mu * inv_k[1],
+            eps2 * mu * inv_k[2],
+        ];
+        let bi = [
+            eps3_rho * beta_f[0],
+            eps3_rho * beta_f[1],
+            eps3_rho * beta_f[2],
+        ];
+        let b_forch = anisotropic_forchheimer_b(bi);
+        match self.principal_rotation() {
+            Some(rot) if !rot.is_identity() => {
+                let u_loc = rot.to_local(u_rel);
+                let s = (b_forch[0] * u_loc[0] * u_loc[0]
+                    + b_forch[1] * u_loc[1] * u_loc[1]
+                    + b_forch[2] * u_loc[2] * u_loc[2])
+                    .sqrt();
+                let beta_loc = [
+                    bd[0] + 2.0 * s * b_forch[0],
+                    bd[1] + 2.0 * s * b_forch[1],
+                    bd[2] + 2.0 * s * b_forch[2],
+                ];
+                rot.rotate_diag_tensor(beta_loc)
+            }
+            _ => {
+                let s = (b_forch[0] * u_rel[0] * u_rel[0]
+                    + b_forch[1] * u_rel[1] * u_rel[1]
+                    + b_forch[2] * u_rel[2] * u_rel[2])
+                    .sqrt();
+                [
+                    bd[0] + 2.0 * s * b_forch[0],
+                    bd[1] + 2.0 * s * b_forch[1],
+                    bd[2] + 2.0 * s * b_forch[2],
+                    0.0,
+                    0.0,
+                    0.0,
+                ]
+            }
+        }
+    }
+
     /// Bulk interphase drag force density `f_d` [N/m³] for global relative
     /// velocity `u_rel = u_g - u_s`.
     #[inline]
@@ -2292,6 +2360,58 @@ impl InterphaseForceField {
         let p = self.total_step_pgrad();
         [d[0] + p[0], d[1] + p[1], d[2] + p[2]]
     }
+
+    /// Whether cell-local deposited drag conductance `gamma_cell*` columns have
+    /// been populated for at least `n_cells` cells.
+    #[inline]
+    pub fn has_deposited_gamma_cell(&self, n_cells: usize) -> bool {
+        self.scratch.gamma_cell_valid && self.scratch.gamma_cell.len() >= n_cells
+    }
+
+    /// Read the deposited cell-local 3×3 symmetric drag conductance tensor
+    /// `[γ_xx, γ_yy, γ_zz, γ_xy, γ_xz, γ_yz]` [kg/(m³·s)] for cell `c`.
+    #[inline]
+    pub fn deposited_gamma_cell_tensor(&self, c: usize) -> [f64; 6] {
+        [
+            self.scratch.gamma_cell[c],
+            self.scratch.gamma_cell_y[c],
+            self.scratch.gamma_cell_z[c],
+            self.scratch.gamma_cell_xy[c],
+            self.scratch.gamma_cell_xz[c],
+            self.scratch.gamma_cell_yz[c],
+        ]
+    }
+
+    /// Copy deposited cell-local drag conductance SoA columns into
+    /// `self.scratch` without heap allocation once sized.
+    #[cfg(feature = "mpi-routing")]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn copy_gamma_cell_from_slices(
+        &mut self,
+        xx: &[f64],
+        yy: &[f64],
+        zz: &[f64],
+        xy: &[f64],
+        xz: &[f64],
+        yz: &[f64],
+    ) {
+        let n = xx.len();
+        if self.scratch.gamma_cell.len() != n {
+            self.scratch.gamma_cell.resize(n, 0.0);
+            self.scratch.gamma_cell_y.resize(n, 0.0);
+            self.scratch.gamma_cell_z.resize(n, 0.0);
+            self.scratch.gamma_cell_xy.resize(n, 0.0);
+            self.scratch.gamma_cell_xz.resize(n, 0.0);
+            self.scratch.gamma_cell_yz.resize(n, 0.0);
+        }
+        self.scratch.gamma_cell.copy_from_slice(xx);
+        self.scratch.gamma_cell_y.copy_from_slice(yy);
+        self.scratch.gamma_cell_z.copy_from_slice(zz);
+        self.scratch.gamma_cell_xy.copy_from_slice(xy);
+        self.scratch.gamma_cell_xz.copy_from_slice(xz);
+        self.scratch.gamma_cell_yz.copy_from_slice(yz);
+        self.scratch.gamma_cell_valid = true;
+    }
 }
 
 /// Summary returned by [`assemble_darcy_forchheimer_exchange`].
@@ -2465,8 +2585,12 @@ pub struct DragScratchBuffers {
     /// 3×3 SPD [`DragIntegration::CellExactPointImplicit`].
     pub gamma_cell_xz: Vec<f64>,
     /// Cell-local cumulative off-diagonal `γ_{c,yz}` [kg/(m³·s)] for rotated
-    /// 3×3 SPD [`DragIntegration::CellExactPointImplicit`].
+    /// 3×3 SPD [`DragIntegration::CellExactPointImplicit`] and deposited
+    /// point-implicit drag preconditioning.
     pub gamma_cell_yz: Vec<f64>,
+    /// Whether `gamma_cell*` holds freshly deposited cell-local drag
+    /// conductance from the latest drag assembly pass.
+    pub gamma_cell_valid: bool,
     /// Reusable per-stage point-force buffer for [`darcy_forchheimer_source_system`].
     pub stage_forces: Vec<PointForce>,
 
@@ -2580,11 +2704,13 @@ impl DragScratchBuffers {
                 self.gamma_cell_yz.fill(0.0);
             }
         }
+        self.gamma_cell_valid = false;
     }
 
     /// Ensure coupled multi-cell `PointImplicit` SoA cell and point buffers have
     /// sufficient length without reallocating once sized.
     pub(crate) fn prepare_coupled_pi(&mut self, n_cells: usize, n_pts: usize) {
+        self.gamma_cell_valid = false;
         if self.drag_rhs_u.len() != n_cells {
             self.drag_rhs_u.resize(n_cells, 0.0);
             self.drag_rhs_v.resize(n_cells, 0.0);
@@ -2700,7 +2826,7 @@ pub fn assemble_darcy_forchheimer_exchange_global_sharpened(
     out_forces: &mut Vec<PointForce>,
 ) -> DragExchangeTotals {
     let mut scratch = DragScratchBuffers::default();
-    assemble_darcy_forchheimer_exchange_global_sharpened_with_scratch(
+    assemble_darcy_forchheimer_exchange_inner(
         mesh,
         global,
         state,
@@ -2712,13 +2838,15 @@ pub fn assemble_darcy_forchheimer_exchange_global_sharpened(
         drag_cfg,
         dt,
         phi_threshold,
+        false,
         &mut scratch,
         out_forces,
     )
 }
 
 /// Allocation-free variant of [`assemble_darcy_forchheimer_exchange_global_sharpened`]
-/// that reuses flat SoA columns inside `scratch`.
+/// that reuses flat SoA columns inside `scratch` and populates deposited
+/// cell-local tangent drag conductance `gamma_cell*`.
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_darcy_forchheimer_exchange_global_sharpened_with_scratch(
     mesh: &UniformMesh,
@@ -2732,6 +2860,41 @@ pub fn assemble_darcy_forchheimer_exchange_global_sharpened_with_scratch(
     drag_cfg: DragConfig,
     dt: f64,
     phi_threshold: f64,
+    scratch: &mut DragScratchBuffers,
+    out_forces: &mut Vec<PointForce>,
+) -> DragExchangeTotals {
+    assemble_darcy_forchheimer_exchange_inner(
+        mesh,
+        global,
+        state,
+        porosity,
+        eos,
+        points,
+        permeability,
+        porosity_cfg,
+        drag_cfg,
+        dt,
+        phi_threshold,
+        true,
+        scratch,
+        out_forces,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn assemble_darcy_forchheimer_exchange_inner(
+    mesh: &UniformMesh,
+    global: &GlobalUniformGrid,
+    state: &mut CfdState,
+    porosity: &PorosityField,
+    eos: &dyn Eos,
+    points: &[PeriPoint],
+    permeability: &PointPermeability,
+    porosity_cfg: PorosityConfig,
+    drag_cfg: DragConfig,
+    dt: f64,
+    phi_threshold: f64,
+    populate_gamma_cell: bool,
     scratch: &mut DragScratchBuffers,
     out_forces: &mut Vec<PointForce>,
 ) -> DragExchangeTotals {
@@ -2767,7 +2930,11 @@ pub fn assemble_darcy_forchheimer_exchange_global_sharpened_with_scratch(
 
     // Buffer drag sinks during point-implicit assembly so every point reads the
     // uncontaminated pre-drag inviscid RHS `state.rhs` regardless of point order.
-    scratch.prepare_cells(n_cells, use_point_implicit, use_cell_exact);
+    // Always prepare `gamma_cell*` so `PointImplicitDragPrecondPlugin` and
+    // Darcy-diffusion-aware preconditioners can consume exact deposited
+    // cell-local drag conductance from `PointPermeability::laws`.
+    let need_gamma = use_cell_exact || populate_gamma_cell;
+    scratch.prepare_cells(n_cells, use_point_implicit, need_gamma);
 
     // Pass 1 (cell-exact point-implicit): accumulate exact cell-local drag
     // conductance `gamma_cell[c] = Σ_p (w̃_{p,c} / V_c) v_bulk_p β_{p,c}` so
@@ -3056,10 +3223,30 @@ pub fn assemble_darcy_forchheimer_exchange_global_sharpened_with_scratch(
                 0.0
             };
 
-            // 3. Deposit exact equal-and-opposite drag sink into CFD cells.
+            // 3. Deposit exact equal-and-opposite drag sink into CFD cells and
+            //    (when reusing scratch) accumulate deposited cell-local tangent
+            //    drag conductance `gamma_cell[c] = Σ_p (w_{p,c} / V_c) v_bulk_p B_tan,p`.
+            let beta_tan = if populate_gamma_cell {
+                let u_rel_tan = [u_g[0] - p.vel[0], u_g[1] - p.vel[1], u_g[2] - p.vel[2]];
+                law.beta_df_tangent_tensor_global(eps, rho, drag_cfg.viscosity, u_rel_tan)
+            } else {
+                [0.0; 6]
+            };
             for &(c, w) in &stencil_cells[..n_stencil] {
+                if w <= 0.0 {
+                    continue;
+                }
                 let inv_vc = 1.0 / mesh.cell_volume(c);
                 let w_inv_v = w * inv_vc;
+                if populate_gamma_cell {
+                    let g_fac = w_inv_v * v_bulk;
+                    scratch.gamma_cell[c] += g_fac * beta_tan[0];
+                    scratch.gamma_cell_y[c] += g_fac * beta_tan[1];
+                    scratch.gamma_cell_z[c] += g_fac * beta_tan[2];
+                    scratch.gamma_cell_xy[c] += g_fac * beta_tan[3];
+                    scratch.gamma_cell_xz[c] += g_fac * beta_tan[4];
+                    scratch.gamma_cell_yz[c] += g_fac * beta_tan[5];
+                }
                 if use_point_implicit {
                     scratch.drag_rhs_u[c] += f_drag[0] * w_inv_v;
                     scratch.drag_rhs_v[c] += f_drag[1] * w_inv_v;
@@ -3103,6 +3290,8 @@ pub fn assemble_darcy_forchheimer_exchange_global_sharpened_with_scratch(
             state.rhs[c].rho_e -= scratch.drag_rhs_e[c];
         }
     }
+
+    scratch.gamma_cell_valid = need_gamma;
 
     totals
 }
@@ -4255,6 +4444,7 @@ pub fn point_implicit_drag_pre_update_system<M: FvMesh>(
     solver: Res<SolverState>,
     drag_cfg: Res<DragConfig>,
     law: Res<DragPrecondLaw>,
+    forces: Option<Res<InterphaseForceField>>,
     qs_bufs: Option<Res<QuasiSteadySoaBuffers>>,
 ) {
     let dt = solver.dt;
@@ -4288,9 +4478,83 @@ pub fn point_implicit_drag_pre_update_system<M: FvMesh>(
         None
     };
 
-    let eps_slice = por.eps.as_slice();
     let u_slice = state.u.as_slice();
     let rhs_slice = state.rhs.as_mut_slice();
+
+    // Fast allocation-free SoA path: when `DarcyForchheimerPlugin` has deposited
+    // cell-local tangent drag conductance `gamma_cell*` from `PointPermeability::laws`,
+    // use it directly. This honors spatially varying per-point laws (such as
+    // per-point `PermeabilityLaw::Constant` slip laws) and eliminates the
+    // B-spline boundary-cell over-damping factor where `phi_c` is a partial
+    // stencil weight.
+    if let Some(f_res) = forces
+        .as_deref()
+        .filter(|f| f.has_deposited_gamma_cell(n_total))
+    {
+        let g_xx = f_res.scratch.gamma_cell.as_slice();
+        let g_yy = f_res.scratch.gamma_cell_y.as_slice();
+        let g_zz = f_res.scratch.gamma_cell_z.as_slice();
+        let g_xy = f_res.scratch.gamma_cell_xy.as_slice();
+        let g_xz = f_res.scratch.gamma_cell_xz.as_slice();
+        let g_yz = f_res.scratch.gamma_cell_yz.as_slice();
+
+        for c in 0..n_total {
+            if !mesh.is_local_cell(c) {
+                continue;
+            }
+            let xx = g_xx[c];
+            let yy = g_yy[c];
+            let zz = g_zz[c];
+            if !(xx > 0.0 || yy > 0.0 || zz > 0.0)
+                || !xx.is_finite()
+                || !yy.is_finite()
+                || !zz.is_finite()
+            {
+                continue;
+            }
+            let u_bulk = u_slice[c];
+            if u_bulk.rho <= 0.0 || !u_bulk.rho.is_finite() {
+                continue;
+            }
+            let inv_rho_bulk = 1.0 / u_bulk.rho;
+            let lts = lts_slice.map_or(1.0, |s| s[c]);
+            let dt_c = dt * lts;
+            let sigma = if use_pi { a0 * dt_c / dt_solid } else { 0.0 };
+            let scale_fac = (dt_c * inv_rho_bulk) / (1.0 + sigma);
+
+            let xy = g_xy[c];
+            let xz = g_xz[c];
+            let yz = g_yz[c];
+            let diag_scale = (xx + yy + zz).max(1.0);
+            if xy.abs() > 1.0e-14 * diag_scale
+                || xz.abs() > 1.0e-14 * diag_scale
+                || yz.abs() > 1.0e-14 * diag_scale
+            {
+                let alpha_sym = [
+                    scale_fac * xx,
+                    scale_fac * yy,
+                    scale_fac * zz,
+                    scale_fac * xy,
+                    scale_fac * xz,
+                    scale_fac * yz,
+                ];
+                rhs_slice[c] =
+                    apply_point_implicit_drag_precond_tensor(rhs_slice[c], &u_bulk, alpha_sym);
+            } else if (xx - yy).abs() <= 1.0e-14 * diag_scale
+                && (xx - zz).abs() <= 1.0e-14 * diag_scale
+            {
+                rhs_slice[c] =
+                    apply_point_implicit_drag_precond(rhs_slice[c], &u_bulk, scale_fac * xx);
+            } else {
+                let alpha_drag = [scale_fac * xx, scale_fac * yy, scale_fac * zz];
+                rhs_slice[c] =
+                    apply_point_implicit_drag_precond_anisotropic(rhs_slice[c], &u_bulk, alpha_drag);
+            }
+        }
+        return;
+    }
+
+    let eps_slice = por.eps.as_slice();
 
     for c in 0..n_total {
         if !mesh.is_local_cell(c) {
@@ -4389,13 +4653,25 @@ pub struct PointImplicitDragPrecondPlugin<M: FvMesh> {
 }
 
 impl<M: FvMesh> PointImplicitDragPrecondPlugin<M> {
-    /// Create a new [`PointImplicitDragPrecondPlugin`] for the given
-    /// [`PermeabilityLaw`].
+    /// Create a new [`PointImplicitDragPrecondPlugin`] for the given fallback
+    /// [`PermeabilityLaw`]. When [`DarcyForchheimerPlugin`] is registered on
+    /// the same CFD App, the preconditioner automatically uses the deposited
+    /// cell-local tangent drag conductance `gamma_cell` from
+    /// [`PointPermeability::laws`] and only falls back to `law` when no
+    /// deposited conductance is present.
     pub fn new(law: PermeabilityLaw) -> Self {
         Self {
             law,
             _marker: PhantomData,
         }
+    }
+
+    /// Create a [`PointImplicitDragPrecondPlugin`] that relies purely on the
+    /// deposited cell-local drag conductance `gamma_cell` populated by
+    /// [`DarcyForchheimerPlugin`] from [`PointPermeability::laws`] (with a
+    /// [`PermeabilityLaw::Zero`] fallback when no drag assembly is active).
+    pub fn from_deposited() -> Self {
+        Self::new(PermeabilityLaw::Zero)
     }
 }
 

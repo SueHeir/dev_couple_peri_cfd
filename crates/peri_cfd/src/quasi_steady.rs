@@ -59,7 +59,7 @@ use grass_scheduler::prelude::*;
 use grass_scheduler::{Res, ResMut};
 
 #[cfg(feature = "mpi-routing")]
-use grass_mpi::{CommBackend, CommResource};
+use grass_mpi::{CommBackend, CommResource, SendRecvOp};
 
 use crate::deposit::{
     deposit_solid_fraction_global, DepositionStats, GlobalUniformGrid, PeriPointSet,
@@ -67,14 +67,17 @@ use crate::deposit::{
 };
 #[cfg(not(feature = "mpi-routing"))]
 use crate::drag::darcy_forchheimer_source_system;
-use crate::drag::{DragConfig, InterphaseForceField, PointPermeability};
+use crate::drag::{
+    DragConfig, DragPrecondLaw, InterphaseForceField, PointPermeability,
+    POINT_IMPLICIT_DRAG_PRE_UPDATE_LABEL,
+};
 use crate::euler_porous::IntrinsicLimiter;
 #[cfg(not(feature = "mpi-routing"))]
 use crate::heat::compute_heat_exchange_system;
 use crate::heat::{
     cfd_energy_source_system, export_peri_points_thermal, import_heat_exchange,
     CfdEnergySourceField, HeatExchangeConfig, HeatTransferCorrelation, InterphaseHeatTransfer,
-    PeriPointThermal,
+    PeriPointThermal, POINT_IMPLICIT_LTNE_PRE_UPDATE_LABEL,
 };
 use crate::interp::InterpolatedGasField;
 use crate::mpi_util::CommHandle;
@@ -162,6 +165,20 @@ pub struct WeissSmithPrecondConfig {
     /// Relative Tikhonov regularization for the `m × m` Anderson normal
     /// equations (default `1e-10`).
     pub anderson_reg: f64,
+    /// When `true`, include a cell-local viscous and Darcy-stiffness Peclet
+    /// cutoff in `β²` (`U_r = min(c, max(|u|, U_min, M_cut c, μ/(ρ h), c St_D/(1 + St_D)))`)
+    /// so low-pressure, low-Mach porous flows do not over-damp Darcy pressure
+    /// diffusion or viscous cell-Peclet modes (default `false`).
+    pub darcy_peclet_cutoff: bool,
+    /// Target implicit Darcy pressure-diffusion CFL number for the optional
+    /// ADI / tridiagonal pressure-diffusion residual smoother in `PreUpdate`
+    /// (`0.0` disables the smoother; typical values `10.0..=200.0` for
+    /// low-pressure, low-Mach stiff Darcy porous flows; default `0.0`).
+    pub darcy_pressure_smoother_cfl: f64,
+    /// Upper bound on the per-cell pressure-diffusion timestep amplification
+    /// factor `η_c >= 1.0` used by the tridiagonal pressure-diffusion smoother
+    /// (default `100.0`).
+    pub darcy_pressure_smoother_max_eta: f64,
 }
 
 impl Default for WeissSmithPrecondConfig {
@@ -175,6 +192,9 @@ impl Default for WeissSmithPrecondConfig {
             anderson_depth: 8,
             anderson_interval: 10,
             anderson_reg: 1e-10,
+            darcy_peclet_cutoff: false,
+            darcy_pressure_smoother_cfl: 0.0,
+            darcy_pressure_smoother_max_eta: 100.0,
         }
     }
 }
@@ -253,6 +273,66 @@ pub fn weiss_smith_beta_sq(speed_sq: f64, c: f64, cfg: &WeissSmithPrecondConfig)
     let u_r = u_mag
         .max(cfg.min_velocity.max(0.0))
         .max(m_cut * c_safe)
+        .min(c_safe);
+    let beta = (u_r / c_safe).clamp(1e-4, 1.0);
+    beta * beta
+}
+
+/// Compute the Weiss–Smith preconditioning parameter `β² = (U_r / c)² ∈ (0, 1]`
+/// augmented with the cell-local viscous and Darcy-stiffness Peclet cutoff
+/// (Venkateswaran & Merkle 1999; Darcy-damped acoustic dispersion).
+///
+/// - Viscous diffusion speed `u_visc = μ / (ρ h)` prevents under-damping cell
+///   viscous modes at low pressure (`p ~ 10²–10³ Pa`).
+/// - Darcy-diffusion Peclet cutoff `β_Darcy = St_D / (1 + St_D²)` with
+///   `St_D = γ_cell h / (ε ρ c)` vanishes in pure gas (`St_D -> 0`), peaks at
+///   critical damping (`St_D = 1`), and asymptotically equals the exact Darcy
+///   pressure-diffusion Mach number `D_p / (c h) = 1 / St_D` for stiff porous
+///   cells (`St_D >> 1`), preserving large low-Mach pseudo-timesteps while
+///   stabilizing Darcy pressure diffusion.
+///
+/// Reduces identically to [`weiss_smith_beta_sq`] when `cfg.darcy_peclet_cutoff`
+/// is `false` or when `mu <= 0` and `gamma_cell <= 0`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn weiss_smith_beta_sq_darcy_viscous(
+    speed_sq: f64,
+    c: f64,
+    rho_intr: f64,
+    eps: f64,
+    h_cell: f64,
+    mu: f64,
+    gamma_cell: f64,
+    cfg: &WeissSmithPrecondConfig,
+) -> f64 {
+    if !cfg.darcy_peclet_cutoff {
+        return weiss_smith_beta_sq(speed_sq, c, cfg);
+    }
+    let c_safe = c.max(1e-12);
+    let m_cut = cfg.min_mach.clamp(1e-4, 1.0);
+    let u_mag = speed_sq.max(0.0).sqrt();
+    let h_safe = h_cell.max(1e-30);
+    let rho_safe = rho_intr.max(1e-30);
+    let eps_safe = eps.max(1e-12);
+
+    let u_visc = if mu > 0.0 && h_cell > 0.0 && rho_intr > 0.0 {
+        mu / (rho_safe * h_safe)
+    } else {
+        0.0
+    };
+    let u_darcy = if gamma_cell > 0.0 && h_cell > 0.0 {
+        let st_d = (gamma_cell * h_safe) / (eps_safe * rho_safe * c_safe);
+        let beta_darcy = st_d / (1.0 + st_d * st_d);
+        beta_darcy * c_safe
+    } else {
+        0.0
+    };
+
+    let u_r = u_mag
+        .max(cfg.min_velocity.max(0.0))
+        .max(m_cut * c_safe)
+        .max(u_visc)
+        .max(u_darcy)
         .min(c_safe);
     let beta = (u_r / c_safe).clamp(1e-4, 1.0);
     beta * beta
@@ -614,6 +694,67 @@ pub struct QuasiSteadySoaBuffers {
     pub prev_eps: Vec<f64>,
     /// Whether `PorosityField` has been populated by a prior advance/deposition.
     pub has_deposited_eps: bool,
+
+    // Flat SoA scratch columns for the Darcy-diffusion-aware implicit
+    // tridiagonal pressure-diffusion smoother (allocation-free after first use).
+    pub dps_rp: Vec<f64>,
+    pub dps_eta: Vec<f64>,
+    pub dps_dt_diff: Vec<f64>,
+    pub dps_sigma_diff: Vec<f64>,
+    pub dps_diff_x: Vec<f64>,
+    pub dps_diff_y: Vec<f64>,
+    pub dps_diff_z: Vec<f64>,
+    pub dps_c2: Vec<f64>,
+    pub dps_ux: Vec<f64>,
+    pub dps_uy: Vec<f64>,
+    pub dps_uz: Vec<f64>,
+    pub dps_h_tot: Vec<f64>,
+    pub dps_sub: Vec<f64>,
+    pub dps_diag: Vec<f64>,
+    pub dps_sup: Vec<f64>,
+    pub dps_rhs: Vec<f64>,
+    pub dps_cprime: Vec<f64>,
+    pub dps_y: Vec<f64>,
+    pub dps_v: Vec<f64>,
+    pub dps_w: Vec<f64>,
+    #[cfg(feature = "mpi-routing")]
+    pub dps_halo_send: Vec<f64>,
+    #[cfg(feature = "mpi-routing")]
+    pub dps_halo_recv: Vec<f64>,
+    #[cfg(feature = "mpi-routing")]
+    pub dps_line_y: Vec<f64>,
+    #[cfg(feature = "mpi-routing")]
+    pub dps_line_v: Vec<f64>,
+    #[cfg(feature = "mpi-routing")]
+    pub dps_line_w: Vec<f64>,
+    #[cfg(feature = "mpi-routing")]
+    pub dps_mpi_y0: Vec<f64>,
+    #[cfg(feature = "mpi-routing")]
+    pub dps_mpi_v0: Vec<f64>,
+    #[cfg(feature = "mpi-routing")]
+    pub dps_mpi_w0: Vec<f64>,
+    #[cfg(feature = "mpi-routing")]
+    pub dps_mpi_yn: Vec<f64>,
+    #[cfg(feature = "mpi-routing")]
+    pub dps_mpi_vn: Vec<f64>,
+    #[cfg(feature = "mpi-routing")]
+    pub dps_mpi_wn: Vec<f64>,
+    #[cfg(feature = "mpi-routing")]
+    pub dps_mpi_y0_tilde: Vec<f64>,
+    #[cfg(feature = "mpi-routing")]
+    pub dps_mpi_w0_tilde: Vec<f64>,
+    #[cfg(feature = "mpi-routing")]
+    pub dps_mpi_alpha_prev: Vec<f64>,
+    #[cfg(feature = "mpi-routing")]
+    pub dps_mpi_rhs_prev: Vec<f64>,
+    #[cfg(feature = "mpi-routing")]
+    pub dps_mpi_send: Vec<f64>,
+    #[cfg(feature = "mpi-routing")]
+    pub dps_mpi_recv: Vec<f64>,
+    #[cfg(feature = "mpi-routing")]
+    pub dps_mpi_xl: Vec<f64>,
+    #[cfg(feature = "mpi-routing")]
+    pub dps_mpi_xr: Vec<f64>,
 }
 
 impl QuasiSteadySoaBuffers {
@@ -710,6 +851,36 @@ impl QuasiSteadySoaBuffers {
             self.inv_hz[..n_total].fill(0.0);
         }
         self.geom_initialized = true;
+    }
+
+    /// Schedule label for [`darcy_pressure_smoother_pre_update_system`] in
+    /// `MeshScheduleSet::PreUpdate`.
+    pub fn ensure_dps_size(&mut self, n_cells: usize, max_line: usize) {
+        if self.dps_rp.len() != n_cells {
+            self.dps_rp.resize(n_cells, 0.0);
+            self.dps_eta.resize(n_cells, 1.0);
+            self.dps_dt_diff.resize(n_cells, 0.0);
+            self.dps_sigma_diff.resize(n_cells, 0.0);
+            self.dps_diff_x.resize(n_cells, 0.0);
+            self.dps_diff_y.resize(n_cells, 0.0);
+            self.dps_diff_z.resize(n_cells, 0.0);
+            self.dps_c2.resize(n_cells, 1.0);
+            self.dps_ux.resize(n_cells, 0.0);
+            self.dps_uy.resize(n_cells, 0.0);
+            self.dps_uz.resize(n_cells, 0.0);
+            self.dps_h_tot.resize(n_cells, 0.0);
+        }
+        let line_len = max_line.max(1);
+        if self.dps_sub.len() < line_len {
+            self.dps_sub.resize(line_len, 0.0);
+            self.dps_diag.resize(line_len, 1.0);
+            self.dps_sup.resize(line_len, 0.0);
+            self.dps_rhs.resize(line_len, 0.0);
+            self.dps_cprime.resize(line_len, 0.0);
+            self.dps_y.resize(line_len, 0.0);
+            self.dps_v.resize(line_len, 0.0);
+            self.dps_w.resize(line_len, 0.0);
+        }
     }
 
     /// Pre-size flat Anderson Acceleration SoA scratch and ring-buffer columns
@@ -1008,10 +1179,14 @@ impl QuasiSteadySoaBuffers {
 /// preconditioning is active, computes per-cell `β_c²`, global preconditioned
 /// pseudo-timestep `Δτ`, and optional cell-local pseudo-time step multipliers
 /// `Δτ_c / Δτ_global` in allocation-free SoA columns.
+#[allow(clippy::too_many_arguments)]
 pub fn precond_cfl_system<M: FvMesh>(
     mesh: Res<M>,
     reg: Res<FieldRegistry>,
     eos: Option<Res<EosResource>>,
+    drag_cfg: Option<Res<DragConfig>>,
+    drag_law: Option<Res<DragPrecondLaw>>,
+    forces: Option<Res<InterphaseForceField>>,
     mut solver: ResMut<SolverState>,
     mut bufs: ResMut<QuasiSteadySoaBuffers>,
     #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
@@ -1045,6 +1220,13 @@ pub fn precond_cfl_system<M: FvMesh>(
         })
         .max(1e-3);
 
+    let mu = drag_cfg.as_deref().map_or(0.0, |dc| dc.viscosity.max(0.0));
+    let phi_min = drag_cfg.as_deref().map_or(1e-6, |dc| dc.phi_min);
+    let deposited_forces = forces
+        .as_deref()
+        .filter(|f| f.has_deposited_gamma_cell(n_total));
+    let fallback_law = drag_law.as_deref();
+
     #[allow(unused_mut)]
     let mut dt_min = f64::INFINITY;
 
@@ -1068,7 +1250,44 @@ pub fn precond_cfl_system<M: FvMesh>(
         let q2 = ux * ux + uy * uy + uz * uz;
         let c_snd = eos.sound_speed(&u_intr).max(1e-12);
 
-        let beta_sq = weiss_smith_beta_sq(q2, c_snd, &ws);
+        let beta_sq = if ws.darcy_peclet_cutoff {
+            let inv_h_max = bufs.inv_hx[c].max(bufs.inv_hy[c]).max(bufs.inv_hz[c]);
+            let h_c = if inv_h_max > 0.0 {
+                1.0 / inv_h_max
+            } else {
+                0.0
+            };
+            let gamma_c = if let Some(f_res) = deposited_forces {
+                let g = f_res.deposited_gamma_cell_tensor(c);
+                g[0].max(g[1]).max(g[2]).max(0.0)
+            } else if let Some(law) = fallback_law {
+                if 1.0 - eps > phi_min && mu > 0.0 {
+                    let g = law.0.beta_df_tangent_tensor_global(
+                        eps,
+                        u_intr.rho,
+                        mu,
+                        [ux, uy, uz],
+                    );
+                    g[0].max(g[1]).max(g[2]).max(0.0)
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            weiss_smith_beta_sq_darcy_viscous(
+                q2,
+                c_snd,
+                u_intr.rho,
+                eps,
+                h_c,
+                mu,
+                gamma_c,
+                &ws,
+            )
+        } else {
+            weiss_smith_beta_sq(q2, c_snd, &ws)
+        };
         bufs.cell_beta_sq[c] = beta_sq;
 
         let lam_x = weiss_smith_max_wave_speed(ux, c_snd, beta_sq);
@@ -1264,6 +1483,860 @@ pub fn dual_time_pre_update_system<M: FvMesh>(
     }
 }
 
+/// Schedule label for [`darcy_pressure_smoother_pre_update_system`] in
+/// `MeshScheduleSet::PreUpdate`.
+///
+/// Runs strictly after [`DUAL_TIME_PRE_UPDATE_LABEL`],
+/// [`POINT_IMPLICIT_LTNE_PRE_UPDATE_LABEL`], and
+/// [`POINT_IMPLICIT_DRAG_PRE_UPDATE_LABEL`] when
+/// `WeissSmithPrecondConfig::darcy_pressure_smoother_cfl > 0.0`.
+pub const DARCY_PRESSURE_SMOOTHER_LABEL: &str = "peri_cfd_darcy_pressure_smoother";
+
+/// In-place single-RHS Thomas tridiagonal solver for a strictly diagonally
+/// dominant system `sub[i] x[i-1] + diag[i] x[i] + sup[i] x[i+1] = rhs[i]`
+/// of length `n` (`x` written into `out`). Zero heap allocations.
+#[inline]
+pub fn solve_tridiagonal_thomas_in_place(
+    n: usize,
+    sub: &[f64],
+    diag: &[f64],
+    sup: &[f64],
+    rhs: &[f64],
+    cprime: &mut [f64],
+    out: &mut [f64],
+) {
+    if n == 0 {
+        return;
+    }
+    let inv_b0 = 1.0 / diag[0].max(1e-30);
+    cprime[0] = if n > 1 { sup[0] * inv_b0 } else { 0.0 };
+    out[0] = rhs[0] * inv_b0;
+    for i in 1..n {
+        let denom = (diag[i] - sub[i] * cprime[i - 1]).max(1e-30);
+        let inv_d = 1.0 / denom;
+        cprime[i] = if i + 1 < n { sup[i] * inv_d } else { 0.0 };
+        out[i] = (rhs[i] - sub[i] * out[i - 1]) * inv_d;
+    }
+    for i in (0..n.saturating_sub(1)).rev() {
+        out[i] -= cprime[i] * out[i + 1];
+    }
+}
+
+/// Three-RHS local Thomas solve for exact MPI-partitioned tridiagonal
+/// substructuring (`A_r y = rhs`, `A_r v = -a0 e_0`, `A_r w = -cnm1 e_{n-1}`).
+#[cfg(feature = "mpi-routing")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn solve_tridiagonal_thomas_3rhs(
+    n: usize,
+    sub: &[f64],
+    diag: &[f64],
+    sup: &[f64],
+    rhs: &[f64],
+    a0: f64,
+    cnm1: f64,
+    cprime: &mut [f64],
+    y: &mut [f64],
+    v: &mut [f64],
+    w: &mut [f64],
+) {
+    if n == 0 {
+        return;
+    }
+    let inv_b0 = 1.0 / diag[0].max(1e-30);
+    cprime[0] = if n > 1 { sup[0] * inv_b0 } else { 0.0 };
+    y[0] = rhs[0] * inv_b0;
+    v[0] = (-a0) * inv_b0;
+    w[0] = if n == 1 { (-cnm1) * inv_b0 } else { 0.0 };
+    for i in 1..n {
+        let denom = (diag[i] - sub[i] * cprime[i - 1]).max(1e-30);
+        let inv_d = 1.0 / denom;
+        cprime[i] = if i + 1 < n { sup[i] * inv_d } else { 0.0 };
+        y[i] = (rhs[i] - sub[i] * y[i - 1]) * inv_d;
+        v[i] = (-sub[i] * v[i - 1]) * inv_d;
+        let w_rhs = if i + 1 == n { -cnm1 } else { 0.0 };
+        w[i] = (w_rhs - sub[i] * w[i - 1]) * inv_d;
+    }
+    for i in (0..n.saturating_sub(1)).rev() {
+        let cp = cprime[i];
+        y[i] -= cp * y[i + 1];
+        v[i] -= cp * v[i + 1];
+        w[i] -= cp * w[i + 1];
+    }
+}
+
+#[inline]
+fn harmonic_diff(a: f64, b: f64) -> f64 {
+    if a > 0.0 && b > 0.0 {
+        2.0 * a * b / (a + b)
+    } else {
+        0.0
+    }
+}
+
+/// `MeshScheduleSet::PreUpdate` system implementing the Darcy-diffusion-aware
+/// implicit ADI / tridiagonal pressure-diffusion residual smoother for
+/// low-pressure, low-Mach stiff porous flows.
+///
+/// Acts strictly on the scalar pressure residual subspace
+/// `R_p = w_p^T R` along `v_p = [1, u, v, w, H]^T`, solving the strictly
+/// diagonally dominant ADI tridiagonal operator
+/// `(I - Δτ_diff ∇·(D_lhs ∇)) R_p* = η_c R_p` on active porous cells while
+/// acting as the exact identity on pure-gas cells (`γ_cell == 0`).
+///
+/// Guarantees:
+/// 1. Exact steady-state and dual-time fixed-point preservation (`R == 0 => R* == 0`).
+/// 2. Zero perturbation of the velocity subspace (`r_mom - u r_rho` unchanged).
+/// 3. Exact 1/2/4-rank MPI decomposition invariance via exact partitioned
+///    tridiagonal substructuring along split axes.
+/// 4. Allocation-free SoA hot loops with no `f64` atomics.
+#[allow(clippy::too_many_arguments)]
+pub fn darcy_pressure_smoother_pre_update_system<M: StructuredMesh>(
+    mesh: Res<M>,
+    reg: Res<FieldRegistry>,
+    eos: Option<Res<EosResource>>,
+    solver: Res<SolverState>,
+    drag_cfg: Option<Res<DragConfig>>,
+    drag_law: Option<Res<DragPrecondLaw>>,
+    forces: Option<Res<InterphaseForceField>>,
+    mut bufs: ResMut<QuasiSteadySoaBuffers>,
+    #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
+) {
+    let LowMachPrecond::WeissSmith(ws) = bufs.active_precond else {
+        return;
+    };
+    if !(ws.darcy_pressure_smoother_cfl > 0.0 && ws.darcy_pressure_smoother_cfl.is_finite()) {
+        return;
+    }
+    let Some(eos_res) = eos else {
+        return;
+    };
+    let dt = solver.dt;
+    if dt <= 0.0 || !dt.is_finite() {
+        return;
+    }
+
+    let eos_ref: &dyn Eos = &*eos_res.0;
+    let mut state = reg.expect_mut::<CfdState>("CfdState not registered");
+    let por = reg.expect::<PorosityField>("PorosityField not registered");
+    let bufs = &mut *bufs;
+    let n_total = mesh.n_cells_total();
+    let [ni, nj, nk] = mesh.dims();
+    let ng = mesh.n_ghost();
+    let max_line = ni.max(nj).max(nk).max(1);
+
+    bufs.ensure_mesh_geometry(&*mesh);
+    bufs.ensure_dps_size(n_total, max_line);
+
+    let use_lts = ws.local_time_stepping && bufs.local_dt_scale.len() >= n_total;
+    let has_beta = bufs.cell_beta_sq.len() >= n_total;
+    let dt_solid = bufs.active_dt_solid;
+    let use_pi = dt_solid > 0.0
+        && bufs.has_u_n
+        && bufs.u_n_rho.len() >= n_total
+        && bufs.active_point_implicit_scale;
+    let a0 = bufs.active_alpha[0];
+    let cfl_diff = ws.darcy_pressure_smoother_cfl;
+    let eta_max = ws.darcy_pressure_smoother_max_eta.max(1.0);
+
+    let mu = drag_cfg.as_deref().map_or(0.0, |dc| dc.viscosity.max(0.0));
+    let phi_min = drag_cfg.as_deref().map_or(1e-6, |dc| dc.phi_min);
+    let deposited_forces = forces
+        .as_deref()
+        .filter(|f| f.has_deposited_gamma_cell(n_total));
+    let fallback_law = drag_law.as_deref();
+
+    bufs.dps_diff_x[..n_total].fill(0.0);
+    bufs.dps_diff_y[..n_total].fill(0.0);
+    bufs.dps_diff_z[..n_total].fill(0.0);
+
+    let mut any_active_local = false;
+
+    for c in 0..n_total {
+        if !mesh.is_local_cell(c) {
+            bufs.dps_rp[c] = 0.0;
+            bufs.dps_eta[c] = 1.0;
+            bufs.dps_dt_diff[c] = 0.0;
+            bufs.dps_sigma_diff[c] = 0.0;
+            continue;
+        }
+        let eps = por.eps.get(c).copied().unwrap_or(1.0).max(1e-12);
+        let u_intr = state.u[c] * (1.0 / eps);
+        if u_intr.rho <= 0.0 || !u_intr.rho.is_finite() {
+            bufs.dps_rp[c] = 0.0;
+            bufs.dps_eta[c] = 1.0;
+            bufs.dps_dt_diff[c] = 0.0;
+            bufs.dps_sigma_diff[c] = 0.0;
+            continue;
+        }
+        let inv_rho = 1.0 / u_intr.rho;
+        let ux = u_intr.rho_u * inv_rho;
+        let uy = u_intr.rho_v * inv_rho;
+        let uz = u_intr.rho_w * inv_rho;
+        let q2 = ux * ux + uy * uy + uz * uz;
+        let p = eos_ref.pressure(&u_intr).max(1e-30);
+        let c_snd = eos_ref.sound_speed(&u_intr).max(1e-12);
+        let c2 = c_snd * c_snd;
+        let gamma = (c2 * u_intr.rho / p).clamp(1.01, 3.0);
+        let e_int = u_intr.rho_e * inv_rho - 0.5 * q2;
+        let e_ideal = p * inv_rho / (gamma - 1.0);
+        let h_total = (u_intr.rho_e + p) * inv_rho;
+
+        let rhs = state.rhs[c];
+        let r_p = (gamma - 1.0)
+            * (rhs.rho_e
+                - (ux * rhs.rho_u + uy * rhs.rho_v + uz * rhs.rho_w)
+                + (0.5 * q2 - e_int + e_ideal) * rhs.rho);
+
+        bufs.dps_rp[c] = r_p;
+        bufs.dps_c2[c] = c2;
+        bufs.dps_ux[c] = ux;
+        bufs.dps_uy[c] = uy;
+        bufs.dps_uz[c] = uz;
+        bufs.dps_h_tot[c] = h_total;
+
+        let g_diag = if let Some(f_res) = deposited_forces {
+            let g = f_res.deposited_gamma_cell_tensor(c);
+            [g[0].max(0.0), g[1].max(0.0), g[2].max(0.0)]
+        } else if let Some(law) = fallback_law {
+            if 1.0 - eps > phi_min && mu > 0.0 {
+                let g = law.0.beta_df_tangent_tensor_global(
+                    eps,
+                    u_intr.rho,
+                    mu,
+                    [ux, uy, uz],
+                );
+                [g[0].max(0.0), g[1].max(0.0), g[2].max(0.0)]
+            } else {
+                [0.0; 3]
+            }
+        } else {
+            [0.0; 3]
+        };
+
+        let gamma_max = g_diag[0].max(g_diag[1]).max(g_diag[2]);
+        let inv_h_max = bufs.inv_hx[c].max(bufs.inv_hy[c]).max(bufs.inv_hz[c]);
+        if gamma_max <= 0.0 || !gamma_max.is_finite() || inv_h_max <= 0.0 {
+            bufs.dps_eta[c] = 1.0;
+            bufs.dps_dt_diff[c] = 0.0;
+            bufs.dps_sigma_diff[c] = 0.0;
+            continue;
+        }
+
+        let h_c = 1.0 / inv_h_max;
+        let st_d = (gamma_max * h_c) / (eps * u_intr.rho * c_snd);
+        let blend = (st_d * st_d) / (1.0 + st_d * st_d);
+        if blend <= 1e-6 {
+            bufs.dps_eta[c] = 1.0;
+            bufs.dps_dt_diff[c] = 0.0;
+            bufs.dps_sigma_diff[c] = 0.0;
+            continue;
+        }
+
+        let beta_sq = if has_beta { bufs.cell_beta_sq[c] } else { 1.0 };
+        let lts = if use_lts { bufs.local_dt_scale[c] } else { 1.0 };
+        let dt_c = dt * lts;
+        let sigma = if use_pi { a0 * dt_c / dt_solid } else { 0.0 };
+        let beta_eff_sq = if use_pi {
+            (beta_sq * (1.0 + sigma) / (1.0 + sigma * beta_sq)).clamp(1e-8, 1.0)
+        } else {
+            beta_sq
+        };
+        let dt_base = (beta_eff_sq * dt_c) / (1.0 + sigma);
+
+        // Isentropic Darcy pressure diffusivity upper bound per axis plus HLLC
+        // numerical pressure diffusivity `0.5 * c * h_d` for unconditional
+        // implicit stability.
+        let eps_rho_c2 = eps * u_intr.rho * c2;
+        let d_p_min = eps_rho_c2 / gamma_max;
+        let nu_d = (dt_base * d_p_min) * (inv_h_max * inv_h_max);
+        let eta_raw = if nu_d > 0.0 { cfl_diff / nu_d } else { 1.0 };
+
+        // Convective CFL cap on `dt_diff = eta * dt_base` so advective pressure
+        // transport remains stable at any Mach number.
+        let u_mag = q2.sqrt();
+        let dt_conv_cap = 0.5 * h_c / (u_mag + 1e-12);
+        let eta_conv = if dt_base > 0.0 {
+            (dt_conv_cap / dt_base).max(1.0)
+        } else {
+            1.0
+        };
+
+        // Positivity guard on cold-start / acoustic-jump transients: cap `eta`
+        // so the amplified cell pressure step never exceeds 20% of static
+        // pressure `p`, preventing negative pressure on initial discontinuities
+        // while allowing full amplification once velocity relaxes to Darcy balance.
+        let dp_step = (dt * r_p).abs();
+        let eta_pos = if dp_step > 0.0 {
+            (0.2 * p / dp_step).max(1.0)
+        } else {
+            eta_max
+        };
+
+        let eta_capped = eta_raw.min(eta_conv).min(eta_pos).min(eta_max).max(1.0);
+        let eta = 1.0 + blend * (eta_capped - 1.0);
+        if eta <= 1.0 + 1e-9 {
+            bufs.dps_eta[c] = 1.0;
+            bufs.dps_dt_diff[c] = 0.0;
+            bufs.dps_sigma_diff[c] = 0.0;
+            continue;
+        }
+
+        let dt_diff = eta * dt_base;
+        let sigma_diff = if use_pi {
+            // Extra BDF diagonal beyond the `1/(1 + sigma)` already applied in
+            // `dual_time_pre_update_system`: `(1 + sigma_diff) / (1 + sigma) - 1`.
+            (a0 * dt_diff / dt_solid - sigma).max(0.0) / (1.0 + sigma)
+        } else {
+            0.0
+        };
+
+        bufs.dps_eta[c] = eta;
+        bufs.dps_dt_diff[c] = dt_diff;
+        bufs.dps_sigma_diff[c] = sigma_diff;
+
+        if bufs.inv_hx[c] > 0.0 {
+            let hx = 1.0 / bufs.inv_hx[c];
+            let dp_x = if g_diag[0] > 0.0 {
+                eps_rho_c2 / g_diag[0]
+            } else {
+                d_p_min
+            };
+            bufs.dps_diff_x[c] = dp_x + 0.5 * c_snd * hx;
+        }
+        if bufs.inv_hy[c] > 0.0 {
+            let hy = 1.0 / bufs.inv_hy[c];
+            let dp_y = if g_diag[1] > 0.0 {
+                eps_rho_c2 / g_diag[1]
+            } else {
+                d_p_min
+            };
+            bufs.dps_diff_y[c] = dp_y + 0.5 * c_snd * hy;
+        }
+        if bufs.inv_hz[c] > 0.0 {
+            let hz = 1.0 / bufs.inv_hz[c];
+            let dp_z = if g_diag[2] > 0.0 {
+                eps_rho_c2 / g_diag[2]
+            } else {
+                d_p_min
+            };
+            bufs.dps_diff_z[c] = dp_z + 0.5 * c_snd * hz;
+        }
+        any_active_local = true;
+    }
+
+    #[allow(unused_mut)]
+    let mut any_active = any_active_local;
+    #[cfg(feature = "mpi-routing")]
+    if let Some(comm_res) = comm.as_deref() {
+        if comm_res.size() > 1 {
+            let g = comm_res
+                .0
+                .all_reduce_sum_f64(if any_active_local { 1.0 } else { 0.0 });
+            any_active = g > 0.0;
+        }
+    }
+    if !any_active {
+        return;
+    }
+
+    // Exchange 1-cell halo of `(dps_diff_x, dps_diff_y, dps_diff_z)` so
+    // inter-rank face conductances match 1-rank serial identically.
+    let plan = mesh.halo_plan();
+    for copy in &plan.local_copies {
+        for (&src, &dst) in copy.src_cells.iter().zip(copy.dst_cells.iter()) {
+            bufs.dps_diff_x[dst] = bufs.dps_diff_x[src];
+            bufs.dps_diff_y[dst] = bufs.dps_diff_y[src];
+            bufs.dps_diff_z[dst] = bufs.dps_diff_z[src];
+        }
+    }
+    #[cfg(feature = "mpi-routing")]
+    let mut axis_neighbors: [(Option<i32>, Option<i32>); 3] = [(None, None); 3];
+    #[cfg(feature = "mpi-routing")]
+    if let Some(comm_res) = comm.as_deref() {
+        if !plan.is_serial() && !plan.links.is_empty() {
+            const STRIDE: usize = 3;
+            let total_send: usize = plan.links.iter().map(|l| l.send_cells.len()).sum();
+            let total_recv: usize = plan.links.iter().map(|l| l.recv_cells.len()).sum();
+            bufs.dps_halo_send.resize(total_send * STRIDE, 0.0);
+            bufs.dps_halo_recv.resize(total_recv * STRIDE, 0.0);
+            let mut cursor = 0usize;
+            for link in &plan.links {
+                for &c in &link.send_cells {
+                    bufs.dps_halo_send[cursor] = bufs.dps_diff_x[c];
+                    bufs.dps_halo_send[cursor + 1] = bufs.dps_diff_y[c];
+                    bufs.dps_halo_send[cursor + 2] = bufs.dps_diff_z[c];
+                    cursor += STRIDE;
+                }
+            }
+            {
+                let mut ops = Vec::with_capacity(plan.links.len());
+                let mut send_rest = bufs.dps_halo_send.as_slice();
+                let mut recv_rest = bufs.dps_halo_recv.as_mut_slice();
+                for link in &plan.links {
+                    let s_len = link.send_cells.len() * STRIDE;
+                    let r_len = link.recv_cells.len() * STRIDE;
+                    let (s_seg, s_tail) = send_rest.split_at(s_len);
+                    let (r_seg, r_tail) = recv_rest.split_at_mut(r_len);
+                    send_rest = s_tail;
+                    recv_rest = r_tail;
+                    ops.push(SendRecvOp {
+                        dest: if s_len > 0 { link.rank } else { -1 },
+                        send_buf: s_seg,
+                        source: if r_len > 0 { link.rank } else { -1 },
+                        recv_buf: r_seg,
+                    });
+                }
+                comm_res.0.sendrecv_batch_f64_into(&mut ops);
+            }
+            let mut rcursor = 0usize;
+            for link in &plan.links {
+                for &c in &link.recv_cells {
+                    bufs.dps_diff_x[c] = bufs.dps_halo_recv[rcursor];
+                    bufs.dps_diff_y[c] = bufs.dps_halo_recv[rcursor + 1];
+                    bufs.dps_diff_z[c] = bufs.dps_halo_recv[rcursor + 2];
+                    rcursor += STRIDE;
+                }
+            }
+
+            // Detect per-axis MPI neighbor ranks from the halo plan.
+            let my_rank = comm_res.rank();
+            let probe = [
+                (mesh.idx_raw(ng - 1, ng, ng), mesh.idx_raw(ng + ni, ng, ng)),
+                (mesh.idx_raw(ng, ng - 1, ng), mesh.idx_raw(ng, ng + nj, ng)),
+                (mesh.idx_raw(ng, ng, ng - 1), mesh.idx_raw(ng, ng, ng + nk)),
+            ];
+            for (axis, &(c_lo, c_hi)) in probe.iter().enumerate() {
+                for link in &plan.links {
+                    if link.rank == my_rank {
+                        continue;
+                    }
+                    if link.recv_cells.contains(&c_lo) {
+                        axis_neighbors[axis].0 = Some(link.rank);
+                    }
+                    if link.recv_cells.contains(&c_hi) {
+                        axis_neighbors[axis].1 = Some(link.rank);
+                    }
+                }
+            }
+        }
+    }
+
+    // Apply amplification `η_c` once before ADI coordinate line sweeps.
+    for c in 0..n_total {
+        if mesh.is_local_cell(c) {
+            bufs.dps_rp[c] *= bufs.dps_eta[c];
+        }
+    }
+
+    // ADI coordinate-line tridiagonal sweeps over active axes.
+    let dims = [ni, nj, nk];
+    for (axis, &n_line) in dims.iter().enumerate() {
+        #[cfg(feature = "mpi-routing")]
+        let (lo_rank, hi_rank) = axis_neighbors[axis];
+        #[cfg(not(feature = "mpi-routing"))]
+        let (lo_rank, hi_rank): (Option<i32>, Option<i32>) = (None, None);
+
+        let is_split = lo_rank.is_some() || hi_rank.is_some();
+        if n_line <= 1 && !is_split {
+            continue;
+        }
+
+        let (t1_len, t2_len) = match axis {
+            0 => (nj, nk),
+            1 => (ni, nk),
+            _ => (ni, nj),
+        };
+        #[cfg(feature = "mpi-routing")]
+        let n_lines = t1_len * t2_len;
+
+        let cell_at = |a: usize, t1: usize, t2: usize| -> usize {
+            match axis {
+                0 => mesh.idx_raw(a + ng, t1 + ng, t2 + ng),
+                1 => mesh.idx_raw(t1 + ng, a + ng, t2 + ng),
+                _ => mesh.idx_raw(t1 + ng, t2 + ng, a + ng),
+            }
+        };
+        #[cfg(feature = "mpi-routing")]
+        let ghost_lo_at = |t1: usize, t2: usize| -> usize {
+            match axis {
+                0 => mesh.idx_raw(ng - 1, t1 + ng, t2 + ng),
+                1 => mesh.idx_raw(t1 + ng, ng - 1, t2 + ng),
+                _ => mesh.idx_raw(t1 + ng, t2 + ng, ng - 1),
+            }
+        };
+        #[cfg(feature = "mpi-routing")]
+        let ghost_hi_at = |t1: usize, t2: usize| -> usize {
+            match axis {
+                0 => mesh.idx_raw(ng + ni, t1 + ng, t2 + ng),
+                1 => mesh.idx_raw(t1 + ng, ng + nj, t2 + ng),
+                _ => mesh.idx_raw(t1 + ng, t2 + ng, ng + nk),
+            }
+        };
+
+        if !is_split {
+            // Fast serial / unsplit-axis Thomas sweep (zero MPI comm).
+            for t2 in 0..t2_len {
+                for t1 in 0..t1_len {
+                    for a in 0..n_line {
+                        let c = cell_at(a, t1, t2);
+                        let diff_c = match axis {
+                            0 => bufs.dps_diff_x[c],
+                            1 => bufs.dps_diff_y[c],
+                            _ => bufs.dps_diff_z[c],
+                        };
+                        let inv_h = match axis {
+                            0 => bufs.inv_hx[c],
+                            1 => bufs.inv_hy[c],
+                            _ => bufs.inv_hz[c],
+                        };
+                        let dt_diff = bufs.dps_dt_diff[c];
+                        if diff_c <= 0.0 || dt_diff <= 0.0 || inv_h <= 0.0 {
+                            bufs.dps_sub[a] = 0.0;
+                            bufs.dps_diag[a] = 1.0;
+                            bufs.dps_sup[a] = 0.0;
+                            bufs.dps_rhs[a] = bufs.dps_rp[c];
+                            continue;
+                        }
+                        let fac = dt_diff * inv_h * inv_h;
+                        let (g_lo, sub_a) = if a > 0 {
+                            let c_lo = cell_at(a - 1, t1, t2);
+                            let d_lo = match axis {
+                                0 => bufs.dps_diff_x[c_lo],
+                                1 => bufs.dps_diff_y[c_lo],
+                                _ => bufs.dps_diff_z[c_lo],
+                            };
+                            if d_lo > 0.0 {
+                                let g = fac * harmonic_diff(diff_c, d_lo);
+                                (g, -g)
+                            } else {
+                                (fac * diff_c, 0.0)
+                            }
+                        } else {
+                            (fac * diff_c, 0.0)
+                        };
+                        let (g_hi, sup_a) = if a + 1 < n_line {
+                            let c_hi = cell_at(a + 1, t1, t2);
+                            let d_hi = match axis {
+                                0 => bufs.dps_diff_x[c_hi],
+                                1 => bufs.dps_diff_y[c_hi],
+                                _ => bufs.dps_diff_z[c_hi],
+                            };
+                            if d_hi > 0.0 {
+                                let g = fac * harmonic_diff(diff_c, d_hi);
+                                (g, -g)
+                            } else {
+                                (fac * diff_c, 0.0)
+                            }
+                        } else {
+                            (fac * diff_c, 0.0)
+                        };
+                        bufs.dps_sub[a] = sub_a;
+                        bufs.dps_diag[a] = 1.0 + bufs.dps_sigma_diff[c] + g_lo + g_hi;
+                        bufs.dps_sup[a] = sup_a;
+                        bufs.dps_rhs[a] = bufs.dps_rp[c];
+                    }
+
+                    solve_tridiagonal_thomas_in_place(
+                        n_line,
+                        &bufs.dps_sub,
+                        &bufs.dps_diag,
+                        &bufs.dps_sup,
+                        &bufs.dps_rhs,
+                        &mut bufs.dps_cprime,
+                        &mut bufs.dps_y,
+                    );
+                    for a in 0..n_line {
+                        let c = cell_at(a, t1, t2);
+                        bufs.dps_rp[c] = bufs.dps_y[a];
+                    }
+                }
+            }
+        } else {
+            // Exact MPI-partitioned tridiagonal substructuring (matches 1-rank
+            // serial Thomas to machine precision for any rank count).
+            #[cfg(feature = "mpi-routing")]
+            if let Some(comm_res) = comm.as_deref() {
+                if bufs.dps_line_y.len() != n_total {
+                    bufs.dps_line_y.resize(n_total, 0.0);
+                    bufs.dps_line_v.resize(n_total, 0.0);
+                    bufs.dps_line_w.resize(n_total, 0.0);
+                }
+                if bufs.dps_mpi_y0.len() < n_lines {
+                    bufs.dps_mpi_y0.resize(n_lines, 0.0);
+                    bufs.dps_mpi_v0.resize(n_lines, 0.0);
+                    bufs.dps_mpi_w0.resize(n_lines, 0.0);
+                    bufs.dps_mpi_yn.resize(n_lines, 0.0);
+                    bufs.dps_mpi_vn.resize(n_lines, 0.0);
+                    bufs.dps_mpi_wn.resize(n_lines, 0.0);
+                    bufs.dps_mpi_y0_tilde.resize(n_lines, 0.0);
+                    bufs.dps_mpi_w0_tilde.resize(n_lines, 0.0);
+                    bufs.dps_mpi_alpha_prev.resize(n_lines, 0.0);
+                    bufs.dps_mpi_rhs_prev.resize(n_lines, 0.0);
+                    bufs.dps_mpi_xl.resize(n_lines, 0.0);
+                    bufs.dps_mpi_xr.resize(n_lines, 0.0);
+                }
+                if bufs.dps_mpi_send.len() < 2 * n_lines {
+                    bufs.dps_mpi_send.resize(2 * n_lines, 0.0);
+                    bufs.dps_mpi_recv.resize(2 * n_lines, 0.0);
+                }
+
+                // Step 1: local 3-RHS Thomas factorization for every transverse line.
+                let mut line_idx = 0usize;
+                for t2 in 0..t2_len {
+                    for t1 in 0..t1_len {
+                        let mut a0 = 0.0f64;
+                        let mut cnm1 = 0.0f64;
+                        for a in 0..n_line {
+                            let c = cell_at(a, t1, t2);
+                            let diff_c = match axis {
+                                0 => bufs.dps_diff_x[c],
+                                1 => bufs.dps_diff_y[c],
+                                _ => bufs.dps_diff_z[c],
+                            };
+                            let inv_h = match axis {
+                                0 => bufs.inv_hx[c],
+                                1 => bufs.inv_hy[c],
+                                _ => bufs.inv_hz[c],
+                            };
+                            let dt_diff = bufs.dps_dt_diff[c];
+                            if diff_c <= 0.0 || dt_diff <= 0.0 || inv_h <= 0.0 {
+                                bufs.dps_sub[a] = 0.0;
+                                bufs.dps_diag[a] = 1.0;
+                                bufs.dps_sup[a] = 0.0;
+                                bufs.dps_rhs[a] = bufs.dps_rp[c];
+                                continue;
+                            }
+                            let fac = dt_diff * inv_h * inv_h;
+                            let (g_lo, sub_a) = if a > 0 {
+                                let c_lo = cell_at(a - 1, t1, t2);
+                                let d_lo = match axis {
+                                    0 => bufs.dps_diff_x[c_lo],
+                                    1 => bufs.dps_diff_y[c_lo],
+                                    _ => bufs.dps_diff_z[c_lo],
+                                };
+                                if d_lo > 0.0 {
+                                    let g = fac * harmonic_diff(diff_c, d_lo);
+                                    (g, -g)
+                                } else {
+                                    (fac * diff_c, 0.0)
+                                }
+                            } else if lo_rank.is_some() {
+                                let c_lo = ghost_lo_at(t1, t2);
+                                let d_lo = match axis {
+                                    0 => bufs.dps_diff_x[c_lo],
+                                    1 => bufs.dps_diff_y[c_lo],
+                                    _ => bufs.dps_diff_z[c_lo],
+                                };
+                                if d_lo > 0.0 {
+                                    let g = fac * harmonic_diff(diff_c, d_lo);
+                                    a0 = -g;
+                                    (g, 0.0)
+                                } else {
+                                    (fac * diff_c, 0.0)
+                                }
+                            } else {
+                                (fac * diff_c, 0.0)
+                            };
+                            let (g_hi, sup_a) = if a + 1 < n_line {
+                                let c_hi = cell_at(a + 1, t1, t2);
+                                let d_hi = match axis {
+                                    0 => bufs.dps_diff_x[c_hi],
+                                    1 => bufs.dps_diff_y[c_hi],
+                                    _ => bufs.dps_diff_z[c_hi],
+                                };
+                                if d_hi > 0.0 {
+                                    let g = fac * harmonic_diff(diff_c, d_hi);
+                                    (g, -g)
+                                } else {
+                                    (fac * diff_c, 0.0)
+                                }
+                            } else if hi_rank.is_some() {
+                                let c_hi = ghost_hi_at(t1, t2);
+                                let d_hi = match axis {
+                                    0 => bufs.dps_diff_x[c_hi],
+                                    1 => bufs.dps_diff_y[c_hi],
+                                    _ => bufs.dps_diff_z[c_hi],
+                                };
+                                if d_hi > 0.0 {
+                                    let g = fac * harmonic_diff(diff_c, d_hi);
+                                    cnm1 = -g;
+                                    (g, 0.0)
+                                } else {
+                                    (fac * diff_c, 0.0)
+                                }
+                            } else {
+                                (fac * diff_c, 0.0)
+                            };
+                            bufs.dps_sub[a] = sub_a;
+                            bufs.dps_diag[a] = 1.0 + bufs.dps_sigma_diff[c] + g_lo + g_hi;
+                            bufs.dps_sup[a] = sup_a;
+                            bufs.dps_rhs[a] = bufs.dps_rp[c];
+                        }
+
+                        solve_tridiagonal_thomas_3rhs(
+                            n_line,
+                            &bufs.dps_sub,
+                            &bufs.dps_diag,
+                            &bufs.dps_sup,
+                            &bufs.dps_rhs,
+                            a0,
+                            cnm1,
+                            &mut bufs.dps_cprime,
+                            &mut bufs.dps_y,
+                            &mut bufs.dps_v,
+                            &mut bufs.dps_w,
+                        );
+                        for a in 0..n_line {
+                            let c = cell_at(a, t1, t2);
+                            bufs.dps_line_y[c] = bufs.dps_y[a];
+                            bufs.dps_line_v[c] = bufs.dps_v[a];
+                            bufs.dps_line_w[c] = bufs.dps_w[a];
+                        }
+                        bufs.dps_mpi_y0[line_idx] = bufs.dps_y[0];
+                        bufs.dps_mpi_v0[line_idx] = bufs.dps_v[0];
+                        bufs.dps_mpi_w0[line_idx] = bufs.dps_w[0];
+                        bufs.dps_mpi_yn[line_idx] = bufs.dps_y[n_line - 1];
+                        bufs.dps_mpi_vn[line_idx] = bufs.dps_v[n_line - 1];
+                        bufs.dps_mpi_wn[line_idx] = bufs.dps_w[n_line - 1];
+                        line_idx += 1;
+                    }
+                }
+
+                // Step 2: batched forward interface elimination along rank chain.
+                if let Some(lo) = lo_rank {
+                    let mut ops = [SendRecvOp {
+                        dest: -1,
+                        send_buf: &[],
+                        source: lo,
+                        recv_buf: &mut bufs.dps_mpi_recv[..2 * n_lines],
+                    }];
+                    comm_res.0.sendrecv_batch_f64_into(&mut ops);
+                    for l in 0..n_lines {
+                        bufs.dps_mpi_alpha_prev[l] = bufs.dps_mpi_recv[2 * l];
+                        bufs.dps_mpi_rhs_prev[l] = bufs.dps_mpi_recv[2 * l + 1];
+                    }
+                } else {
+                    bufs.dps_mpi_alpha_prev[..n_lines].fill(0.0);
+                    bufs.dps_mpi_rhs_prev[..n_lines].fill(0.0);
+                }
+
+                for l in 0..n_lines {
+                    let alpha_p = bufs.dps_mpi_alpha_prev[l];
+                    let rhs_p = bufs.dps_mpi_rhs_prev[l];
+                    let v0 = bufs.dps_mpi_v0[l];
+                    let inv_d = 1.0 / (1.0 - v0 * alpha_p).max(1e-30);
+                    let y0_t = (bufs.dps_mpi_y0[l] + v0 * rhs_p) * inv_d;
+                    let w0_t = bufs.dps_mpi_w0[l] * inv_d;
+                    bufs.dps_mpi_y0_tilde[l] = y0_t;
+                    bufs.dps_mpi_w0_tilde[l] = w0_t;
+
+                    let vn = bufs.dps_mpi_vn[l];
+                    let alpha_out = bufs.dps_mpi_wn[l] + vn * alpha_p * w0_t;
+                    let rhs_out = bufs.dps_mpi_yn[l] + vn * (rhs_p + alpha_p * y0_t);
+                    bufs.dps_mpi_send[2 * l] = alpha_out;
+                    bufs.dps_mpi_send[2 * l + 1] = rhs_out;
+                }
+
+                if let Some(hi) = hi_rank {
+                    let mut ops = [SendRecvOp {
+                        dest: hi,
+                        send_buf: &bufs.dps_mpi_send[..2 * n_lines],
+                        source: -1,
+                        recv_buf: &mut [],
+                    }];
+                    comm_res.0.sendrecv_batch_f64_into(&mut ops);
+                }
+
+                // Step 3: batched backward interface substitution along rank chain.
+                if let Some(hi) = hi_rank {
+                    let mut ops = [SendRecvOp {
+                        dest: -1,
+                        send_buf: &[],
+                        source: hi,
+                        recv_buf: &mut bufs.dps_mpi_xr[..n_lines],
+                    }];
+                    comm_res.0.sendrecv_batch_f64_into(&mut ops);
+                } else {
+                    bufs.dps_mpi_xr[..n_lines].fill(0.0);
+                }
+
+                for l in 0..n_lines {
+                    let xr = bufs.dps_mpi_xr[l];
+                    let x0 = bufs.dps_mpi_y0_tilde[l] + bufs.dps_mpi_w0_tilde[l] * xr;
+                    bufs.dps_mpi_xl[l] =
+                        bufs.dps_mpi_rhs_prev[l] + bufs.dps_mpi_alpha_prev[l] * x0;
+                    bufs.dps_mpi_send[l] = x0;
+                }
+
+                if let Some(lo) = lo_rank {
+                    let mut ops = [SendRecvOp {
+                        dest: lo,
+                        send_buf: &bufs.dps_mpi_send[..n_lines],
+                        source: -1,
+                        recv_buf: &mut [],
+                    }];
+                    comm_res.0.sendrecv_batch_f64_into(&mut ops);
+                }
+
+                // Step 4: local reconstruction `x = y + v * x_L + w * x_R`.
+                let mut line_idx = 0usize;
+                for t2 in 0..t2_len {
+                    for t1 in 0..t1_len {
+                        let xl = bufs.dps_mpi_xl[line_idx];
+                        let xr = bufs.dps_mpi_xr[line_idx];
+                        for a in 0..n_line {
+                            let c = cell_at(a, t1, t2);
+                            bufs.dps_rp[c] = bufs.dps_line_y[c]
+                                + bufs.dps_line_v[c] * xl
+                                + bufs.dps_line_w[c] * xr;
+                        }
+                        line_idx += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // Reconstruct smoothed conserved RHS along the pressure eigenvector
+    // `v_p = [1, u, v, w, H]^T`, leaving `r_mom - u r_rho` untouched.
+    for c in 0..n_total {
+        if !mesh.is_local_cell(c) || bufs.dps_dt_diff[c] <= 0.0 {
+            continue;
+        }
+        let eps = por.eps.get(c).copied().unwrap_or(1.0).max(1e-12);
+        let u_intr = state.u[c] * (1.0 / eps);
+        if u_intr.rho <= 0.0 || !u_intr.rho.is_finite() {
+            continue;
+        }
+        let inv_rho = 1.0 / u_intr.rho;
+        let ux = bufs.dps_ux[c];
+        let uy = bufs.dps_uy[c];
+        let uz = bufs.dps_uz[c];
+        let c2 = bufs.dps_c2[c];
+        let h_total = bufs.dps_h_tot[c];
+        let p = eos_ref.pressure(&u_intr).max(1e-30);
+        let gamma = (c2 * u_intr.rho / p).clamp(1.01, 3.0);
+        let q2 = ux * ux + uy * uy + uz * uz;
+        let e_int = u_intr.rho_e * inv_rho - 0.5 * q2;
+        let e_ideal = p * inv_rho / (gamma - 1.0);
+        let rhs = state.rhs[c];
+        let rp_old = (gamma - 1.0)
+            * (rhs.rho_e
+                - (ux * rhs.rho_u + uy * rhs.rho_v + uz * rhs.rho_w)
+                + (0.5 * q2 - e_int + e_ideal) * rhs.rho);
+        let rp_new = bufs.dps_rp[c];
+        let delta_rho = (rp_new - rp_old) / c2;
+        if delta_rho.is_finite() {
+            state.rhs[c].rho += delta_rho;
+            state.rhs[c].rho_u += ux * delta_rho;
+            state.rhs[c].rho_v += uy * delta_rho;
+            state.rhs[c].rho_w += uz * delta_rho;
+            state.rhs[c].rho_e += h_total * delta_rho;
+        }
+    }
+}
+
 /// Plugin registering [`QuasiSteadySoaBuffers`], [`precond_cfl_system`] in
 /// `MeshScheduleSet::PreHalo`, and [`dual_time_pre_update_system`] in
 /// `MeshScheduleSet::PreUpdate` on a CFD sub-App.
@@ -1301,6 +2374,16 @@ impl<M: FvMesh> Plugin for QuasiSteadyAdvancePlugin<M> {
             dual_time_pre_update_system::<M>.label(DUAL_TIME_PRE_UPDATE_LABEL),
             MeshScheduleSet::PreUpdate,
         );
+        if TypeId::of::<M>() == TypeId::of::<UniformMesh>() {
+            app.add_update_system(
+                darcy_pressure_smoother_pre_update_system::<UniformMesh>
+                    .after(DUAL_TIME_PRE_UPDATE_LABEL)
+                    .after(POINT_IMPLICIT_LTNE_PRE_UPDATE_LABEL)
+                    .after(POINT_IMPLICIT_DRAG_PRE_UPDATE_LABEL)
+                    .label(DARCY_PRESSURE_SMOOTHER_LABEL),
+                MeshScheduleSet::PreUpdate,
+            );
+        }
     }
 }
 
