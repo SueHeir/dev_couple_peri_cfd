@@ -234,9 +234,9 @@ fn anisotropic_tensor_algebra_and_isotropic_scalar_k_parity() {
             (fd_axis[axis] - expected).abs() <= 1e-13 * expected,
             "1-D principal-axis reduction failed on axis {axis}"
         );
-        for other in 0..3 {
+        for (other, &fd_other) in fd_axis.iter().enumerate() {
             if other != axis {
-                assert_eq!(fd_axis[other], 0.0);
+                assert_eq!(fd_other, 0.0);
             }
         }
         let u_sup_axis = eps * 3.5;
@@ -724,9 +724,7 @@ fn anisotropic_point_implicit_and_cell_exact_conservation_and_axis_decoupling() 
         [100.0, 250.0, 600.0],
     );
     let mut state_exp = build_3d_test_state(&mesh, &global, &por, &eos);
-    for c in 0..mesh.n_cells_total() {
-        state_exp.rhs[c] = ConsVar::ZERO;
-    }
+    state_exp.rhs[..mesh.n_cells_total()].fill(ConsVar::ZERO);
     let mut forces_exp = Vec::new();
     let _ = assemble_darcy_forchheimer_exchange_global_with_dt(
         &mesh,
@@ -775,9 +773,9 @@ fn anisotropic_point_implicit_and_cell_exact_conservation_and_axis_decoupling() 
         &mut forces_pi,
     );
     let mut max_ss_res = 0.0f64;
-    for c in 0..mesh.n_cells_total() {
+    for (c, &rhs_cell) in state_ss.rhs.iter().enumerate().take(mesh.n_cells_total()) {
         if mesh.is_local_cell(c) {
-            max_ss_res = max_ss_res.max(max_cons_diff(state_ss.rhs[c], ConsVar::ZERO));
+            max_ss_res = max_ss_res.max(max_cons_diff(rhs_cell, ConsVar::ZERO));
         }
     }
     assert!(
@@ -1005,7 +1003,7 @@ fn analytical_anisotropic_darcy_pressure_drop_all_axes() {
         DragIntegration::CellExactPointImplicit,
     ] {
         let mut dps = [0.0f64; 3];
-        for axis in 0..3 {
+        for (axis, dp_slot) in dps.iter_mut().enumerate() {
             let (dp_sim, dp_analytic) =
                 run_anisotropic_slab_along_axis(axis, &darcy_law, integration);
             let rel_err = (dp_sim - dp_analytic).abs() / dp_analytic;
@@ -1013,7 +1011,7 @@ fn analytical_anisotropic_darcy_pressure_drop_all_axes() {
                 rel_err < 0.02,
                 "anisotropic Darcy {integration:?} axis {axis} dp mismatch: sim={dp_sim:.4}, analytic={dp_analytic:.4}, rel_err={rel_err:.4}"
             );
-            dps[axis] = dp_sim;
+            *dp_slot = dp_sim;
         }
         let ratio_yx = dps[1] / dps[0];
         let ratio_zx = dps[2] / dps[0];

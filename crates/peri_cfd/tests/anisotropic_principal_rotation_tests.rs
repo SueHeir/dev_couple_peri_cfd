@@ -224,18 +224,18 @@ fn spd_tensor_identities_and_soa_batch() {
         }
 
         // Eigenvector checks: K e_d = K_d e_d and K^{-1} e_d = (1/K_d) e_d
-        for d in 0..3 {
+        for (d, &ik_d) in ik_prin.iter().enumerate() {
             let e_d = rot.axis(d);
             let ke = sym_matvec(k_sym, e_d);
             let ike = sym_matvec(ik_sym, e_d);
-            let k_d = 1.0 / ik_prin[d];
+            let k_d = 1.0 / ik_d;
             for i in 0..3 {
                 assert!(
                     (ke[i] - k_d * e_d[i]).abs() <= 1e-13 * k_d,
                     "K eigenvector error on axis {d}"
                 );
                 assert!(
-                    (ike[i] - ik_prin[d] * e_d[i]).abs() <= 1e-13 * ik_prin[d],
+                    (ike[i] - ik_d * e_d[i]).abs() <= 1e-13 * ik_d,
                     "K^-1 eigenvector error on axis {d}"
                 );
             }
@@ -664,15 +664,15 @@ fn coupled_cfd_rotated_frame_darcy_pressure_drop_invariance() {
             // Check steady-state velocity in interior cells matches exact rotated Darcy solution
             let u_scale = norm3(u_g_exact);
             let mut max_rel_err = 0.0_f64;
-            for c in 0..mesh.n_cells_total() {
+            for (c, u_cell) in state.u.iter().enumerate().take(mesh.n_cells_total()) {
                 if !mesh.is_local_cell(c) {
                     continue;
                 }
-                let inv_m = 1.0 / state.u[c].rho;
+                let inv_m = 1.0 / u_cell.rho;
                 let u_num = [
-                    state.u[c].rho_u * inv_m,
-                    state.u[c].rho_v * inv_m,
-                    state.u[c].rho_w * inv_m,
+                    u_cell.rho_u * inv_m,
+                    u_cell.rho_v * inv_m,
+                    u_cell.rho_w * inv_m,
                 ];
                 let err = norm3([
                     u_num[0] - u_g_exact[0],

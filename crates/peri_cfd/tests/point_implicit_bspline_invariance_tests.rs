@@ -137,13 +137,13 @@ fn point_implicit_overlapping_bspline_and_trilinear_zero_steady_bias_across_dt()
             base_u[c] = u_intr * por.eps[c];
         }
         // Populate ghost cells smoothly for pressure gradient calculation.
-        for c in 0..n_cells {
-            if base_u[c].rho == 0.0 {
+        for (u_cell, &eps_c) in base_u.iter_mut().zip(por.eps.iter()).take(n_cells) {
+            if u_cell.rho == 0.0 {
                 let p = 101_325.0;
                 let t = 300.0;
                 let rho = p / (R_GAS * t);
                 let u_intr = eos.prim_to_cons(&PrimVar::new(rho, 1.8, 0.0, 0.0, p, t));
-                base_u[c] = u_intr * por.eps[c];
+                *u_cell = u_intr * eps_c;
             }
         }
 
@@ -268,12 +268,12 @@ fn point_implicit_overlapping_bspline_and_trilinear_zero_steady_bias_across_dt()
                 // 3. Post-drag cell RHS must vanish identically at steady state.
                 let mut max_rhs_err = 0.0f64;
                 let mut rhs_scale = 0.0f64;
-                for c in 0..n_cells {
-                    rhs_scale = rhs_scale.max(r_inv[c].rho_u.abs());
+                for (r_c, rhs_c) in r_inv.iter().zip(state.rhs.iter()).take(n_cells) {
+                    rhs_scale = rhs_scale.max(r_c.rho_u.abs());
                     max_rhs_err = max_rhs_err
-                        .max(state.rhs[c].rho_u.abs())
-                        .max(state.rhs[c].rho_v.abs())
-                        .max(state.rhs[c].rho_w.abs());
+                        .max(rhs_c.rho_u.abs())
+                        .max(rhs_c.rho_v.abs())
+                        .max(rhs_c.rho_w.abs());
                 }
                 let rel_rhs = max_rhs_err / rhs_scale.max(1.0e-30);
                 assert!(
