@@ -1767,7 +1767,7 @@ fn redeposit_host_saving_old_eps<H: CfdAdvanceHost>(
                 {
                     let mpi_done = host.with_res::<CommResource, Option<DepositionStats>>(|comm_res| {
                         host.with_res_mut::<MpiCouplingBuffers, DepositionStats>(|mpi_bufs| {
-                            mpi_bufs.configure_subdomain(mesh, global, por_cfg);
+                            mpi_bufs.configure_subdomain(mesh, &global, por_cfg);
                             mpi_bufs.sync_points(comm_res.0.as_ref(), &points.points);
                             deposit_solid_fraction_global(
                                 mesh,

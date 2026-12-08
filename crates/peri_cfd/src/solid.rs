@@ -36,7 +36,9 @@ use soil_core::{
 use soil_verlet::VelocityVerletPlugin;
 
 use crate::deposit::PeriPoint;
-use crate::heat::{apply_interphase_heat_source_system, InterphaseHeatTransfer};
+use crate::heat::{
+    apply_interphase_heat_source_system, InterphaseHeatTransfer, APPLY_INTERPHASE_HEAT_SOURCE_LABEL,
+};
 use crate::seam::{add_interphase_forces_system, push_peri_points, PeriSolidFraction};
 
 /// Material, discretization, and domain specification for a compressible
@@ -883,7 +885,7 @@ pub fn build_thermo_mechanical_peri_subapp(
 
     // Thermal (peri_thermal + LTNE heat source) systems
     app.add_update_system(
-        apply_interphase_heat_source_system,
+        apply_interphase_heat_source_system.label(APPLY_INTERPHASE_HEAT_SOURCE_LABEL),
         ParticleSimScheduleSet::PreForce,
     );
     app.add_update_system(thermal_heat_rate, ParticleSimScheduleSet::Force);

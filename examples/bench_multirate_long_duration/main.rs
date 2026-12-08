@@ -428,6 +428,13 @@ fn run_explicit_rk3_short_window(t_end: f64, u_init: &[cfd_state::ConsVar]) -> S
         }
     }
     seed_cfd_state(&parent, u_init);
+    let dt_pd_stable = try_subapp_peri_thermal_stable_dt(&parent, "peri")
+        .expect("peri_thermal stable dt unavailable on explicit reference sub-App");
+    assert!(
+        dt_exp <= PERI_THERMAL_SUBCYCLE_CFL * dt_pd_stable,
+        "explicit dt {dt_exp:.3e} exceeds peri_thermal stability bound {:.3e}",
+        PERI_THERMAL_SUBCYCLE_CFL * dt_pd_stable
+    );
 
     let t0 = Instant::now();
     for _ in 0..n_steps {

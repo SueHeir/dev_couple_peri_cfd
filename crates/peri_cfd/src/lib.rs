@@ -81,15 +81,21 @@ pub mod prelude {
     pub use crate::heat::compute_heat_exchange_all_stages_mpi_system;
     pub use crate::heat::{
         apply_interphase_heat_source_system, apply_point_implicit_ltne_precond,
+        apply_solid_point_implicit_ltne_soa, apply_solid_point_implicit_ltne_system,
         bessel_i_scaled_all, build_peri_thermal_plugin_subapp, build_peri_thermal_subapp,
         cfd_energy_source_system, compute_heat_exchange_all_stages_system,
         compute_heat_exchange_system, compute_interphase_heat_exchange,
         compute_interphase_heat_exchange_global, couple_peri_cfd_thermal, equilibration_analytic,
-        export_peri_points_thermal, import_heat_exchange, point_implicit_ltne_pre_update_system,
-        record_back_plane_flux, schumann_analytic, steady_ltne_slab_analytic, total_gas_energy,
-        total_solid_energy, BackPlaneFlux, CfdEnergySourceField, HeatExchangeConfig,
-        HeatTransferCorrelation, InterphaseHeatTransfer, PeriPointThermal, PointImplicitLtnePlugin,
-        POINT_IMPLICIT_LTNE_PRE_UPDATE_LABEL,
+        export_peri_points_thermal, import_heat_exchange, peri_thermal_stable_dt,
+        peri_thermal_stable_dt_from_resources, point_implicit_ltne_pre_update_system,
+        record_back_plane_flux, schumann_analytic, steady_ltne_slab_analytic,
+        step_peri_thermal_subcycled, sync_solid_point_implicit_ltne_system, total_gas_energy,
+        total_solid_energy, try_peri_thermal_stable_dt, try_subapp_peri_thermal_stable_dt,
+        BackPlaneFlux, CfdEnergySourceField, HeatExchangeConfig, HeatTransferCorrelation,
+        InterphaseHeatTransfer, PeriPointThermal, PointImplicitLtnePlugin,
+        SolidPointImplicitLtnePlugin, SolidPointImplicitLtneSoa,
+        APPLY_INTERPHASE_HEAT_SOURCE_LABEL, PERI_THERMAL_SUBCYCLE_CFL,
+        POINT_IMPLICIT_LTNE_PRE_UPDATE_LABEL, SOLID_POINT_IMPLICIT_LTNE_LABEL,
     };
     pub use crate::interp::{
         cell_intrinsic_pressure, cell_pressure_gradient, interpolate_gas_to_points,
