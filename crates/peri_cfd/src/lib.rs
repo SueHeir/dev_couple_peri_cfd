@@ -59,16 +59,19 @@ pub mod prelude {
         PeriPointSet, PorosityConfig, PorosityField,
     };
     pub use crate::drag::{
-        assemble_darcy_forchheimer_exchange, assemble_darcy_forchheimer_exchange_global,
+        apply_point_implicit_drag_precond, assemble_darcy_forchheimer_exchange,
+        assemble_darcy_forchheimer_exchange_global,
         assemble_darcy_forchheimer_exchange_global_sharpened,
         assemble_darcy_forchheimer_exchange_global_sharpened_with_scratch,
         assemble_darcy_forchheimer_exchange_global_with_dt,
         assemble_darcy_forchheimer_exchange_with_dt, compressible_darcy_forchheimer_dp,
         darcy_forchheimer_relaxation_analytic, darcy_forchheimer_source_system,
-        point_implicit_darcy_forchheimer, DarcyForchheimerPlugin, DragConfig, DragExchangeTotals,
-        DragIntegration, DragScratchBuffers, InterphaseForceField, PermeabilityLaw, PointForce,
-        PointImplicitDrag, PointPermeability, PressureInlet, StageWeightScheme,
+        point_implicit_darcy_forchheimer, point_implicit_drag_pre_update_system,
+        DarcyForchheimerPlugin, DragConfig, DragExchangeTotals, DragIntegration, DragPrecondLaw,
+        DragScratchBuffers, InterphaseForceField, PermeabilityLaw, PointForce, PointImplicitDrag,
+        PointImplicitDragPrecondPlugin, PointPermeability, PressureInlet, StageWeightScheme,
         TabulatedInterpolation, TabulatedPermeability, TabulatedPermeabilityError,
+        POINT_IMPLICIT_DRAG_PRE_UPDATE_LABEL,
     };
     pub use crate::euler_porous::{
         init_porosity_system, mms_source_system, porosity_boundary_system,
