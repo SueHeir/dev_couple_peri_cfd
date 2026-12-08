@@ -44,6 +44,17 @@
 //!    spacing `min(Δx_i, Δr_j)` with MPI global-minimum reduction when
 //!    `feature = "mpi-routing"` is enabled.
 //!
+//! 4. **Opt-in local time-stepping (LTS) / pseudo-time steady-state acceleration**
+//!    ([`AxisymLtsConfig`], [`axisym_lts_cfl_system`], [`axisym_lts_pre_update_system`]):
+//!    computes a cell-local combined inviscid + face-weighted cylindrical diffusive
+//!    stability limit `Δτ_c` on `RkStage::First` in `MeshScheduleSet::PreFlux`
+//!    (after halo exchange and boundary fill) and scales `state.rhs[c]` by the
+//!    strictly positive multiplier `s_c = clamp(Δτ_c / Δτ_min, 1.0, max_dt_ratio)`
+//!    in `MeshScheduleSet::PreUpdate`. Preserves the exact discrete steady-state
+//!    fixed point `R(U*) == 0`, uniform free-stream states, and 1/2/4-rank MPI
+//!    invariance while eliminating the global `dt ~ h_min^2 / ν_max` bottleneck
+//!    on stretched meshes and in low-porosity / impermeable-limit regions.
+//!
 //! ## MPI invariance & GPU-aware design
 //!
 //! - **1st-ghost-ring centred gradients (`ng >= 2`)**: centred velocity
@@ -67,7 +78,7 @@ use cfd_solver::{RkStage, SolverConfig, SolverState};
 use cfd_state::{CfdState, ConsVar, SolidMask};
 use field_core::{FieldRegistry, MeshScheduleSet, StructuredMesh, UniformMesh};
 use grass_app::prelude::*;
-use grass_scheduler::{Res, ResMut};
+use grass_scheduler::{Res, ResMut, SystemExt};
 
 #[cfg(feature = "mpi-routing")]
 use grass_mpi::CommResource;
@@ -90,6 +101,138 @@ const TEMP_FLOOR: f64 = 1e-6;
 
 /// Floor applied to intrinsic gas density `ρ` in diffusive CFL evaluation.
 const RHO_FLOOR_CFL: f64 = 1e-12;
+
+/// Schedule label for [`axisym_lts_pre_update_system`] in
+/// `MeshScheduleSet::PreUpdate`.
+pub const AXISYM_LTS_PRE_UPDATE_LABEL: &str = "peri_cfd::axisym_lts_pre_update";
+
+/// Opt-in configuration for cell-local pseudo-time stepping (LTS) steady-state
+/// acceleration paired with [`AxisymPorousPlugin`].
+///
+/// When enabled, each non-solid owned cell advances at its own combined
+/// inviscid + axisymmetric viscous/conductive stability limit `Δτ_c` (capped
+/// at `max_dt_ratio * Δτ_min`) by multiplying `CfdState.rhs[c]` by the
+/// strictly positive scalar `s_c = clamp(Δτ_c / Δτ_min, 1.0, max_dt_ratio)`
+/// in `MeshScheduleSet::PreUpdate`. Because `s_c >= 1 > 0`, the discrete
+/// steady-state fixed point `R(U*) == 0` and uniform free-stream states are
+/// preserved identically while eliminating the global `dt ~ h_min^2 / ν_max`
+/// bottleneck on stretched grids and in low-porosity / impermeable-limit
+/// regions.
+///
+/// Intended for steady-state convergence only (not time-accurate transients).
+/// Requires `SolverConfig::fixed_dt == None`.
+#[derive(Clone, Copy, Debug)]
+pub struct AxisymLtsConfig {
+    /// Enable cell-local pseudo-time scaling. When `false`, cells advance with
+    /// uniform `s_c = 1.0` at the global minimum combined CFL timestep.
+    pub enabled: bool,
+    /// Inviscid (convective + acoustic) CFL number used for per-cell `Δτ_c`.
+    /// When `None`, inherits [`SolverConfig::cfl`] (defaulting to `0.4`).
+    pub cfl_inv: Option<f64>,
+    /// Viscous/thermal diffusive CFL number used for per-cell `Δτ_c`.
+    /// When `None`, inherits [`AxisymViscousConfig::cfl`] if registered,
+    /// otherwise `0.4`.
+    pub cfl_visc: Option<f64>,
+    /// Maximum allowed local-to-global pseudo-timestep ratio
+    /// `max_c (Δτ_c / Δτ_min) >= 1.0`.
+    pub max_dt_ratio: f64,
+    /// Optional linear CFL ramp duration in RK steps (`0` disables ramping).
+    /// When `> 0`, both `cfl_inv` and `cfl_visc` are scaled linearly from
+    /// `cfl_ramp_start` at step `0` to `1.0` at step `cfl_ramp_steps`.
+    pub cfl_ramp_steps: usize,
+    /// Initial multiplier in `(0, 1]` at step `0` when `cfl_ramp_steps > 0`.
+    pub cfl_ramp_start: f64,
+    /// Porous viscous scaling used in the per-cell diffusive stability rate.
+    /// Automatically populated by [`AxisymPorousPlugin::with_lts`] from the
+    /// plugin's viscous mode (`Some(scaling)` for porous runs, `None` for
+    /// pure-fluid `SolidMask` runs) unless explicitly set.
+    pub scaling: Option<ViscousPorosityScaling>,
+}
+
+impl Default for AxisymLtsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            cfl_inv: None,
+            cfl_visc: None,
+            max_dt_ratio: 100.0,
+            cfl_ramp_steps: 0,
+            cfl_ramp_start: 0.25,
+            scaling: None,
+        }
+    }
+}
+
+impl AxisymLtsConfig {
+    /// Construct an enabled LTS configuration with the given maximum
+    /// local-to-global pseudo-timestep ratio (`>= 1.0`).
+    pub fn new(max_dt_ratio: f64) -> Self {
+        Self {
+            max_dt_ratio: max_dt_ratio.max(1.0),
+            ..Self::default()
+        }
+    }
+
+    /// Construct a disabled LTS configuration (uniform global combined CFL
+    /// timestep with `s_c = 1.0`, while still recording unscaled PDE residual
+    /// norms).
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            ..Self::default()
+        }
+    }
+
+    /// Enable or disable local pseudo-time scaling.
+    pub fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    /// Set an explicit inviscid CFL number for per-cell `Δτ_c`.
+    pub fn with_cfl_inv(mut self, cfl_inv: f64) -> Self {
+        self.cfl_inv = Some(cfl_inv);
+        self
+    }
+
+    /// Set an explicit diffusive CFL number for per-cell `Δτ_c`.
+    pub fn with_cfl_visc(mut self, cfl_visc: f64) -> Self {
+        self.cfl_visc = Some(cfl_visc);
+        self
+    }
+
+    /// Set the maximum local-to-global pseudo-timestep ratio (`>= 1.0`).
+    pub fn with_max_dt_ratio(mut self, max_dt_ratio: f64) -> Self {
+        self.max_dt_ratio = max_dt_ratio.max(1.0);
+        self
+    }
+
+    /// Configure a linear startup CFL ramp over `steps` RK steps starting from
+    /// `start_factor` in `(0, 1]`.
+    pub fn with_cfl_ramp(mut self, steps: usize, start_factor: f64) -> Self {
+        self.cfl_ramp_steps = steps;
+        self.cfl_ramp_start = start_factor.clamp(1e-3, 1.0);
+        self
+    }
+
+    /// Set the porous viscous scaling used in the per-cell diffusive rate
+    /// (`Some(scaling)` for porous runs, `None` for pure-fluid `SolidMask` runs).
+    pub fn with_scaling(mut self, scaling: Option<ViscousPorosityScaling>) -> Self {
+        self.scaling = scaling;
+        self
+    }
+
+    /// Linear CFL ramp multiplier in `(0, 1]` for the given zero-based RK step.
+    #[inline]
+    pub fn ramp_factor(&self, step: usize) -> f64 {
+        if self.cfl_ramp_steps == 0 || step >= self.cfl_ramp_steps {
+            1.0
+        } else {
+            let start = self.cfl_ramp_start.clamp(1e-3, 1.0);
+            start + (1.0 - start) * (step as f64 / self.cfl_ramp_steps as f64)
+        }
+    }
+}
 
 /// Configuration resource for the 2-D axisymmetric thermally-perfect
 /// viscous/conductive operator ([`axisym_tp_viscous_system`]) and its
@@ -231,6 +374,24 @@ pub struct AxisymPorousSoaBuffers {
     pub coord_x: Vec<f64>,
     /// Cached cell-centre radial coordinates `r` for `0..ny_tot`.
     pub coord_y: Vec<f64>,
+    /// Per-cell local pseudo-timestep multiplier
+    /// `s_c = clamp(Δτ_c / Δτ_min, 1.0, max_dt_ratio)` populated by
+    /// [`axisym_lts_cfl_system`] (resized once, zero per-step allocations).
+    pub lts_scale: Vec<f64>,
+    /// Global minimum local pseudo-timestep `Δτ_min` [s] from the latest step.
+    pub lts_dt_min: f64,
+    /// Global maximum local pseudo-timestep `Δτ_max` [s] from the latest step.
+    pub lts_dt_max: f64,
+    /// Maximum local-to-global multiplier applied in the latest step.
+    pub lts_max_ratio: f64,
+    /// Unscaled discrete PDE residual L2 norm recorded on `RkStage::First`
+    /// before LTS scaling.
+    pub lts_rhs_l2: f64,
+    /// Unscaled discrete PDE residual L∞ norm recorded on `RkStage::First`
+    /// before LTS scaling.
+    pub lts_rhs_linf: f64,
+    /// Number of RK steps completed by [`axisym_lts_cfl_system`].
+    pub lts_step_count: usize,
 }
 
 impl AxisymPorousSoaBuffers {
@@ -258,6 +419,9 @@ impl AxisymPorousSoaBuffers {
             self.dur_dx.resize(n_tot, 0.0);
             self.dur_dr.resize(n_tot, 0.0);
             self.has_grad.resize(n_tot, 0);
+            self.lts_scale.resize(n_tot, 1.0);
+        } else if self.lts_scale.len() != n_tot {
+            self.lts_scale.resize(n_tot, 1.0);
         }
         if self.coord_x.len() != nx_tot {
             self.coord_x.resize(nx_tot, 0.0);
@@ -331,6 +495,11 @@ pub struct AxisymPorousPlugin<M: StructuredMesh = UniformMesh> {
     /// and [`axisym_tp_viscous_cfl_system`] instead of
     /// [`axisym_porous_viscous_system`].
     pub tp_viscous: Option<AxisymViscousConfig>,
+    /// Optional opt-in local time-stepping (LTS) pseudo-time acceleration
+    /// configuration. When `Some`, registers [`AxisymLtsConfig`],
+    /// [`axisym_lts_cfl_system`] in `MeshScheduleSet::PreFlux`, and
+    /// [`axisym_lts_pre_update_system`] in `MeshScheduleSet::PreUpdate`.
+    pub lts: Option<AxisymLtsConfig>,
     _marker: PhantomData<M>,
 }
 
@@ -347,6 +516,7 @@ impl<M: StructuredMesh> AxisymPorousPlugin<M> {
             config,
             cfl_config: None,
             tp_viscous: None,
+            lts: None,
             _marker: PhantomData,
         }
     }
@@ -362,6 +532,7 @@ impl<M: StructuredMesh> AxisymPorousPlugin<M> {
             config: AxisymPorousViscousConfig::new(scaling),
             cfl_config: None,
             tp_viscous: Some(tp_config),
+            lts: None,
             _marker: PhantomData,
         }
     }
@@ -398,6 +569,15 @@ impl<M: StructuredMesh> AxisymPorousPlugin<M> {
         self.tp_viscous = Some(tp_config);
         self
     }
+
+    /// Opt in to cell-local pseudo-time stepping (LTS) steady-state
+    /// acceleration by registering [`AxisymLtsConfig`],
+    /// [`axisym_lts_cfl_system`] in `MeshScheduleSet::PreFlux`, and
+    /// [`axisym_lts_pre_update_system`] in `MeshScheduleSet::PreUpdate`.
+    pub fn with_lts(mut self, lts_config: AxisymLtsConfig) -> Self {
+        self.lts = Some(lts_config);
+        self
+    }
 }
 
 impl<M: StructuredMesh> Plugin for AxisymPorousPlugin<M> {
@@ -411,14 +591,38 @@ impl<M: StructuredMesh> Plugin for AxisymPorousPlugin<M> {
         if let Some(tp_cfg) = &self.tp_viscous {
             app.add_resource(tp_cfg.clone());
             app.add_update_system(axisym_tp_viscous_system::<M>, MeshScheduleSet::Flux);
-            app.add_update_system(axisym_tp_viscous_cfl_system::<M>, MeshScheduleSet::Setup);
+            if self.lts.is_none() {
+                app.add_update_system(axisym_tp_viscous_cfl_system::<M>, MeshScheduleSet::Setup);
+            }
         } else {
             app.add_resource(self.config);
             app.add_update_system(axisym_porous_viscous_system::<M>, MeshScheduleSet::Flux);
-            if let Some(vcfg) = &self.cfl_config {
-                app.add_resource(vcfg.clone());
-                app.add_update_system(volume_averaged_cfl_system::<M>, MeshScheduleSet::Setup);
+            if self.lts.is_none() {
+                if let Some(vcfg) = &self.cfl_config {
+                    app.add_resource(vcfg.clone());
+                    app.add_update_system(volume_averaged_cfl_system::<M>, MeshScheduleSet::Setup);
+                }
             }
+        }
+        if let Some(mut lts_cfg) = self.lts {
+            if lts_cfg.scaling.is_none() {
+                lts_cfg.scaling = if let Some(tp_cfg) = &self.tp_viscous {
+                    tp_cfg.scaling
+                } else {
+                    Some(self.config.scaling)
+                };
+            }
+            if lts_cfg.cfl_visc.is_none() {
+                if let Some(tp_cfg) = &self.tp_viscous {
+                    lts_cfg.cfl_visc = Some(tp_cfg.cfl);
+                }
+            }
+            app.add_resource(lts_cfg);
+            app.add_update_system(axisym_lts_cfl_system::<M>, MeshScheduleSet::PreFlux);
+            app.add_update_system(
+                axisym_lts_pre_update_system::<M>.label(AXISYM_LTS_PRE_UPDATE_LABEL),
+                MeshScheduleSet::PreUpdate,
+            );
         }
     }
 }
@@ -979,5 +1183,414 @@ pub fn axisym_tp_viscous_cfl_system<M: StructuredMesh>(
         && (solver.dt <= 0.0 || dt_diff < solver.dt)
     {
         solver.dt = dt_diff;
+    }
+}
+
+/// Pure-reference phase 1 of [`axisym_lts_cfl_system`]: computes the combined
+/// inviscid + face-weighted cylindrical viscous/conductive local pseudo-timestep
+/// `Δτ_c` on every non-solid owned cell and stores it in `bufs.lts_scale[c]`.
+///
+/// Solid and ghost entries are written as `0.0`. Returns `(local_dt_min, local_dt_max)`
+/// across all owned active cells (`(f64::MAX, 0.0)` if no owned fluid cell has a
+/// positive rate).
+///
+/// Uses only owned cell spacings `Δx_i, Δr_j`, owned centroid radius `r_m`, and
+/// halo-exchanged neighbor porosities `ε`, guaranteeing exact MPI decomposition
+/// invariance on both uniform and stretched meshes with zero heap allocations
+/// after the first call and zero `f64` atomics.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_axisym_lts_local_dt<M: StructuredMesh>(
+    mesh: &M,
+    state: &CfdState,
+    por: Option<&PorosityField>,
+    mask: Option<&SolidMask>,
+    eos: &dyn Eos,
+    visc: &Viscosity,
+    pr: Prandtl,
+    scaling: Option<ViscousPorosityScaling>,
+    cfl_inv: f64,
+    cfl_visc: f64,
+    bufs: &mut AxisymPorousSoaBuffers,
+) -> (f64, f64) {
+    let [ni, nj, nk] = mesh.dims();
+    let ng = mesh.n_ghost();
+    let n_tot = mesh.n_cells_total();
+    let nx_tot = ni + 2 * ng;
+    let ny_tot = nj + 2 * ng;
+
+    bufs.ensure_size(n_tot, nx_tot, ny_tot);
+    bufs.lts_scale[..n_tot].fill(0.0);
+
+    let inv_cfl_inv = 1.0 / cfl_inv.max(1e-6);
+    let inv_cfl_visc = 1.0 / cfl_visc.max(1e-6);
+    let face_scale = |el: f64, er: f64| -> f64 {
+        match scaling {
+            Some(sc) => face_viscous_factor(el, er, sc),
+            None => 1.0,
+        }
+    };
+
+    let mut dt_min = f64::MAX;
+    let mut dt_max = 0.0_f64;
+
+    for k in 0..nk {
+        let kr = k + ng;
+        let inv_dz = if nk > 1 {
+            1.0 / mesh.spacing(2, k)
+        } else {
+            0.0
+        };
+        for j in 0..nj {
+            let jr = j + ng;
+            let dy_j = mesh.spacing(1, j);
+            let inv_dy = 1.0 / dy_j;
+            let inv_dy2 = inv_dy * inv_dy;
+            for i in 0..ni {
+                let ir = i + ng;
+                let c = mesh.idx_raw(ir, jr, kr);
+                if mask.is_some_and(|m| m.solid[c]) {
+                    continue;
+                }
+                let e = por.map_or(1.0, |p| p.eps[c].max(EPS_FLOOR));
+                let u_intr = state.u[c] * (1.0 / e);
+                if u_intr.rho <= RHO_FLOOR || !u_intr.rho.is_finite() {
+                    continue;
+                }
+
+                let prm = eos.cons_to_prim(&u_intr);
+                let a = eos.sound_speed(&u_intr).max(0.0);
+                let dx_i = mesh.spacing(0, i);
+                let inv_dx = 1.0 / dx_i;
+                let inv_dx2 = inv_dx * inv_dx;
+
+                let (eps_mx, eps_px, eps_my, eps_py) = if let Some(p) = por {
+                    if ng >= 1 {
+                        let cmx = mesh.idx_raw(ir - 1, jr, kr);
+                        let cpx = mesh.idx_raw(ir + 1, jr, kr);
+                        let cmy = mesh.idx_raw(ir, jr - 1, kr);
+                        let cpy = mesh.idx_raw(ir, jr + 1, kr);
+                        (
+                            p.eps[cmx].max(EPS_FLOOR),
+                            p.eps[cpx].max(EPS_FLOOR),
+                            p.eps[cmy].max(EPS_FLOOR),
+                            p.eps[cpy].max(EPS_FLOOR),
+                        )
+                    } else {
+                        (e, e, e, e)
+                    }
+                } else {
+                    (1.0, 1.0, 1.0, 1.0)
+                };
+
+                // Weight inviscid CFL rate by face-to-cell porosity ratio so
+                // sharp impermeable-limit interfaces (eps_nb >> eps_c) remain
+                // strictly stable in the low-porosity interface cell while
+                // leaving uniform regions unaffected (ratio == 1).
+                let inv_e_x = ((0.5 * (eps_mx + e)).max(0.5 * (e + eps_px)) / e).max(1.0);
+                let inv_e_r = ((0.5 * (eps_my + e)).max(0.5 * (e + eps_py)) / e).max(1.0);
+                let mut inv_rate =
+                    inv_e_x * (prm.u.abs() + a) * inv_dx + inv_e_r * (prm.v.abs() + a) * inv_dy;
+                if nk > 1 {
+                    inv_rate += (prm.w.abs() + a) * inv_dz;
+                }
+
+                let t = prm.t.max(TEMP_FLOOR);
+                let mu = visc.mu(t);
+                let gamma = eos.gamma_state(&u_intr);
+                let nu_eff =
+                    (mu / prm.rho.max(RHO_FLOOR_CFL)) * (gamma / pr.0).max(4.0 / 3.0);
+
+                let r_m = mesh.cell_centroid(c)[1];
+                let r_lo = (r_m - 0.5 * dy_j).max(0.0);
+                let r_hi = r_m + 0.5 * dy_j;
+
+                let f_x_lo = face_scale(eps_mx, e);
+                let f_x_hi = face_scale(e, eps_px);
+                let f_r_lo = if r_lo > 1e-15 {
+                    face_scale(eps_my, e)
+                } else {
+                    0.0
+                };
+                let f_r_hi = face_scale(e, eps_py);
+                let f_cell = face_scale(e, e);
+
+                let g_x = (f_x_lo + f_x_hi) * inv_dx2;
+                let g_r = if r_m > 1e-15 {
+                    ((r_lo / r_m) * f_r_lo + (r_hi / r_m) * f_r_hi) * inv_dy2
+                        + f_cell / (r_m * r_m)
+                } else {
+                    (f_r_lo + f_r_hi) * inv_dy2
+                };
+                let diff_rate = (nu_eff / e) * (g_x + g_r);
+
+                let total_rate = inv_rate * inv_cfl_inv + diff_rate * inv_cfl_visc;
+                if total_rate > 1e-30 && total_rate.is_finite() {
+                    let dt_c = 1.0 / total_rate;
+                    bufs.lts_scale[c] = dt_c;
+                    if dt_c < dt_min {
+                        dt_min = dt_c;
+                    }
+                    if dt_c > dt_max {
+                        dt_max = dt_c;
+                    }
+                }
+            }
+        }
+    }
+
+    (dt_min, dt_max)
+}
+
+/// Pure-reference phase 2 of [`axisym_lts_cfl_system`]: converts raw per-cell
+/// `Δτ_c` values in `bufs.lts_scale` in-place to dimensionless multipliers
+/// `s_c = clamp(Δτ_c / dt_min, 1.0, max_dt_ratio)` when `enabled` is `true`,
+/// or `1.0` everywhere when `enabled` is `false`.
+///
+/// Allocation-free and atomic-free. Returns the maximum multiplier applied on
+/// this rank.
+pub fn finalize_axisym_lts_scales<M: StructuredMesh>(
+    mesh: &M,
+    dt_min: f64,
+    max_dt_ratio: f64,
+    enabled: bool,
+    bufs: &mut AxisymPorousSoaBuffers,
+) -> f64 {
+    let n_tot = mesh.n_cells_total();
+    if bufs.lts_scale.len() < n_tot {
+        bufs.lts_scale.resize(n_tot, 1.0);
+    }
+    if !enabled || !dt_min.is_finite() || dt_min <= 0.0 || dt_min == f64::MAX {
+        bufs.lts_scale[..n_tot].fill(1.0);
+        return 1.0;
+    }
+
+    let inv_dt_min = 1.0 / dt_min;
+    let cap = max_dt_ratio.max(1.0);
+    let mut max_ratio = 1.0_f64;
+
+    for s in &mut bufs.lts_scale[..n_tot] {
+        if *s > 0.0 && s.is_finite() {
+            let ratio = (*s * inv_dt_min).clamp(1.0, cap);
+            *s = ratio;
+            if ratio > max_ratio {
+                max_ratio = ratio;
+            }
+        } else {
+            *s = 1.0;
+        }
+    }
+
+    max_ratio
+}
+
+/// Compute local unscaled discrete PDE residual statistics `(sum_sq, max_abs, n_active)`
+/// across all non-solid owned cells before any LTS scaling is applied.
+///
+/// Allocation-free and atomic-free.
+pub fn compute_axisym_rhs_norms<M: StructuredMesh>(
+    mesh: &M,
+    state: &CfdState,
+    mask: Option<&SolidMask>,
+) -> (f64, f64, usize) {
+    let [ni, nj, nk] = mesh.dims();
+    let mut sum_sq = 0.0_f64;
+    let mut max_abs = 0.0_f64;
+    let mut n_active = 0usize;
+
+    for k in 0..nk {
+        for j in 0..nj {
+            for i in 0..ni {
+                let c = mesh.idx(i, j, k);
+                if mask.is_some_and(|m| m.solid[c]) {
+                    continue;
+                }
+                let r = state.rhs[c];
+                sum_sq += r.rho * r.rho
+                    + r.rho_u * r.rho_u
+                    + r.rho_v * r.rho_v
+                    + r.rho_w * r.rho_w
+                    + r.rho_e * r.rho_e;
+                let m = r
+                    .rho
+                    .abs()
+                    .max(r.rho_u.abs())
+                    .max(r.rho_v.abs())
+                    .max(r.rho_w.abs())
+                    .max(r.rho_e.abs());
+                if m > max_abs {
+                    max_abs = m;
+                }
+                n_active += 1;
+            }
+        }
+    }
+
+    (sum_sq, max_abs, n_active)
+}
+
+/// Pure-reference core of [`axisym_lts_pre_update_system`]: multiplies
+/// `state.rhs[c]` by `bufs.lts_scale[c]` on every non-solid owned cell.
+///
+/// Allocation-free and atomic-free (each owned cell writes exclusively to its
+/// own `state.rhs[c]`).
+pub fn apply_axisym_lts_rhs_scale<M: StructuredMesh>(
+    mesh: &M,
+    state: &mut CfdState,
+    mask: Option<&SolidMask>,
+    bufs: &AxisymPorousSoaBuffers,
+) {
+    let n_tot = mesh.n_cells_total();
+    if bufs.lts_scale.len() < n_tot {
+        return;
+    }
+    let [ni, nj, nk] = mesh.dims();
+    let scale = bufs.lts_scale.as_slice();
+    let rhs = state.rhs.as_mut_slice();
+
+    for k in 0..nk {
+        for j in 0..nj {
+            for i in 0..ni {
+                let c = mesh.idx(i, j, k);
+                if mask.is_some_and(|m| m.solid[c]) {
+                    continue;
+                }
+                rhs[c] = rhs[c] * scale[c];
+            }
+        }
+    }
+}
+
+/// `MeshScheduleSet::PreFlux` system: computes per-cell combined inviscid +
+/// axisymmetric viscous/conductive pseudo-timesteps `Δτ_c` on `RkStage::First`
+/// (after `Halo` and `Boundary` so neighbor porosities are MPI-synchronized),
+/// sets `SolverState::dt = Δτ_min` (MPI global minimum), and populates
+/// `AxisymPorousSoaBuffers::lts_scale` in place with zero per-step heap
+/// allocations.
+#[allow(clippy::too_many_arguments)]
+pub fn axisym_lts_cfl_system<M: StructuredMesh>(
+    mesh: Res<M>,
+    reg: Res<FieldRegistry>,
+    eos: Res<EosResource>,
+    visc: Res<Viscosity>,
+    prandtl: Option<Res<Prandtl>>,
+    solver_cfg: Option<Res<SolverConfig>>,
+    lts_cfg: Res<AxisymLtsConfig>,
+    mut bufs: ResMut<AxisymPorousSoaBuffers>,
+    #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
+    mut solver: ResMut<SolverState>,
+) {
+    if solver.rk_stage != RkStage::First {
+        return;
+    }
+    if solver_cfg.as_deref().is_some_and(|s| s.fixed_dt.is_some()) {
+        let n_tot = mesh.n_cells_total();
+        let [ni, nj, _] = mesh.dims();
+        let ng = mesh.n_ghost();
+        bufs.ensure_size(n_tot, ni + 2 * ng, nj + 2 * ng);
+        bufs.lts_scale[..n_tot].fill(1.0);
+        bufs.lts_max_ratio = 1.0;
+        return;
+    }
+
+    let state = reg.expect::<CfdState>("CfdState not registered");
+    let por = reg.get::<PorosityField>();
+    let mask = reg.get::<SolidMask>();
+    let pr = prandtl.as_deref().copied().unwrap_or(Prandtl::AIR);
+
+    let scaling = lts_cfg.scaling;
+
+    let ramp = lts_cfg.ramp_factor(bufs.lts_step_count);
+    let cfl_inv = lts_cfg
+        .cfl_inv
+        .unwrap_or_else(|| solver_cfg.as_deref().map_or(0.4, |s| s.cfl))
+        * ramp;
+    let cfl_visc = lts_cfg.cfl_visc.unwrap_or(0.4) * ramp;
+
+    #[allow(unused_mut)]
+    let (mut dt_min, mut dt_max) = compute_axisym_lts_local_dt(
+        &*mesh,
+        &state,
+        por.as_deref(),
+        mask.as_deref(),
+        eos.0.as_ref(),
+        &visc,
+        pr,
+        scaling,
+        cfl_inv,
+        cfl_visc,
+        &mut bufs,
+    );
+
+    #[cfg(feature = "mpi-routing")]
+    if let Some(comm_res) = comm.as_deref() {
+        if comm_res.size() > 1 {
+            dt_min = comm_res.0.all_reduce_min_f64(dt_min);
+            dt_max = -comm_res.0.all_reduce_min_f64(-dt_max);
+        }
+    }
+
+    if dt_min.is_finite() && dt_min < f64::MAX && dt_min > 0.0 {
+        solver.dt = dt_min;
+    }
+
+    #[allow(unused_mut)]
+    let mut max_ratio = finalize_axisym_lts_scales(
+        &*mesh,
+        dt_min,
+        lts_cfg.max_dt_ratio,
+        lts_cfg.enabled,
+        &mut bufs,
+    );
+
+    #[cfg(feature = "mpi-routing")]
+    if let Some(comm_res) = comm.as_deref() {
+        if comm_res.size() > 1 {
+            max_ratio = -comm_res.0.all_reduce_min_f64(-max_ratio);
+        }
+    }
+
+    bufs.lts_dt_min = if dt_min < f64::MAX { dt_min } else { 0.0 };
+    bufs.lts_dt_max = dt_max;
+    bufs.lts_max_ratio = max_ratio;
+    bufs.lts_step_count += 1;
+}
+
+/// `MeshScheduleSet::PreUpdate` system: records unscaled discrete PDE residual
+/// norms (`lts_rhs_l2`, `lts_rhs_linf`) on `RkStage::First` and, when
+/// [`AxisymLtsConfig::enabled`] is `true`, scales `CfdState.rhs[c]` by the
+/// frozen cell-local multiplier `bufs.lts_scale[c]` on every RK stage.
+#[allow(clippy::too_many_arguments)]
+pub fn axisym_lts_pre_update_system<M: StructuredMesh>(
+    mesh: Res<M>,
+    reg: Res<FieldRegistry>,
+    solver: Res<SolverState>,
+    lts_cfg: Res<AxisymLtsConfig>,
+    mut bufs: ResMut<AxisymPorousSoaBuffers>,
+    #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
+) {
+    let mut state = reg.expect_mut::<CfdState>("CfdState not registered");
+    let mask = reg.get::<SolidMask>();
+
+    if solver.rk_stage == RkStage::First {
+        #[allow(unused_mut)]
+        let (mut sum_sq, mut max_abs, mut n_active) =
+            compute_axisym_rhs_norms(&*mesh, &state, mask.as_deref());
+
+        #[cfg(feature = "mpi-routing")]
+        if let Some(comm_res) = comm.as_deref() {
+            if comm_res.size() > 1 {
+                sum_sq = comm_res.0.all_reduce_sum_f64(sum_sq);
+                max_abs = -comm_res.0.all_reduce_min_f64(-max_abs);
+                n_active = comm_res.0.all_reduce_sum_f64(n_active as f64).round() as usize;
+            }
+        }
+
+        let denom = (5 * n_active.max(1)) as f64;
+        bufs.lts_rhs_l2 = (sum_sq / denom).sqrt();
+        bufs.lts_rhs_linf = max_abs;
+    }
+
+    if lts_cfg.enabled {
+        apply_axisym_lts_rhs_scale(&*mesh, &mut state, mask.as_deref(), &bufs);
     }
 }

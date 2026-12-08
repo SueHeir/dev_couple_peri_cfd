@@ -38,10 +38,13 @@ pub mod viscous_porous;
 /// Common imports for coupled PD ↔ CFD drivers and verification benchmarks.
 pub mod prelude {
     pub use crate::axisym::{
-        assemble_axisym_inviscid_source, assemble_axisym_porous_viscous,
-        assemble_axisym_tp_viscous, axisym_inviscid_source_system, axisym_porous_viscous_system,
-        axisym_tp_viscous_cfl_dt, axisym_tp_viscous_cfl_system, axisym_tp_viscous_system,
-        AxisymPorousPlugin, AxisymPorousSoaBuffers, AxisymPorousViscousConfig, AxisymViscousConfig,
+        apply_axisym_lts_rhs_scale, assemble_axisym_inviscid_source,
+        assemble_axisym_porous_viscous, assemble_axisym_tp_viscous,
+        axisym_inviscid_source_system, axisym_lts_cfl_system, axisym_lts_pre_update_system,
+        axisym_porous_viscous_system, axisym_tp_viscous_cfl_dt, axisym_tp_viscous_cfl_system,
+        axisym_tp_viscous_system, compute_axisym_lts_local_dt, compute_axisym_rhs_norms,
+        finalize_axisym_lts_scales, AxisymLtsConfig, AxisymPorousPlugin, AxisymPorousSoaBuffers,
+        AxisymPorousViscousConfig, AxisymViscousConfig, AXISYM_LTS_PRE_UPDATE_LABEL,
     };
     pub use crate::boundary::{
         volume_averaged_boundary_system, BackPressureOutlet, CharacteristicFarField,

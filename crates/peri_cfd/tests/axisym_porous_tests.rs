@@ -23,7 +23,7 @@
 
 use std::f64::consts::{PI, TAU};
 
-use cfd_boundary::{BoundaryRegistry, Periodic, SlipWall};
+use cfd_boundary::{BoundaryRegistry, IsothermalWall, Periodic, SlipWall};
 use cfd_eos::{
     thermal_conductivity_cp, thermal_conductivity_pr, Eos, IdealGas, Prandtl, ThermallyPerfectGas,
     Viscosity,
@@ -1507,4 +1507,641 @@ fn tp_viscous_plugin_end_to_end_rk3_freestream_and_cfl() {
             "{label}: ThermallyPerfectGas RK3 free-stream error={max_rel_err:.3e}"
         );
     }
+}
+
+/// Build geometrically clustered 1-D edges on `[0, len]` with fine spacing near
+/// `len` (wall clustering ratio `ratio = dy_core / dy_wall >= 1`).
+fn stretched_wall_edges(n: usize, len: f64, ratio: f64) -> Vec<f64> {
+    assert!(n >= 2);
+    let q = ratio.powf(1.0 / ((n - 1) as f64));
+    // Raw widths decreasing from index 0 (core) to n-1 (wall): w_j = q^(n-1-j).
+    let mut raw = Vec::with_capacity(n);
+    let mut sum = 0.0;
+    for j in 0..n {
+        let w = q.powi((n - 1 - j) as i32);
+        raw.push(w);
+        sum += w;
+    }
+    let mut edges = Vec::with_capacity(n + 1);
+    edges.push(0.0);
+    let mut acc = 0.0;
+    for (j, w) in raw.into_iter().enumerate() {
+        acc += len * (w / sum);
+        edges.push(if j + 1 == n { len } else { acc });
+    }
+    edges
+}
+
+#[test]
+fn lts_soa_buffers_allocation_free_and_freestream_preservation() {
+    let eos = ThermallyPerfectGas::air();
+    let rho_inf = 0.15;
+    let u_inf = 250.0;
+    let t_inf = 1500.0;
+    let p_inf = rho_inf * eos.r_gas() * t_inf;
+    let u_quiescent = eos.prim_to_cons(&PrimVar::new(rho_inf, 0.0, 0.0, 0.0, p_inf, t_inf));
+    let u_moving = eos.prim_to_cons(&PrimVar::new(rho_inf, u_inf, 0.0, 0.0, p_inf, t_inf));
+
+    let x_edges = stretched_wall_edges(10, 0.05, 8.0);
+    let y_edges = stretched_wall_edges(10, 0.04, 10.0);
+    let mesh_cfg = UniformMeshConfig {
+        nx: 10,
+        ny: 10,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [0.05, 0.04, 0.01],
+        x_edges: Some(x_edges),
+        y_edges: Some(y_edges),
+        z_edges: None,
+    };
+
+    for (label, u_intr, varying_eps) in [
+        ("lts_quiescent_varying_eps", u_quiescent, true),
+        ("lts_moving_uniform_eps", u_moving, false),
+    ] {
+        let mut bcs = BoundaryRegistry::default();
+        bcs.set(BoundarySide::XLo, Periodic);
+        bcs.set(BoundarySide::XHi, Periodic);
+        bcs.set(BoundarySide::YLo, SlipWall);
+        bcs.set(BoundarySide::YHi, SlipWall);
+        bcs.set(BoundarySide::ZLo, SlipWall);
+        bcs.set(BoundarySide::ZHi, SlipWall);
+
+        let eps_fn = move |x: Vec3| -> f64 {
+            if varying_eps && x[0] > 0.015 && x[0] < 0.035 && x[1] < 0.02 {
+                0.35
+            } else if varying_eps {
+                1.0
+            } else {
+                0.70
+            }
+        };
+
+        let mut app = App::new();
+        app.add_plugins(FieldDefaultPlugins {
+            mesh: mesh_cfg.clone(),
+        })
+        .add_plugins(CfdStatePlugin::new(move |x: Vec3| u_intr * eps_fn(x)))
+        .add_plugins(ThermallyPerfectGasPlugin::air())
+        .add_plugins(PorosityPlugin::prescribed(eps_fn))
+        .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
+        .add_plugins(IntegratorPlugin::rk3())
+        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+            cfl: 0.35,
+            fixed_dt: None,
+            viscous: false,
+        }))
+        .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
+        .add_plugins(
+            AxisymPorousPlugin::<UniformMesh>::thermally_perfect(AxisymViscousConfig::porous(
+                ViscousPorosityScaling::InterfaceAware,
+                0.35,
+            ))
+            .with_lts(AxisymLtsConfig::new(50.0)),
+        );
+        app.add_resource(Viscosity::Sutherland);
+        app.add_resource(Prandtl(0.71));
+
+        app.prepare();
+        app.run();
+
+        let (ptr_ux, cap_ux, ptr_lts, cap_lts, ratio_1) = {
+            let bufs = app.get_resource_ref::<AxisymPorousSoaBuffers>().unwrap();
+            assert!(!bufs.is_empty());
+            assert_eq!(bufs.lts_scale.len(), bufs.len());
+            (
+                bufs.ux.as_ptr(),
+                bufs.ux.capacity(),
+                bufs.lts_scale.as_ptr(),
+                bufs.lts_scale.capacity(),
+                bufs.lts_max_ratio,
+            )
+        };
+        assert!(
+            ratio_1 > 2.0,
+            "{label}: stretched mesh should produce lts_max_ratio > 2, got {ratio_1:.3}"
+        );
+
+        // 3 calls to app.run() = 1 full RK3 step; run 10 full RK3 steps (30 stages).
+        for _ in 0..29 {
+            app.run();
+        }
+
+        {
+            let bufs = app.get_resource_ref::<AxisymPorousSoaBuffers>().unwrap();
+            assert_eq!(bufs.ux.as_ptr(), ptr_ux, "{label}: ux buffer reallocated");
+            assert_eq!(bufs.ux.capacity(), cap_ux);
+            assert_eq!(
+                bufs.lts_scale.as_ptr(),
+                ptr_lts,
+                "{label}: lts_scale buffer reallocated"
+            );
+            assert_eq!(bufs.lts_scale.capacity(), cap_lts);
+            assert_eq!(bufs.lts_step_count, 10);
+        }
+
+        let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+        let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
+        let st = reg.expect::<CfdState>("CfdState");
+        let por = reg.expect::<PorosityField>("PorosityField");
+        let [ni, nj, _] = mesh.dims();
+        let mut max_rel_err = 0.0_f64;
+        for j in 0..nj {
+            for i in 0..ni {
+                let c = mesh.idx(i, j, 0);
+                let expected = u_intr * por.eps[c];
+                let err = cons_diff_max_abs(st.u[c], expected) / cons_max_abs(expected).max(1.0);
+                max_rel_err = max_rel_err.max(err);
+            }
+        }
+        assert!(
+            max_rel_err < 1e-12,
+            "{label}: LTS RK3 free-stream error={max_rel_err:.3e}"
+        );
+    }
+}
+
+#[test]
+fn lts_cfl_ramp_monotone_schedule() {
+    let cfg = AxisymLtsConfig::new(50.0).with_cfl_ramp(10, 0.2);
+    assert!((cfg.ramp_factor(0) - 0.2).abs() < 1e-15);
+    assert!((cfg.ramp_factor(5) - 0.6).abs() < 1e-15);
+    assert!((cfg.ramp_factor(10) - 1.0).abs() < 1e-15);
+    assert!((cfg.ramp_factor(25) - 1.0).abs() < 1e-15);
+
+    let no_ramp = AxisymLtsConfig::default();
+    assert!((no_ramp.ramp_factor(0) - 1.0).abs() < 1e-15);
+}
+
+#[test]
+fn lts_stretched_grid_viscous_porous_steady_state_acceleration() {
+    // Radially stretched axisymmetric cylindrical channel [0, Lx] x [0, R]
+    // clustered 15x near the stationary isothermal outer wall r = R.
+    // Driven by a uniform axial body force f_x so the exact steady-state
+    // viscous velocity profile is cylindrical Poiseuille:
+    //   u_x(r) = (f_x / (4 * mu)) * (R^2 - r^2).
+    let gas = IdealGas::air();
+    let mu_const = 5.0e-2; // elevated viscosity so viscous diffusion dominates wall dt ~ h^2 / nu
+    let rho0 = 1.0;
+    let t_wall = 300.0;
+    let p0 = rho0 * gas.r_gas * t_wall;
+    let r_pipe = 0.01;
+    let lx = 0.01;
+    let eps_unif = 0.8;
+    let u_peak_target = 1.0; // low-Mach laminar flow (M ~ 0.003)
+    let f_x = 4.0 * mu_const * u_peak_target / (r_pipe * r_pipe);
+
+    let y_edges = stretched_wall_edges(16, r_pipe, 15.0);
+    let mesh_cfg = UniformMeshConfig {
+        nx: 4,
+        ny: 16,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [lx, r_pipe, 0.01],
+        x_edges: None,
+        y_edges: Some(y_edges),
+        z_edges: None,
+    };
+
+    #[derive(Clone, Copy)]
+    struct AxialForce(f64);
+
+    fn axial_force_system(
+        mesh: grass_scheduler::Res<UniformMesh>,
+        reg: grass_scheduler::Res<FieldRegistry>,
+        force: grass_scheduler::Res<AxialForce>,
+    ) {
+        let mut st = reg.expect_mut::<CfdState>("CfdState");
+        let por = reg.expect::<PorosityField>("PorosityField");
+        let [ni, nj, nk] = mesh.dims();
+        for k in 0..nk {
+            for j in 0..nj {
+                for i in 0..ni {
+                    let c = mesh.idx(i, j, k);
+                    let e = por.eps[c];
+                    let u = st.u[c];
+                    let ux = if u.rho > 1e-30 { u.rho_u / u.rho } else { 0.0 };
+                    st.rhs[c].rho_u += e * force.0;
+                    st.rhs[c].rho_e += e * force.0 * ux;
+                }
+            }
+        }
+    }
+
+    let run_case = |enable_lts: bool, n_steps: usize| -> (f64, f64, f64, Vec<(f64, f64)>) {
+        let mut bcs = BoundaryRegistry::default();
+        bcs.set(BoundarySide::XLo, Periodic);
+        bcs.set(BoundarySide::XHi, Periodic);
+        bcs.set(BoundarySide::YLo, SlipWall);
+        bcs.set(BoundarySide::YHi, IsothermalWall::stationary(t_wall));
+        bcs.set(BoundarySide::ZLo, SlipWall);
+        bcs.set(BoundarySide::ZHi, SlipWall);
+
+        let u_init = gas.prim_to_cons(&PrimVar::new(rho0, 0.0, 0.0, 0.0, p0, t_wall)) * eps_unif;
+        let lts_cfg = if enable_lts {
+            AxisymLtsConfig::new(200.0)
+                .with_cfl_inv(0.4)
+                .with_cfl_visc(0.4)
+        } else {
+            AxisymLtsConfig::disabled()
+                .with_cfl_inv(0.4)
+                .with_cfl_visc(0.4)
+        };
+
+        let mut app = App::new();
+        app.add_plugins(FieldDefaultPlugins {
+            mesh: mesh_cfg.clone(),
+        })
+        .add_plugins(IdealGasPlugin)
+        .add_plugins(CfdStatePlugin::new(move |_x: Vec3| u_init))
+        .add_plugins(PorosityPlugin::prescribed(move |_x: Vec3| eps_unif))
+        .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
+        .add_plugins(IntegratorPlugin::rk3())
+        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+            cfl: 0.4,
+            fixed_dt: None,
+            viscous: false,
+        }))
+        .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
+        .add_plugins(
+            AxisymPorousPlugin::<UniformMesh>::thermally_perfect(AxisymViscousConfig::porous(
+                ViscousPorosityScaling::FaceEps,
+                0.4,
+            ))
+            .with_lts(lts_cfg),
+        );
+        app.add_resource(Viscosity::Constant(mu_const));
+        app.add_resource(Prandtl::AIR);
+        app.add_resource(AxialForce(f_x));
+        app.add_update_system(axial_force_system, field_core::MeshScheduleSet::PostFlux);
+
+        app.prepare();
+        app.run();
+        let rhs_0 = app
+            .get_resource_ref::<AxisymPorousSoaBuffers>()
+            .unwrap()
+            .lts_rhs_l2;
+        // 3 calls to app.run() = 1 full RK3 step.
+        for _ in 1..(3 * n_steps) {
+            app.run();
+        }
+        let bufs = app.get_resource_ref::<AxisymPorousSoaBuffers>().unwrap();
+        let rhs_end = bufs.lts_rhs_l2;
+        let max_ratio = bufs.lts_max_ratio;
+
+        let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+        let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
+        let st = reg.expect::<CfdState>("CfdState");
+        let [_, nj, _] = mesh.dims();
+        let mut profile = Vec::with_capacity(nj);
+        for j in 0..nj {
+            let c = mesh.idx(0, j, 0);
+            let r = mesh.cell_centroid(c)[1];
+            let ux = st.u[c].rho_u / st.u[c].rho;
+            assert!(ux.is_finite() && st.u[c].rho > 0.0);
+            profile.push((r, ux));
+        }
+        (rhs_0, rhs_end, max_ratio, profile)
+    };
+
+    let n_steps = 4500;
+    let (rhs0_lts, rhs_lts, ratio_lts, prof_lts) = run_case(true, n_steps);
+    let (rhs0_glob, rhs_glob, ratio_glob, prof_glob) = run_case(false, n_steps);
+
+    assert!(
+        (rhs0_lts - rhs0_glob).abs() / rhs0_glob.max(1e-30) < 1e-12,
+        "step-0 unscaled residual must match between LTS and global: {rhs0_lts:.6e} vs {rhs0_glob:.6e}"
+    );
+    assert!(
+        (ratio_glob - 1.0).abs() < 1e-14,
+        "global mode must have ratio == 1.0, got {ratio_glob}"
+    );
+    assert!(
+        ratio_lts > 10.0,
+        "stretched fine-wall mesh should yield lts_max_ratio > 10, got {ratio_lts:.2}"
+    );
+    let rel_lts = rhs_lts / rhs0_lts.max(1e-30);
+    let rel_glob = rhs_glob / rhs0_glob.max(1e-30);
+    assert!(
+        rel_lts < 2e-2,
+        "LTS should converge strongly in {n_steps} RK3 steps: rel_lts={rel_lts:.3e}, rel_glob={rel_glob:.3e}"
+    );
+    assert!(
+        rel_lts < 0.02 * rel_glob,
+        "LTS should achieve >50x lower residual than global explicit dt at equal steps: rel_lts={rel_lts:.3e} vs rel_glob={rel_glob:.3e}"
+    );
+
+    // Check LTS steady-state profile against analytic cylindrical Poiseuille solution
+    // and verify global explicit dt has barely developed at the same step count.
+    let mut max_profile_err_lts = 0.0_f64;
+    let mut max_profile_err_glob = 0.0_f64;
+    for (&(r, ux_lts), &(_, ux_glob)) in prof_lts.iter().zip(prof_glob.iter()) {
+        let ux_exact = u_peak_target * (1.0 - (r / r_pipe).powi(2));
+        max_profile_err_lts = max_profile_err_lts.max((ux_lts - ux_exact).abs() / u_peak_target);
+        max_profile_err_glob =
+            max_profile_err_glob.max((ux_glob - ux_exact).abs() / u_peak_target);
+    }
+    assert!(
+        max_profile_err_lts < 0.03,
+        "LTS steady-state Poiseuille max_profile_err={max_profile_err_lts:.4e} (global={max_profile_err_glob:.4e}, rel_lts={rel_lts:.3e})"
+    );
+    assert!(
+        max_profile_err_lts < 0.2 * max_profile_err_glob,
+        "LTS should converge far closer to exact Poiseuille than global dt: lts={max_profile_err_lts:.4e} vs glob={max_profile_err_glob:.4e}"
+    );
+}
+
+#[test]
+fn lts_impermeable_limit_porous_interface_steady_state() {
+    // Axisymmetric channel with an impermeable-limit outer porous shell
+    // (eps = 0.01 for r > 0.7 R, eps = 1.0 for r <= 0.7 R) under both
+    // InterfaceAware and FaceEps scaling with ThermallyPerfectGas + Sutherland.
+    // The sharp 1/eps_min diffusive jump at the interface crushes global explicit
+    // dt by ~50-200x, whereas LTS keeps the interface cells stable at their local
+    // dt while advancing the fluid core at full speed.
+    let eos = ThermallyPerfectGas::air();
+    let rho0 = 0.25;
+    let t_wall = 400.0;
+    let t_core_init = 700.0;
+    let p0 = rho0 * eos.r_gas() * t_wall;
+    let r_pipe = 0.02;
+    let r_if = 0.7 * r_pipe;
+
+    let mesh_cfg = UniformMeshConfig {
+        nx: 4,
+        ny: 16,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [0.02, r_pipe, 0.01],
+        ..Default::default()
+    };
+
+    for scaling in [
+        ViscousPorosityScaling::InterfaceAware,
+        ViscousPorosityScaling::FaceEps,
+    ] {
+        let run_case = |enable_lts: bool, n_steps: usize| -> (f64, f64, f64) {
+            let mut bcs = BoundaryRegistry::default();
+            bcs.set(BoundarySide::XLo, Periodic);
+            bcs.set(BoundarySide::XHi, Periodic);
+            bcs.set(BoundarySide::YLo, SlipWall);
+            bcs.set(BoundarySide::YHi, IsothermalWall::stationary(t_wall));
+            bcs.set(BoundarySide::ZLo, SlipWall);
+            bcs.set(BoundarySide::ZHi, SlipWall);
+
+            let eps_fn = move |x: Vec3| -> f64 {
+                if x[1] > r_if {
+                    0.01
+                } else {
+                    1.0
+                }
+            };
+            let eos_init = ThermallyPerfectGas::air();
+            let init_fn = move |x: Vec3| -> ConsVar {
+                let e = eps_fn(x);
+                let frac = (1.0 - (x[1] / r_pipe).powi(2)).max(0.0);
+                let t = t_wall + (t_core_init - t_wall) * frac;
+                let rho = p0 / (eos_init.r_gas() * t);
+                eos_init.prim_to_cons(&PrimVar::new(rho, 0.0, 0.0, 0.0, p0, t)) * e
+            };
+
+            let lts_cfg = if enable_lts {
+                AxisymLtsConfig::new(200.0)
+                    .with_cfl_inv(0.35)
+                    .with_cfl_visc(0.35)
+            } else {
+                AxisymLtsConfig::disabled()
+                    .with_cfl_inv(0.35)
+                    .with_cfl_visc(0.35)
+            };
+
+            let mut app = App::new();
+            app.add_plugins(FieldDefaultPlugins {
+                mesh: mesh_cfg.clone(),
+            })
+            .add_plugins(ThermallyPerfectGasPlugin::air())
+            .add_plugins(CfdStatePlugin::new(init_fn))
+            .add_plugins(PorosityPlugin::prescribed(eps_fn))
+            .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
+            .add_plugins(IntegratorPlugin::rk3())
+            .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+                cfl: 0.35,
+                fixed_dt: None,
+                viscous: false,
+            }))
+            .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
+            .add_plugins(
+                AxisymPorousPlugin::<UniformMesh>::thermally_perfect(AxisymViscousConfig::porous(
+                    scaling, 0.35,
+                ))
+                .with_lts(lts_cfg),
+            );
+            app.add_resource(Viscosity::Sutherland);
+            app.add_resource(Prandtl(0.71));
+
+            app.prepare();
+            app.run();
+            let rhs_0 = app
+                .get_resource_ref::<AxisymPorousSoaBuffers>()
+                .unwrap()
+                .lts_rhs_l2;
+            // 3 calls to app.run() = 1 full RK3 step.
+            for _ in 1..(3 * n_steps) {
+                app.run();
+            }
+
+            let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+            let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
+            let st = reg.expect::<CfdState>("CfdState");
+            let por = reg.expect::<PorosityField>("PorosityField");
+            let [ni, nj, _] = mesh.dims();
+            for j in 0..nj {
+                for i in 0..ni {
+                    let c = mesh.idx(i, j, 0);
+                    let u_intr = st.u[c] * (1.0 / por.eps[c]);
+                    let prm = eos.cons_to_prim(&u_intr);
+                    assert!(
+                        prm.rho > 0.0 && prm.rho.is_finite() && prm.t > 0.0 && prm.t.is_finite(),
+                        "{scaling:?} enable_lts={enable_lts}: non-physical state at ({i},{j}): {prm:?}"
+                    );
+                }
+            }
+
+            let bufs = app.get_resource_ref::<AxisymPorousSoaBuffers>().unwrap();
+            (rhs_0, bufs.lts_rhs_l2, bufs.lts_max_ratio)
+        };
+
+        let n_steps = 800;
+        let (rhs0_lts, rhs_lts, ratio_lts) = run_case(true, n_steps);
+        let (rhs0_glob, rhs_glob, _) = run_case(false, n_steps);
+
+        assert!(
+            ratio_lts > 10.0,
+            "{scaling:?}: impermeable-limit interface should yield lts_max_ratio > 10, got {ratio_lts:.2}"
+        );
+        let rel_lts = rhs_lts / rhs0_lts.max(1e-30);
+        let rel_glob = rhs_glob / rhs0_glob.max(1e-30);
+        assert!(
+            rel_lts < 0.25 * rel_glob,
+            "{scaling:?}: LTS should converge much faster than global explicit dt in impermeable limit: rel_lts={rel_lts:.3e} vs rel_glob={rel_glob:.3e}"
+        );
+    }
+}
+
+#[test]
+fn lts_pure_fluid_solid_mask_impermeable_steady_state() {
+    // Stretched radial mesh in pure-fluid mode (scaling = None) with SolidMask
+    // flagging an inner solid core (r < 0.25 R) while the outer fluid annulus
+    // is clustered 12x toward the isothermal outer wall r = R. Verifies solid
+    // cells remain untouched while fluid cells accelerate under LTS.
+    let gas = IdealGas::air();
+    let mu_const = 4.0e-2;
+    let rho0 = 1.0;
+    let t_wall = 300.0;
+    let t_core = 450.0;
+    let p0 = rho0 * gas.r_gas * t_wall;
+    let r_max = 0.01;
+    let r_solid = 0.25 * r_max;
+
+    let y_edges = stretched_wall_edges(16, r_max, 12.0);
+    let mesh_cfg = UniformMeshConfig {
+        nx: 4,
+        ny: 16,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [0.01, r_max, 0.01],
+        x_edges: None,
+        y_edges: Some(y_edges),
+        z_edges: None,
+    };
+
+    let run_case = |enable_lts: bool, n_steps: usize| -> (f64, f64, f64, bool) {
+        let mut bcs = BoundaryRegistry::default();
+        bcs.set(BoundarySide::XLo, Periodic);
+        bcs.set(BoundarySide::XHi, Periodic);
+        bcs.set(BoundarySide::YLo, SlipWall);
+        bcs.set(BoundarySide::YHi, IsothermalWall::stationary(t_wall));
+        bcs.set(BoundarySide::ZLo, SlipWall);
+        bcs.set(BoundarySide::ZHi, SlipWall);
+
+        let u_solid = gas.prim_to_cons(&PrimVar::new(rho0, 0.0, 0.0, 0.0, p0, t_wall));
+        let init_fn = move |x: Vec3| -> ConsVar {
+            if x[1] < r_solid {
+                u_solid
+            } else {
+                let frac = ((r_max - x[1]) / (r_max - r_solid)).clamp(0.0, 1.0);
+                let t = t_wall + (t_core - t_wall) * frac;
+                let rho = p0 / (gas.r_gas * t);
+                gas.prim_to_cons(&PrimVar::new(rho, 0.0, 0.0, 0.0, p0, t))
+            }
+        };
+
+        let lts_cfg = if enable_lts {
+            AxisymLtsConfig::new(150.0)
+                .with_cfl_inv(0.35)
+                .with_cfl_visc(0.35)
+        } else {
+            AxisymLtsConfig::disabled()
+                .with_cfl_inv(0.35)
+                .with_cfl_visc(0.35)
+        };
+
+        let mut app = App::new();
+        app.add_plugins(FieldDefaultPlugins {
+            mesh: mesh_cfg.clone(),
+        })
+        .add_plugins(IdealGasPlugin)
+        .add_plugins(CfdStatePlugin::new(init_fn))
+        .add_plugins(cfd_boundary::StructuredBoundaryPlugin::<UniformMesh>::new(
+            bcs,
+        ))
+        .add_plugins(IntegratorPlugin::rk3())
+        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+            cfl: 0.35,
+            fixed_dt: None,
+            viscous: false,
+        }))
+        .add_plugins(cfd_solver::FluxPlugin::<UniformMesh>::hllc())
+        .add_plugins(
+            AxisymPorousPlugin::<UniformMesh>::thermally_perfect(AxisymViscousConfig::pure_fluid(
+                0.35,
+            ))
+            .with_lts(lts_cfg),
+        );
+        app.add_resource(Viscosity::Constant(mu_const));
+        app.add_resource(Prandtl::AIR);
+
+        #[derive(Clone, Copy)]
+        struct SolidRadiusThreshold(f64);
+
+        fn setup_radial_solid_mask(
+            mesh: grass_scheduler::Res<UniformMesh>,
+            mut reg: grass_scheduler::ResMut<FieldRegistry>,
+            thresh: grass_scheduler::Res<SolidRadiusThreshold>,
+        ) {
+            let n_tot = mesh.n_cells_total();
+            let mut solid = vec![false; n_tot];
+            let [ni, nj, nk] = mesh.dims();
+            for k in 0..nk {
+                for j in 0..nj {
+                    for i in 0..ni {
+                        let c = mesh.idx(i, j, k);
+                        if mesh.cell_centroid(c)[1] < thresh.0 {
+                            solid[c] = true;
+                        }
+                    }
+                }
+            }
+            reg.register(SolidMask { solid });
+        }
+
+        app.add_resource(SolidRadiusThreshold(r_solid));
+        app.add_setup_system(setup_radial_solid_mask, ScheduleSetupSet::PostSetup);
+        app.prepare();
+
+        app.run();
+        let rhs_0 = app
+            .get_resource_ref::<AxisymPorousSoaBuffers>()
+            .unwrap()
+            .lts_rhs_l2;
+        for _ in 1..(3 * n_steps) {
+            app.run();
+        }
+
+        let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+        let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
+        let mask = reg.expect::<SolidMask>("SolidMask");
+        let bufs = app.get_resource_ref::<AxisymPorousSoaBuffers>().unwrap();
+        let [ni, nj, _] = mesh.dims();
+        let mut solid_scales_unit = true;
+        for j in 0..nj {
+            for i in 0..ni {
+                let c = mesh.idx(i, j, 0);
+                if mask.solid[c] && (bufs.lts_scale[c] - 1.0).abs() > 1e-15 {
+                    solid_scales_unit = false;
+                }
+            }
+        }
+        (rhs_0, bufs.lts_rhs_l2, bufs.lts_max_ratio, solid_scales_unit)
+    };
+
+    let n_steps = 400;
+    let (rhs0_lts, rhs_lts, ratio_lts, solid_ok) = run_case(true, n_steps);
+    let (rhs0_glob, rhs_glob, _, _) = run_case(false, n_steps);
+
+    assert!(solid_ok, "SolidMask cells must keep lts_scale == 1.0");
+    assert!(
+        ratio_lts > 5.0,
+        "stretched pure-fluid mesh should yield lts_max_ratio > 5, got {ratio_lts:.2}"
+    );
+    let rel_lts = rhs_lts / rhs0_lts.max(1e-30);
+    let rel_glob = rhs_glob / rhs0_glob.max(1e-30);
+    assert!(
+        rel_lts < 0.2 * rel_glob,
+        "pure-fluid LTS should converge much faster than global explicit dt: rel_lts={rel_lts:.3e} vs rel_glob={rel_glob:.3e}"
+    );
 }
