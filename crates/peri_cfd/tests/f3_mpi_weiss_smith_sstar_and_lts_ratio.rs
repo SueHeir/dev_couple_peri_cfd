@@ -32,6 +32,7 @@ use field_core::{
 };
 use grass_app::prelude::*;
 use grass_mpi::{get_mpi_world, CommBackend, CommResource, MpiCommBackend, SingleProcessComm};
+use grass_scheduler::prelude::*;
 use peri_cfd::prelude::*;
 
 struct SerialCommPlugin;
@@ -253,7 +254,19 @@ fn mpi_invariance_full_weiss_smith_flux_and_neighbor_bounded_lts() {
         state_change_tol: 1e-30,
         ..Default::default()
     };
-    // Case 2: converged to abs_residual_tol = 1e-7.
+    // Case 2: fixed 400 pseudo-steps with a small cutoff (M_cut = 0.05) and
+    // the default p_star-only flux, where the local pseudo-time scales vary
+    // strongly across the slab interfaces, so the neighbor bound and its halo
+    // exchange are active at the rank cuts.
+    let qs_parity_lts = QuasiSteadyConfig {
+        preconditioning: LowMachPrecond::WeissSmith(WeissSmithPrecondConfig {
+            min_mach: 0.05,
+            preconditioned_flux_wave_speeds: false,
+            ..ws
+        }),
+        ..qs_parity
+    };
+    // Case 3: converged to abs_residual_tol = 1e-7.
     let qs_conv = QuasiSteadyConfig {
         max_substeps: 180_000,
         rel_residual_tol: 1e-5,
@@ -264,6 +277,7 @@ fn mpi_invariance_full_weiss_smith_flux_and_neighbor_bounded_lts() {
 
     for (label, qs_cfg, require_converged, tol) in [
         ("fixed_400_exact_parity", &qs_parity, false, 1e-10),
+        ("fixed_400_lts_active_parity", &qs_parity_lts, false, 1e-10),
         ("converged_abs_1e-7", &qs_conv, true, 1e-5),
     ] {
         let mut app_mpi = build_app(
@@ -331,6 +345,7 @@ fn mpi_invariance_full_weiss_smith_flux_and_neighbor_bounded_lts() {
         let scales = [rho_scale, mom_scale, mom_scale, mom_scale, p_out];
         let mut max_u_rel = 0.0_f64;
         let mut max_lts_rel = 0.0_f64;
+        let mut max_scale = 0.0_f64;
         for k in 0..nk {
             for j in 0..nj {
                 for i in 0..ni {
@@ -353,11 +368,13 @@ fn mpi_invariance_full_weiss_smith_flux_and_neighbor_bounded_lts() {
                     }
                     let (sm, ss) = (bufs_m.local_dt_scale[cm], bufs_s.local_dt_scale[cs]);
                     max_lts_rel = max_lts_rel.max((sm - ss).abs() / ss.abs().max(1.0));
+                    max_scale = max_scale.max(sm);
                 }
             }
         }
         let g_max_u = -comm.all_reduce_min_f64(-max_u_rel);
         let g_max_lts = -comm.all_reduce_min_f64(-max_lts_rel);
+        let g_max_scale = -comm.all_reduce_min_f64(-max_scale);
         if rank == 0 {
             eprintln!(
                 "[{label}] np={size} max_u_rel={g_max_u:.3e} max_lts_scale_rel={g_max_lts:.3e}"
