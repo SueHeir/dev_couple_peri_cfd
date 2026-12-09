@@ -63,7 +63,9 @@ use crate::deposit::{
 };
 use crate::viscous_porous::InterfaceSharpeningConfig;
 use crate::interp::InterpolatedGasField;
-use crate::quasi_steady::{LowMachPrecond, QuasiSteadySoaBuffers, DUAL_TIME_PRE_UPDATE_LABEL};
+use crate::quasi_steady::{
+    LowMachPrecond, QuasiSteadySoaBuffers, DARCY_PRESSURE_SMOOTHER_LABEL, DUAL_TIME_PRE_UPDATE_LABEL,
+};
 use crate::seam::{
     deposit_points_system, import_gas_state, interpolate_gas_system, push_peri_points, CfdNs,
     CouplePhase, PeriNs, PeriSolidFraction,
@@ -1408,7 +1410,7 @@ pub fn apply_point_implicit_ltne_precond(
     let h_total = (u_intr.rho_e + p) * inv_rho;
 
     let inv_one_plus_sigma = 1.0 / (1.0 + sigma_bdf.max(0.0));
-    let beta_eff = beta_eff_sq.clamp(1e-8, 1.0);
+    let beta_eff = beta_eff_sq.max(1e-8);
 
     // w_T^T rhs_in where w_T^T = [0.5 |u|^2 - e_int, -ux, -uy, -uz, 1].
     let wt_dot_rhs = rhs_in.rho_e
@@ -1420,7 +1422,7 @@ pub fn apply_point_implicit_ltne_precond(
     let denom = 1.0 + alpha_ltne * wt_dot_q;
     let scale = (alpha_ltne * wt_dot_rhs / denom) * inv_one_plus_sigma;
 
-    if beta_eff >= 1.0 - 1e-12 {
+    if (beta_eff - 1.0).abs() <= 1e-12 {
         ConsVar {
             rho: rhs_in.rho,
             rho_u: rhs_in.rho_u,
@@ -1479,24 +1481,28 @@ pub fn point_implicit_ltne_pre_update_system<M: FvMesh>(
         return;
     }
 
-    let (use_ws, use_lts, use_pi, dt_solid, a0) = if let Some(bufs) = qs_bufs.as_deref() {
+    let (use_ws, use_lts, use_pi, use_dps, dt_solid, a0) = if let Some(bufs) = qs_bufs.as_deref() {
         let use_dual =
             bufs.active_dt_solid > 0.0 && bufs.has_u_n && bufs.u_n_rho.len() >= n_total;
         let use_ws = matches!(bufs.active_precond, LowMachPrecond::WeissSmith(_));
-        let use_lts = match bufs.active_precond {
-            LowMachPrecond::WeissSmith(ws) => ws.local_time_stepping,
-            LowMachPrecond::None => false,
+        let (use_lts, use_dps) = match bufs.active_precond {
+            LowMachPrecond::WeissSmith(ws) => (
+                ws.local_time_stepping,
+                ws.darcy_pressure_smoother_cfl > 0.0 && ws.darcy_pressure_smoother_cfl.is_finite(),
+            ),
+            LowMachPrecond::None => (false, false),
         };
         let use_pi = use_dual && bufs.active_point_implicit_scale;
         (
             use_ws,
             use_lts,
             use_pi,
+            use_dps,
             bufs.active_dt_solid,
             bufs.active_alpha[0],
         )
     } else {
-        (false, false, false, 0.0, 0.0)
+        (false, false, false, false, 0.0, 0.0)
     };
 
     let has_beta = use_ws
@@ -1507,6 +1513,10 @@ pub fn point_implicit_ltne_pre_update_system<M: FvMesh>(
         && qs_bufs
             .as_deref()
             .is_some_and(|b| b.local_dt_scale.len() >= n_total);
+    let has_dps_dt_diff = use_dps
+        && qs_bufs
+            .as_deref()
+            .is_some_and(|b| b.dps_dt_diff.len() >= n_total);
 
     for c in 0..n_total {
         if !mesh.is_local_cell(c) {
@@ -1551,7 +1561,7 @@ pub fn point_implicit_ltne_pre_update_system<M: FvMesh>(
         };
         let dt_c = dt * lts;
         let sigma = if use_pi { a0 * dt_c / dt_solid } else { 0.0 };
-        let beta_eff_sq = if use_ws {
+        let mut beta_eff_sq = if use_ws {
             if use_pi {
                 (beta_sq * (1.0 + sigma) / (1.0 + sigma * beta_sq)).clamp(1e-8, 1.0)
             } else {
@@ -1560,6 +1570,17 @@ pub fn point_implicit_ltne_pre_update_system<M: FvMesh>(
         } else {
             1.0
         };
+        if has_dps_dt_diff {
+            let bufs = qs_bufs.as_deref().unwrap();
+            let dt_diff = bufs.dps_dt_diff[c];
+            if dt_diff > 0.0 && dt_diff.is_finite() {
+                let sigma_diff = bufs.dps_sigma_diff.get(c).copied().unwrap_or(0.0).max(0.0);
+                let beta_dps_sq = (dt_diff / (1.0 + sigma_diff)) * (1.0 + sigma) / dt_c.max(1e-30);
+                if beta_dps_sq.is_finite() {
+                    beta_eff_sq = beta_eff_sq.max(beta_dps_sq);
+                }
+            }
+        }
         let alpha_ltne = dt_c * h_v / denom_cap;
         let mut rhs_new = apply_point_implicit_ltne_precond(
             state.rhs[c],
@@ -1616,6 +1637,7 @@ impl<M: FvMesh> Plugin for PointImplicitLtnePlugin<M> {
         app.add_update_system(
             point_implicit_ltne_pre_update_system::<M>
                 .after(DUAL_TIME_PRE_UPDATE_LABEL)
+                .after(DARCY_PRESSURE_SMOOTHER_LABEL)
                 .label(POINT_IMPLICIT_LTNE_PRE_UPDATE_LABEL),
             MeshScheduleSet::PreUpdate,
         );

@@ -69,7 +69,6 @@ use crate::deposit::{
 use crate::drag::darcy_forchheimer_source_system;
 use crate::drag::{
     DragConfig, DragPrecondLaw, InterphaseForceField, PointPermeability,
-    POINT_IMPLICIT_DRAG_PRE_UPDATE_LABEL,
 };
 use crate::euler_porous::IntrinsicLimiter;
 #[cfg(not(feature = "mpi-routing"))]
@@ -77,7 +76,7 @@ use crate::heat::compute_heat_exchange_system;
 use crate::heat::{
     cfd_energy_source_system, export_peri_points_thermal, import_heat_exchange,
     CfdEnergySourceField, HeatExchangeConfig, HeatTransferCorrelation, InterphaseHeatTransfer,
-    PeriPointThermal, POINT_IMPLICIT_LTNE_PRE_UPDATE_LABEL,
+    PeriPointThermal,
 };
 use crate::interp::InterpolatedGasField;
 use crate::mpi_util::CommHandle;
@@ -461,12 +460,15 @@ fn euler_physical_normal_flux(u: &ConsVar, p: f64, nhat: [f64; 3]) -> ConsVar {
     }
 }
 
-/// Weiss–Smith (1995) / Luo–Baum–Löhner (2005) preconditioned HLLC normal flux
-/// for intrinsic states `(u_l, u_r)`.
+/// Weiss–Smith (1995) / Fleischmann–Adami–Adams (2020) low-Mach preconditioned
+/// HLLC normal flux (HLLC-LM) for intrinsic states `(u_l, u_r)`.
 ///
-/// Replaces the acoustic signal speeds `u_n ± c` in HLLC with the Weiss–Smith
-/// preconditioned speeds `u'_n ± c'`, scaling both acoustic and dissipative
-/// eigenvalues of `P⁻¹ R(U)` to `O(U_r / Δx)` while preserving sharp contact
+/// Retains the physical acoustic wave bounds `s_l, s_r` and contact speed
+/// `s_star` (guaranteeing `s_l < s_star < s_r` and positivity even across
+/// strong Darcy pressure gradients), while scaling the acoustic velocity-jump
+/// dissipation in the star pressure `p_star` by `β = U_r / c ∈ [M_cut, 1]`.
+/// This reduces low-Mach momentum dissipation from `O(ρ c Δu)` to `O(ρ U_r Δu)`,
+/// recovers standard HLLC identically at `β = 1`, preserves sharp contact
 /// resolution, strict `L ↔ R` symmetry (MPI rank-boundary invariance), and
 /// exact well-balancing (`F(U, U; n̂) = F_phys(U) · n̂`).
 #[inline]
@@ -500,16 +502,12 @@ pub fn weiss_smith_preconditioned_flux_normal(
     let c_r = eos.sound_speed(u_r).max(1e-12);
 
     let beta_sq = weiss_smith_beta_sq(q2_l, c_l, cfg).max(weiss_smith_beta_sq(q2_r, c_r, cfg));
+    let beta = beta_sq.sqrt();
     let un_l = ul[0] * nhat[0] + ul[1] * nhat[1] + ul[2] * nhat[2];
     let un_r = ur[0] * nhat[0] + ur[1] * nhat[1] + ur[2] * nhat[2];
 
-    let up_l = 0.5 * (1.0 + beta_sq) * un_l;
-    let cp_l = 0.5 * (((1.0 - beta_sq) * un_l).powi(2) + 4.0 * beta_sq * c_l * c_l).sqrt();
-    let up_r = 0.5 * (1.0 + beta_sq) * un_r;
-    let cp_r = 0.5 * (((1.0 - beta_sq) * un_r).powi(2) + 4.0 * beta_sq * c_r * c_r).sqrt();
-
-    let s_l = (up_l - cp_l).min(up_r - cp_r).min(un_l).min(un_r);
-    let s_r = (up_l + cp_l).max(up_r + cp_r).max(un_l).max(un_r);
+    let s_l = (un_l - c_l).min(un_r - c_r);
+    let s_r = (un_l + c_l).max(un_r + c_r);
 
     let f_l = euler_physical_normal_flux(u_l, p_l, nhat);
     if s_l >= 0.0 {
@@ -528,30 +526,40 @@ pub fn weiss_smith_preconditioned_flux_normal(
     }
     let s_star = (p_r - p_l + dl * un_l - dr * un_r) / denom;
 
+    let p_avg = 0.5 * (p_l + p_r);
+    let p_star_std = p_avg + 0.5 * (dl * (s_star - un_l) + dr * (s_star - un_r));
+    let p_star = p_avg + beta * (p_star_std - p_avg);
+
     if s_star >= 0.0 {
         let d_star = (s_l - s_star).abs().max(1e-30) * if s_l - s_star < 0.0 { -1.0 } else { 1.0 };
-        let factor = rho_l * (s_l - un_l) / d_star;
+        let factor = dl / d_star;
         let e_l = u_l.rho_e * inv_rho_l;
-        let u_star = ConsVar {
-            rho: factor,
-            rho_u: factor * (ul[0] + (s_star - un_l) * nhat[0]),
-            rho_v: factor * (ul[1] + (s_star - un_l) * nhat[1]),
-            rho_w: factor * (ul[2] + (s_star - un_l) * nhat[2]),
-            rho_e: factor * (e_l + (s_star - un_l) * (s_star + p_l / dl)),
-        };
-        f_l + (u_star - *u_l) * s_l
+        let u_star_u = ul[0] + (s_star - un_l) * nhat[0];
+        let u_star_v = ul[1] + (s_star - un_l) * nhat[1];
+        let u_star_w = ul[2] + (s_star - un_l) * nhat[2];
+        let u_star_e = factor * (e_l + (s_star - un_l) * (s_star + p_l / dl));
+        ConsVar {
+            rho: factor * s_star,
+            rho_u: factor * u_star_u * s_star + p_star * nhat[0],
+            rho_v: factor * u_star_v * s_star + p_star * nhat[1],
+            rho_w: factor * u_star_w * s_star + p_star * nhat[2],
+            rho_e: (u_star_e + p_star) * s_star,
+        }
     } else {
         let d_star = (s_r - s_star).abs().max(1e-30) * if s_r - s_star < 0.0 { -1.0 } else { 1.0 };
-        let factor = rho_r * (s_r - un_r) / d_star;
+        let factor = dr / d_star;
         let e_r = u_r.rho_e * inv_rho_r;
-        let u_star = ConsVar {
-            rho: factor,
-            rho_u: factor * (ur[0] + (s_star - un_r) * nhat[0]),
-            rho_v: factor * (ur[1] + (s_star - un_r) * nhat[1]),
-            rho_w: factor * (ur[2] + (s_star - un_r) * nhat[2]),
-            rho_e: factor * (e_r + (s_star - un_r) * (s_star + p_r / dr)),
-        };
-        f_r + (u_star - *u_r) * s_r
+        let u_star_u = ur[0] + (s_star - un_r) * nhat[0];
+        let u_star_v = ur[1] + (s_star - un_r) * nhat[1];
+        let u_star_w = ur[2] + (s_star - un_r) * nhat[2];
+        let u_star_e = factor * (e_r + (s_star - un_r) * (s_star + p_r / dr));
+        ConsVar {
+            rho: factor * s_star,
+            rho_u: factor * u_star_u * s_star + p_star * nhat[0],
+            rho_v: factor * u_star_v * s_star + p_star * nhat[1],
+            rho_w: factor * u_star_w * s_star + p_star * nhat[2],
+            rho_e: (u_star_e + p_star) * s_star,
+        }
     }
 }
 
@@ -697,6 +705,8 @@ pub struct QuasiSteadySoaBuffers {
 
     // Flat SoA scratch columns for the Darcy-diffusion-aware implicit
     // tridiagonal pressure-diffusion smoother (allocation-free after first use).
+    pub cell_p_scratch: Vec<f64>,
+    pub cell_max_dp: Vec<f64>,
     pub dps_rp: Vec<f64>,
     pub dps_eta: Vec<f64>,
     pub dps_dt_diff: Vec<f64>,
@@ -1227,6 +1237,105 @@ pub fn precond_cfl_system<M: FvMesh>(
         .filter(|f| f.has_deposited_gamma_cell(n_total));
     let fallback_law = drag_law.as_deref();
 
+    if ws.darcy_peclet_cutoff {
+        if bufs.cell_p_scratch.len() < n_total {
+            bufs.cell_p_scratch.resize(n_total, 0.0);
+        } else {
+            bufs.cell_p_scratch[..n_total].fill(0.0);
+        }
+        if bufs.cell_max_dp.len() < n_total {
+            bufs.cell_max_dp.resize(n_total, 0.0);
+        } else {
+            bufs.cell_max_dp[..n_total].fill(0.0);
+        }
+        for c in 0..n_total {
+            if !mesh.is_local_cell(c) {
+                continue;
+            }
+            let eps = por.eps.get(c).copied().unwrap_or(1.0).max(1e-12);
+            let u_intr = state.u[c] * (1.0 / eps);
+            if u_intr.rho > 0.0 && u_intr.rho.is_finite() {
+                bufs.cell_p_scratch[c] = eos.pressure(&u_intr).max(0.0);
+            }
+        }
+        // Populate physical-boundary ghost pressures and halo-exchange across
+        // periodic and MPI rank cuts so `cell_max_dp` is exact on step 1, stage 1.
+        mesh.for_each_face(&mut |f| {
+            if f.patch.is_some() {
+                let eps_g = por.eps.get(f.other).copied().unwrap_or(1.0).max(1e-12);
+                let u_g = state.u[f.other] * (1.0 / eps_g);
+                if u_g.rho > 0.0 && u_g.rho.is_finite() {
+                    bufs.cell_p_scratch[f.other] = eos.pressure(&u_g).max(0.0);
+                } else {
+                    bufs.cell_p_scratch[f.other] = bufs.cell_p_scratch[f.owner];
+                }
+            }
+        });
+        let plan = mesh.halo_plan();
+        for copy in &plan.local_copies {
+            for (&src, &dst) in copy.src_cells.iter().zip(copy.dst_cells.iter()) {
+                bufs.cell_p_scratch[dst] = bufs.cell_p_scratch[src];
+            }
+        }
+        #[cfg(feature = "mpi-routing")]
+        if let Some(comm_res) = comm.as_deref() {
+            if !plan.is_serial() && !plan.links.is_empty() {
+                let total_send: usize = plan.links.iter().map(|l| l.send_cells.len()).sum();
+                let total_recv: usize = plan.links.iter().map(|l| l.recv_cells.len()).sum();
+                bufs.dps_halo_send.resize(total_send, 0.0);
+                bufs.dps_halo_recv.resize(total_recv, 0.0);
+                let mut cursor = 0usize;
+                for link in &plan.links {
+                    for &c in &link.send_cells {
+                        bufs.dps_halo_send[cursor] = bufs.cell_p_scratch[c];
+                        cursor += 1;
+                    }
+                }
+                {
+                    let bufs_split = &mut *bufs;
+                    let mut ops = Vec::with_capacity(plan.links.len());
+                    let mut send_rest = bufs_split.dps_halo_send.as_slice();
+                    let mut recv_rest = bufs_split.dps_halo_recv.as_mut_slice();
+                    for link in &plan.links {
+                        let s_len = link.send_cells.len();
+                        let r_len = link.recv_cells.len();
+                        let (s_seg, s_tail) = send_rest.split_at(s_len);
+                        let (r_seg, r_tail) = recv_rest.split_at_mut(r_len);
+                        send_rest = s_tail;
+                        recv_rest = r_tail;
+                        ops.push(SendRecvOp {
+                            dest: if s_len > 0 { link.rank } else { -1 },
+                            send_buf: s_seg,
+                            source: if r_len > 0 { link.rank } else { -1 },
+                            recv_buf: r_seg,
+                        });
+                    }
+                    comm_res.0.sendrecv_batch_f64_into(&mut ops);
+                }
+                let mut rcursor = 0usize;
+                for link in &plan.links {
+                    for &c in &link.recv_cells {
+                        bufs.cell_p_scratch[c] = bufs.dps_halo_recv[rcursor];
+                        rcursor += 1;
+                    }
+                }
+            }
+        }
+        mesh.for_each_face(&mut |f| {
+            let p_l = bufs.cell_p_scratch[f.owner];
+            let p_r = bufs.cell_p_scratch[f.other];
+            if p_l > 0.0 && p_r > 0.0 {
+                let dp = (p_l - p_r).abs();
+                if dp > bufs.cell_max_dp[f.owner] {
+                    bufs.cell_max_dp[f.owner] = dp;
+                }
+                if f.patch.is_none() && mesh.is_local_cell(f.other) && dp > bufs.cell_max_dp[f.other] {
+                    bufs.cell_max_dp[f.other] = dp;
+                }
+            }
+        });
+    }
+
     #[allow(unused_mut)]
     let mut dt_min = f64::INFINITY;
 
@@ -1275,7 +1384,7 @@ pub fn precond_cfl_system<M: FvMesh>(
             } else {
                 0.0
             };
-            weiss_smith_beta_sq_darcy_viscous(
+            let mut b_sq = weiss_smith_beta_sq_darcy_viscous(
                 q2,
                 c_snd,
                 u_intr.rho,
@@ -1284,7 +1393,17 @@ pub fn precond_cfl_system<M: FvMesh>(
                 mu,
                 gamma_c,
                 &ws,
-            )
+            );
+            // Weiss–Smith (1995) Eq. (17) local pressure-gradient cutoff
+            // `U_r >= sqrt(|Δp_max| / ρ)` prevents pure-gas cells adjacent to
+            // compaction or boundary pressure jumps from taking an overly large
+            // pseudo-timestep on step 1.
+            let max_dp = bufs.cell_max_dp[c];
+            if max_dp > 0.0 {
+                let dp_beta_sq = (max_dp / (u_intr.rho * c_snd * c_snd).max(1e-30)).clamp(0.0, 1.0);
+                b_sq = b_sq.max(dp_beta_sq);
+            }
+            b_sq
         } else {
             weiss_smith_beta_sq(q2, c_snd, &ws)
         };
@@ -1486,10 +1605,11 @@ pub fn dual_time_pre_update_system<M: FvMesh>(
 /// Schedule label for [`darcy_pressure_smoother_pre_update_system`] in
 /// `MeshScheduleSet::PreUpdate`.
 ///
-/// Runs strictly after [`DUAL_TIME_PRE_UPDATE_LABEL`],
-/// [`POINT_IMPLICIT_LTNE_PRE_UPDATE_LABEL`], and
-/// [`POINT_IMPLICIT_DRAG_PRE_UPDATE_LABEL`] when
-/// `WeissSmithPrecondConfig::darcy_pressure_smoother_cfl > 0.0`.
+/// Runs strictly after [`DUAL_TIME_PRE_UPDATE_LABEL`] and strictly before
+/// [`crate::heat::POINT_IMPLICIT_LTNE_PRE_UPDATE_LABEL`] when
+/// `WeissSmithPrecondConfig::darcy_pressure_smoother_cfl > 0.0`, so that
+/// [`crate::heat::PointImplicitLtnePlugin`] observes the current-stage
+/// `dps_dt_diff` and `dps_sigma_diff` on every RK stage (including step 1).
 pub const DARCY_PRESSURE_SMOOTHER_LABEL: &str = "peri_cfd_darcy_pressure_smoother";
 
 /// In-place single-RHS Thomas tridiagonal solver for a strictly diagonally
@@ -2378,8 +2498,6 @@ impl<M: FvMesh> Plugin for QuasiSteadyAdvancePlugin<M> {
             app.add_update_system(
                 darcy_pressure_smoother_pre_update_system::<UniformMesh>
                     .after(DUAL_TIME_PRE_UPDATE_LABEL)
-                    .after(POINT_IMPLICIT_LTNE_PRE_UPDATE_LABEL)
-                    .after(POINT_IMPLICIT_DRAG_PRE_UPDATE_LABEL)
                     .label(DARCY_PRESSURE_SMOOTHER_LABEL),
                 MeshScheduleSet::PreUpdate,
             );

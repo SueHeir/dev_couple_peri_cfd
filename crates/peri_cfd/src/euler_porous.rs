@@ -82,6 +82,35 @@ use grass_scheduler::{Res, ResMut, SystemExt};
 use grass_mpi::{CommBackend, CommResource, SendRecvOp};
 
 use crate::deposit::PorosityField;
+use crate::quasi_steady::{
+    weiss_smith_preconditioned_flux_normal, LowMachPrecond, QuasiSteadySoaBuffers,
+    WeissSmithPrecondConfig,
+};
+
+/// Opt-in low-Mach preconditioned Riemann flux mode for
+/// [`VolumeAveragedMusclPlugin`].
+///
+/// Defaults to [`LowMachFluxMode::Standard`] (unpreconditioned `RiemannFlux`),
+/// preserving bit-identical behavior for existing callers. When enabled,
+/// [`volume_averaged_muscl_flux_system`] evaluates
+/// [`weiss_smith_preconditioned_flux_normal`] on intrinsic reconstructed face
+/// states, scaling numerical dissipation from `O(c)` down to `O(U_r)` while
+/// preserving exact well-balancing (`F(U, U; n̂) = F_phys(U) · n̂`), strict
+/// `L ↔ R` symmetry (1/2/4-rank MPI invariance), and sharp contact resolution.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum LowMachFluxMode {
+    /// Standard unpreconditioned `RiemannFlux` (default).
+    #[default]
+    Standard,
+    /// Automatically evaluate [`weiss_smith_preconditioned_flux_normal`]
+    /// whenever [`QuasiSteadySoaBuffers`] has
+    /// [`LowMachPrecond::WeissSmith`] active, falling back to the standard
+    /// `RiemannFlux` when unpreconditioned.
+    WeissSmithAuto,
+    /// Always evaluate [`weiss_smith_preconditioned_flux_normal`] using the
+    /// specified [`WeissSmithPrecondConfig`].
+    WeissSmith(WeissSmithPrecondConfig),
+}
 
 /// Configuration for the volume-averaged Euler flux operator.
 #[derive(Clone, Copy, Debug)]
@@ -183,11 +212,13 @@ pub fn interface_reflection_normal(
 /// 3. Zero spurious shock compression for pure tangential flow (`u · m̂ = 0 => p_* = p`).
 /// 4. Exact zero mass and energy flux (`F_ρ = 0, F_ρE = 0`) across the interface.
 #[inline]
-pub fn projected_impermeable_gas_flux(
+#[allow(clippy::too_many_arguments)]
+fn projected_impermeable_gas_flux_impl(
     u_gas_intr: ConsVar,
     eps_gas: f64,
     eos: &dyn Eos,
     flux: &dyn RiemannFlux,
+    ws_flux_cfg: Option<&WeissSmithPrecondConfig>,
     nhat: [f64; 3],
     mhat: [f64; 3],
     owner_is_gas: bool,
@@ -203,10 +234,15 @@ pub fn projected_impermeable_gas_flux(
     let u_1d = ConsVar::new(rho, mom_m, 0.0, 0.0, e_int + ke_m);
     let u_1d_refl = ConsVar::new(rho, -mom_m, 0.0, 0.0, e_int + ke_m);
     let x_hat = [1.0, 0.0, 0.0];
-    let fn_m = if owner_is_gas {
-        flux.flux_normal(&u_1d, &u_1d_refl, eos, x_hat)
-    } else {
-        flux.flux_normal(&u_1d_refl, &u_1d, eos, x_hat)
+    let fn_m = match (ws_flux_cfg, owner_is_gas) {
+        (Some(ws_cfg), true) => {
+            weiss_smith_preconditioned_flux_normal(&u_1d, &u_1d_refl, eos, x_hat, ws_cfg)
+        }
+        (Some(ws_cfg), false) => {
+            weiss_smith_preconditioned_flux_normal(&u_1d_refl, &u_1d, eos, x_hat, ws_cfg)
+        }
+        (None, true) => flux.flux_normal(&u_1d, &u_1d_refl, eos, x_hat),
+        (None, false) => flux.flux_normal(&u_1d_refl, &u_1d, eos, x_hat),
     };
     let p_star = fn_m.rho_u.max(0.0);
     ConsVar::new(
@@ -215,6 +251,28 @@ pub fn projected_impermeable_gas_flux(
         eps_gas * p_star * nhat[1],
         eps_gas * p_star * nhat[2],
         0.0,
+    )
+}
+
+#[inline]
+pub fn projected_impermeable_gas_flux(
+    u_gas_intr: ConsVar,
+    eps_gas: f64,
+    eos: &dyn Eos,
+    flux: &dyn RiemannFlux,
+    nhat: [f64; 3],
+    mhat: [f64; 3],
+    owner_is_gas: bool,
+) -> ConsVar {
+    projected_impermeable_gas_flux_impl(
+        u_gas_intr,
+        eps_gas,
+        eos,
+        flux,
+        None,
+        nhat,
+        mhat,
+        owner_is_gas,
     )
 }
 
@@ -418,6 +476,7 @@ pub struct PorousEulerSoaBuffers {
     ref_grad_x: Vec<f64>,
     ref_grad_y: Vec<f64>,
     ref_grad_z: Vec<f64>,
+    low_mach_flux: LowMachFluxMode,
     #[cfg(feature = "mpi-routing")]
     halo_send_buf: Vec<f64>,
     #[cfg(feature = "mpi-routing")]
@@ -425,6 +484,23 @@ pub struct PorousEulerSoaBuffers {
 }
 
 impl PorousEulerSoaBuffers {
+    /// Construct buffers configured with the given opt-in [`LowMachFluxMode`].
+    pub fn with_low_mach_flux(mode: LowMachFluxMode) -> Self {
+        Self {
+            low_mach_flux: mode,
+            ..Self::default()
+        }
+    }
+
+    /// Return the configured [`LowMachFluxMode`].
+    pub fn low_mach_flux(&self) -> LowMachFluxMode {
+        self.low_mach_flux
+    }
+
+    /// Update the configured [`LowMachFluxMode`] at runtime.
+    pub fn set_low_mach_flux(&mut self, mode: LowMachFluxMode) {
+        self.low_mach_flux = mode;
+    }
     #[inline]
     fn prepare(&mut self, n_total: usize, need_ref_grad: bool) {
         if self.grad_eps_x.len() != n_total {
@@ -1143,6 +1219,7 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
     flux: Res<RiemannFluxResource>,
     slopes: Res<IntrinsicMusclSlopes>,
     cfg: Res<VolumeAveragedConfig>,
+    qs_bufs: Option<Res<QuasiSteadySoaBuffers>>,
     bcs: Option<Res<BoundaryRegistry>>,
     #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
     mut bufs: Option<ResMut<PorousEulerSoaBuffers>>,
@@ -1153,6 +1230,19 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
     let flux: &dyn RiemannFlux = &*flux.0;
     let slopes = &slopes.0;
     let bcs_ref = bcs.as_deref();
+    let low_mach_mode = bufs
+        .as_deref()
+        .map_or(LowMachFluxMode::Standard, PorousEulerSoaBuffers::low_mach_flux);
+    let ws_flux_cfg: Option<WeissSmithPrecondConfig> = match low_mach_mode {
+        LowMachFluxMode::Standard => None,
+        LowMachFluxMode::WeissSmithAuto => {
+            qs_bufs.as_deref().and_then(|b| match b.active_precond {
+                LowMachPrecond::WeissSmith(ws) => Some(ws),
+                LowMachPrecond::None => None,
+            })
+        }
+        LowMachFluxMode::WeissSmith(ws) => Some(ws),
+    };
 
     let n_total = mesh.n_cells_total();
     let need_ref = cfg.impermeable_phi_threshold.is_some();
@@ -1209,11 +1299,12 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
                         !lo_solid,
                     );
                     if !lo_solid {
-                        let fn_gas = projected_impermeable_gas_flux(
+                        let fn_gas = projected_impermeable_gas_flux_impl(
                             u_owner_intr,
                             eps_l,
                             eos,
                             flux,
+                            ws_flux_cfg.as_ref(),
                             nhat,
                             mhat,
                             true,
@@ -1252,11 +1343,12 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
                         grad_eps_z[f.owner] += eps_l * inv_vo * nhat[2];
                         if mesh.is_local_cell(f.other) {
                             let inv_vr = area / mesh.cell_volume(f.other);
-                            let fn_gas = projected_impermeable_gas_flux(
+                            let fn_gas = projected_impermeable_gas_flux_impl(
                                 u_other_intr,
                                 eps_r,
                                 eos,
                                 flux,
+                                ws_flux_cfg.as_ref(),
                                 nhat,
                                 mhat,
                                 false,
@@ -1323,7 +1415,11 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
         } else {
             u_other_intr
         };
-        let fn_ = flux.flux_normal(&u_l, &u_r, eos, nhat) * eps_f;
+        let fn_ = if let Some(ref ws_cfg) = ws_flux_cfg {
+            weiss_smith_preconditioned_flux_normal(&u_l, &u_r, eos, nhat, ws_cfg) * eps_f
+        } else {
+            flux.flux_normal(&u_l, &u_r, eos, nhat) * eps_f
+        };
 
         state.rhs[f.owner] -= fn_ * inv_vo;
         grad_eps_x[f.owner] += eps_f * inv_vo * nhat[0];
@@ -1365,17 +1461,36 @@ pub struct VolumeAveragedMusclPlugin<M: StructuredMesh + CartesianMesh> {
     flux: Arc<dyn RiemannFlux>,
     /// Slope limiter applied to intrinsic conserved variables.
     pub limiter: IntrinsicLimiter,
+    /// Opt-in low-Mach preconditioned Riemann flux mode (default:
+    /// [`LowMachFluxMode::Standard`]).
+    pub low_mach_flux: LowMachFluxMode,
     _marker: PhantomData<M>,
 }
 
 impl<M: StructuredMesh + CartesianMesh> VolumeAveragedMusclPlugin<M> {
-    /// Construct with the given Riemann flux scheme and slope limiter.
+    /// Construct with the given Riemann flux scheme and slope limiter
+    /// (defaults to [`LowMachFluxMode::Standard`]).
     pub fn new(flux: impl RiemannFlux + 'static, limiter: IntrinsicLimiter) -> Self {
         Self {
             flux: Arc::new(flux),
             limiter,
+            low_mach_flux: LowMachFluxMode::Standard,
             _marker: PhantomData,
         }
+    }
+
+    /// Configure the opt-in low-Mach preconditioned Riemann flux mode.
+    pub fn with_low_mach_flux(mut self, mode: LowMachFluxMode) -> Self {
+        self.low_mach_flux = mode;
+        self
+    }
+
+    /// Opt in to automatic Weiss–Smith low-Mach preconditioned HLLC fluxes
+    /// ([`LowMachFluxMode::WeissSmithAuto`]), activating
+    /// [`weiss_smith_preconditioned_flux_normal`] whenever
+    /// [`QuasiSteadySoaBuffers`] has [`LowMachPrecond::WeissSmith`] active.
+    pub fn with_weiss_smith_flux(self) -> Self {
+        self.with_low_mach_flux(LowMachFluxMode::WeissSmithAuto)
     }
 }
 
@@ -1388,7 +1503,9 @@ impl<M: StructuredMesh + CartesianMesh> Plugin for VolumeAveragedMusclPlugin<M> 
         app.add_resource(RiemannFluxResource(Arc::clone(&self.flux)));
         app.add_resource(self.limiter);
         app.add_resource(IntrinsicMusclSlopes::default());
-        app.add_resource(PorousEulerSoaBuffers::default());
+        app.add_resource(PorousEulerSoaBuffers::with_low_mach_flux(
+            self.low_mach_flux,
+        ));
         app.add_setup_system(init_porosity_system::<M>, grass_app::ScheduleSetupSet::Setup);
         app.add_update_system(porosity_transient_system::<M>, MeshScheduleSet::PreHalo);
         app.add_update_system(porosity_boundary_system::<M>, MeshScheduleSet::Boundary);
