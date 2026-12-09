@@ -167,7 +167,8 @@ pub mod prelude {
         weiss_smith_preconditioned_flux_normal, DualTimeOrder, LowMachPrecond,
         OpenChannelCvBalanceTracker, OpenChannelCvFluxSampling, OpenChannelCvFluxes,
         OpenChannelCvSpec, PorousFlowAdvanceMode, QuasiSteadyAdvancePlugin, QuasiSteadyConfig,
-        QuasiSteadyDriverState, QuasiSteadyReport, QuasiSteadySoaBuffers,
+        QuasiSteadyDriverState, QuasiSteadyPhysicalConvergence, QuasiSteadyReport,
+        QuasiSteadySoaBuffers, ThroughFlowCriterion,
         WeissSmithPrecondConfig, DARCY_PRESSURE_SMOOTHER_LABEL, DUAL_TIME_PRE_UPDATE_LABEL,
     };
     pub use crate::redeposit::{
