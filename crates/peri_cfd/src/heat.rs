@@ -2866,6 +2866,9 @@ thermo = 100
 
     #[test]
     fn build_peri_thermal_plugin_subapp_scales_volume_applies_ramp_and_records_back_plane_flux() {
+        // Builds SOIL sub-Apps with `CommunicationPlugin` (MPI init + collectives
+        // under `mpi-routing`); serialise against other MPI-touching tests.
+        let _mpi = crate::mpi_util::mpi_test_guard();
         let nx = 10usize;
         let ny = 8usize;
         let dx = 0.01;
@@ -2956,6 +2959,9 @@ thermo = 100
 
     #[test]
     fn build_peri_thermal_plugin_subapp_without_optional_ramp_or_back_flux() {
+        // Builds SOIL sub-Apps with `CommunicationPlugin` (MPI init + collectives
+        // under `mpi-routing`); serialise against other MPI-touching tests.
+        let _mpi = crate::mpi_util::mpi_test_guard();
         let nx = 6usize;
         let ny = 4usize;
         let dx = 0.01;

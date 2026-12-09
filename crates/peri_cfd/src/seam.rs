@@ -4629,6 +4629,7 @@ mod mpi_routing_unit_tests {
 
     #[test]
     fn public_routing_metadata_and_exchanges_serial() {
+        let _mpi = crate::mpi_util::mpi_test_guard();
         let comm = SingleProcessComm::new();
         let cfg_mesh = UniformMeshConfig {
             nx: 8,
@@ -4701,6 +4702,7 @@ mod mpi_routing_unit_tests {
 
     #[test]
     fn public_routing_empty_points_serial() {
+        let _mpi = crate::mpi_util::mpi_test_guard();
         let comm = SingleProcessComm::new();
         let mut bufs = MpiCouplingBuffers::default();
         bufs.sync_points(&comm, &[]);
@@ -4717,6 +4719,7 @@ mod mpi_routing_unit_tests {
     #[test]
     #[should_panic(expected = "owned_values length")]
     fn forward_exchange_rejects_mismatched_owned_len() {
+        let _mpi = crate::mpi_util::mpi_test_guard();
         let comm = SingleProcessComm::new();
         let mut bufs = MpiCouplingBuffers::default();
         let pts = sample_points();
@@ -4728,6 +4731,7 @@ mod mpi_routing_unit_tests {
     #[test]
     #[should_panic(expected = "routed_partials length")]
     fn reverse_reduce_rejects_mismatched_partials_len() {
+        let _mpi = crate::mpi_util::mpi_test_guard();
         let comm = SingleProcessComm::new();
         let mut bufs = MpiCouplingBuffers::default();
         let pts = sample_points();
