@@ -266,6 +266,18 @@ fn mpi_invariance_full_weiss_smith_flux_and_neighbor_bounded_lts() {
         }),
         ..qs_parity
     };
+    // Case 4: fixed 400 pseudo-steps of the full preconditioned flux at a
+    // small cutoff (M_cut = 1e-3): the face β² is floored by the halo-exchanged
+    // cell β² column and each cell's pseudo-time step by its neighbor face β²,
+    // so rank cuts must reproduce the serial run exactly.
+    let qs_parity_full_small = QuasiSteadyConfig {
+        preconditioning: LowMachPrecond::WeissSmith(WeissSmithPrecondConfig {
+            min_mach: 1e-3,
+            preconditioned_flux_wave_speeds: true,
+            ..ws
+        }),
+        ..qs_parity
+    };
     // Case 3: converged to abs_residual_tol = 1e-7.
     let qs_conv = QuasiSteadyConfig {
         max_substeps: 180_000,
@@ -278,6 +290,7 @@ fn mpi_invariance_full_weiss_smith_flux_and_neighbor_bounded_lts() {
     for (label, qs_cfg, require_converged, tol) in [
         ("fixed_400_exact_parity", &qs_parity, false, 1e-10),
         ("fixed_400_lts_active_parity", &qs_parity_lts, false, 1e-10),
+        ("fixed_400_full_flux_mcut_1e-3_parity", &qs_parity_full_small, false, 1e-10),
         ("converged_abs_1e-7", &qs_conv, true, 1e-5),
     ] {
         let mut app_mpi = build_app(
