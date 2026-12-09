@@ -1,0 +1,7 @@
+DF_SWEEP    max_rel_err = 3.0254e-03 (Re_K in [0.0189, 14.3])
+ERGUN_SWEEP max_rel_err = 1.1002e-02 (Re_K in [0.027, 21.3])
+GRADED      rel_err     = 1.5698e-02
+GRID_CONV   nx= 40  dp_sim=424.041  dp_ana=429.614  rel_err=1.2973e-02
+GRID_CONV   nx= 80  dp_sim=429.413  dp_ana=432.155  rel_err=6.3437e-03
+GRID_CONV   nx=160  dp_sim=431.062  dp_ana=432.212  rel_err=2.6604e-03
+STATUS: PASS

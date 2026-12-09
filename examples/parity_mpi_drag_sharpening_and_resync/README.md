@@ -47,15 +47,31 @@ Moved-Point Re-Sync*.
   re-run on `493962d` in the same scratch setup: `cargo check` with and without
   `mpi-routing`, plus `mpi_drag_sharpening_and_resync_parity`,
   `f2_mpi_quasi_steady_advance` and `f2_mpi_coupled_exchange` at `np = 1/2/4`.
+  The branch was then rebased onto `main` `6265fef` (a perf-only change to the
+  quasi-steady halo exchanges, with its own same-Mac parity record).
+  `c49ef14` became `f9b10c7`, and `493962d` became `1171aa0`.
+  `logs/redcheck/GREEN_rebased_SUMMARY.txt` is the same Linux re-run on the
+  rebased tree.
 
 ## Trees
 
 - `main`: `da187fe`, exported with `git archive origin/main` into `_baseline_main/`.
-- branch: `493962d`.
+- branch: `493962d` (the pre-rebase code commit; see above).
 - Hosts: `Elizabeths-Mac-Mini` (mini-1, group A) and `Elizabeths-Mac-Mini-2`
   (mini-2, group B). Both are `aarch64-apple-darwin` with OpenMPI 5.0.11, built
   with `--release`. Python (numpy, matplotlib) came from `uv`.
 
 ## Result
 
-See `logs/*/PARITY_REPORT.txt` and the summary in `examples/VERIFICATION.md`.
+- All `14` F1/F2/F3 gate sweeps **PASS** on both trees, with identical verdict
+  lines.
+- `12` of the `14` regenerated `results.csv` files are byte-identical. In
+  `bench_f3_mpi_ltne` and `bench_f3_schumann`, the only differing cells are the
+  `wall_s` columns. With those columns dropped, the files are identical (see
+  `logs/mini2/PARITY_REPORT.txt`).
+- MPI test binaries pass at `np = 1/2/4`: `main` `27`/`27` and branch `28`/`28`
+  (the `27` plus the new test), every run `rc = 0`.
+- Red check: the new test passes on the fix and fails at `np = 1/2/4` when
+  either fix is reverted.
+
+See `logs/*/PARITY_REPORT.txt` and `examples/VERIFICATION.md`.

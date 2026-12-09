@@ -1,0 +1,10 @@
+DIFF  results_bench_f3_mpi_ltne.csv lines=1097/1097 differing (kind,col)=[('SCHUMANN', 14), ('SLAB', 19)]
+DIFF  results_bench_f3_schumann.csv lines=1670/1670 differing (kind,col)=[('ntu1', 13), ('ntu2', 13), ('ntu4', 13), ('wakao_ntu2', 13)]
+IDENT results_bench_f3_thermal_equilibration.csv (233 lines)
+IDENT results_bench_f3_throughflow_slab.csv (200 lines)
+
+# wall_s check (column indices are wall_s: bench_f3_mpi_ltne sweep.py p[19]/p[14], bench_f3_schumann SUMMARY index 13)
+results_bench_f3_mpi_ltne.csv differing column indices [14, 19] header0 names ['?', '?'] cells differing 16
+  identical after dropping those columns: True
+results_bench_f3_schumann.csv differing column indices [13] header0 names ['?'] cells differing 7
+  identical after dropping those columns: True
