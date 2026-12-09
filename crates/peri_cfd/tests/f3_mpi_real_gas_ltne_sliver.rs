@@ -24,7 +24,7 @@ use cfd_solver::{
 };
 use cfd_state::{CfdState, ConsVar, PrimVar};
 use field_core::{
-    BoundarySide, CommPlugin, FieldRegistry, FieldRegistryPlugin, HaloPeriodicity,
+    BoundarySide, CommPlugin, FieldRegistry, FieldRegistryPlugin, FvMesh, HaloPeriodicity,
     MeshScheduleSet, StructuredMesh, UniformMesh, UniformMeshConfig, UniformMeshPlugin,
 };
 use grass_app::prelude::*;
@@ -468,10 +468,223 @@ fn run_real_gas_sliver_mpi(comm: &CommHandle) {
     );
 }
 
+/// 1/2/4-rank MPI parity and positivity test for cross-cell LTNE energy
+/// deposition across a hot shock cell (`i < nx/2`) and a cold low-pressure
+/// expansion-fan sliver cell (`i == nx/2`, `phi ~ 1e-3..2.5e-2`, straddling
+/// the x-rank boundary on `2x1x1` and `2x2x1` decompositions) on both
+/// `QuadraticBSpline` and `Trilinear` kernels with `EquilibriumAir` and
+/// `WakaoKagueiRealGas(d_p = 30 um)`.
+fn run_cross_cell_sliver_mpi(comm: &CommHandle) {
+    let rank = comm.rank();
+    let size = comm.size();
+    let decomp = decomp_for_size(size);
+
+    let eq = EquilibriumAir::air();
+    let nx = 8usize;
+    let ny = 4usize;
+    let dx = 2.0e-3;
+    let lx = nx as f64 * dx;
+    let ly = ny as f64 * dx;
+    let vc = dx * dx * dx;
+    let t_solid = 300.0;
+    let corr = HeatTransferCorrelation::wakao_kaguei_real_gas(30.0e-6, Viscosity::Sutherland, 0.72);
+
+    let global = GlobalUniformGrid::uniform([nx, ny, 1], [0.0, 0.0, 0.0], [lx, ly, dx]);
+
+    for (kernel, x_pos) in [
+        // x = 3.28*dx puts host cell at i = 3 (left rank, xi = -0.22) and a
+        // low-phi B2 tail (phi = 9.8e-3) at i = 4 (right rank on 2x1x1 / 2x2x1).
+        (DepositionKernel::QuadraticBSpline, 3.28 * dx),
+        // x = 3.55*dx puts 0.95 weight at i = 3 (left rank) and 0.05 weight
+        // (phi = 0.0125) at i = 4 (right rank on 2x1x1 / 2x2x1).
+        (DepositionKernel::Trilinear, 3.55 * dx),
+    ] {
+        let mut all_pts = Vec::new();
+        let mut all_temps = Vec::new();
+        for j in 0..ny {
+            all_pts.push(PeriPoint {
+                id: (j + 1) as u64,
+                pos: [x_pos, (j as f64 + 0.5) * dx, 0.5 * dx],
+                vel: [0.0; 3],
+                volume: 0.25 * vc,
+            });
+            all_temps.push(t_solid);
+        }
+
+        let por_cfg = PorosityConfig {
+            kernel,
+            wrap: BoundaryWrap {
+                periodic: [false, true, false],
+            },
+            eps_min: 0.05,
+        };
+
+        let mut mpi_app = build_real_gas_sliver_app(
+            nx,
+            ny,
+            dx,
+            1.5e5,
+            4200.0,
+            50.0,
+            corr,
+            por_cfg,
+            &all_pts,
+            &all_temps,
+            Some((decomp, rank, size)),
+        );
+        let mut ser_app = build_real_gas_sliver_app(
+            nx, ny, dx, 1.5e5, 4200.0, 50.0, corr, por_cfg, &all_pts, &all_temps, None,
+        );
+
+        // Deposit porosity on both apps.
+        let init_mpi_pts = mpi_app.get_resource_ref::<PeriPointSet>().unwrap().clone();
+        assert!(redeposit_and_preserve_intrinsic(&mut mpi_app, init_mpi_pts, None).all_positive);
+        let init_ser_pts = ser_app.get_resource_ref::<PeriPointSet>().unwrap().clone();
+        assert!(redeposit_and_preserve_intrinsic(&mut ser_app, init_ser_pts, None).all_positive);
+
+        // Initialize sharp shock (i <= 3) -> cold low-pressure expansion-fan (i >= 4)
+        // jump across the x-rank boundary.
+        let init_jump = |app: &mut App, is_mpi: bool| {
+            let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+            let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
+            let por = reg.expect::<PorosityField>("PorosityField");
+            let mut state = reg.expect_mut::<CfdState>("CfdState");
+            let ldims = mesh.dims();
+            let ng = mesh.n_ghost();
+            let off = if is_mpi {
+                global.local_offset(&mesh)
+            } else {
+                [0, 0, 0]
+            };
+            for j in 0..ldims[1] {
+                for i in 0..ldims[0] {
+                    let gi = off[0] + i;
+                    let c = mesh.idx_raw(i + ng, j + ng, ng);
+                    let (p_c, t_c, u_c) = if gi <= 3 {
+                        (1.5e5, 4200.0, 50.0)
+                    } else {
+                        (500.0, 220.0, 10.0)
+                    };
+                    let (_, u_intr) = state_from_p_t_vel(&eq, p_c, t_c, [u_c, 0.0, 0.0]);
+                    state.u[c] = u_intr * por.eps[c];
+                }
+            }
+        };
+        init_jump(&mut mpi_app, true);
+        init_jump(&mut ser_app, false);
+
+        // Verify i = 4 is a genuine low-phi sliver cell in [1e-3, 2.5e-2].
+        {
+            let ser_mesh = ser_app.get_resource_ref::<UniformMesh>().unwrap();
+            let ser_reg = ser_app.get_resource_ref::<FieldRegistry>().unwrap();
+            let ser_por = ser_reg.expect::<PorosityField>("PorosityField");
+            let ng_ser = ser_mesh.n_ghost();
+            let phi_sliver = 1.0 - ser_por.eps[ser_mesh.idx_raw(4 + ng_ser, ng_ser, ng_ser)];
+            assert!(
+                (1.0e-3..=2.5e-2).contains(&phi_sliver),
+                "rank {rank}/{size} {kernel:?}: expected sliver phi in [1e-3, 2.5e-2], got {phi_sliver:.4e}"
+            );
+        }
+
+        // Advance 10 full RK3 steps (30 stages) on both MPI and serial apps.
+        for step in 0..10 {
+            for _ in 0..3 {
+                mpi_app.run();
+                ser_app.run();
+            }
+
+            let pair_err = heat_pair_rel_error(&mpi_app);
+            assert!(
+                pair_err < 1.0e-12,
+                "rank {rank}/{size} {kernel:?} step {step}: interphase pair conservation error {pair_err:.3e}"
+            );
+
+            // Check positivity on every local cell of the MPI rank.
+            let mpi_mesh = mpi_app.get_resource_ref::<UniformMesh>().unwrap();
+            let mpi_reg = mpi_app.get_resource_ref::<FieldRegistry>().unwrap();
+            let mpi_st = mpi_reg.expect::<CfdState>("CfdState");
+            let mpi_por = mpi_reg.expect::<PorosityField>("PorosityField");
+            for c in 0..mpi_mesh.n_cells_total() {
+                if !mpi_mesh.is_local_cell(c) {
+                    continue;
+                }
+                let u_intr = mpi_st.u[c] * (1.0 / mpi_por.eps[c]);
+                let prim = eq.cons_to_prim(&u_intr);
+                assert!(
+                    prim.rho > 0.0
+                        && prim.rho.is_finite()
+                        && prim.p > 0.0
+                        && prim.p.is_finite()
+                        && prim.t > 150.0
+                        && prim.t.is_finite(),
+                    "rank {rank}/{size} {kernel:?} step {step} cell {c}: non-finite/non-positive state {prim:?}"
+                );
+            }
+        }
+
+        // Cell-by-cell parity against the 1-rank serial oracle for conserved
+        // state `u`, deposited `s_e`, and deposited `h_v`.
+        let mpi_mesh = mpi_app.get_resource_ref::<UniformMesh>().unwrap();
+        let mpi_reg = mpi_app.get_resource_ref::<FieldRegistry>().unwrap();
+        let mpi_st = mpi_reg.expect::<CfdState>("CfdState");
+        let mpi_src = mpi_app.get_resource_ref::<CfdEnergySourceField>().unwrap();
+
+        let ser_mesh = ser_app.get_resource_ref::<UniformMesh>().unwrap();
+        let ser_reg = ser_app.get_resource_ref::<FieldRegistry>().unwrap();
+        let ser_st = ser_reg.expect::<CfdState>("CfdState");
+        let ser_src = ser_app.get_resource_ref::<CfdEnergySourceField>().unwrap();
+
+        let offset = global.local_offset(&mpi_mesh);
+        let ldims = mpi_mesh.dims();
+        let ng = mpi_mesh.n_ghost();
+        let ng_ser = ser_mesh.n_ghost();
+
+        let mut local_max_u_diff = 0.0_f64;
+        let mut local_max_se_diff = 0.0_f64;
+        let mut local_max_hv_diff = 0.0_f64;
+
+        for j in 0..ldims[1] {
+            for i in 0..ldims[0] {
+                let gi = offset[0] + i;
+                let gj = offset[1] + j;
+                let c_mpi = mpi_mesh.idx_raw(i + ng, j + ng, ng);
+                let c_ser = ser_mesh.idx_raw(gi + ng_ser, gj + ng_ser, ng_ser);
+
+                local_max_u_diff =
+                    local_max_u_diff.max(max_cons_rel_diff(mpi_st.u[c_mpi], ser_st.u[c_ser]));
+                let se_rel = (mpi_src.s_e[c_mpi] - ser_src.s_e[c_ser]).abs()
+                    / ser_src.s_e[c_ser].abs().max(1.0);
+                local_max_se_diff = local_max_se_diff.max(se_rel);
+                let hv_rel = (mpi_src.h_v[c_mpi] - ser_src.h_v[c_ser]).abs()
+                    / ser_src.h_v[c_ser].abs().max(1.0);
+                local_max_hv_diff = local_max_hv_diff.max(hv_rel);
+            }
+        }
+
+        let global_max_u_diff = comm.all_reduce_max(local_max_u_diff);
+        let global_max_se_diff = comm.all_reduce_max(local_max_se_diff);
+        let global_max_hv_diff = comm.all_reduce_max(local_max_hv_diff);
+
+        assert!(
+            global_max_u_diff < 1.0e-10,
+            "rank {rank}/{size} {kernel:?}: MPI vs serial conserved-state parity failed: {global_max_u_diff:.3e}"
+        );
+        assert!(
+            global_max_se_diff < 1.0e-10,
+            "rank {rank}/{size} {kernel:?}: MPI vs serial s_e parity failed: {global_max_se_diff:.3e}"
+        );
+        assert!(
+            global_max_hv_diff < 1.0e-10,
+            "rank {rank}/{size} {kernel:?}: MPI vs serial h_v parity failed: {global_max_hv_diff:.3e}"
+        );
+    }
+}
+
 #[test]
 fn mpi_real_gas_ltne_tangent_cv_wakao_sliver_invariance() {
     let comm = CommHandle::new();
     run_real_gas_sliver_mpi(&comm);
+    run_cross_cell_sliver_mpi(&comm);
     comm.barrier();
     comm.finalize();
 }

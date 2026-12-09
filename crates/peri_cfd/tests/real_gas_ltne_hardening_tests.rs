@@ -518,3 +518,339 @@ fn fine_pore_equilibrium_air_deforming_sliver_redeposit_converges_positive_and_f
         "expected stiff d_p=30um LTNE to cool gas inside slab toward 2700 K, got min_t={min_t_slab:.1} K"
     );
 }
+
+#[test]
+fn cross_cell_sliver_energy_deposition_bounds_cold_cell_sink_and_conserves_q() {
+    let eq = EquilibriumAir::air();
+    let dx = 2.0e-3;
+    let mesh = UniformMesh::from_config(&UniformMeshConfig {
+        nx: 8,
+        ny: 2,
+        nz: 1,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [8.0 * dx, 2.0 * dx, dx],
+        ng: 2,
+        ..Default::default()
+    });
+    let global = GlobalUniformGrid::from_serial_mesh(&mesh);
+    let n_tot = mesh.n_cells_total();
+    let ng = mesh.n_ghost();
+    let vc = dx * dx * dx;
+
+    let t_solid = 300.0;
+    let corr = HeatTransferCorrelation::wakao_kaguei_real_gas(30.0e-6, Viscosity::Sutherland, 0.72);
+
+    // Test both QuadraticBSpline and Trilinear kernels with a point whose
+    // stencil spans a hot shock cell (i = 3) and a cold low-pressure
+    // expansion-fan sliver cell (i = 4, phi in [1e-3, 2.5e-2]).
+    for (kernel, x_pos, t_cold_cases) in [
+        // QuadraticBSpline: x = 3.28*dx has host cell i = 3 (xi = -0.22) and
+        // right-tail weight 0.5 * 0.28^2 = 0.0392 in i = 4, giving phi = 9.8e-3
+        // for V_p = 0.25 * V_c.
+        (
+            DepositionKernel::QuadraticBSpline,
+            3.28 * dx,
+            [220.0_f64, 340.0_f64],
+        ),
+        // Trilinear: x = 3.55*dx puts weight 0.95 on i = 3 and 0.05 on i = 4,
+        // giving phi ~ 0.0125 for V_p = 0.25 * V_c.
+        (
+            DepositionKernel::Trilinear,
+            3.55 * dx,
+            [220.0_f64, 340.0_f64],
+        ),
+    ] {
+        let mut pts = Vec::new();
+        let mut solid_temps = Vec::new();
+        for j in 0..2 {
+            pts.push(PeriPoint {
+                id: (j + 1) as u64,
+                pos: [x_pos, (j as f64 + 0.5) * dx, 0.5 * dx],
+                vel: [0.0; 3],
+                volume: 0.25 * vc,
+            });
+            solid_temps.push(t_solid);
+        }
+        let idxs: Vec<usize> = (0..pts.len()).collect();
+
+        let por_cfg = PorosityConfig {
+            kernel,
+            wrap: BoundaryWrap {
+                periodic: [false, true, false],
+            },
+            eps_min: 0.05,
+        };
+        let mut por = PorosityField::default();
+        let _ = deposit_solid_fraction_global(&mesh, &global, &pts, &mut por, por_cfg);
+
+        // Verify i = 4 is a genuine low-phi sliver cell in [1e-3, 2.5e-2].
+        let c_sliver_check = mesh.idx_raw(4 + ng, ng, ng);
+        let phi_sliver = 1.0 - por.eps[c_sliver_check];
+        assert!(
+            (1.0e-3..=2.5e-2).contains(&phi_sliver),
+            "{kernel:?}: expected sliver cell phi in [1e-3, 2.5e-2], got {phi_sliver:.4e}"
+        );
+
+        for t_cold in t_cold_cases {
+            let mut state = CfdState {
+                u: vec![ConsVar::ZERO; n_tot],
+                rhs: vec![ConsVar::ZERO; n_tot],
+                u0: vec![ConsVar::ZERO; n_tot],
+            };
+            for j in 0..2 {
+                for i in 0..8 {
+                    let c = mesh.idx_raw(i + ng, j + ng, ng);
+                    let (p_c, t_c, u_c) = if i <= 3 {
+                        (1.5e5, 4200.0, 120.0)
+                    } else {
+                        (400.0, t_cold, 20.0)
+                    };
+                    let (_, u_intr) = state_from_p_t_vel(&eq, p_c, t_c, [u_c, 0.0, 0.0]);
+                    state.u[c] = u_intr * por.eps[c];
+                }
+            }
+
+            let mut out_heat = InterphaseHeatTransfer::default();
+            let mut out_src = CfdEnergySourceField::default();
+            compute_interphase_heat_exchange_global(
+                &mesh,
+                &global,
+                &state,
+                &por,
+                &eq,
+                &pts,
+                &solid_temps,
+                &idxs,
+                por_cfg,
+                &corr,
+                &mut out_heat,
+                &mut out_src,
+            );
+
+            // 1. Exact total Q_p conservation across the stencil.
+            let pair_err = (out_heat.total_q_watts + out_src.total_s_e_watts).abs()
+                / out_heat.total_q_watts.abs().max(1.0e-30);
+            assert!(
+                pair_err < 1.0e-13,
+                "{kernel:?} (T_cold={t_cold}): conservation error {pair_err:.3e}"
+            );
+
+            // 2. Interpolated T_{g,p} is hot (>> T_cold) while the sliver cell
+            //    has T_c << T_{g,p}.
+            let t_gp = out_heat.t_gas[0];
+            assert!(
+                t_gp > 3000.0,
+                "{kernel:?}: expected hot interpolated T_{{g,p}}, got {t_gp:.1} K"
+            );
+
+            // 3. Every cell's energy source obeys S_{E,c} = -h_{v,c} * (T_c - T_s)
+            //    exactly (bounded by local T_c - T_s, never cross-cell T_{g,p} - T_s).
+            for j in 0..2 {
+                for i in 0..8 {
+                    let c = mesh.idx_raw(i + ng, j + ng, ng);
+                    let hv_c = out_src.h_v[c];
+                    if hv_c == 0.0 {
+                        assert_eq!(out_src.s_e[c], 0.0);
+                        continue;
+                    }
+                    let u_intr = state.u[c] * (1.0 / por.eps[c]);
+                    let t_c = eq.cons_to_prim(&u_intr).t;
+                    let expected_se = -hv_c * (t_c - t_solid);
+                    let rel = (out_src.s_e[c] - expected_se).abs() / expected_se.abs().max(1.0);
+                    assert!(
+                        rel < 1.0e-12,
+                        "{kernel:?} (T_cold={t_cold}) cell ({i},{j}): s_e={:.6e} vs local -h_v*(T_c-T_s)={:.6e}",
+                        out_src.s_e[c],
+                        expected_se
+                    );
+                }
+            }
+
+            // 4. Explicitly check the cold sliver cell sign/magnitude.
+            let c_sliver = mesh.idx_raw(4 + ng, ng, ng);
+            let se_sliver = out_src.s_e[c_sliver];
+            let hv_sliver = out_src.h_v[c_sliver];
+            assert!(hv_sliver > 0.0);
+            if t_cold < t_solid {
+                assert!(
+                    se_sliver > 0.0,
+                    "{kernel:?} (T_cold={t_cold} < T_s={t_solid}): cold sliver cell must be heated, got s_e={se_sliver:.3e}"
+                );
+            } else {
+                let unguarded_sink = hv_sliver * (t_gp - t_solid);
+                let local_sink = -se_sliver;
+                assert!(
+                    local_sink > 0.0 && local_sink < 0.05 * unguarded_sink,
+                    "{kernel:?} (T_cold={t_cold}): sliver sink {local_sink:.3e} should be << unguarded {unguarded_sink:.3e}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn cross_cell_shock_to_expansion_sliver_stays_positive_with_equilibrium_air_both_kernels() {
+    let eq = EquilibriumAir::air();
+    let nx = 10usize;
+    let ny = 2usize;
+    let dx = 2.0e-3;
+    let lx = nx as f64 * dx;
+    let ly = ny as f64 * dx;
+    let vc = dx * dx * dx;
+    let t_solid = 300.0;
+
+    for (kernel, x_pos) in [
+        (DepositionKernel::QuadraticBSpline, 4.28 * dx),
+        (DepositionKernel::Trilinear, 4.55 * dx),
+    ] {
+        let mesh_cfg = UniformMeshConfig {
+            nx,
+            ny,
+            nz: 1,
+            ng: 2,
+            bounds_lo: [0.0, 0.0, 0.0],
+            bounds_hi: [lx, ly, dx],
+            ..Default::default()
+        };
+
+        let (_, u_hot_ref) = state_from_p_t_vel(&eq, 1.5e5, 4200.0, [50.0, 0.0, 0.0]);
+        let mut bcs = BoundaryRegistry::default();
+        bcs.set(BoundarySide::XLo, SlipWall);
+        bcs.set(BoundarySide::XHi, SlipWall);
+        bcs.set(BoundarySide::YLo, Periodic);
+        bcs.set(BoundarySide::YHi, Periodic);
+        bcs.set(BoundarySide::ZLo, SlipWall);
+        bcs.set(BoundarySide::ZHi, SlipWall);
+
+        let mut app = App::new();
+        app.add_plugins(FieldDefaultPlugins { mesh: mesh_cfg })
+            .add_plugins(CfdStatePlugin::new(move |_| u_hot_ref))
+            .add_plugins(EquilibriumAirPlugin::air())
+            .add_plugins(PorosityPlugin::prescribed(|_| 1.0))
+            .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
+            .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+                cfl: 0.3,
+                fixed_dt: None,
+                viscous: false,
+            }))
+            .add_plugins(IntegratorPlugin::rk3())
+            .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
+            .add_plugins(PointImplicitLtnePlugin::<UniformMesh>::new());
+
+        let mut pts = Vec::new();
+        let mut idxs = Vec::new();
+        let mut temps = Vec::new();
+        for j in 0..ny {
+            pts.push(PeriPoint {
+                id: (j + 1) as u64,
+                pos: [x_pos, (j as f64 + 0.5) * dx, 0.5 * dx],
+                vel: [0.0; 3],
+                volume: 0.25 * vc,
+            });
+            idxs.push(pts.len() - 1);
+            temps.push(t_solid);
+        }
+
+        let por_cfg = PorosityConfig {
+            kernel,
+            wrap: BoundaryWrap {
+                periodic: [false, true, false],
+            },
+            eps_min: 0.05,
+        };
+        app.add_resource(por_cfg);
+        app.add_resource(PeriPointSet { points: pts });
+        app.add_resource(PeriPointThermal {
+            point_indices: idxs,
+            temps,
+        });
+        app.add_resource(DepositionStats::default());
+        app.add_resource(HeatExchangeConfig {
+            correlation: HeatTransferCorrelation::wakao_kaguei_real_gas(
+                30.0e-6,
+                Viscosity::Sutherland,
+                0.72,
+            ),
+        });
+        app.add_resource(InterphaseHeatTransfer::default());
+        app.add_resource(CfdEnergySourceField::default());
+
+        app.add_update_system(deposit_points_system, MeshScheduleSet::PreHalo);
+        app.add_update_system(
+            compute_heat_exchange_all_stages_system,
+            MeshScheduleSet::PreFlux,
+        );
+        app.add_update_system(
+            cfd_energy_source_system::<UniformMesh>,
+            MeshScheduleSet::PostFlux,
+        );
+        app.prepare();
+
+        // Deposit initial porosity and initialize sharp shock (i <= 4) to cold
+        // low-pressure expansion-fan (i >= 5) jump.
+        let init_pts = app.get_resource_ref::<PeriPointSet>().unwrap().clone();
+        let rep = redeposit_and_preserve_intrinsic(&mut app, init_pts, None);
+        assert!(rep.all_positive);
+
+        {
+            let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+            let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
+            let por = reg.expect::<PorosityField>("PorosityField");
+            let mut state = reg.expect_mut::<CfdState>("CfdState");
+            let ng = mesh.n_ghost();
+            let phi_sliver = 1.0 - por.eps[mesh.idx_raw(5 + ng, ng, ng)];
+            assert!(
+                (1.0e-3..=2.5e-2).contains(&phi_sliver),
+                "{kernel:?}: expected sliver cell phi in [1e-3, 2.5e-2], got {phi_sliver:.4e}"
+            );
+            for j in 0..ny {
+                for i in 0..nx {
+                    let c = mesh.idx_raw(i + ng, j + ng, ng);
+                    let (p_c, t_c, u_c) = if i <= 4 {
+                        (1.5e5, 4200.0, 50.0)
+                    } else {
+                        (500.0, 220.0, 10.0)
+                    };
+                    let (_, u_intr) = state_from_p_t_vel(&eq, p_c, t_c, [u_c, 0.0, 0.0]);
+                    state.u[c] = u_intr * por.eps[c];
+                }
+            }
+        }
+
+        // Advance 20 full RK3 steps (60 stages) at fine d_p = 30 um.
+        for step in 0..20 {
+            for _ in 0..3 {
+                app.run();
+            }
+            let heat = app.get_resource_ref::<InterphaseHeatTransfer>().unwrap();
+            let src = app.get_resource_ref::<CfdEnergySourceField>().unwrap();
+            let pair_err = (heat.total_q_watts + src.total_s_e_watts).abs()
+                / heat.total_q_watts.abs().max(1.0e-30);
+            assert!(
+                pair_err < 1.0e-12,
+                "{kernel:?} step {step}: interphase conservation error {pair_err:.3e}"
+            );
+
+            let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+            let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
+            let por = reg.expect::<PorosityField>("PorosityField");
+            let state = reg.expect::<CfdState>("CfdState");
+            for c in 0..mesh.n_cells_total() {
+                if !mesh.is_local_cell(c) {
+                    continue;
+                }
+                let u_intr = state.u[c] * (1.0 / por.eps[c]);
+                let prim = eq.cons_to_prim(&u_intr);
+                assert!(
+                    prim.rho > 0.0
+                        && prim.rho.is_finite()
+                        && prim.p > 0.0
+                        && prim.p.is_finite()
+                        && prim.t > 150.0
+                        && prim.t.is_finite(),
+                    "{kernel:?} step {step} cell {c}: non-finite/non-positive EquilibriumAir state {prim:?}"
+                );
+            }
+        }
+    }
+}
