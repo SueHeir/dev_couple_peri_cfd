@@ -44,6 +44,7 @@ use std::any::TypeId;
 use std::fmt;
 use std::marker::PhantomData;
 
+use cfd_boundary::BoundaryRegistry;
 use cfd_eos::{Eos, EosResource};
 use cfd_riemann::RiemannFlux;
 use cfd_solver::{
@@ -51,7 +52,7 @@ use cfd_solver::{
 };
 use cfd_state::{CfdState, ConsVar};
 use field_core::{
-    FieldRegistry, FvMesh, MeshScheduleSet, StructuredMesh, UniformMesh, UniformMeshConfig,
+    BoundarySide, FieldRegistry, FvMesh, MeshScheduleSet, StructuredMesh, UniformMesh, UniformMeshConfig,
 };
 use grass_app::prelude::*;
 use grass_multi::{tick_n_times, MultiAppExt, SubApps};
@@ -232,8 +233,9 @@ pub struct WeissSmithPrecondConfig {
     /// (`0.0` disables it, the default; requires `darcy_peclet_cutoff`).
     ///
     /// The *plenum* is the set of pure-gas cells (`γ_cell == 0`) that are not
-    /// connected through pure gas to a physical boundary face carrying
-    /// outflow (where subsonic flow prescribes pressure); it is labelled by an
+    /// connected through pure gas to a physical boundary side whose
+    /// registered condition prescribes pressure (an outlet, outflow, far
+    /// field or pressure condition; see `BoundaryCondition::name`); it is labelled by an
     /// MPI-invariant flood fill at the first RK stage of every
     /// [`advance_porous_flow_quasi_steady`] call. On every RK stage the raw
     /// (unpreconditioned) plenum mass imbalance `Ṁ = Σ V_c ∂(ερ)_c/∂τ` and the
@@ -1484,6 +1486,7 @@ pub fn precond_cfl_system<M: FvMesh>(
     drag_cfg: Option<Res<DragConfig>>,
     drag_law: Option<Res<DragPrecondLaw>>,
     forces: Option<Res<InterphaseForceField>>,
+    bcs: Option<Res<BoundaryRegistry>>,
     mut solver: ResMut<SolverState>,
     mut bufs: ResMut<QuasiSteadySoaBuffers>,
     #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
@@ -1738,10 +1741,10 @@ pub fn precond_cfl_system<M: FvMesh>(
     }
 
     if plenum {
+        let pinned = pressure_pinned_sides(bcs.as_deref());
         update_plenum_label_and_conductance(
             &*mesh,
-            &state,
-            &por,
+            pinned,
             &mut bufs,
             #[cfg(feature = "mpi-routing")]
             comm.as_deref(),
@@ -1885,6 +1888,38 @@ pub fn precond_cfl_system<M: FvMesh>(
     }
 }
 
+/// Physical boundary sides (indexed by `BoundarySide as usize`, which is the
+/// structured-mesh `PatchId`) whose registered condition prescribes pressure:
+/// outlets, outflows, far fields and pressure conditions (matched on
+/// `BoundaryCondition::name()`). Periodic sides never pin. Without a
+/// registry every side is treated as pinning, which disables the plenum
+/// correction (the safe direction).
+fn pressure_pinned_sides(bcs: Option<&BoundaryRegistry>) -> [bool; 6] {
+    let Some(reg) = bcs else {
+        return [true; 6];
+    };
+    let sides = [
+        BoundarySide::XLo,
+        BoundarySide::XHi,
+        BoundarySide::YLo,
+        BoundarySide::YHi,
+        BoundarySide::ZLo,
+        BoundarySide::ZHi,
+    ];
+    let mut out = [true; 6];
+    for (i, side) in sides.into_iter().enumerate() {
+        if reg.is_periodic(side) {
+            out[i] = false;
+            continue;
+        }
+        let name = reg.get(side).name();
+        out[i] = ["Outlet", "Outflow", "FarField", "Pressure"]
+            .iter()
+            .any(|k| name.contains(k));
+    }
+    out
+}
+
 /// Label the plenum (pure-gas cells not connected through pure gas to an
 /// outflow boundary face) by an MPI-invariant Jacobi flood fill (only when
 /// `bufs.plenum_labeled` is `false`), then recompute the global plenum /
@@ -1893,8 +1928,7 @@ pub fn precond_cfl_system<M: FvMesh>(
 /// after the first call.
 fn update_plenum_label_and_conductance<M: FvMesh>(
     mesh: &M,
-    state: &CfdState,
-    por: &PorosityField,
+    pinned: [bool; 6],
     bufs: &mut QuasiSteadySoaBuffers,
     #[cfg(feature = "mpi-routing")] comm: Option<&CommResource>,
 ) {
@@ -1927,7 +1961,7 @@ fn update_plenum_label_and_conductance<M: FvMesh>(
 
     if !b.plenum_labeled {
         // Seed: every owned gas cell is a plenum candidate unless it owns a
-        // physical boundary face with outflow (`u · n > 0`).
+        // physical boundary face on a pressure-pinning side.
         for c in 0..n_total {
             b.plenum_mask[c] = if mesh.is_local_cell(c) && is_gas(&b.cell_darcy_beta_sq, c) {
                 1.0
@@ -1939,16 +1973,15 @@ fn update_plenum_label_and_conductance<M: FvMesh>(
             let flag = &b.cell_darcy_beta_sq;
             let mask = &mut b.plenum_mask;
             mesh.for_each_face(&mut |f| {
-                if f.patch.is_none() || !mesh.is_local_cell(f.owner) || !is_gas(flag, f.owner) {
+                let Some(patch) = f.patch else {
+                    return;
+                };
+                if !mesh.is_local_cell(f.owner) || !is_gas(flag, f.owner) {
                     return;
                 }
-                let u = state.u[f.owner];
-                if u.rho > 0.0 {
-                    let n = f.area_normal;
-                    let un = u.rho_u * n[0] + u.rho_v * n[1] + u.rho_w * n[2];
-                    if un > 0.0 {
-                        mask[f.owner] = 0.0;
-                    }
+                // Unknown patch ids count as pinning (no correction there).
+                if pinned.get(patch as usize).copied().unwrap_or(true) {
+                    mask[f.owner] = 0.0;
                 }
             });
         }
@@ -2018,7 +2051,19 @@ fn update_plenum_label_and_conductance<M: FvMesh>(
             }
         }
         b.plenum_n_cells = n_plenum.round() as usize;
-        b.plenum_labeled = true;
+        // Until the Darcy coefficients are deposited every cell looks like
+        // gas; keep relabelling until at least one porous cell exists.
+        #[allow(unused_mut)]
+        let mut n_porous = (0..n_total)
+            .filter(|&c| mesh.is_local_cell(c) && b.cell_darcy_beta_sq[c] >= 0.0)
+            .count() as f64;
+        #[cfg(feature = "mpi-routing")]
+        if let Some(comm_res) = comm {
+            if comm_res.size() > 1 {
+                n_porous = comm_res.0.all_reduce_sum_f64(n_porous);
+            }
+        }
+        b.plenum_labeled = n_porous > 0.0;
     }
 
     // Plenum / porous interface conductance, each face counted once on the
@@ -2052,7 +2097,6 @@ fn update_plenum_label_and_conductance<M: FvMesh>(
             }
         });
     }
-    let _ = por;
     #[cfg(feature = "mpi-routing")]
     if let Some(comm_res) = comm {
         if comm_res.size() > 1 {
