@@ -667,24 +667,20 @@ fn run_plenum_case_with(
     (n, balance, app)
 }
 
-/// The 10 kPa rung of the small-cutoff ladder with the plenum correction's
-/// series Darcy *path* conductance (`plenum_correction_interval = 1000`,
-/// `ω = 0.2`): every macro step meets `abs_residual_tol = 1e-7` within
-/// 180 000 substeps, the plenum is at the Darcy balance (the unchanged
-/// `[0.85, 1.25]` band of [`assert_plenum_filled`]) after every macro step,
-/// and the path conductance used as the Newton denominator agrees with the
-/// measured `ṁ / (p_up - p_out)` within `[0.8, 1.25]` (measured on the Macs
-/// 2026-12-09: 0.93), whereas the earlier half-cell conductance over-states
-/// it by more than `100×` (measured `344×`).
+/// The 10 kPa rung of the small-cutoff ladder with the default plenum
+/// correction (series Darcy *path* conductance as the Newton denominator,
+/// Galerkin path-profile step, per RK stage, `ω = 0.5`): every macro step
+/// meets `abs_residual_tol = 1e-7` within 180 000 substeps, the plenum is at
+/// the Darcy balance (the unchanged `[0.85, 1.25]` band and 5 % mass-flux
+/// band of [`assert_plenum_filled`]) after every macro step, and the path
+/// conductance agrees with the measured `ṁ / (p_up - p_out)` within
+/// `[0.8, 1.25]` (measured on the Macs 2026-12-09: 0.91), whereas the
+/// half-cell conductance over-states it by more than `100×` (measured
+/// `≈ 320×`).
 #[test]
 fn small_cutoff_plenum_p10000_path_conductance_4_of_4_at_darcy_balance() {
     let p_out = 10_000.0;
-    let ws = WeissSmithPrecondConfig {
-        plenum_pressure_correction: 0.2,
-        plenum_correction_interval: 1000,
-        ..plenum_ws()
-    };
-    let (n, bal, app) = run_plenum_case_with(p_out, ws, true);
+    let (n, bal, app) = run_plenum_case_with(p_out, plenum_ws(), true);
     let spec = ladder_spec(p_out, true);
     let (_, _, p_up, _, m_dn) = measure_plenum_balance(&app, &spec);
     let g_meas = m_dn * LY * LZ / (p_up - p_out);
@@ -705,6 +701,52 @@ fn small_cutoff_plenum_p10000_path_conductance_4_of_4_at_darcy_balance() {
     assert!(bufs.plenum_path_cg_rel_res <= 1e-9, "path CG not converged: {}", bufs.plenum_path_cg_rel_res);
     assert!((0.8..=1.25).contains(&(g / g_meas)), "G_path / G_meas = {:.3}", g / g_meas);
     assert!(g_half > 100.0 * g, "half-cell G {g_half:e} not >> path G {g:e}");
+}
+
+/// Run the first macro step of the 10 kPa small-cutoff channel for exactly
+/// `n_sub` substeps (the residual tolerance is unreachable) with `ws`, and
+/// return `(darcy ratio, mass-flux mismatch, p_up)` of the resulting state.
+fn plenum_fixed_budget(ws: WeissSmithPrecondConfig, n_sub: usize) -> (f64, f64, f64) {
+    let spec = ladder_spec(10_000.0, true);
+    let mut app = build_channel(&spec);
+    let rep = advance_porous_flow_quasi_steady(&mut app, 0.25, &qs_cfg(ws, n_sub, 1e-30));
+    assert!(!rep.diverged && rep.substeps == n_sub, "{rep:?}");
+    let (ratio, m_rel, p_up, _, _) = measure_plenum_balance(&app, &spec);
+    (ratio, m_rel, p_up)
+}
+
+/// Same-command comparison of the plenum correction's Newton step at the
+/// 10 kPa rung: after a fixed 500 pseudo-time substeps from the cold start,
+/// the default step (series path conductance, path-profile increment) has
+/// filled the plenum to the Darcy balance (the unchanged `[0.85, 1.25]`
+/// ratio band and 5 % mass-flux band of [`assert_plenum_filled`]), while the
+/// earlier half-cell step (`plenum_half_cell_step = true`, otherwise the
+/// identical configuration) has not: its denominator is the half-cell
+/// conductance of the smeared slab-edge cell (`≈ 320×` the path value), so
+/// its step is that much too small. Measured on the Macs (2026-12-09):
+/// path ratio 0.94 / mismatch 0.26 % / `p_up` 10 559.8 Pa, half-cell ratio
+/// 2.39 / mismatch 634 % / `p_up` 10 179.8 Pa (no correction: 10 036.9 Pa).
+#[test]
+fn small_cutoff_plenum_p10000_path_step_fills_plenum_half_cell_step_does_not() {
+    let n_sub = 500;
+    let (r_path, m_path, p_path) = plenum_fixed_budget(plenum_ws(), n_sub);
+    let half = WeissSmithPrecondConfig {
+        plenum_half_cell_step: true,
+        ..plenum_ws()
+    };
+    let (r_half, m_half, p_half) = plenum_fixed_budget(half, n_sub);
+    eprintln!(
+        "[same-cmd] {n_sub} substeps: path ratio={r_path:.3} m_rel={m_path:.3e} p_up={p_path:.3}; half-cell ratio={r_half:.3} m_rel={m_half:.3e} p_up={p_half:.3}"
+    );
+    assert!(
+        (0.85..=1.25).contains(&r_path) && m_path < 0.05,
+        "path step not at Darcy balance after {n_sub} substeps: ratio {r_path:.3}, mismatch {m_path:.3e}"
+    );
+    assert!(
+        !((0.85..=1.25).contains(&r_half) && m_half < 0.05),
+        "half-cell step unexpectedly at balance after {n_sub} substeps: ratio {r_half:.3}, mismatch {m_half:.3e}"
+    );
+    assert!(p_path > p_half, "path plenum {p_path:.3} not above half-cell plenum {p_half:.3}");
 }
 
 /// Exploration (reported only): the 4-macro-step plenum case at
@@ -734,17 +776,31 @@ fn plenum_rung_explore() {
     );
 }
 
+/// The earlier half-cell plenum-only step (`plenum_half_cell_step = true`),
+/// kept for the pressures at which the default path-profile step is not yet
+/// stable: measured on the Macs (2026-12-09) at `ω ∈ {0.05, 0.1, 0.2, 0.5}`,
+/// `K ∈ {0, 30}`, the path step is 0/4 or diverges at 1000 Pa and 334 Pa
+/// (recorded follow-on).
+fn plenum_ws_half_cell() -> WeissSmithPrecondConfig {
+    WeissSmithPrecondConfig {
+        plenum_half_cell_step: true,
+        ..plenum_ws()
+    }
+}
+
 /// The small-cutoff ladder that was 0/4 at every pressure (pure-gas plenum
 /// filling in pseudo-time `∝ 1/β_gas²`) meets `abs_residual_tol = 1e-7` in
 /// every macro step at `p_out = 1000, 3000, 10000 Pa` within 180 000
-/// substeps. This is the residual criterion only: see
-/// [`small_cutoff_plenum_reaches_darcy_balance`] for the physical check,
-/// which still fails at `p_out <= 1000 Pa`.
+/// substeps: with the default path-profile step at 3000 and 10 000 Pa, and
+/// with the half-cell step ([`plenum_ws_half_cell`]) at 1000 Pa. This is the
+/// residual criterion only: see [`small_cutoff_plenum_reaches_darcy_balance`]
+/// for the physical check, which still fails at `p_out <= 1000 Pa`.
 #[test]
 fn small_cutoff_plenum_filling_ladder_converges_4_of_4() {
     let mut failures = Vec::new();
     for &p_out in &P_LADDER {
-        let n = run_plenum_case(p_out, false);
+        let ws = if p_out <= 1000.0 { plenum_ws_half_cell() } else { plenum_ws() };
+        let n = run_plenum_case_with(p_out, ws, false).0;
         if n != 4 {
             failures.push((p_out, n));
         }
@@ -752,10 +808,11 @@ fn small_cutoff_plenum_filling_ladder_converges_4_of_4() {
     assert!(failures.is_empty(), "plenum ladder cases not 4/4 converged: {failures:?}");
 }
 
-/// Low-pressure regression of the same configuration at `p_out = 334 Pa`.
+/// Low-pressure regression of the same configuration at `p_out = 334 Pa`
+/// (half-cell step, see [`plenum_ws_half_cell`]).
 #[test]
 fn small_cutoff_plenum_filling_p334_converges_4_of_4() {
-    let n = run_plenum_case(334.0, false);
+    let n = run_plenum_case_with(334.0, plenum_ws_half_cell(), false).0;
     assert_eq!(n, 4, "p_out=334 plenum case converged {n}/4");
 }
 
@@ -765,20 +822,23 @@ fn small_cutoff_plenum_filling_p334_converges_4_of_4() {
 /// 1174.5 Pa, i.e. 0.69 of the Darcy pressure balance for the measured
 /// `ṁ`, with up/downstream mass fluxes 5.2 % apart; at 334 Pa it is 0.45 of
 /// the balance. At 10 kPa the plenum rise (579.6 Pa) was within 7 % of the
-/// estimate. The plenum correction's half-cell conductance is taken on the
-/// smeared, weakly-porous slab edge cell, so it over-estimates the path
-/// conductance by orders of magnitude and each Newton step is tiny
+/// estimate. The earlier plenum correction's half-cell conductance was taken
+/// on the smeared, weakly-porous slab edge cell, so it over-estimated the path
+/// conductance by orders of magnitude and each Newton step was tiny
 /// (`δp ~ 1e-3 Pa`); the residual drops below the tolerance before the
 /// slow filling mode has decayed. A residual tolerance alone hides this.
 ///
-/// Follow-up measured 2026-12-09 (Macs): the series path conductance
-/// (`plenum_correction_interval > 0`) fixes the denominator (it matches
-/// `ṁ / Δp` to 7 % at 10 kPa, the half-cell value is `344×` too large),
-/// but the full-strength step is unstable and the stable windowed step
-/// (`K = 1000`, `ω = 0.2`) leaves the 10 kPa state where the half-cell step
-/// left it (Darcy ratio 0.973 vs 0.976, mass-flux mismatch 4.2 % vs 4.3 %);
-/// see [`small_cutoff_plenum_p10000_path_conductance_4_of_4_at_darcy_balance`].
-/// 334-3000 Pa with the path conductance is not yet measured.
+/// Follow-up measured 2026-12-09 (Macs): the plenum correction now uses the
+/// series path conductance and a path-profile step by default, which fills
+/// the 10 kPa plenum in 500 substeps (half-cell step: 19 % mismatch after
+/// 2 500, 1.1 % after 5 500)
+/// ([`small_cutoff_plenum_p10000_path_step_fills_plenum_half_cell_step_does_not`])
+/// and leaves the residual-converged 10 kPa state at Darcy ratio 0.981 and
+/// mass-flux mismatch 3.1 % (half-cell step: 0.976, 4.3 %). The remaining
+/// mismatch is not the plenum mode (the restricted plenum imbalance is
+/// `~1e-13 kg/s`): over 50 000 substeps the up/downstream fluxes drift apart
+/// to 3-4 % with and without any plenum correction. 334-3000 Pa with the
+/// path step is not yet measured against this check.
 #[test]
 #[ignore = "known defect: residual-converged state is not at Darcy balance at p_out <= 1000 Pa; see doc comment"]
 fn small_cutoff_plenum_reaches_darcy_balance() {

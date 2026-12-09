@@ -8,8 +8,8 @@
 //!    `max_local_dt_neighbor_ratio = 2` (one Jacobi pass over halo-exchanged
 //!    scales).
 //!
-//! 3. The plenum pressure correction with the series Darcy path
-//!    conductance (`plenum_correction_interval > 0`).
+//! 3. The plenum pressure correction (series Darcy path conductance and
+//!    Galerkin path-profile step, the default), per stage and windowed.
 //!
 //! The case is a low-Mach `SubsonicInflow` porous channel at `p_out = 3000 Pa`
 //! decomposed along x, so rank cuts cross both the porous slab and its
@@ -311,33 +311,32 @@ fn mpi_invariance_full_weiss_smith_flux_and_neighbor_bounded_lts() {
         ..qs_conv
     };
 
-    // Cases 7 and 8: the same plenum correction with the series Darcy path
-    // conductance (Jacobi-PCG solve with one halo exchange and all-reduced
-    // dot products per iteration) and the window-averaged step. Case 7 fires
-    // every 20 substeps so the step is exercised within 400 substeps; case 8
-    // uses the stable window `K = 1000`, `ω = 0.2`.
+    // Cases 7 and 8: the same plenum correction (series Darcy path
+    // conductance from a Jacobi-PCG solve with one halo exchange and
+    // all-reduced dot products per iteration, path-profile step) with the
+    // window-averaged cadence `K = 20` (parity), and the earlier half-cell
+    // plenum-only step kept for ablation (`plenum_half_cell_step`, converged).
     let ws_path_parity = WeissSmithPrecondConfig {
         plenum_pressure_correction: 0.2,
         plenum_correction_interval: 20,
         ..ws_plenum
     };
-    let ws_path_conv = WeissSmithPrecondConfig {
-        plenum_pressure_correction: 0.2,
-        plenum_correction_interval: 1000,
+    let ws_half_conv = WeissSmithPrecondConfig {
+        plenum_half_cell_step: true,
         ..ws_plenum
     };
     let qs_parity_path = QuasiSteadyConfig {
         preconditioning: LowMachPrecond::WeissSmith(ws_path_parity),
         ..qs_parity
     };
-    let qs_conv_path = QuasiSteadyConfig {
-        preconditioning: LowMachPrecond::WeissSmith(ws_path_conv),
+    let qs_conv_half = QuasiSteadyConfig {
+        preconditioning: LowMachPrecond::WeissSmith(ws_half_conv),
         ..qs_conv
     };
 
     for (label, qs_cfg, require_converged, tol) in [
         ("fixed_400_plenum_path_k20_parity", &qs_parity_path, false, 1e-10),
-        ("converged_plenum_path_k1000_abs_1e-7", &qs_conv_path, true, 1e-5),
+        ("converged_plenum_half_cell_ablation_abs_1e-7", &qs_conv_half, true, 1e-5),
         ("fixed_400_exact_parity", &qs_parity, false, 1e-10),
         ("fixed_400_lts_active_parity", &qs_parity_lts, false, 1e-10),
         ("fixed_400_full_flux_mcut_1e-3_parity", &qs_parity_full_small, false, 1e-10),
@@ -472,10 +471,10 @@ fn mpi_invariance_full_weiss_smith_flux_and_neighbor_bounded_lts() {
             );
             assert!(bufs_s.last_carried_beta_sq > 0.0, "Darcy beta not carried");
         }
-        if label.contains("path") {
+        if label.contains("plenum") && !label.contains("half_cell") {
             // The series path conductance (not the half-cell value) must be
-            // the Newton denominator, the solve must have converged on every
-            // rank count, and the windowed step must have fired.
+            // the Newton denominator (the default), the solve must have
+            // converged on every rank count, and the step must have fired.
             eprintln!(
                 "[{label}] rank={rank} np={size} G_path mpi={:.6e} ser={:.6e} G_half={:.6e} cg_iters mpi={} ser={} cg_rel mpi={:.2e} dp mpi={:.3e} ser={:.3e}",
                 bufs_m.plenum_conductance,
@@ -492,7 +491,7 @@ fn mpi_invariance_full_weiss_smith_flux_and_neighbor_bounded_lts() {
                 "path conductance not active"
             );
             assert!(bufs_m.plenum_path_cg_rel_res <= 1e-9, "path CG not converged");
-            assert!(bufs_m.last_plenum_dp != 0.0, "windowed plenum step never fired");
+            assert!(bufs_m.last_plenum_dp != 0.0, "plenum step never fired");
         }
         if label == "fixed_400_lts_active_parity" {
             // The neighbor bound must actually be exercised in this case.

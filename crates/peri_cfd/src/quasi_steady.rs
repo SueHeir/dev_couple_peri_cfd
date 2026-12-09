@@ -262,6 +262,11 @@ pub struct WeissSmithPrecondConfig {
     /// smeared slab-edge cell (`≈ 340×` the path `G` on the 10 kPa channel)
     /// the step is orders of magnitude too small. `Ṁ_w = 0` at a steady
     /// state, so the discrete fixed point `R(U) = 0` is unchanged.
+    ///
+    /// Measured stability (1-D channel, `M_cut = 1e-3`, 2026-12-09): stable
+    /// for `ω ∈ [0.05, 1]` at `p_out = 10 kPa` and `ω = 0.5` at 3 kPa; not
+    /// yet stable at `p_out <= 1000 Pa` (use
+    /// [`Self::plenum_half_cell_step`] there).
     pub plenum_pressure_correction: f64,
     /// Cadence of the plenum correction (only read when
     /// `plenum_pressure_correction > 0`).
