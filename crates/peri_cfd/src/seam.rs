@@ -641,7 +641,10 @@ pub fn couple_peri_cfd_momentum(
     }
     cfd.add_update_system(deposit_points_system, MeshScheduleSet::PreHalo);
     #[cfg(feature = "mpi-routing")]
-    cfd.add_update_system(darcy_forchheimer_source_mpi_system, MeshScheduleSet::PostFlux);
+    {
+        cfd.add_update_system(record_drag_sharpening_mpi_system, MeshScheduleSet::PreFlux);
+        cfd.add_update_system(darcy_forchheimer_source_mpi_system, MeshScheduleSet::PostFlux);
+    }
     #[cfg(not(feature = "mpi-routing"))]
     cfd.add_update_system(darcy_forchheimer_source_system, MeshScheduleSet::PostFlux);
     cfd.add_update_system(interpolate_gas_system, MeshScheduleSet::Output);
@@ -4326,7 +4329,8 @@ mod mpi_routing {
     /// The serial `darcy_forchheimer_source_system` reads the sharpening
     /// resource directly; the MPI system cannot, because it already has the
     /// maximum of 10 system parameters. Every registration of the MPI drag
-    /// system (`DarcyForchheimerPlugin`, `couple_peri_cfd_multirate`) also
+    /// system (`DarcyForchheimerPlugin`, `couple_peri_cfd_momentum`,
+    /// `couple_peri_cfd_multirate`, the quasi-steady coupled builder) also
     /// registers this system.
     pub fn record_drag_sharpening_mpi_system(
         sharpening: Option<Res<InterfaceSharpeningConfig>>,
