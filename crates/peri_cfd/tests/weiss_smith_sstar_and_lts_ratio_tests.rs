@@ -704,8 +704,14 @@ fn ladder_history_explore() {
         min_mach: m_cut,
         ..ladder_ws(parts[0] == "full", parts[1].parse().unwrap(), parts[2].parse().unwrap(), 15.0, 0.35)
     };
+    let ws = WeissSmithPrecondConfig {
+        darcy_pressure_smoother_cfl: std::env::var("LADDER_SMOOTH").ok().map_or(ws.darcy_pressure_smoother_cfl, |v| v.parse().unwrap()),
+        darcy_peclet_cutoff: std::env::var("LADDER_PECLET").map_or(ws.darcy_peclet_cutoff, |v| v == "1"),
+        ..ws
+    };
+    let nchunk: usize = std::env::var("LADDER_NCHUNK").map_or(18, |v| v.parse().unwrap());
     let mut app = build_channel(&ladder_spec(p_out, true));
-    for k in 0..18 {
+    for k in 0..nchunk {
         let r = advance_porous_flow_quasi_steady(&mut app, 0.25, &qs_cfg(ws, 10_000, 1e-7));
         let bufs = app.get_resource_ref::<QuasiSteadySoaBuffers>().unwrap();
         let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
@@ -726,5 +732,21 @@ fn ladder_history_explore() {
         if r.converged || r.diverged {
             break;
         }
+    }
+    let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+    let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
+    let st = reg.expect::<CfdState>("CfdState");
+    let por = reg.expect::<PorosityField>("PorosityField");
+    let bufs = app.get_resource_ref::<QuasiSteadySoaBuffers>().unwrap();
+    let eos = IdealGas::air();
+    for cc in 0..mesh.n_cells_total() {
+        let eps = por.eps[cc];
+        let ui = st.u[cc] * (1.0 / eps);
+        let r = st.rhs[cc];
+        eprintln!(
+            "[cell] {cc} local={} eps={eps:.4} p={:.4} u={:.5e} rhs=[{:.3e},{:.3e},{:.3e}] scale={:.2} b2={:.2e}",
+            mesh.is_local_cell(cc), eos.pressure(&ui), ui.rho_u / ui.rho, r.rho, r.rho_u, r.rho_e,
+            bufs.local_dt_scale[cc], bufs.cell_beta_sq[cc]
+        );
     }
 }
