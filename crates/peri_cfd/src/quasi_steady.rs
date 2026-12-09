@@ -950,15 +950,15 @@ pub struct QuasiSteadySoaBuffers {
     pub plenum_labeled: bool,
     /// Number of plenum cells (global) of the current label.
     pub plenum_n_cells: usize,
-    /// Newton denominator `G` [kg/(s Pa)] of the plenum correction (global):
+    /// Newton denominator `G` \[kg/(s Pa)\] of the plenum correction (global):
     /// the half-cell conductance when
     /// `WeissSmithPrecondConfig::plenum_correction_interval == 0`, the series
     /// path conductance otherwise.
     pub plenum_conductance: f64,
-    /// Last applied plenum pressure increment `δp = ω Ṁ / G` [Pa] (global).
+    /// Last applied plenum pressure increment `δp = ω Ṁ / G` \[Pa\] (global).
     pub last_plenum_dp: f64,
     /// Plenum / porous interface half-cell conductance
-    /// `Σ_f ρ_b ε_b² / γ_b · |A_f| / d_fb` [kg/(s Pa)] (global, diagnostic
+    /// `Σ_f ρ_b ε_b² / γ_b · |A_f| / d_fb` \[kg/(s Pa)\] (global, diagnostic
     /// only; the previous, too large Newton denominator).
     pub plenum_half_cell_conductance: f64,
     /// Number of Jacobi-preconditioned CG iterations of the last plenum path
@@ -979,7 +979,7 @@ pub struct QuasiSteadySoaBuffers {
     pub plenum_cg_diag: Vec<f64>,
     /// Pseudo-time substeps since the plenum was labelled (first RK stages).
     pub plenum_substep_count: usize,
-    /// Plenum increment held over the RK stages of the current substep [Pa].
+    /// Plenum increment held over the RK stages of the current substep \[Pa\].
     pub plenum_dp_hold: f64,
     /// Sum of the (first-stage) plenum mass imbalance over the current window.
     pub plenum_mdot_acc: f64,
@@ -2217,7 +2217,7 @@ fn face_area_and_half_distances<M: FvMesh>(
     (area, dist(a), dist(b))
 }
 
-/// Series Darcy path conductance `G = dṀ_out / dp_plenum` [kg/(s Pa)] from the
+/// Series Darcy path conductance `G = dṀ_out / dp_plenum` \[kg/(s Pa)\] from the
 /// plenum to the gas connected to a pressure-pinning side.
 ///
 /// Solves the linearised steady Darcy mass balance `∇·(λ ∇φ) = 0` over the
