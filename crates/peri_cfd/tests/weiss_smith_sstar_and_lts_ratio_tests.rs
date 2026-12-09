@@ -1,7 +1,6 @@
 //! Serial unit and integration tests for:
 //! 1. Full Weiss–Smith preconditioned-wave-speed HLLC
-//!    (`WeissSmithPrecondConfig::preconditioned_flux_wave_speeds`, default
-//!    `true`) in `weiss_smith_preconditioned_flux_normal`: the contact speed
+//!    (`WeissSmithPrecondConfig::preconditioned_flux_wave_speeds`, opt-in) in `weiss_smith_preconditioned_flux_normal`: the contact speed
 //!    `s_star` mass-flux pressure dissipation is scaled consistently with the
 //!    star pressure `p_star` (`Δp / (2 ρ β c)` and `ρ β c Δu`), standard HLLC is
 //!    recovered at `β = 1`, `L ↔ R` symmetry and well-balancing hold, and the
@@ -104,6 +103,71 @@ fn full_ws_flux_recovers_hllc_at_unit_beta_and_is_well_balanced_and_symmetric() 
     );
     let neg = f_ba * -1.0;
     assert!(max_rel(&f_ab, &neg, sc_lm) < 1e-12, "{f_ab:?} vs {neg:?}");
+}
+
+/// The cell-β face floor (`weiss_smith_preconditioned_flux_normal_with_beta`)
+/// is what makes the full flux consistent with the cell `P⁻¹(β_c²)`: a floor
+/// of 1 recovers standard HLLC exactly, a floor of 0 is the face-local form,
+/// an intermediate floor lowers the `s_star` mass-flux pressure dissipation
+/// from `Δp / (2 ρ β_face c)` to `Δp / (2 ρ β_floor c)`, and `L ↔ R`
+/// antisymmetry is kept for any floor.
+#[test]
+fn full_ws_flux_cell_beta_floor_bounds_mass_dissipation_and_keeps_symmetry() {
+    let eos = IdealGas::air();
+    let cfg = WeissSmithPrecondConfig {
+        min_mach: 1e-3,
+        preconditioned_flux_wave_speeds: true,
+        ..Default::default()
+    };
+    let p0 = 3000.0;
+    let rho0 = p0 / (R_GAS * 300.0);
+    let nhat = [1.0, 0.0, 0.0];
+    // Pure pressure jump at rest: mass flux = -Δp / (2 ρ c' ) with c' = β c.
+    let dp = 1e-3;
+    let a = cons(&eos, rho0, [0.0; 3], p0);
+    let b = cons(&eos, rho0, [0.0; 3], p0 + dp);
+    let c0 = eos.sound_speed(&a);
+    let f0 = weiss_smith_preconditioned_flux_normal_with_beta(&a, &b, &eos, nhat, &cfg, 0.0);
+    let f_def = weiss_smith_preconditioned_flux_normal(&a, &b, &eos, nhat, &cfg);
+    assert_eq!(format!("{f0:?}"), format!("{f_def:?}"));
+    // Face-local β = M_cut: mass flux ≈ -Δp / (2 c M_cut).
+    let m0 = -dp / (2.0 * c0 * 1e-3);
+    assert!(rel(f0.rho, m0, 1e-30) < 2e-2, "{} vs {m0}", f0.rho);
+    for beta in [0.01_f64, 0.1, 0.5] {
+        let fb = weiss_smith_preconditioned_flux_normal_with_beta(
+            &a,
+            &b,
+            &eos,
+            nhat,
+            &cfg,
+            beta * beta,
+        );
+        let mb = -dp / (2.0 * c0 * beta);
+        assert!(rel(fb.rho, mb, 1e-30) < 2e-2, "beta={beta}: {} vs {mb}", fb.rho);
+    }
+    let ul = cons(&eos, rho0, [0.15, 0.02, 0.0], p0);
+    let ur = cons(&eos, 1.02 * rho0, [0.05, -0.01, 0.0], p0 + 7.0);
+    let n2 = [0.6, 0.8, 0.0];
+    let sc = [rho0 * 0.15, p0, p0, p0, p0 * 0.15];
+    let cfg1 = WeissSmithPrecondConfig {
+        min_mach: 1.0,
+        ..cfg
+    };
+    let f_one = weiss_smith_preconditioned_flux_normal_with_beta(&ul, &ur, &eos, n2, &cfg, 1.0);
+    let f_hllc = weiss_smith_pstar_only_flux_normal(&ul, &ur, &eos, n2, &cfg1);
+    assert!(max_rel(&f_one, &f_hllc, sc) < 1e-12, "{f_one:?} vs {f_hllc:?}");
+    for floor in [0.0, 1e-4, 0.04, 0.3] {
+        let f_lr = weiss_smith_preconditioned_flux_normal_with_beta(&ul, &ur, &eos, n2, &cfg, floor);
+        let f_rl = weiss_smith_preconditioned_flux_normal_with_beta(
+            &ur,
+            &ul,
+            &eos,
+            [-n2[0], -n2[1], -n2[2]],
+            &cfg,
+            floor,
+        ) * -1.0;
+        assert!(max_rel(&f_lr, &f_rl, sc) < 1e-12, "floor={floor}: {f_lr:?} vs {f_rl:?}");
+    }
 }
 
 #[test]
@@ -624,6 +688,43 @@ fn ladder_explore() {
             let reps = run_ladder_case(&ladder_spec(p_out, true), &qs_cfg(ws, max_sub, 1e-7));
             summarize(&format!("{c}@{m_cut}"), p_out, &reps);
             eprintln!("  wall={:.1}s diverged={:?}", t0.elapsed().as_secs_f64(), reps.iter().map(|r| r.diverged).collect::<Vec<_>>());
+        }
+    }
+}
+
+/// Exploration: residual history of macro step 1 in 10k-substep chunks.
+#[test]
+#[ignore = "exploration; run with --ignored --nocapture and LADDER_* env vars"]
+fn ladder_history_explore() {
+    let p_out: f64 = std::env::var("LADDER_P").unwrap_or_else(|_| "3000".into()).parse().unwrap();
+    let c = std::env::var("LADDER_CFG").unwrap_or_else(|_| "pstar:4:0".into());
+    let m_cut: f64 = std::env::var("LADDER_MMACH").unwrap_or_else(|_| "1e-3".into()).parse().unwrap();
+    let parts: Vec<&str> = c.split(':').collect();
+    let ws = WeissSmithPrecondConfig {
+        min_mach: m_cut,
+        ..ladder_ws(parts[0] == "full", parts[1].parse().unwrap(), parts[2].parse().unwrap(), 15.0, 0.35)
+    };
+    let mut app = build_channel(&ladder_spec(p_out, true));
+    for k in 0..18 {
+        let r = advance_porous_flow_quasi_steady(&mut app, 0.25, &qs_cfg(ws, 10_000, 1e-7));
+        let bufs = app.get_resource_ref::<QuasiSteadySoaBuffers>().unwrap();
+        let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+        let mut smax = 1.0f64;
+        let mut bmin = 1.0f64;
+        let mut bmax = 0.0f64;
+        for cc in 0..mesh.n_cells_total() {
+            if mesh.is_local_cell(cc) {
+                smax = smax.max(bufs.local_dt_scale[cc]);
+                bmin = bmin.min(bufs.cell_beta_sq[cc]);
+                bmax = bmax.max(bufs.cell_beta_sq[cc]);
+            }
+        }
+        eprintln!(
+            "[hist] {c}@{m_cut} p={p_out} chunk={k} conv={} res={:.3e} du={:.3e} dtau={:.3e} smax={smax:.2} beta2=[{bmin:.2e},{bmax:.2e}]",
+            r.converged, r.final_residual_l2, r.final_state_change_l2, r.dt_acoustic_mean
+        );
+        if r.converged || r.diverged {
+            break;
         }
     }
 }
