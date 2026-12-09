@@ -47,9 +47,9 @@ Moved-Point Re-Sync*.
   re-run on `493962d` in the same scratch setup: `cargo check` with and without
   `mpi-routing`, plus `mpi_drag_sharpening_and_resync_parity`,
   `f2_mpi_quasi_steady_advance` and `f2_mpi_coupled_exchange` at `np = 1/2/4`.
-  The branch was then rebased onto `main` `6265fef` (a perf-only change to the
-  quasi-steady halo exchanges, with its own same-Mac parity record).
-  `c49ef14` became `f9b10c7`, and `493962d` became `1171aa0`.
+  The branch was then rebased onto `main` `34315c8` (quasi-steady halo op
+  recycling and an opt-in quasi-steady convergence criterion, each with its own
+  record). `c49ef14` became `b93e68a`, and `493962d` became `c1734f8`.
   `logs/redcheck/GREEN_rebased_SUMMARY.txt` is the same Linux re-run on the
   rebased tree.
 

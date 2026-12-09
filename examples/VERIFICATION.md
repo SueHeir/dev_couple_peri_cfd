@@ -701,11 +701,14 @@ buffers only when a rank's routed-point count exceeds its previous maximum, as
 before.
 
 The Mac A/B ran on the pre-rebase commit `493962d`. The branch was then
-rebased onto `main` `6265fef`, which recycles the quasi-steady halo op lists and
-has its own same-Mac parity record. The rebased tree was re-checked on
-`elizabeth-hpc` only: `cargo check` with and without `mpi-routing`, plus the new
-test, `f2_mpi_quasi_steady_advance` and `f2_mpi_coupled_exchange` at
-`np = 1/2/4`, all passing.
+rebased onto `main` `34315c8`, which brings in two upstream changes, each with
+its own verification record: `6265fef` recycles the quasi-steady halo op lists,
+and an opt-in physical convergence criterion for the quasi-steady driver.
+After the rebase, `493962d` corresponds to `c1734f8`. The rebased tree was
+re-checked on `elizabeth-hpc` only: `cargo check` with and without
+`mpi-routing`, plus the new test, `f2_mpi_quasi_steady_advance` and
+`f2_mpi_coupled_exchange` at `np = 1/2/4`, all passing. The Mac A/B was not
+repeated after the rebase.
 
 The MPI LTNE heat exchange (`compute_heat_exchange_mpi_system`) still ignores
 `InterfaceSharpeningConfig`, while the serial heat system honours it. That is
