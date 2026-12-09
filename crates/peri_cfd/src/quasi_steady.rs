@@ -210,6 +210,49 @@ pub struct WeissSmithPrecondConfig {
     /// pure-gas cells march at their local preconditioned CFL limit without
     /// abrupt pseudo-time jumps next to stiff porous cells.
     pub max_local_dt_neighbor_ratio: f64,
+    /// When `true` (and `darcy_peclet_cutoff` is `true`), floor `β²` of every
+    /// pure-gas cell (no deposited / law Darcy coefficient, `γ_cell == 0`) by
+    /// the largest Darcy-Peclet `β_Darcy²` of any porous cell (one MPI
+    /// max-reduction, so the result is decomposition-invariant).
+    ///
+    /// Why: a pure-gas plenum upstream of a stiff Darcy slab must fill (its
+    /// pressure must rise by the Darcy drop) before the flow can settle. Under
+    /// `P⁻¹` its pressure moves at `β_gas² c²` per unit pseudo-time, so with a
+    /// small cutoff (`β_gas² ~ M_cut²`) the filling mode relaxes in pseudo-time
+    /// `∝ 1/β_gas²`, orders of magnitude slower than the slab's own Darcy
+    /// pressure diffusion, and no flux form or LTS ratio removes it. Carrying
+    /// the slab's Darcy-Peclet `β²` into the gas makes the plenum's pressure
+    /// respond on the slab's pseudo-timescale. `β²` only scales the
+    /// pseudo-time operator `P⁻¹` and the local pseudo-time step (the
+    /// default `p_star`-only flux does not read it), so the discrete steady
+    /// state `R(U) = 0` is unchanged. Default `false` (bit-identical to the
+    /// earlier behavior).
+    pub darcy_beta_gas_carry: bool,
+    /// Relaxation factor `ω ∈ [0, 1]` of the global plenum pressure correction
+    /// (`0.0` disables it, the default; requires `darcy_peclet_cutoff`).
+    ///
+    /// The *plenum* is the set of pure-gas cells (`γ_cell == 0`) that are not
+    /// connected through pure gas to a physical boundary face carrying
+    /// outflow (where subsonic flow prescribes pressure); it is labelled by an
+    /// MPI-invariant flood fill at the first RK stage of every
+    /// [`advance_porous_flow_quasi_steady`] call. On every RK stage the raw
+    /// (unpreconditioned) plenum mass imbalance `Ṁ = Σ V_c ∂(ερ)_c/∂τ` and the
+    /// Darcy conductance of the plenum / porous interface
+    /// `G = Σ_f ρ_b ε_b² / γ_b · |A_f| / d_fb` (half-cell distance into the
+    /// porous cell `b`) are all-reduced, and every plenum cell receives the
+    /// isentropic pressure-subspace increment `δp = ω Ṁ / G` (capped at
+    /// `±20 %` of the cell pressure) on top of its preconditioned residual.
+    ///
+    /// Why: a plenum upstream of a stiff Darcy slab is an RC filling mode with
+    /// time constant `C R` (gas capacitance `V / c²`, slab resistance), and an
+    /// explicit pseudo-time march needs `O(C R c / h)` steps for it however
+    /// `β` is chosen (measured: 0/4 macro steps in 180 000 substeps at
+    /// `p_out = 1000-10000 Pa` with `M_cut = 1e-3`). This one-unknown Newton
+    /// step on the plenum mass balance removes the mode; the half-cell
+    /// conductance over-estimates the true path conductance, so the step
+    /// under-shoots and never overfills. `Ṁ = 0` at a steady state, so the
+    /// discrete fixed point `R(U) = 0` is unchanged.
+    pub plenum_pressure_correction: f64,
 }
 
 impl Default for WeissSmithPrecondConfig {
@@ -228,6 +271,8 @@ impl Default for WeissSmithPrecondConfig {
             darcy_pressure_smoother_max_eta: 100.0,
             preconditioned_flux_wave_speeds: false,
             max_local_dt_neighbor_ratio: 0.0,
+            darcy_beta_gas_carry: false,
+            plenum_pressure_correction: 0.0,
         }
     }
 }
@@ -368,6 +413,19 @@ pub fn weiss_smith_beta_sq_darcy_viscous(
         .max(u_darcy)
         .min(c_safe);
     let beta = (u_r / c_safe).clamp(1e-4, 1.0);
+    beta * beta
+}
+
+/// Darcy-Peclet preconditioning parameter `β_Darcy² = (St_D / (1 + St_D²))²`
+/// with `St_D = γ_cell h / (ε ρ c)` (the Darcy term of
+/// [`weiss_smith_beta_sq_darcy_viscous`]); `0.0` in pure gas (`γ_cell <= 0`).
+#[inline]
+pub fn darcy_peclet_beta_sq(c: f64, rho_intr: f64, eps: f64, h_cell: f64, gamma_cell: f64) -> f64 {
+    if !(gamma_cell > 0.0 && h_cell > 0.0) {
+        return 0.0;
+    }
+    let st_d = (gamma_cell * h_cell) / (eps.max(1e-12) * rho_intr.max(1e-30) * c.max(1e-12));
+    let beta = (st_d / (1.0 + st_d * st_d)).clamp(0.0, 1.0);
     beta * beta
 }
 
@@ -841,6 +899,25 @@ pub struct QuasiSteadySoaBuffers {
     /// preconditioned-wave-speed flux is active: the max over the cell's
     /// interior faces of `max(β²_owner, β²_other)`.
     pub cell_beta_sq_dt: Vec<f64>,
+    /// Per-cell Darcy-Peclet `β_Darcy²` (`-1.0` marks a pure-gas cell), filled
+    /// only when `WeissSmithPrecondConfig::darcy_beta_gas_carry` is active.
+    pub cell_darcy_beta_sq: Vec<f64>,
+    /// Darcy-Peclet `β²` carried into pure-gas cells on the last first RK
+    /// stage (`0.0` when the carry is inactive or there is no porous cell).
+    pub last_carried_beta_sq: f64,
+    /// Plenum flood-fill label (`1.0` = plenum gas cell, `0.0` otherwise),
+    /// valid while `plenum_labeled` is `true`.
+    pub plenum_mask: Vec<f64>,
+    /// Per-cell Darcy conductivity `ρ ε² / γ` of porous cells (`0.0` in gas).
+    pub cell_darcy_cond: Vec<f64>,
+    /// `true` once the plenum has been labelled for the current advance call.
+    pub plenum_labeled: bool,
+    /// Number of plenum cells (global) of the current label.
+    pub plenum_n_cells: usize,
+    /// Plenum / porous interface Darcy conductance `G` [kg/(s Pa)] (global).
+    pub plenum_conductance: f64,
+    /// Last applied plenum pressure increment `δp = ω Ṁ / G` [Pa] (global).
+    pub last_plenum_dp: f64,
     pub inv_hx: Vec<f64>,
     pub inv_hy: Vec<f64>,
     pub inv_hz: Vec<f64>,
@@ -1512,6 +1589,28 @@ pub fn precond_cfl_system<M: FvMesh>(
     #[allow(unused_mut)]
     let mut dt_min = f64::INFINITY;
     let full_flux = ws.preconditioned_flux_wave_speeds;
+    let carry = ws.darcy_beta_gas_carry && ws.darcy_peclet_cutoff;
+    let plenum = ws.plenum_pressure_correction > 0.0 && ws.darcy_peclet_cutoff;
+    let flag_gas = carry || plenum;
+    if plenum {
+        if bufs.cell_darcy_cond.len() < n_total {
+            bufs.cell_darcy_cond.resize(n_total, 0.0);
+        }
+        bufs.cell_darcy_cond[..n_total].fill(0.0);
+    }
+    // Pseudo-time steps are deferred to a second pass whenever β² of a cell
+    // depends on other cells (face β for the full flux, carried Darcy β²).
+    let deferred = full_flux || carry;
+    if flag_gas {
+        if bufs.cell_darcy_beta_sq.len() < n_total {
+            bufs.cell_darcy_beta_sq.resize(n_total, -1.0);
+        }
+        // Non-local (halo / ghost) entries are neither gas nor porous until
+        // they are halo-exchanged.
+        bufs.cell_darcy_beta_sq[..n_total].fill(0.0);
+    }
+    #[allow(unused_mut)]
+    let mut carried_beta_sq = 0.0_f64;
 
     for c in 0..n_total {
         if !mesh.is_local_cell(c) {
@@ -1558,6 +1657,19 @@ pub fn precond_cfl_system<M: FvMesh>(
             } else {
                 0.0
             };
+            if flag_gas {
+                // `-1` marks a pure-gas cell (no Darcy coefficient).
+                bufs.cell_darcy_beta_sq[c] = if gamma_c > 0.0 {
+                    let bd = darcy_peclet_beta_sq(c_snd, u_intr.rho, eps, h_c, gamma_c);
+                    carried_beta_sq = carried_beta_sq.max(bd);
+                    if plenum {
+                        bufs.cell_darcy_cond[c] = u_intr.rho * eps * eps / gamma_c;
+                    }
+                    bd
+                } else {
+                    -1.0
+                };
+            }
             let mut b_sq = weiss_smith_beta_sq_darcy_viscous(
                 q2,
                 c_snd,
@@ -1582,8 +1694,9 @@ pub fn precond_cfl_system<M: FvMesh>(
             weiss_smith_beta_sq(q2, c_snd, &ws)
         };
         bufs.cell_beta_sq[c] = beta_sq;
-        if full_flux {
-            // Deferred: the pseudo-time step needs the neighbor face β (below).
+        if deferred {
+            // Deferred: the pseudo-time step needs the neighbor face β or the
+            // carried Darcy β² (below).
             continue;
         }
 
@@ -1598,6 +1711,49 @@ pub fn precond_cfl_system<M: FvMesh>(
         } else {
             bufs.local_dt_scale[c] = 0.0;
         }
+    }
+
+    if carry {
+        // Plenum-filling mode: floor pure-gas β² by the largest porous-cell
+        // Darcy-Peclet β² (global max, so 1/2/4-rank results are identical).
+        #[cfg(feature = "mpi-routing")]
+        if let Some(comm_res) = comm.as_deref() {
+            if comm_res.size() > 1 {
+                carried_beta_sq = -comm_res.0.all_reduce_min_f64(-carried_beta_sq);
+            }
+        }
+        let carried = carried_beta_sq.min(1.0);
+        bufs.last_carried_beta_sq = carried;
+        if carried > 0.0 {
+            let b = &mut *bufs;
+            for c in 0..n_total {
+                if mesh.is_local_cell(c)
+                    && b.cell_darcy_beta_sq[c] < 0.0
+                    && b.cell_beta_sq[c] < carried
+                {
+                    b.cell_beta_sq[c] = carried;
+                }
+            }
+        }
+    }
+
+    if plenum {
+        update_plenum_label_and_conductance(
+            &*mesh,
+            &state,
+            &por,
+            &mut bufs,
+            #[cfg(feature = "mpi-routing")]
+            comm.as_deref(),
+        );
+    }
+
+    if deferred && !full_flux {
+        let b = &mut *bufs;
+        if b.cell_beta_sq_dt.len() < n_total {
+            b.cell_beta_sq_dt.resize(n_total, 1.0);
+        }
+        b.cell_beta_sq_dt[..n_total].copy_from_slice(&b.cell_beta_sq[..n_total]);
     }
 
     if full_flux {
@@ -1641,6 +1797,10 @@ pub fn precond_cfl_system<M: FvMesh>(
                 }
             });
         }
+    }
+
+    if deferred {
+        let b = &mut *bufs;
         for c in 0..n_total {
             if !mesh.is_local_cell(c) {
                 continue;
@@ -1723,6 +1883,183 @@ pub fn precond_cfl_system<M: FvMesh>(
     } else {
         bufs.local_dt_scale[..n_total].fill(1.0);
     }
+}
+
+/// Label the plenum (pure-gas cells not connected through pure gas to an
+/// outflow boundary face) by an MPI-invariant Jacobi flood fill (only when
+/// `bufs.plenum_labeled` is `false`), then recompute the global plenum /
+/// porous interface Darcy conductance `G`. Reads `cell_darcy_beta_sq`
+/// (`< 0` = pure gas) and `cell_darcy_cond` of owned cells; allocation-free
+/// after the first call.
+fn update_plenum_label_and_conductance<M: FvMesh>(
+    mesh: &M,
+    state: &CfdState,
+    por: &PorosityField,
+    bufs: &mut QuasiSteadySoaBuffers,
+    #[cfg(feature = "mpi-routing")] comm: Option<&CommResource>,
+) {
+    let n_total = mesh.n_cells_total();
+    if bufs.plenum_mask.len() < n_total {
+        bufs.plenum_mask.resize(n_total, 0.0);
+    }
+    let b = bufs;
+    exchange_cell_scalar_halo(
+        mesh,
+        &mut b.cell_darcy_beta_sq,
+        #[cfg(feature = "mpi-routing")]
+        comm,
+        #[cfg(feature = "mpi-routing")]
+        &mut b.dps_halo_send,
+        #[cfg(feature = "mpi-routing")]
+        &mut b.dps_halo_recv,
+    );
+    exchange_cell_scalar_halo(
+        mesh,
+        &mut b.cell_darcy_cond,
+        #[cfg(feature = "mpi-routing")]
+        comm,
+        #[cfg(feature = "mpi-routing")]
+        &mut b.dps_halo_send,
+        #[cfg(feature = "mpi-routing")]
+        &mut b.dps_halo_recv,
+    );
+    let is_gas = |flag: &[f64], c: usize| flag[c] < 0.0;
+
+    if !b.plenum_labeled {
+        // Seed: every owned gas cell is a plenum candidate unless it owns a
+        // physical boundary face with outflow (`u · n > 0`).
+        for c in 0..n_total {
+            b.plenum_mask[c] = if mesh.is_local_cell(c) && is_gas(&b.cell_darcy_beta_sq, c) {
+                1.0
+            } else {
+                0.0
+            };
+        }
+        {
+            let flag = &b.cell_darcy_beta_sq;
+            let mask = &mut b.plenum_mask;
+            mesh.for_each_face(&mut |f| {
+                if f.patch.is_none() || !mesh.is_local_cell(f.owner) || !is_gas(flag, f.owner) {
+                    return;
+                }
+                let u = state.u[f.owner];
+                if u.rho > 0.0 {
+                    let n = f.area_normal;
+                    let un = u.rho_u * n[0] + u.rho_v * n[1] + u.rho_w * n[2];
+                    if un > 0.0 {
+                        mask[f.owner] = 0.0;
+                    }
+                }
+            });
+        }
+        // Jacobi flood fill of the "pinned" (mask 0) label through gas-gas
+        // faces until no owned cell changes on any rank.
+        for _ in 0..n_total.max(1) * 4 {
+            exchange_cell_scalar_halo(
+                mesh,
+                &mut b.plenum_mask,
+                #[cfg(feature = "mpi-routing")]
+                comm,
+                #[cfg(feature = "mpi-routing")]
+                &mut b.dps_halo_send,
+                #[cfg(feature = "mpi-routing")]
+                &mut b.dps_halo_recv,
+            );
+            let mut changed = 0.0_f64;
+            {
+                let flag = &b.cell_darcy_beta_sq;
+                let mask = &mut b.plenum_mask;
+                // Read the halo-exchanged column into the change test only;
+                // pinning is monotone (1 -> 0), so in-place updates within a
+                // pass only speed propagation and the fixed point is unique.
+                mesh.for_each_face(&mut |f| {
+                    if f.patch.is_some() || !is_gas(flag, f.owner) || !is_gas(flag, f.other) {
+                        return;
+                    }
+                    let (a, o) = (mask[f.owner], mask[f.other]);
+                    if a > 0.0 && o == 0.0 && mesh.is_local_cell(f.owner) {
+                        mask[f.owner] = 0.0;
+                        changed += 1.0;
+                    }
+                    if o > 0.0 && a == 0.0 && mesh.is_local_cell(f.other) {
+                        mask[f.other] = 0.0;
+                        changed += 1.0;
+                    }
+                });
+            }
+            #[cfg(feature = "mpi-routing")]
+            if let Some(comm_res) = comm {
+                if comm_res.size() > 1 {
+                    changed = comm_res.0.all_reduce_sum_f64(changed);
+                }
+            }
+            if changed == 0.0 {
+                break;
+            }
+        }
+        exchange_cell_scalar_halo(
+            mesh,
+            &mut b.plenum_mask,
+            #[cfg(feature = "mpi-routing")]
+            comm,
+            #[cfg(feature = "mpi-routing")]
+            &mut b.dps_halo_send,
+            #[cfg(feature = "mpi-routing")]
+            &mut b.dps_halo_recv,
+        );
+        #[allow(unused_mut)]
+        let mut n_plenum = (0..n_total)
+            .filter(|&c| mesh.is_local_cell(c) && b.plenum_mask[c] > 0.0)
+            .count() as f64;
+        #[cfg(feature = "mpi-routing")]
+        if let Some(comm_res) = comm {
+            if comm_res.size() > 1 {
+                n_plenum = comm_res.0.all_reduce_sum_f64(n_plenum);
+            }
+        }
+        b.plenum_n_cells = n_plenum.round() as usize;
+        b.plenum_labeled = true;
+    }
+
+    // Plenum / porous interface conductance, each face counted once on the
+    // rank that owns its plenum cell.
+    #[allow(unused_mut)]
+    let mut g_sum = 0.0_f64;
+    {
+        let mask = &b.plenum_mask;
+        let cond = &b.cell_darcy_cond;
+        mesh.for_each_face(&mut |f| {
+            if f.patch.is_some() {
+                return;
+            }
+            let (pl, pb) = if mask[f.owner] > 0.0 && cond[f.other] > 0.0 {
+                (f.owner, f.other)
+            } else if mask[f.other] > 0.0 && cond[f.owner] > 0.0 {
+                (f.other, f.owner)
+            } else {
+                return;
+            };
+            if !mesh.is_local_cell(pl) {
+                return;
+            }
+            let n = f.area_normal;
+            let area = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            let xb = mesh.cell_centroid(pb);
+            let dx = [f.centroid[0] - xb[0], f.centroid[1] - xb[1], f.centroid[2] - xb[2]];
+            let d = (dx[0] * dx[0] + dx[1] * dx[1] + dx[2] * dx[2]).sqrt();
+            if area > 0.0 && d > 0.0 {
+                g_sum += cond[pb] * area / d;
+            }
+        });
+    }
+    let _ = por;
+    #[cfg(feature = "mpi-routing")]
+    if let Some(comm_res) = comm {
+        if comm_res.size() > 1 {
+            g_sum = comm_res.0.all_reduce_sum_f64(g_sum);
+        }
+    }
+    b.plenum_conductance = g_sum;
 }
 
 /// Fill periodic (`local_copies`) and MPI rank-cut halo ghosts of a per-cell
@@ -1918,6 +2255,44 @@ pub fn dual_time_pre_update_system<M: FvMesh>(
         bufs.last_residual_linf = max_abs;
     }
 
+    // Global plenum pressure correction: relaxed one-unknown Newton step on
+    // the raw (unpreconditioned) plenum mass balance, see
+    // `WeissSmithPrecondConfig::plenum_pressure_correction`.
+    let plenum_omega = match bufs.active_precond {
+        LowMachPrecond::WeissSmith(ws)
+            if ws.plenum_pressure_correction > 0.0
+                && ws.darcy_peclet_cutoff
+                && bufs.plenum_labeled
+                && bufs.plenum_conductance > 0.0
+                && bufs.plenum_mask.len() >= n_total
+                && eos.is_some()
+                && solver.dt > 0.0 =>
+        {
+            ws.plenum_pressure_correction.min(1.0)
+        }
+        _ => 0.0,
+    };
+    let mut plenum_dp = 0.0_f64;
+    if plenum_omega > 0.0 {
+        #[allow(unused_mut)]
+        let mut m_dot = 0.0_f64;
+        for c in 0..n_total {
+            if mesh.is_local_cell(c) && bufs.plenum_mask[c] > 0.0 {
+                m_dot += mesh.cell_volume(c) * state.rhs[c].rho;
+            }
+        }
+        #[cfg(feature = "mpi-routing")]
+        if let Some(comm_res) = comm.as_deref() {
+            if comm_res.size() > 1 {
+                m_dot = comm_res.0.all_reduce_sum_f64(m_dot);
+            }
+        }
+        if m_dot.is_finite() {
+            plenum_dp = plenum_omega * m_dot / bufs.plenum_conductance;
+        }
+        bufs.last_plenum_dp = plenum_dp;
+    }
+
     let use_ws = matches!(bufs.active_precond, LowMachPrecond::WeissSmith(_)) && eos.is_some();
     let use_lts = match bufs.active_precond {
         LowMachPrecond::WeissSmith(ws) => ws.local_time_stepping,
@@ -1963,6 +2338,42 @@ pub fn dual_time_pre_update_system<M: FvMesh>(
                 continue;
             }
             *rhs_c = *rhs_c * factor;
+        }
+    }
+
+    if plenum_dp != 0.0 {
+        // Isentropic pressure-subspace increment `δU_ε = ε δp / c² [1, u, v, w, H]`
+        // spread over this RK stage (`Δτ = solver.dt`), capped at ±20 % of p.
+        let eos_ref: &dyn Eos = &*eos.as_deref().unwrap().0;
+        let inv_dt = 1.0 / solver.dt;
+        for c in 0..n_total {
+            if !mesh.is_local_cell(c) || bufs.plenum_mask[c] <= 0.0 {
+                continue;
+            }
+            let eps = por
+                .as_ref()
+                .and_then(|p| p.eps.get(c).copied())
+                .unwrap_or(1.0)
+                .max(1e-12);
+            let u_intr = state.u[c] * (1.0 / eps);
+            if u_intr.rho <= 0.0 || !u_intr.rho.is_finite() {
+                continue;
+            }
+            let p = eos_ref.pressure(&u_intr).max(0.0);
+            let c2 = eos_ref.sound_speed(&u_intr).powi(2);
+            if !(p > 0.0 && c2 > 0.0) {
+                continue;
+            }
+            let dp = plenum_dp.clamp(-0.2 * p, 0.2 * p);
+            let a = eps * dp / c2 * inv_dt;
+            let inv_rho = 1.0 / u_intr.rho;
+            let h_tot = (u_intr.rho_e + p) * inv_rho;
+            let r = &mut state.rhs[c];
+            r.rho += a;
+            r.rho_u += a * u_intr.rho_u * inv_rho;
+            r.rho_v += a * u_intr.rho_v * inv_rho;
+            r.rho_w += a * u_intr.rho_w * inv_rho;
+            r.rho_e += a * h_tot;
         }
     }
 }
@@ -3425,6 +3836,8 @@ fn advance_host<H: CfdAdvanceHost>(
     let mut fallback_bufs = if has_bufs {
         host.with_res_mut::<QuasiSteadySoaBuffers, ()>(|bufs| {
             bufs.ensure_size(n_total);
+            // Porosity may have changed since the last call: relabel the plenum.
+            bufs.plenum_labeled = false;
         });
         None
     } else {
