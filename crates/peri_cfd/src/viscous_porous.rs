@@ -289,7 +289,7 @@ pub struct ViscousPorousSoaBuffers {
     grad_wy: Vec<f64>,
     grad_wz: Vec<f64>,
     has_grad: Vec<u8>,
-    adj_solid: Vec<u8>,
+    pub(crate) adj_solid: Vec<u8>,
     grad_eps_x: Vec<f64>,
     grad_eps_y: Vec<f64>,
     grad_eps_z: Vec<f64>,
@@ -364,7 +364,7 @@ impl ViscousPorousSoaBuffers {
     /// Halo-exchange owned-cell centred velocity gradients (`grad_{u,v,w}{x,y,z}`)
     /// and `has_grad` across periodic local copies and (under `mpi-routing`)
     /// MPI rank-cut halo links using reusable flat scratch buffers.
-    fn exchange_velocity_gradients<M: StructuredMesh>(
+    pub(crate) fn exchange_velocity_gradients<M: StructuredMesh>(
         &mut self,
         mesh: &M,
         #[cfg(feature = "mpi-routing")] comm: Option<&dyn CommBackend>,
@@ -451,7 +451,7 @@ impl ViscousPorousSoaBuffers {
     /// Halo-exchange owned-cell `grad_eps_{x,y,z}` and `adj_solid` across
     /// periodic local copies and (under `mpi-routing`) MPI rank-cut halo links
     /// using reusable flat scratch buffers.
-    fn exchange_interface_geometry<M: StructuredMesh>(
+    pub(crate) fn exchange_interface_geometry<M: StructuredMesh>(
         &mut self,
         mesh: &M,
         #[cfg(feature = "mpi-routing")] comm: Option<&dyn CommBackend>,
@@ -518,7 +518,7 @@ impl ViscousPorousSoaBuffers {
     }
 
     #[inline]
-    fn axis_coord(&self, axis: usize) -> &[f64] {
+    pub(crate) fn axis_coord(&self, axis: usize) -> &[f64] {
         match axis {
             0 => &self.coord_x,
             1 => &self.coord_y,
@@ -529,7 +529,7 @@ impl ViscousPorousSoaBuffers {
     /// Populate intrinsic primitives, transport coefficients, and interior
     /// centred velocity gradients in place with zero heap allocations.
     #[allow(clippy::too_many_arguments)]
-    fn populate_cell_states<M: StructuredMesh, E: Eos + ?Sized>(
+    pub(crate) fn populate_cell_states<M: StructuredMesh, E: Eos + ?Sized>(
         &mut self,
         mesh: &M,
         u: &[ConsVar],
@@ -597,7 +597,7 @@ impl ViscousPorousSoaBuffers {
 
     /// Populate `adj_solid` and `grad_eps_{x,y,z}` on owned cells + 1st ghost
     /// ring (when `ng >= 2`) in place with zero heap allocations.
-    fn populate_interface_geometry<M: StructuredMesh>(
+    pub(crate) fn populate_interface_geometry<M: StructuredMesh>(
         &mut self,
         mesh: &M,
         por: &PorosityField,
@@ -644,7 +644,7 @@ impl ViscousPorousSoaBuffers {
     }
 
     #[inline]
-    fn cell_state(&self, c: usize) -> ViscousCellState {
+    pub(crate) fn cell_state(&self, c: usize) -> ViscousCellState {
         let has_grad = self.has_grad[c] != 0;
         let grad = if has_grad {
             [
@@ -666,7 +666,7 @@ impl ViscousPorousSoaBuffers {
     }
 
     #[inline]
-    fn face_normal_proj(&self, c_lo: usize, c_hi: usize, axis: usize) -> f64 {
+    pub(crate) fn face_normal_proj(&self, c_lo: usize, c_hi: usize, axis: usize) -> f64 {
         let gx = (0.5 * (self.grad_eps_x[c_lo] + self.grad_eps_x[c_hi])).abs();
         let gy = (0.5 * (self.grad_eps_y[c_lo] + self.grad_eps_y[c_hi])).abs();
         let gz = (0.5 * (self.grad_eps_z[c_lo] + self.grad_eps_z[c_hi])).abs();
