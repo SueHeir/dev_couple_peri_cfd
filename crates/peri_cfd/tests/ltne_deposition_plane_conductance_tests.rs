@@ -13,8 +13,8 @@
 //! form `-(1/V_c) Σ_p w_{p,c} H_p (T_{g,c} - T_{s,p})` (commit 4b5df1f) couples
 //! every point to every stencil cell with conductance `w_{p,c} H_p`, so a
 //! multi-cell stencil conducts `G ~ w w H` between neighbouring planes; with a
-//! QuadraticBSpline stencil at cell centres that is `3H/16`, i.e. the
-//! ~37 W/K reported for `H ≈ 200 W/K` per plane.
+//! QuadraticBSpline stencil at cell centres that is `3H/16`, i.e. 37.5 W/K
+//! for `H = 200 W/K` per plane.
 
 use cfd_eos::{Eos, IdealGas};
 use cfd_state::{CfdState, ConsVar, PrimVar};
@@ -29,8 +29,8 @@ use peri_cfd::heat::{
 
 const NX: usize = 10;
 const DX: f64 = 1.0e-3;
-/// Per-plane exchange conductance `H = h_sf a_s V_p` [W/K], the order of the
-/// value at `r_f = 25 µm` that produced ~37 W/K plane-to-plane.
+/// Per-plane exchange conductance `H = h_sf a_s V_p` [W/K], typical of a
+/// fine-fibre (stiff) exchange.
 const H_PLANE: f64 = 200.0;
 const T0: f64 = 300.0;
 
