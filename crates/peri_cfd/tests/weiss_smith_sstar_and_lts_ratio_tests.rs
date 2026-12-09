@@ -717,6 +717,8 @@ fn ladder_explore() {
             let nb: f64 = parts[2].parse().unwrap();
             let ws = WeissSmithPrecondConfig {
                 min_mach: m_cut,
+                darcy_beta_gas_carry: std::env::var("LADDER_CARRY").is_ok_and(|v| v == "1"),
+                plenum_pressure_correction: std::env::var("LADDER_PLENUM").ok().map_or(0.0, |v| v.parse().unwrap()),
                 ..ladder_ws(full, mr, nb, 15.0, cfl)
             };
             let t0 = std::time::Instant::now();
@@ -742,6 +744,8 @@ fn ladder_history_explore() {
     let ws = WeissSmithPrecondConfig {
         darcy_pressure_smoother_cfl: std::env::var("LADDER_SMOOTH").ok().map_or(ws.darcy_pressure_smoother_cfl, |v| v.parse().unwrap()),
         darcy_peclet_cutoff: std::env::var("LADDER_PECLET").map_or(ws.darcy_peclet_cutoff, |v| v == "1"),
+        darcy_beta_gas_carry: std::env::var("LADDER_CARRY").is_ok_and(|v| v == "1"),
+        plenum_pressure_correction: std::env::var("LADDER_PLENUM").ok().map_or(0.0, |v| v.parse().unwrap()),
         ..ws
     };
     let nchunk: usize = std::env::var("LADDER_NCHUNK").map_or(18, |v| v.parse().unwrap());
@@ -761,8 +765,9 @@ fn ladder_history_explore() {
             }
         }
         eprintln!(
-            "[hist] {c}@{m_cut} p={p_out} chunk={k} conv={} res={:.3e} du={:.3e} dtau={:.3e} smax={smax:.2} beta2=[{bmin:.2e},{bmax:.2e}]",
-            r.converged, r.final_residual_l2, r.final_state_change_l2, r.dt_acoustic_mean
+            "[hist] {c}@{m_cut} p={p_out} chunk={k} conv={} res={:.3e} du={:.3e} dtau={:.3e} smax={smax:.2} beta2=[{bmin:.2e},{bmax:.2e}] plenum_n={} G={:.3e} dp={:.3e}",
+            r.converged, r.final_residual_l2, r.final_state_change_l2, r.dt_acoustic_mean,
+            bufs.plenum_n_cells, bufs.plenum_conductance, bufs.last_plenum_dp
         );
         if r.converged || r.diverged {
             break;
