@@ -237,20 +237,15 @@ pub struct WeissSmithPrecondConfig {
     /// registered condition prescribes pressure (an outlet, outflow, far
     /// field or pressure condition; see `BoundaryCondition::name`); it is labelled by an
     /// MPI-invariant flood fill at the first RK stage of every
-    /// [`advance_porous_flow_quasi_steady`] call. On every RK stage the raw
-    /// (unpreconditioned) plenum mass imbalance `Ṁ = Σ V_c ∂(ερ)_c/∂τ` and the
-    /// plenum Darcy path conductance `G` are all-reduced, and every plenum cell receives the
-    /// isentropic pressure-subspace increment `δp = ω Ṁ / G` (capped at
-    /// `±20 %` of the cell pressure) on top of its preconditioned residual.
-    /// This is a one-unknown Galerkin coarse-space correction whose basis is
-    /// the potential `φ` of that solve (`1` in the plenum, the linear Darcy
-    /// profile in the porous cells, `0` downstream): `Ṁ = Σ φ_c V_c R_ρ,c`
-    /// and every cell receives `φ_c δp`, so the slab pressure profile moves
-    /// with the plenum and the outflow responds within the same stage
-    /// (`φᵀ A φ = G`). Moving the plenum alone with the true `G` overshoots
-    /// (measured: `p` fell to 25 % of `p_out` at 10 kPa) because the slab
-    /// flux lags the plenum by the slab's own pseudo-time diffusion.
-    /// `G` and the cadence of the step depend on
+    /// [`advance_porous_flow_quasi_steady`] call. The raw (unpreconditioned)
+    /// plenum mass imbalance `Ṁ = Σ_{c ∈ plenum} V_c R_ρ,c` (the sum runs over
+    /// the plenum cells only) is all-reduced, and every plenum cell, and no
+    /// other cell, receives the isentropic pressure-subspace increment
+    /// `δp = ω Ṁ / G` (capped at `±20 %` of the cell pressure) on top of its
+    /// preconditioned residual. Porous and downstream cells are not moved
+    /// directly; the slab pressure profile follows the plenum through the
+    /// ordinary pseudo-time march. `G`, the cadence of the step and whether
+    /// `Ṁ` is the instantaneous or a window-averaged value are set by
     /// [`Self::plenum_correction_interval`].
     ///
     /// Why: a plenum upstream of a stiff Darcy slab is an RC filling mode with
@@ -2240,7 +2235,11 @@ fn face_area_and_half_distances<M: FvMesh>(
 /// component has zero right-hand side and stays at `φ = 0`). Matrix-free over
 /// `for_each_face`, one halo exchange of the search direction and three
 /// all-reduced dot products per iteration, so 1/2/4-rank results agree to
-/// round-off. SoA and allocation-free after the first call.
+/// round-off. SoA; after the first call (which sizes the CG columns and the
+/// halo staging columns) this crate's code does not allocate: the halo batch
+/// is built on the stack (see [`exchange_cell_scalar_halo`]). The MPI
+/// backend's own `sendrecv_batch_f64_into` still builds its request list
+/// inside `grass_mpi`, which is outside this crate.
 fn solve_plenum_path_conductance<M: FvMesh>(
     mesh: &M,
     pinned: [bool; 6],
@@ -2471,9 +2470,16 @@ fn solve_plenum_path_conductance<M: FvMesh>(
     }
 }
 
+/// Capacity of the stack batch in [`exchange_cell_scalar_halo`]: a structured
+/// 3-D decomposition has at most 26 face/edge/corner neighbour links.
+#[cfg(feature = "mpi-routing")]
+const HALO_STACK_LINKS: usize = 32;
+
 /// Fill periodic (`local_copies`) and MPI rank-cut halo ghosts of a per-cell
-/// scalar SoA column from their owning cells, allocation-free after the first
-/// call (the send / receive staging columns are reused).
+/// scalar SoA column from their owning cells. Allocation-free in this crate
+/// after the first call: the send / receive staging columns are reused and
+/// the batch of `SendRecvOp`s is a stack array of `HALO_STACK_LINKS` entries
+/// (heap only for a plan with more links than that).
 fn exchange_cell_scalar_halo<M: FvMesh>(
     mesh: &M,
     column: &mut [f64],
@@ -2501,25 +2507,46 @@ fn exchange_cell_scalar_halo<M: FvMesh>(
                     cursor += 1;
                 }
             }
-            {
-                let mut ops = Vec::with_capacity(plan.links.len());
-                let mut send_rest = send.as_slice();
-                let mut recv_rest = recv.as_mut_slice();
-                for link in &plan.links {
-                    let s_len = link.send_cells.len();
-                    let r_len = link.recv_cells.len();
-                    let (s_seg, s_tail) = send_rest.split_at(s_len);
-                    let (r_seg, r_tail) = recv_rest.split_at_mut(r_len);
-                    send_rest = s_tail;
-                    recv_rest = r_tail;
-                    ops.push(SendRecvOp {
-                        dest: if s_len > 0 { link.rank } else { -1 },
-                        send_buf: s_seg,
-                        source: if r_len > 0 { link.rank } else { -1 },
-                        recv_buf: r_seg,
-                    });
+            // The batch of borrowed `SendRecvOp`s lives in a fixed-capacity
+            // stack array (a structured decomposition has at most 26 neighbour
+            // links), so a call (e.g. once per CG iteration of the plenum path
+            // solve) does not touch the heap. A plan with more links than the
+            // array holds falls back to one heap batch: the exchange must stay
+            // a single batch so every rank posts all of its links together.
+            let n_links = plan.links.len();
+            let mut stack_ops: [SendRecvOp<'_>; HALO_STACK_LINKS] =
+                std::array::from_fn(|_| SendRecvOp {
+                    dest: -1,
+                    send_buf: &[],
+                    source: -1,
+                    recv_buf: &mut [],
+                });
+            let mut heap_ops: Vec<SendRecvOp<'_>> = Vec::new();
+            let mut send_rest = send.as_slice();
+            let mut recv_rest = recv.as_mut_slice();
+            for (i, link) in plan.links.iter().enumerate() {
+                let s_len = link.send_cells.len();
+                let r_len = link.recv_cells.len();
+                let (s_seg, s_tail) = send_rest.split_at(s_len);
+                let (r_seg, r_tail) = std::mem::take(&mut recv_rest).split_at_mut(r_len);
+                send_rest = s_tail;
+                recv_rest = r_tail;
+                let op = SendRecvOp {
+                    dest: if s_len > 0 { link.rank } else { -1 },
+                    send_buf: s_seg,
+                    source: if r_len > 0 { link.rank } else { -1 },
+                    recv_buf: r_seg,
+                };
+                if n_links <= HALO_STACK_LINKS {
+                    stack_ops[i] = op;
+                } else {
+                    heap_ops.push(op);
                 }
-                comm_res.0.sendrecv_batch_f64_into(&mut ops);
+            }
+            if n_links <= HALO_STACK_LINKS {
+                comm_res.0.sendrecv_batch_f64_into(&mut stack_ops[..n_links]);
+            } else {
+                comm_res.0.sendrecv_batch_f64_into(&mut heap_ops);
             }
             let mut rcursor = 0usize;
             for link in &plan.links {
@@ -6158,5 +6185,123 @@ impl OpenChannelCvBalanceTracker {
             .max(extra_scale.abs())
             .max(1.0e-30);
         self.energy_residual().abs() / scale
+    }
+}
+
+#[cfg(test)]
+mod plenum_path_tests {
+    use super::*;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::cell::Cell;
+
+    struct CountingAlloc;
+
+    thread_local! {
+        static THREAD_ALLOCS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    unsafe impl GlobalAlloc for CountingAlloc {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let _ = THREAD_ALLOCS.try_with(|c| c.set(c.get() + 1));
+            unsafe { System.alloc(layout) }
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { System.dealloc(ptr, layout) }
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            let _ = THREAD_ALLOCS.try_with(|c| c.set(c.get() + 1));
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    #[global_allocator]
+    static GLOBAL: CountingAlloc = CountingAlloc;
+
+    fn allocs() -> usize {
+        THREAD_ALLOCS.with(|c| c.get())
+    }
+
+    /// 1-D channel: 3 plenum gas cells, `n_por` porous cells of uniform
+    /// conductance `λ`, 3 pinned downstream gas cells. The series path
+    /// conductance is exactly `A λ / (n_por h)` (half cell + `n_por - 1` full
+    /// cells + half cell of Darcy resistance), and the repeat solve must not
+    /// touch the heap.
+    #[test]
+    fn path_conductance_matches_series_slab_and_repeat_solve_is_allocation_free() {
+        let (n_pl, n_por, n_dn) = (3usize, 4usize, 3usize);
+        let nx = n_pl + n_por + n_dn;
+        let (lx, ly, lz) = (1.0_f64, 0.2_f64, 0.3_f64);
+        let h = lx / nx as f64;
+        let lambda = 2.5e-7_f64;
+        let mesh = UniformMesh::from_config(&UniformMeshConfig {
+            nx,
+            ny: 1,
+            nz: 1,
+            ng: 2,
+            bounds_lo: [0.0, 0.0, 0.0],
+            bounds_hi: [lx, ly, lz],
+            ..Default::default()
+        });
+        let n_total = mesh.n_cells_total();
+        let mut b = QuasiSteadySoaBuffers::default();
+        b.cell_darcy_cond = vec![0.0; n_total];
+        b.cell_darcy_beta_sq = vec![0.0; n_total];
+        b.plenum_mask = vec![0.0; n_total];
+        for c in 0..n_total {
+            if !mesh.is_local_cell(c) {
+                continue;
+            }
+            let i = (mesh.cell_centroid(c)[0] / h).floor() as usize;
+            if i < n_pl {
+                b.cell_darcy_beta_sq[c] = -1.0;
+                b.plenum_mask[c] = 1.0;
+            } else if i < n_pl + n_por {
+                b.cell_darcy_beta_sq[c] = 1.0;
+                b.cell_darcy_cond[c] = lambda;
+            } else {
+                b.cell_darcy_beta_sq[c] = -1.0;
+            }
+        }
+        let pinned = [false; 6];
+        let solve = |b: &mut QuasiSteadySoaBuffers| {
+            solve_plenum_path_conductance(
+                &mesh,
+                pinned,
+                b,
+                #[cfg(feature = "mpi-routing")]
+                None,
+            )
+        };
+        let g_first = solve(&mut b);
+        let g_exact = ly * lz * lambda / (n_por as f64 * h);
+        assert!(
+            ((g_first - g_exact) / g_exact).abs() < 1e-9,
+            "G = {g_first:e}, series slab = {g_exact:e}"
+        );
+        assert!(b.plenum_path_cg_rel_res <= PLENUM_PATH_CG_RTOL);
+
+        let before = allocs();
+        let g_again = solve(&mut b);
+        let n_alloc = allocs() - before;
+        assert_eq!(n_alloc, 0, "repeat path solve allocated {n_alloc} times");
+        assert_eq!(g_again.to_bits(), g_first.to_bits());
+
+        // The scalar halo exchange the CG loop calls once per iteration.
+        let mut col = vec![1.0; n_total];
+        let mut send = Vec::new();
+        let mut recv = Vec::new();
+        let _ = (&mut send, &mut recv);
+        let before = allocs();
+        exchange_cell_scalar_halo(
+            &mesh,
+            &mut col,
+            #[cfg(feature = "mpi-routing")]
+            None,
+            #[cfg(feature = "mpi-routing")]
+            &mut send,
+            #[cfg(feature = "mpi-routing")]
+            &mut recv,
+        );
+        assert_eq!(allocs() - before, 0);
     }
 }
