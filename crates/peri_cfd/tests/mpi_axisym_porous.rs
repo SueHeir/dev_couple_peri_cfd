@@ -1642,6 +1642,285 @@ fn run_axisym_interface_closure_mpi(comm: &CommHandle) {
     }
 }
 
+fn run_axisym_corner_ghost_bcs_nonperiodic_2x2_mpi(comm: &CommHandle) {
+    // Non-periodic physical boundaries on all four sides (XLo inflow, XHi outlet,
+    // YLo symmetry axis, YHi isothermal wall) intersecting 2-D Px x Py (2x2) MPI
+    // seams. Relies exclusively on AxisymPorousPlugin's auto-registered
+    // fill_axisym_corner_ghost_bcs_system in MeshScheduleSet::PreFlux paired with
+    // HaloTopology::Full26 to achieve machine-precision (<= 1e-12) MPI invariance
+    // across uniform porous, stretched thermally-perfect porous, and stretched
+    // pure-fluid (no PorosityField) configurations.
+    let lx = 0.08;
+    let r_hi = 0.06;
+    let uniform_cfg = UniformMeshConfig {
+        nx: 16,
+        ny: 12,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [lx, r_hi, 0.01],
+        ..Default::default()
+    };
+
+    // Stretched mesh in both x and r so corner stencils exercise non-uniform
+    // spacings across every 2x2 MPI seam and physical boundary.
+    let mut x_edges = Vec::with_capacity(17);
+    let mut y_edges = Vec::with_capacity(13);
+    for i in 0..=16 {
+        let s = i as f64 / 16.0;
+        x_edges.push(lx * (0.75 * s + 0.25 * s * s));
+    }
+    for j in 0..=12 {
+        let s = j as f64 / 12.0;
+        y_edges.push(r_hi * (0.7 * s + 0.3 * s * s));
+    }
+    let stretched_cfg = UniformMeshConfig {
+        nx: 16,
+        ny: 12,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [lx, r_hi, 0.01],
+        x_edges: Some(x_edges),
+        y_edges: Some(y_edges),
+        z_edges: None,
+    };
+
+    let make_nonperiodic_bcs = |r_gas: f64| -> BoundaryRegistry {
+        let mut bcs = BoundaryRegistry::default();
+        bcs.set(
+            BoundarySide::XLo,
+            SubsonicVelocityTempInflow {
+                vel: [45.0, 3.0, 0.0],
+                temp: 420.0,
+                r_gas,
+            },
+        );
+        bcs.set(
+            BoundarySide::XHi,
+            BackPressureOutlet {
+                p_out: 95_000.0,
+                r_gas,
+            },
+        );
+        bcs.set(BoundarySide::YLo, SlipWall);
+        bcs.set(BoundarySide::YHi, IsothermalWall::stationary(310.0));
+        bcs.set(BoundarySide::ZLo, SlipWall);
+        bcs.set(BoundarySide::ZHi, SlipWall);
+        bcs
+    };
+
+    // Case 1: Uniform porous mesh (IdealGas + AxisymPorousPlugin::interface_aware).
+    {
+        let gas = IdealGas::air();
+        let eps_fn = move |x: Vec3| -> f64 {
+            0.72 + 0.14 * (TAU * x[0] / lx).sin() * (TAU * x[1] / r_hi).cos()
+        };
+        let init_fn = move |x: Vec3| -> ConsVar {
+            let eps = eps_fn(x);
+            let p = 98_000.0 + 1_200.0 * (1.0 - x[0] / lx);
+            let t = 340.0 + 70.0 * (x[1] / r_hi) + 25.0 * (TAU * x[0] / lx).cos();
+            let rho = p / (gas.r_gas * t);
+            let ux = 35.0 + 10.0 * (1.0 - (x[1] / r_hi).powi(2));
+            let ur = 6.0 * (x[1] / r_hi) * (TAU * x[0] / lx).sin();
+            gas.prim_to_cons(&PrimVar::new(rho, ux, ur, 0.0, p, t)) * eps
+        };
+
+        let build_app = |use_mpi: bool| -> App {
+            let bcs = make_nonperiodic_bcs(gas.r_gas);
+            let mesh_plugin = UniformMeshPlugin::new(uniform_cfg.clone())
+                .with_halo_topology(HaloTopology::Full26)
+                .with_halo_periodicity(HaloPeriodicity::on([false, false, false]));
+            let mut app = App::new();
+            if use_mpi {
+                app.add_plugins(CommPlugin)
+                    .add_plugins(FieldRegistryPlugin)
+                    .add_plugins(mesh_plugin);
+            } else {
+                app.add_plugins(SerialCommPlugin)
+                    .add_plugins(FieldRegistryPlugin)
+                    .add_plugins(mesh_plugin);
+            }
+            app.add_plugins(IdealGasPlugin)
+                .add_plugins(PorosityPlugin::prescribed(eps_fn))
+                .add_plugins(CfdStatePlugin::new(init_fn))
+                .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
+                .add_plugins(IntegratorPlugin::rk3())
+                .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+                    cfl: 0.25,
+                    fixed_dt: None,
+                    viscous: false,
+                }))
+                .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
+                .add_plugins(
+                    AxisymPorousPlugin::<UniformMesh>::interface_aware().with_cfl_config(
+                        VolumeAveragedViscousConfig::new(ViscousPorosityScaling::InterfaceAware),
+                    ),
+                );
+            app.add_resource(Viscosity::Sutherland);
+            app.prepare();
+            app
+        };
+
+        let mut mpi_app = build_app(true);
+        let mut ser_app = build_app(false);
+        for _ in 0..(3 * 4) {
+            mpi_app.run();
+            ser_app.run();
+        }
+        compare_mpi_vs_serial(
+            comm,
+            "axisym_corner_ghost_nonperiodic_porous_uniform",
+            &uniform_cfg,
+            &mpi_app,
+            &ser_app,
+            1e-12,
+            1e-13,
+        );
+    }
+
+    // Case 2: Stretched porous mesh (ThermallyPerfectGas + Sutherland + InterfaceClosure).
+    {
+        let gas = ThermallyPerfectGas::air();
+        let r_gas = gas.r_gas();
+        let eps_fn = move |x: Vec3| -> f64 {
+            if x[0] >= 0.025 && x[0] <= 0.055 && x[1] >= 0.015 && x[1] <= 0.045 {
+                0.45
+            } else {
+                0.90 + 0.06 * (TAU * x[0] / lx).cos()
+            }
+        };
+        let init_fn = move |x: Vec3| -> ConsVar {
+            let g = ThermallyPerfectGas::air();
+            let eps = eps_fn(x);
+            let p = 97_000.0 + 1_500.0 * (1.0 - x[0] / lx);
+            let t = 400.0 + 140.0 * (x[1] / r_hi) + 40.0 * (TAU * x[0] / lx).sin();
+            let rho = p / (g.r_gas() * t);
+            let ux = 40.0 + 8.0 * (TAU * x[1] / r_hi).cos();
+            let ur = 7.0 * (x[1] / r_hi) * (TAU * x[0] / lx).cos();
+            g.prim_to_cons(&PrimVar::new(rho, ux, ur, 0.0, p, t)) * eps
+        };
+
+        let build_app = |use_mpi: bool| -> App {
+            let bcs = make_nonperiodic_bcs(r_gas);
+            let mesh_plugin = UniformMeshPlugin::new(stretched_cfg.clone())
+                .with_halo_topology(HaloTopology::Full26)
+                .with_halo_periodicity(HaloPeriodicity::on([false, false, false]));
+            let mut app = App::new();
+            if use_mpi {
+                app.add_plugins(CommPlugin)
+                    .add_plugins(FieldRegistryPlugin)
+                    .add_plugins(mesh_plugin);
+            } else {
+                app.add_plugins(SerialCommPlugin)
+                    .add_plugins(FieldRegistryPlugin)
+                    .add_plugins(mesh_plugin);
+            }
+            let tp_cfg = AxisymViscousConfig::porous(ViscousPorosityScaling::InterfaceAware, 0.25)
+                .with_interface_closure(AxisymInterfaceClosure::for_bulk_solid_fraction(0.55));
+            app.add_plugins(ThermallyPerfectGasPlugin::air())
+                .add_plugins(PorosityPlugin::prescribed(eps_fn))
+                .add_plugins(CfdStatePlugin::new(init_fn))
+                .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
+                .add_plugins(IntegratorPlugin::rk3())
+                .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+                    cfl: 0.25,
+                    fixed_dt: None,
+                    viscous: false,
+                }))
+                .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
+                .add_plugins(AxisymPorousPlugin::<UniformMesh>::thermally_perfect(tp_cfg));
+            app.add_resource(Viscosity::Sutherland);
+            app.add_resource(Prandtl(0.71));
+            app.prepare();
+            app
+        };
+
+        let mut mpi_app = build_app(true);
+        let mut ser_app = build_app(false);
+        for _ in 0..(3 * 4) {
+            mpi_app.run();
+            ser_app.run();
+        }
+        compare_mpi_vs_serial(
+            comm,
+            "axisym_corner_ghost_nonperiodic_porous_stretched_tp",
+            &stretched_cfg,
+            &mpi_app,
+            &ser_app,
+            1e-12,
+            1e-13,
+        );
+    }
+
+    // Case 3: Stretched pure-fluid mesh (no PorosityField, StructuredBoundaryPlugin).
+    {
+        let gas = ThermallyPerfectGas::air();
+        let r_gas = gas.r_gas();
+        let init_fn = move |x: Vec3| -> ConsVar {
+            let g = ThermallyPerfectGas::air();
+            let p = 98_000.0 + 1_000.0 * (1.0 - x[0] / lx);
+            let t = 380.0 + 120.0 * (x[1] / r_hi) + 30.0 * (TAU * x[0] / lx).sin();
+            let rho = p / (g.r_gas() * t);
+            let ux = 42.0 + 12.0 * (1.0 - (x[1] / r_hi).powi(2));
+            let ur = 5.0 * (x[1] / r_hi) * (TAU * x[0] / lx).cos();
+            g.prim_to_cons(&PrimVar::new(rho, ux, ur, 0.0, p, t))
+        };
+
+        let build_app = |use_mpi: bool| -> App {
+            let bcs = make_nonperiodic_bcs(r_gas);
+            let mesh_plugin = UniformMeshPlugin::new(stretched_cfg.clone())
+                .with_halo_topology(HaloTopology::Full26)
+                .with_halo_periodicity(HaloPeriodicity::on([false, false, false]));
+            let mut app = App::new();
+            if use_mpi {
+                app.add_plugins(CommPlugin)
+                    .add_plugins(FieldRegistryPlugin)
+                    .add_plugins(mesh_plugin);
+            } else {
+                app.add_plugins(SerialCommPlugin)
+                    .add_plugins(FieldRegistryPlugin)
+                    .add_plugins(mesh_plugin);
+            }
+            app.add_plugins(ThermallyPerfectGasPlugin::air())
+                .add_plugins(CfdStatePlugin::new(init_fn))
+                .add_plugins(cfd_boundary::StructuredBoundaryPlugin::<UniformMesh>::new(
+                    bcs,
+                ))
+                .add_plugins(IntegratorPlugin::rk3())
+                .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+                    cfl: 0.25,
+                    fixed_dt: None,
+                    viscous: false,
+                }))
+                .add_plugins(cfd_solver::FluxPlugin::<UniformMesh>::hllc())
+                .add_plugins(AxisymPorousPlugin::<UniformMesh>::thermally_perfect(
+                    AxisymViscousConfig::pure_fluid(0.25),
+                ));
+            app.add_resource(Viscosity::Sutherland);
+            app.add_resource(Prandtl(0.71));
+            app.prepare();
+            app
+        };
+
+        let mut mpi_app = build_app(true);
+        let mut ser_app = build_app(false);
+        for _ in 0..(3 * 4) {
+            mpi_app.run();
+            ser_app.run();
+        }
+        compare_mpi_vs_serial(
+            comm,
+            "axisym_corner_ghost_nonperiodic_pure_fluid_stretched",
+            &stretched_cfg,
+            &mpi_app,
+            &ser_app,
+            1e-12,
+            1e-13,
+        );
+    }
+}
+
 #[test]
 fn mpi_axisym_porous_invariance() {
     let comm = CommHandle::new();
@@ -1654,6 +1933,7 @@ fn mpi_axisym_porous_invariance() {
     run_axisym_tp_viscous_pure_fluid_solid_mask_mpi(&comm);
     run_axisym_tp_viscous_isothermal_ibm_mpi(&comm);
     run_axisym_interface_closure_mpi(&comm);
+    run_axisym_corner_ghost_bcs_nonperiodic_2x2_mpi(&comm);
     run_axisym_lts_stretched_periodic_exact_mpi(&comm);
     run_axisym_lts_stretched_porous_steady_state_mpi(&comm);
     run_axisym_lts_impermeable_limit_mpi(&comm);
