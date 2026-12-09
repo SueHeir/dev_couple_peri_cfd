@@ -795,3 +795,39 @@ build-time check rejects `ng = 0` with surface-only exchange even on one rank.
 The allocation checks are at function level. The scheduled-system wrappers
 clone `global_grid` on every call, which allocates on stretched meshes; that
 is not covered here.
+## LTNE Deposition — No Plane-to-Plane Conductance in the Stiff Limit (`compute_interphase_heat_exchange_*`)
+
+Commit `4b5df1f` replaced the gas-side deposition `-w_{p,c} Q̇_p / V_c` with the
+cell-local form `-w_{p,c} H_p (T_{g,c} - T_{s,p}) / V_c`. That form couples
+every point to every stencil cell through `w_{p,c} H_p`. With a multi-cell
+stencil, a gas cell shared by two planes of points therefore carries heat
+between them at about `w w H`. The deposition now uses the adjoint form again,
+with a per-cell sliver-guard cap that acts only while the point cools the gas:
+`κ = max(T_{g,c} - T_{s,p}, θ T_{g,c})`, `θ = 1/4`. Any excess is redistributed
+conservatively onto the stencil cells that have headroom. If no cell is capped,
+the deposition is exactly adjoint. Serial and MPI share the same helpers. MPI
+adds one stride-2 reverse reduction and one stride-1 forward exchange. Design,
+scheme comparison and logs: `examples/parity_ltne_deposition_stiff_limit/`.
+
+| Test | Evidence tier | Measured result | Pass band | Status |
+|---|---|---|---|---|
+| `crates/peri_cfd/tests/ltne_deposition_plane_conductance_tests.rs` (new). A 1-D periodic column with one plane of points per cell and `H = 200 W/K` per plane. The gas is relaxed to the stiff-limit equilibrium of the deposition. Plane `k` is raised by `δ ∈ {1e-3, 1, 50} K`, giving `G = ΔQ̇_{k±1}/δ` | Discrete operator property (exact zero for the adjoint form) | Branch: `max \|G\| = 5.4e-6 W/K` over B2 offsets 0.5/0.2 and Trilinear offsets 0.8/0.3. This is the residual of the gas solve. `origin/main` `673f55f` (red check): `37.5 W/K` (B2 at cell centres, `= 3H/16`), `44.9` (B2, offset 0.2), `42.0` (Trilinear, offset 0.8), `32.0 W/K` (Trilinear, offset 0.3), at every `δ`. Logs: `logs/linux/conductance_{branch,main_673f55f}.log` | `\|G\| < 1e-6 H = 2e-4 W/K` | **PASS** (fails on main) |
+| 1-D Schur-complement model `model_plane_conductance.py`, with upwind flow `ṁ c_p = 3 W/K` | Independent model of the discrete operators | Plane-to-plane `\|dQ_{k±1}/dT_{s,k}\|`, B2 at cell centres: adjoint `7.76 / 2.40`, cell-local `38.68 / 36.99`, this change `7.76 / 2.40 W/K` | identical to adjoint | **PASS** |
+| `real_gas_ltne_hardening_tests` (sliver guard). Checks 3–4 of `cross_cell_sliver_energy_deposition_bounds_cold_cell_sink_and_conserves_q` were rewritten | Positivity / conservation invariants | The old checks asserted the cell-local formula, and that a `220 K` sliver is *heated* while the point extracts heat. Both encoded the cell → point → cell path, so they are replaced by: each cell's sink per unit `h_v` lies in `[0, κ]`, and the sliver's stiff-limit temperature is `≥ min(T_s, 0.75 T_c)`. Unchanged: heat pair `< 1e-13`, sliver sink `< 0.05×` the unguarded sink, and the 20-step EquilibriumAir RK3 positivity run, for both kernels | unchanged | **PASS** |
+| `weiss_smith_flux_and_ltne_dt_diff_tests::intermediate_low_pressure_ltne_compaction_step1_no_overshoot` | Regression | A first version also capped *heating*. That stalled this stiff heated-slab case at 12000 substeps (state change `2.2e-6` vs `1e-6`). With the cooling-only cap, `p_out = 1000/3000/10000 Pa` converge in `4040/2160/780` substeps. The β cap of `7a4396c` is kept: the case converges with and without it | unchanged | **PASS** |
+| `examples/parity_ltne_deposition_stiff_limit/run_mpi.sh`, `check_ws.sh` on `elizabeth-hpc` (`x86_64-linux`, OpenMPI, `--release`) | MPI vs serial parity, workspace | Every `mpi` test binary (`29`) at `np = 1/2/4`: `87/87` `rc = 0`, including `f3_mpi_real_gas_ltne_sliver`, `f3_mpi_ltne_exchange`, `mpi_heat_sharpening_parity` and `mpi_seam_sendrecv_ops_reuse` (zero allocations after warm-up). `cargo test --workspace --release`: `246` passed, `0` failed. Both clippy gates `rc = 0` | all pass | **PASS** |
+| Mac gates: `run_mpi.sh` on `Elizabeths-Mac-Mini` (mini-1), and `check_ws.sh` on `Elizabeths-Mac-Mini-2` (mini-2). Both `aarch64-apple-darwin`, OpenMPI 5.0.11, `--release` | MPI vs serial parity, workspace | mini-1: `29` binaries at `np = 1/2/4`, `87/87` `rc = 0`. mini-2: `cargo test --workspace --release` `246` passed, `0` failed; both clippy gates `rc = 0`. Logs: `logs/{mac_mpi,mac_ws}/` | all pass | **PASS** |
+| F3 Schumann gate (`examples/bench_f3_schumann`, mini-2) | Analytic (Schumann 1929) | `STATUS: PASS`. Every `SUMMARY` L2 is identical to the committed CSV (for example ntu2 `N=256` snapshot `1.6029e-4 / 7.2843e-5`). Convergence order `1.195 / 1.491`. The bench's committed files are unchanged. Log: `logs/f3_schumann/` | committed bands | **PASS** |
+| F3 1/2/4-rank MPI LTNE gate (`examples/bench_f3_mpi_ltne`, mini-1) | Analytic + MPI invariance | `ALL RUNG F3 MPI LTNE GATES PASSED`. `Trilinear` is identical to before. `B2` moves back to its pre-`4b5df1f` values: Gate 2 breakthrough `T_s` `0.597% → 0.634%`. Invariance `≤ 5.1e-13`, heat pair `≤ 4.42e-16`. Table in the bench README | committed bands | **PASS** |
+
+**Honest read:** the conductance test shows the operator property in a 1-D
+column. It does not show it in a coupled transient run. The F3 gates show
+that nothing regressed, not that results improved: their stencils sit near
+thermal equilibrium, where the old and new forms differ only at `O(w w H)`.
+The cap constant `θ = 1/4` is a design choice, not a derived value. It keeps the
+sliver sink at `≤ 0.023` of the unguarded sink in the existing test. Inside a
+capped stencil the deposition is no longer adjoint, and the point-implicit
+`h_v` there is an over-estimate of the true Jacobian (stable but over-damped).
+Heating is never capped, so a very hot sliver cell next to a hotter solid
+point can be heated past `T_s` in a stiff step. That cannot cause a positivity
+failure, but it is not bounded either.
