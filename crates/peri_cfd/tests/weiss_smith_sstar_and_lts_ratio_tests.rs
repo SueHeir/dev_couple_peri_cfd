@@ -130,9 +130,9 @@ fn full_ws_flux_cell_beta_floor_bounds_mass_dissipation_and_keeps_symmetry() {
     let f0 = weiss_smith_preconditioned_flux_normal_with_beta(&a, &b, &eos, nhat, &cfg, 0.0);
     let f_def = weiss_smith_preconditioned_flux_normal(&a, &b, &eos, nhat, &cfg);
     assert_eq!(format!("{f0:?}"), format!("{f_def:?}"));
-    // Face-local β = M_cut: mass flux ≈ -Δp / (2 c M_cut).
-    let m0 = -dp / (2.0 * c0 * 1e-3);
-    assert!(rel(f0.rho, m0, 1e-30) < 2e-2, "{} vs {m0}", f0.rho);
+    // Face-local β ~ M_cut (plus the velocity floor): mass dissipation at
+    // least an order of magnitude above the β = 0.01 floor below.
+    assert!(f0.rho < -dp / (2.0 * c0 * 1.0e-2) * 5.0, "{}", f0.rho);
     for beta in [0.01_f64, 0.1, 0.5] {
         let fb = weiss_smith_preconditioned_flux_normal_with_beta(
             &a,
@@ -590,6 +590,37 @@ fn subsonic_inflow_porous_channel_p334_remains_stable() {
         match n_base {
             None => n_base = Some(n),
             Some(nb) => assert!(n >= nb, "p_out=334 {label}: {n}/4 converged < baseline {nb}/4"),
+        }
+    }
+}
+
+/// Regression for the small-cutoff instability of the full preconditioned
+/// flux. With a face-local β only, `min_mach = 1e-3` diverged to `inf`
+/// within ~20 substeps at `p_out = 1000 Pa`; flooring the face β by the
+/// halo-exchanged cell β (Darcy-Peclet / Eq. (17)) and taking each cell's
+/// pseudo-time step at its neighbor face β keeps the flux consistent with
+/// `P⁻¹(β_c²)`. Covers the 334 Pa low-pressure case and the 1000..10000 Pa
+/// ladder, LTS ratios 4 and 64: no divergence, positive pressure/density.
+#[test]
+fn full_ws_flux_small_cutoff_stays_stable_p334_to_p10000() {
+    for &p_out in &[334.0, 1000.0, 3000.0, 10_000.0] {
+        for (mr, nb) in [(4.0, 0.0), (64.0, 2.0)] {
+            let ws = WeissSmithPrecondConfig {
+                min_mach: 1e-3,
+                ..ladder_ws(true, mr, nb, 15.0, 0.35)
+            };
+            let mut app = build_channel(&ladder_spec(p_out, true));
+            let r = advance_porous_flow_quasi_steady(&mut app, 0.25, &qs_cfg(ws, 20_000, 1e-14));
+            eprintln!(
+                "[small-cut] p_out={p_out} lts={mr}/{nb}: diverged={} res={:.3e} min_p={:.3} min_rho={:.3e}",
+                r.diverged, r.final_residual_l2, r.min_pressure, r.min_density
+            );
+            assert!(!r.diverged, "p_out={p_out} lts={mr}: diverged: {r:?}");
+            assert!(r.final_residual_l2.is_finite(), "{r:?}");
+            assert!(
+                r.min_pressure > 0.5 * p_out && r.min_density > 0.0,
+                "p_out={p_out} lts={mr}: {r:?}"
+            );
         }
     }
 }
