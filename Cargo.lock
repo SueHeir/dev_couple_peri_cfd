@@ -148,7 +148,7 @@ checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 [[package]]
 name = "field_core"
 version = "0.1.0"
-source = "git+https://github.com/SueHeir/field.git?rev=5c26fda8478ada20ab5886fe33b02f2cd82faca5#5c26fda8478ada20ab5886fe33b02f2cd82faca5"
+source = "git+https://github.com/SueHeir/field.git?rev=5c26fda8478ada20ab5886fe33b02f2cd82faca5#f289139a828d8782da6894d6b52bb2ced0d2b0d7"
 dependencies = [
  "field_mesh_derive",
  "grass_app",
@@ -228,7 +228,7 @@ dependencies = [
 [[package]]
 name = "field_mesh_derive"
 version = "0.1.0"
-source = "git+https://github.com/SueHeir/field.git?rev=5c26fda8478ada20ab5886fe33b02f2cd82faca5#5c26fda8478ada20ab5886fe33b02f2cd82faca5"
+source = "git+https://github.com/SueHeir/field.git?rev=5c26fda8478ada20ab5886fe33b02f2cd82faca5#f289139a828d8782da6894d6b52bb2ced0d2b0d7"
 dependencies = [
  "proc-macro2",
  "quote",

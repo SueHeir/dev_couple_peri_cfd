@@ -46,6 +46,14 @@ cfd_ibm      = { package = "field_efvm_ibm", git = "https://github.com/SueHeir/d
 # Shared substrates + framework (single source, matching dev_soil_peri & dev_field_efvm).
 soil_core       = { git = "https://github.com/SueHeir/soil.git", rev = "7316cc8bd9f1ad3573a7ac89b972689e46bd0bc0", default-features = false, features = ["precision-double"] }
 soil_verlet     = { git = "https://github.com/SueHeir/soil.git", rev = "7316cc8bd9f1ad3573a7ac89b972689e46bd0bc0", default-features = false, features = ["precision-double"] }
+# FORWARD LOCK: Cargo.lock resolves this declared rev to field f289139
+# (`cargo update -p field_core --precise f289139a828d8782da6894d6b52bb2ced0d2b0d7`),
+# the commit that adds GeometryRevision / CachedGeometry. The rev string here
+# must stay byte-identical to the one the locked dev_field_efvm declares
+# (5c26fda) so the graph keeps ONE field_core across the seam; a manifest bump
+# alone would add a second field_core. Change this rev to f289139 (or later)
+# and drop this note once dev_field_efvm main pins field at f289139 or later
+# and this workspace's dev_field_efvm lock is moved to that commit.
 field_core      = { git = "https://github.com/SueHeir/field.git", rev = "5c26fda8478ada20ab5886fe33b02f2cd82faca5" }
 grass_app       = { git = "https://github.com/SueHeir/grass.git", rev = "3e00781a357a0793c17dcadc61d418b4c849785e" }
 grass_io        = { git = "https://github.com/SueHeir/grass.git", rev = "3e00781a357a0793c17dcadc61d418b4c849785e" }
