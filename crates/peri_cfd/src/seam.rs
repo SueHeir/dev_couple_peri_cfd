@@ -710,6 +710,8 @@ mod mpi_routing {
     use cfd_state::CfdState;
     use field_core::{FieldRegistry, FvMesh, StructuredMesh, UniformMesh};
     use grass_mpi::{CommBackend, CommResource, SendRecvOp};
+
+    use crate::mpi_util::SendRecvOpsStore;
     use grass_scheduler::{Res, ResMut};
 
     use crate::deposit::{
@@ -1105,6 +1107,7 @@ mod mpi_routing {
         send_point_indices: &[usize],
         recv_counts: &[usize],
         send_flat: &mut Vec<f64>,
+        ops_store: &mut SendRecvOpsStore,
         comm: &dyn CommBackend,
         stride: usize,
         owned_values: &[f64],
@@ -1148,8 +1151,9 @@ mod mpi_routing {
             }
         }
 
-        // Copy self-overlapping points directly and post sparse peer ops.
-        let mut ops = Vec::with_capacity(size.saturating_sub(1));
+        // Copy self-overlapping points directly and post sparse peer ops on the
+        // recycled op list (no per-call heap allocation once warmed).
+        let mut ops: Vec<SendRecvOp<'_>> = ops_store.take();
         let mut routed_rest = routed_out;
         let mut send_cursor = 0usize;
         for r in 0..size {
@@ -1188,43 +1192,7 @@ mod mpi_routing {
         if !ops.is_empty() {
             comm.sendrecv_batch_f64_into(&mut ops);
         }
-    }
-
-    /// Recycle the heap allocation of an (empty) `SendRecvOp` vector across
-    /// borrow lifetimes.
-    ///
-    /// The vector is cleared first, so the `map` closure never runs; the
-    /// standard library's in-place `collect` then reuses the existing buffer
-    /// because source and target element types differ only by lifetime (same
-    /// size and alignment). This lets the reverse-reduction hot path keep its
-    /// per-peer op list in [`MpiCouplingBuffers`] without per-call heap
-    /// allocation and without `unsafe`.
-    fn recycle_send_recv_ops<'a, 'b>(mut ops: Vec<SendRecvOp<'a>>) -> Vec<SendRecvOp<'b>> {
-        ops.clear();
-        ops.into_iter()
-            .map(|_| -> SendRecvOp<'b> { unreachable!("ops vector was cleared") })
-            .collect()
-    }
-
-    /// Reusable, lifetime-erased storage for the per-peer `SendRecvOp` list of
-    /// the sparse reverse reduction (always empty between calls; only its
-    /// capacity is retained).
-    #[derive(Default)]
-    pub(crate) struct ReverseOpsStore(Vec<SendRecvOp<'static>>);
-
-    impl Clone for ReverseOpsStore {
-        /// Capacity is a cache, not state: clones start empty.
-        fn clone(&self) -> Self {
-            Self::default()
-        }
-    }
-
-    impl std::fmt::Debug for ReverseOpsStore {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_struct("ReverseOpsStore")
-                .field("capacity", &self.0.capacity())
-                .finish()
-        }
+        ops_store.restore(ops);
     }
 
     /// Bit-exact, order-independent minimum used by
@@ -1263,7 +1231,7 @@ mod mpi_routing {
         recv_counts: &[usize],
         recv_displs: &[usize],
         recv_flat: &mut Vec<f64>,
-        ops_store: &mut ReverseOpsStore,
+        ops_store: &mut SendRecvOpsStore,
         comm: &dyn CommBackend,
         stride: usize,
         routed_partials: &[f64],
@@ -1292,8 +1260,7 @@ mod mpi_routing {
         let total_send = send_point_indices.len();
         recv_flat.resize(total_send * stride, 0.0);
         {
-            let mut ops: Vec<SendRecvOp<'_>> =
-                recycle_send_recv_ops(std::mem::take(&mut ops_store.0));
+            let mut ops: Vec<SendRecvOp<'_>> = ops_store.take();
             let mut recv_rest = recv_flat.as_mut_slice();
             for r in 0..size {
                 let sc = send_counts[r];
@@ -1327,7 +1294,7 @@ mod mpi_routing {
             if !ops.is_empty() {
                 comm.sendrecv_batch_f64_into(&mut ops);
             }
-            ops_store.0 = recycle_send_recv_ops(ops);
+            ops_store.restore(ops);
         }
 
         // Fold contributions from overlapping CFD ranks in deterministic rank order.
@@ -1445,8 +1412,10 @@ mod mpi_routing {
         box_recv_flat: Vec<f64>,
         send_flat: Vec<f64>,
         recv_flat: Vec<f64>,
-        /// Recycled per-peer op list for the sparse reverse reductions.
-        reverse_ops: ReverseOpsStore,
+        /// Recycled per-peer op list shared by every sparse peer exchange of
+        /// these buffers (forward exchange, reverse reductions, rank-box and
+        /// routing-metadata exchanges); only its capacity persists.
+        peer_ops: SendRecvOpsStore,
         partial_soa: Vec<f64>,
         owned_reduced_soa: Vec<f64>,
         owned_closure_flat: Vec<f64>,
@@ -1673,7 +1642,7 @@ mod mpi_routing {
                 ];
                 self.box_recv_flat.resize(size * 6, 0.0);
                 {
-                    let mut ops = Vec::with_capacity(size - 1);
+                    let mut ops: Vec<SendRecvOp<'_>> = self.peer_ops.take();
                     let mut rest = self.box_recv_flat.as_mut_slice();
                     for r in 0..size {
                         let (seg, tail) = rest.split_at_mut(6);
@@ -1688,6 +1657,7 @@ mod mpi_routing {
                         }
                     }
                     comm.sendrecv_batch_f64_into(&mut ops);
+                    self.peer_ops.restore(ops);
                 }
                 for r in 0..size {
                     if r == rank {
@@ -1960,6 +1930,7 @@ mod mpi_routing {
                 &self.send_point_indices,
                 &self.recv_counts,
                 &mut self.send_flat,
+                &mut self.peer_ops,
                 comm,
                 stride,
                 owned_values,
@@ -2022,7 +1993,7 @@ mod mpi_routing {
                 &self.recv_counts,
                 &self.recv_displs,
                 &mut self.recv_flat,
-                &mut self.reverse_ops,
+                &mut self.peer_ops,
                 comm,
                 stride,
                 routed_partials,
@@ -2103,7 +2074,7 @@ mod mpi_routing {
                 &self.recv_counts,
                 &self.recv_displs,
                 &mut self.recv_flat,
-                &mut self.reverse_ops,
+                &mut self.peer_ops,
                 comm,
                 stride,
                 routed_partials,
@@ -2126,6 +2097,7 @@ mod mpi_routing {
                 &self.send_point_indices,
                 &self.recv_counts,
                 &mut self.send_flat,
+                &mut self.peer_ops,
                 comm,
                 stride,
                 &self.owned_closure_flat[..self.local_count * stride],
@@ -2148,7 +2120,7 @@ mod mpi_routing {
                 &self.recv_counts,
                 &self.recv_displs,
                 &mut self.recv_flat,
-                &mut self.reverse_ops,
+                &mut self.peer_ops,
                 comm,
                 stride,
                 &self.partial_soa[..n_routed * stride],
@@ -2260,7 +2232,7 @@ mod mpi_routing {
                 self.meta_send_flat[2 * r + 1] = local_points.len() as f64;
             }
             {
-                let mut ops = Vec::with_capacity(size - 1);
+                let mut ops: Vec<SendRecvOp<'_>> = self.peer_ops.take();
                 let mut recv_rest = self.meta_recv_flat.as_mut_slice();
                 for r in 0..size {
                     let (seg, tail) = recv_rest.split_at_mut(2);
@@ -2275,6 +2247,7 @@ mod mpi_routing {
                     }
                 }
                 comm.sendrecv_batch_f64_into(&mut ops);
+                self.peer_ops.restore(ops);
             }
 
             self.counts.resize(size, 0);

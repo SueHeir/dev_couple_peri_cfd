@@ -1,0 +1,20 @@
+Host: Elizabeths-Mac-Mini (arm64)
+=== Gate 1: Coupled Porous-Slab Pressure Drop & Static Load Balance ===
+  serial   trilinear  dp=2075.8396 Pa  analytic_err=0.803%  load=0.99938  pair_err=4.770e-16
+  mpi1     trilinear  decomp=(1, 1, 1)  dp_inv=0.000e+00  fd_inv=0.000e+00  fp_inv=0.000e+00  prof_inv=0.000e+00  pair_err=4.770e-16
+  mpi2     trilinear  decomp=(2, 1, 1)  dp_inv=0.000e+00  fd_inv=0.000e+00  fp_inv=0.000e+00  prof_inv=0.000e+00  pair_err=7.155e-16
+  mpi4     trilinear  decomp=(4, 1, 1)  dp_inv=0.000e+00  fd_inv=0.000e+00  fp_inv=0.000e+00  prof_inv=0.000e+00  pair_err=1.542e-15
+  serial   b2         dp=2072.7895 Pa  analytic_err=1.962%  load=0.99954  pair_err=4.908e-15
+  mpi1     b2         decomp=(1, 1, 1)  dp_inv=0.000e+00  fd_inv=0.000e+00  fp_inv=0.000e+00  prof_inv=0.000e+00  pair_err=4.908e-15
+  mpi2     b2         decomp=(2, 1, 1)  dp_inv=0.000e+00  fd_inv=0.000e+00  fp_inv=1.227e-13  prof_inv=0.000e+00  pair_err=2.696e-15
+  mpi4     b2         decomp=(4, 1, 1)  dp_inv=0.000e+00  fd_inv=0.000e+00  fp_inv=1.227e-13  prof_inv=0.000e+00  pair_err=2.509e-15
+=== Gate 2: 50-Step Coupled Force Symmetry & Momentum Invariance ===
+  serial   trilinear  p_gas=1.959464e-01  p_sol=2.853419e+00  pair_err=1.133e-15
+  mpi1     trilinear  decomp=(1, 1, 1)  pg_inv=0.000e+00  ps_inv=0.000e+00  fd_inv=0.000e+00  fp_inv=0.000e+00  pair_err=1.133e-15
+  mpi2     trilinear  decomp=(2, 1, 1)  pg_inv=0.000e+00  ps_inv=0.000e+00  fd_inv=0.000e+00  fp_inv=0.000e+00  pair_err=7.049e-16
+  mpi4     trilinear  decomp=(4, 1, 1)  pg_inv=0.000e+00  ps_inv=0.000e+00  fd_inv=0.000e+00  fp_inv=0.000e+00  pair_err=4.621e-16
+  serial   b2         p_gas=1.958798e-01  p_sol=2.853485e+00  pair_err=1.861e-15
+  mpi1     b2         decomp=(1, 1, 1)  pg_inv=0.000e+00  ps_inv=0.000e+00  fd_inv=0.000e+00  fp_inv=0.000e+00  pair_err=1.861e-15
+  mpi2     b2         decomp=(2, 1, 1)  pg_inv=0.000e+00  ps_inv=0.000e+00  fd_inv=0.000e+00  fp_inv=0.000e+00  pair_err=1.049e-15
+  mpi4     b2         decomp=(4, 1, 1)  pg_inv=0.000e+00  ps_inv=0.000e+00  fd_inv=0.000e+00  fp_inv=0.000e+00  pair_err=7.879e-16
+STATUS: PASS

@@ -1,0 +1,10 @@
+NON_STIFF_CONV   finest_order=0.997  finest_diff_vs_explicit=2.959e-03
+STIFF_STABILITY  max_ratio=1000  max_mom_err=7.401e-16
+STIFF_SLAB       phi=0.45  tau=2.913e-07  dt/tau=6.84  rel_err=2.9066e-02  load=0.9998
+STIFF_SLAB       phi=0.50  tau=3.205e-07  dt/tau=6.24  rel_err=2.9710e-02  load=0.9998
+STIFF_SLAB       phi=0.55  tau=3.561e-07  dt/tau=5.63  rel_err=2.9849e-02  load=0.9998
+STIFF_GRID_CONV  nx= 40  dt/tau=11.88  rel_err=7.3644e-02
+STIFF_GRID_CONV  nx= 80  dt/tau=6.32  rel_err=2.8531e-02
+STIFF_GRID_CONV  nx=160  dt/tau=3.20  rel_err=1.2195e-02
+STIFF_NEG_CTRL   nx= 80  phi=0.50  explicit_ok=False
+STATUS: PASS

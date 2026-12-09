@@ -1,0 +1,21 @@
+Host: Elizabeths-Mac-Mini-2 (arm64)
+=== Gate 1: Steady 2-D LTNE Throughflow Slab (PeriThermalPlugin + Mirror) ===
+  serial   trilinear  decomp=(1, 1, 1)  Tg_L2=0.381%  Ts_L2=0.190%  flux_err=0.030%  pair=2.21e-16  y_spr=6.76e-14  res=3.38e-09  t=57.0s
+  mpi1     trilinear  decomp=(1, 1, 1)  Tg_inv=5.68e-15  Ts_inv=2.27e-15  q_cond_inv=0.00e+00  Q_int_inv=0.00e+00  pair=2.22e-16  y_spr=6.59e-14  t=57.0s
+  mpi2     trilinear  decomp=(2, 1, 1)  Tg_inv=4.55e-15  Ts_inv=1.71e-15  q_cond_inv=0.00e+00  Q_int_inv=0.00e+00  pair=3.08e-16  y_spr=6.14e-14  t=81.5s
+  mpi4     trilinear  decomp=(2, 2, 1)  Tg_inv=4.55e-15  Ts_inv=1.14e-15  q_cond_inv=0.00e+00  Q_int_inv=0.00e+00  pair=3.28e-16  y_spr=6.14e-14  t=142.9s
+  serial   b2         decomp=(1, 1, 1)  Tg_L2=0.381%  Ts_L2=0.186%  flux_err=0.030%  pair=2.22e-16  y_spr=8.53e-14  res=3.69e-09  t=66.1s
+  mpi1     b2         decomp=(1, 1, 1)  Tg_inv=7.39e-15  Ts_inv=2.27e-15  q_cond_inv=0.00e+00  Q_int_inv=0.00e+00  pair=2.22e-16  y_spr=8.70e-14  t=68.3s
+  mpi2     b2         decomp=(2, 1, 1)  Tg_inv=6.25e-15  Ts_inv=2.84e-15  q_cond_inv=0.00e+00  Q_int_inv=0.00e+00  pair=3.00e-16  y_spr=8.13e-14  t=65.3s
+  mpi4     b2         decomp=(2, 2, 1)  Tg_inv=4.55e-15  Ts_inv=2.27e-15  q_cond_inv=0.00e+00  Q_int_inv=0.00e+00  pair=4.37e-16  y_spr=7.33e-14  t=190.0s
+=== Gate 2: Transient 2-D Schumann (1929) Step-Response (NTU = 2, WakaoKaguei) ===
+  serial   trilinear  decomp=(1, 1, 1)  snap_Tg=0.329%  snap_Ts=0.307%  bt_Tg=1.445%  bt_Ts=1.011%  pair=2.22e-16  y_spr=1.71e-13  t=9.4s
+  mpi1     trilinear  decomp=(1, 1, 1)  snap_Tg_inv=2.30e-13  snap_Ts_inv=8.99e-14  bt_Tg_inv=2.30e-13  bt_Ts_inv=8.00e-14  pair=2.22e-16  y_spr=1.71e-13  t=9.1s
+  mpi2     trilinear  decomp=(2, 1, 1)  snap_Tg_inv=2.30e-13  snap_Ts_inv=8.99e-14  bt_Tg_inv=2.30e-13  bt_Ts_inv=8.00e-14  pair=3.70e-16  y_spr=1.71e-13  t=10.8s
+  mpi4     trilinear  decomp=(2, 2, 1)  snap_Tg_inv=2.30e-13  snap_Ts_inv=6.01e-14  bt_Tg_inv=2.00e-13  bt_Ts_inv=6.00e-14  pair=4.17e-16  y_spr=1.71e-13  t=23.4s
+  serial   b2         decomp=(1, 1, 1)  snap_Tg=0.335%  snap_Ts=0.276%  bt_Tg=1.395%  bt_Ts=0.597%  pair=2.22e-16  y_spr=5.23e-14  t=10.7s
+  mpi1     b2         decomp=(1, 1, 1)  snap_Tg_inv=2.60e-13  snap_Ts_inv=9.00e-14  bt_Tg_inv=1.70e-13  bt_Ts_inv=8.00e-14  pair=2.22e-16  y_spr=5.17e-14  t=12.3s
+  mpi2     b2         decomp=(2, 1, 1)  snap_Tg_inv=1.02e-12  snap_Ts_inv=2.20e-13  bt_Tg_inv=3.50e-13  bt_Ts_inv=1.50e-13  pair=3.80e-16  y_spr=4.59e-14  t=9.7s
+  mpi4     b2         decomp=(2, 2, 1)  snap_Tg_inv=1.70e-13  snap_Ts_inv=6.01e-14  bt_Tg_inv=2.00e-13  bt_Ts_inv=8.00e-14  pair=4.39e-16  y_spr=5.02e-14  t=72.4s
+
+ALL RUNG F3 MPI LTNE GATES PASSED.

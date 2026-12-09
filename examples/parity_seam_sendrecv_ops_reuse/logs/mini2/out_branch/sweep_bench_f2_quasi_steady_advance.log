@@ -1,0 +1,19 @@
+Host: Elizabeths-Mac-Mini-2 (arm64)
+Gate 1 DF explicit ref: dp=2688.004 Pa (analytic err=5.498e-03, steps=24200)
+  quasi_steady   ratio=     1.0x cold= 2800 warm=  25 err_ana=5.500e-03 err_rk3=1.360e-04 prof_l2=2.393e-06 load=0.99986
+  quasi_steady   ratio=     9.9x cold= 2800 warm=  25 err_ana=5.500e-03 err_rk3=1.360e-04 prof_l2=2.393e-06 load=0.99986
+  quasi_steady   ratio=    99.1x cold= 2800 warm=  25 err_ana=5.500e-03 err_rk3=1.360e-04 prof_l2=2.393e-06 load=0.99986
+  quasi_steady   ratio=   991.4x cold= 2800 warm=  25 err_ana=5.500e-03 err_rk3=1.360e-04 prof_l2=2.393e-06 load=0.99986
+  quasi_steady   ratio=  9913.9x cold= 2800 warm=  25 err_ana=5.500e-03 err_rk3=1.360e-04 prof_l2=2.393e-06 load=0.99986
+  dual_time_bdf2 ratio=   100.0x cold=23625 warm=  25 err_ana=5.521e-03 err_rk3=8.037e-05 prof_l2=1.471e-06 load=0.99986
+  dual_time_bdf2 ratio=  1000.0x cold= 6875 warm=  75 err_ana=5.529e-03 err_rk3=9.423e-05 prof_l2=1.521e-06 load=0.99986
+  dual_time_bdf2 ratio= 10009.3x cold= 3700 warm= 650 err_ana=5.606e-03 err_rk3=3.895e-04 prof_l2=7.332e-06 load=0.99986
+Gate 1 DF grid conv @10^4x: N=40:1.276e-02 -> N=80:5.500e-03 -> N=160:2.480e-03
+Gate 1 Neg ctrl (max=5): converged=False rel_err=9.205e-01
+Gate 2 LTNE explicit ref: l2_tg=1.034e-03 l2_ts=3.673e-04 flux=1.328e-03
+  LTNE ratio=   100.0x macro= 7200 mean_sub= 10.2 l2_tg=9.951e-04 l2_ts=3.636e-04 vs_rk3=(1.409e-04,2.213e-04) flux=5.744e-04
+  LTNE ratio=  1000.0x macro= 7200 mean_sub= 10.2 l2_tg=9.951e-04 l2_ts=3.636e-04 vs_rk3=(1.409e-04,2.213e-04) flux=5.744e-04
+  LTNE ratio= 10000.0x macro= 7200 mean_sub= 10.2 l2_tg=9.951e-04 l2_ts=3.636e-04 vs_rk3=(1.409e-04,2.213e-04) flux=5.744e-04
+Gate 3 Dual-time orders: BDF1=0.978, BDF2=2.016, BDF2 finest err_rk3=9.538e-04
+
+PASS: all quasi-steady & dual-time advance gates satisfied.

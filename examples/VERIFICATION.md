@@ -509,3 +509,45 @@ case was run with Anderson acceleration on (`anderson_depth = 8`) and off (`0`):
 - The location numbers come from one decomposition (serial) and one 20-substep window.
 - With the fix, Anderson acceleration slows this case down (2500 vs 1240 substeps). The test keeps
   `anderson_depth = 8`, so AA stays exercised.
+
+## Routing Primitive — Allocation-Free Peer Exchange Batches (`mpi_util::SendRecvOpsStore`)
+
+Every sparse peer exchange in `peri_cfd` used to build a fresh `Vec<SendRecvOp>`
+on each call: the seam forward exchange (`forward_exchange_slices`, also used by
+`sync_points`), the `sync_points` routing-metadata and rank-box exchanges, and the
+MPI halo exchanges in `PorousEulerSoaBuffers` (`∇ε` reference gradients, stride 3)
+and `ViscousPorousSoaBuffers` (velocity gradients, stride 10; interface geometry,
+stride 4). They now take a recycled, lifetime-erased op list from
+`SendRecvOpsStore` (the mechanism the reverse reductions already used, promoted
+to `mpi_util` and shared). Message contents, order and peers are unchanged.
+
+| Test | Evidence tier | Measured result | Pass band | Status |
+|---|---|---|---|---|
+| `crates/peri_cfd/tests/mpi_seam_sendrecv_ops_reuse.rs` (`--features mpi-routing`, `mpirun -np 1/2/4`) | Counting global allocator (backend excluded by a delegating `CommBackend`); exact analytic payload oracles | Seam step loop (`sync_points` + `forward_exchange_closure` + `reverse_reduce_f64` ×2 + `reverse_reduce_min_f64`), 5 warm steps × 2 point layouts: **`0`** allocations per rank; every routed value equals the owner's analytic payload by `to_bits()`, reverse sum = value × copy count, min = value. Halo batch built exactly as the porous solvers now build it, strides 3/10/4 on a real decomposed `UniformMesh` plan: **`0`** allocations in 5 warm calls; every ghost across a rank cut equals the analytic value at its centroid (`≤ 1e-14` rel). Control: the previous fresh-`Vec` pattern counts `5` allocations in 5 calls on ranks with links, so the counter is live | `0` allocations after warm-up; exact payloads | **PASS** |
+| F1/F2/F3 gates + MPI tests, branch (`7e3994c`) vs `main` (`73312a5`) on the **same Mac**, both Macs (`Elizabeths-Mac-Mini` and `Elizabeths-Mac-Mini-2`, `aarch64-apple-darwin`, OpenMPI 5.0.11, `--release`) | Same-host A/B: every `examples/bench_f{1,2,3}_*/sweep.py` (including the `mpirun -np 1/2/4` sweeps `bench_f2_mpi_coupling` and `bench_f3_mpi_ltne`) and every `--features mpi-routing` MPI integration test binary under `mpirun -np 1/2/4`; every regenerated `results.csv` compared byte for byte | On each Mac, all `14` gate sweeps **PASS** on both trees with identical verdicts (`bench_f1_b2_compaction_gate`, `bench_f1_freestream_preservation`, `bench_f1_porous_euler_mms`, `bench_f1_volume_conservation`, `bench_f2_darcy_forchheimer_sweep`, `bench_f2_momentum_conservation`, `bench_f2_mpi_coupling`, `bench_f2_quasi_steady_advance`, `bench_f2_static_pressure_load`, `bench_f2_stiff_drag`, `bench_f3_mpi_ltne`, `bench_f3_schumann`, `bench_f3_thermal_equilibration`, `bench_f3_throughflow_slab`). Of the `14` regenerated `results.csv` files, `12` are byte-identical; in the other `2` (`bench_f3_mpi_ltne`, `bench_f3_schumann`) the only differing column is `wall_s`. MPI test binaries: `main` `26`/`26` and branch `27`/`27` (the `26` plus `mpi_seam_sendrecv_ops_reuse`) pass at `np = 1, 2, 4` on both Macs (`78`/`78` and `81`/`81` runs, each `rc = 0` with `test result: ok` and no `FAILED`). Logs: `examples/parity_seam_sendrecv_ops_reuse/` | Identical gate verdicts and byte-identical physics output vs `main` on the same host | **PASS** |
+| Earlier check, before the rebases: branch vs `main` (`03f391f`) on `elizabeth-hpc` (`x86_64-linux`, OpenMPI, `--release`) | Bit-for-bit stdout comparison of the F2/F3 MPI gate binaries | `bench_f2_mpi_coupling` and `bench_f3_mpi_ltne`, serial build and `mpirun -np 1/2/4`: all `182` / `314` output lines identical (excluding only the wall-clock column and the order in which non-root ranks print their `Run:` banner) | Byte-identical physics output | **PASS** |
+
+**Honest read:** the zero count covers `peri_cfd`'s own code. The porous-solver halo
+paths are private methods reached only through scheduler systems, so the test
+reproduces their op-building code verbatim on a real halo plan rather than calling
+them; their correctness under MPI is covered by the existing
+`mpi_euler_porous_impermeable` / `mpi_viscous_porous` parity tests. The seam loop
+uses a steady routing topology: if PD points move so that a rank's routed-point
+count grows past its previous maximum, the flat buffers grow once (amortised), as
+before. `quasi_steady.rs` still builds two per-call `Vec<SendRecvOp>` batches; it
+was outside this change's scope (its other batches are fixed-size stack arrays).
+**Substrate finding (grass, not changed):**
+`MpiCommBackend::sendrecv_batch_f64_into` itself allocates on every call (the
+rsmpi `multiple_scope` request collection plus a `completed` `Vec`), measured by
+the test at `5` heap allocations per halo batch per rank with links (both Macs,
+`--release`; `60` and `120` backend allocations per seam step summed over ranks at
+`np = 2` and `4`), so an MPI step is not yet allocation-free end to end. Fixing it
+needs a caller-owned request buffer API in `grass_mpi`.
+
+**How the Mac evidence was made, and where it is weak:** `examples/parity_seam_sendrecv_ops_reuse/run.sh`
+ran `main` (an exported copy of `73312a5` in `_baseline_main/`) and the branch
+concurrently inside one `mac-run` job per Mac, so they shared host and load; only
+`wall_s` differs. The comparison is same-host, not cross-host: the Macs are not
+expected to match `elizabeth-hpc` bit for bit. Python came from `uv` (numpy,
+matplotlib); the Macs' system `python3` has neither. The regenerated
+`results.csv` files are not committed, only `PARITY_REPORT.txt`.
