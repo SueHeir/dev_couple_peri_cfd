@@ -951,7 +951,6 @@ pub fn volume_averaged_cfl_lambda_max<M: StructuredMesh, E: Eos + ?Sized>(
                 let nu_intr = mu / rho_safe;
                 let gamma_c = eos.gamma_state(&u_intr).clamp(1.01, 3.0);
                 let cp_c = eos.cp_state(&u_intr);
-                let cv_c = (cp_c / gamma_c).max(1.0);
 
                 let f_xm = face_viscous_factor(eps_c, eps_at(mesh.idx_raw(ir - 1, jr, kr)), vcfg.scaling);
                 let f_xp = face_viscous_factor(eps_c, eps_at(mesh.idx_raw(ir + 1, jr, kr)), vcfg.scaling);
@@ -979,8 +978,11 @@ pub fn volume_averaged_cfl_lambda_max<M: StructuredMesh, E: Eos + ?Sized>(
                     if let Some(hcfg) = heat_cfg {
                         let speed =
                             (prim.u * prim.u + prim.v * prim.v + prim.w * prim.w).sqrt();
-                        let h_v = hcfg.correlation.bulk_hv(prim.rho, speed, eps_c);
-                        h_v / (eps_c * rho_safe * cv_c)
+                        let h_v = hcfg
+                            .correlation
+                            .bulk_hv_state(prim.rho, speed, eps_c, prim.t, cp_c);
+                        let cv_tan = crate::heat::tangent_cv_state(eos, &u_intr);
+                        h_v / (eps_c * rho_safe * cv_tan)
                     } else {
                         0.0
                     }

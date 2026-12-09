@@ -36,7 +36,7 @@
 use std::any::TypeId;
 use std::marker::PhantomData;
 
-use cfd_eos::{Eos, EosResource};
+use cfd_eos::{thermal_conductivity_cp, Eos, EosResource, Prandtl, Viscosity};
 use cfd_solver::{RkStage, SolverState};
 use cfd_state::{CfdState, ConsVar};
 use field_core::{FieldRegistry, FvMesh, MeshScheduleSet, StructuredMesh, UniformMesh};
@@ -104,6 +104,33 @@ pub enum HeatTransferCorrelation {
         /// Gas Prandtl number `Pr = μ_g c_{p,g} / k_g` (dimensionless).
         pr: f64,
     },
+    /// Wakao, Kaguei & Funazkri (1979) with state-dependent gas transport
+    /// properties `μ_g(T)` (via [`cfd_eos::Viscosity`]) and real-gas thermal
+    /// conductivity `k_g(T, ρ, e) = μ_g(T) · c_p(ρ, e) / Pr`:
+    ///
+    /// ```text
+    ///   μ_g = viscosity.mu(max(T_g, 1 K))
+    ///   k_g = μ_g · c_p(ρ_g, e_g) / Pr
+    ///   Re_p = ε · ρ_g · |u_g - u_s| · d_p / μ_g
+    ///   Nu = 2.0 + 1.1 · Re_p^0.6 · Pr^(1/3)
+    ///   h_sf = Nu · k_g / d_p,   a_s = 6 / d_p
+    /// ```
+    ///
+    /// Evaluates local real-gas `μ_g(T)` and `k_g(T, ρ, e)` via
+    /// [`Self::h_per_solid_vol_state`] / [`Self::bulk_hv_state`] inside
+    /// [`compute_interphase_heat_exchange`],
+    /// `compute_interphase_heat_exchange_mpi`, and
+    /// [`point_implicit_ltne_pre_update_system`], capturing high-temperature
+    /// and dissociation-driven thermal conductivity increases in
+    /// `ThermallyPerfectGas` and `EquilibriumAir`.
+    WakaoKagueiRealGas {
+        /// Characteristic solid length scale (equivalent sphere diameter) `d_p` \[m\].
+        d_p: f64,
+        /// Gas dynamic viscosity law `μ_g(T)` (e.g. `Viscosity::Sutherland`).
+        viscosity: Viscosity,
+        /// Gas Prandtl number `Pr = μ_g c_{p,g} / k_g` (dimensionless).
+        pr: f64,
+    },
     /// Gunn (1978), *Int. J. Heat Mass Transf.* 21(4), 467–476,
     /// doi:10.1016/0017-9310(78)90080-7:
     ///
@@ -136,7 +163,78 @@ pub enum HeatTransferCorrelation {
     },
 }
 
+/// Standard 300 K air reference `c_p` [J/(kg·K)] used only when the legacy
+/// state-free [`HeatTransferCorrelation::h_per_solid_vol`] helper is called on
+/// [`HeatTransferCorrelation::WakaoKagueiRealGas`].
+const REF_AIR_CP_300K: f64 = 1.4 * 287.058 / 0.4;
+const REF_AIR_T_300K: f64 = 300.0;
+
 impl HeatTransferCorrelation {
+    /// Construct a [`Self::WakaoKagueiRealGas`] correlation with the given
+    /// pore/particle diameter `d_p` \[m\], dynamic-viscosity law `μ_g(T)`, and
+    /// Prandtl number `Pr`.
+    #[inline]
+    pub const fn wakao_kaguei_real_gas(d_p: f64, viscosity: Viscosity, pr: f64) -> Self {
+        Self::WakaoKagueiRealGas { d_p, viscosity, pr }
+    }
+
+    /// Returns `true` when this correlation evaluates state-dependent gas
+    /// transport properties `μ_g(T)` and `k_g(T, c_p)` from the local EOS state.
+    #[inline]
+    pub const fn needs_state_properties(&self) -> bool {
+        matches!(self, Self::WakaoKagueiRealGas { .. })
+    }
+
+    /// Gas dynamic viscosity `μ_g(T)` [Pa·s] for Nusselt correlations
+    /// (returns `None` for [`Self::ConstantSurface`]).
+    #[inline]
+    pub fn mu_g_state(&self, t_g: f64) -> Option<f64> {
+        match *self {
+            Self::WakaoKaguei { mu_g, .. } | Self::Gunn { mu_g, .. } => Some(mu_g),
+            Self::WakaoKagueiRealGas { viscosity, .. } => Some(viscosity.mu(t_g.max(1.0))),
+            Self::ConstantSurface { .. } => None,
+        }
+    }
+
+    /// Gas thermal conductivity `k_g(T, c_p)` [W/(m·K)] for Nusselt
+    /// correlations (returns `None` for [`Self::ConstantSurface`]).
+    #[inline]
+    pub fn k_g_state(&self, t_g: f64, cp_g: f64) -> Option<f64> {
+        match *self {
+            Self::WakaoKaguei { k_g, .. } | Self::Gunn { k_g, .. } => Some(k_g),
+            Self::WakaoKagueiRealGas { viscosity, pr, .. } => {
+                let mu_g = viscosity.mu(t_g.max(1.0));
+                Some(thermal_conductivity_cp(mu_g, cp_g.max(1.0), Prandtl(pr)))
+            }
+            Self::ConstantSurface { .. } => None,
+        }
+    }
+
+    /// Superficial-velocity particle Reynolds number
+    /// `Re_p = ε · ρ_g · |u_g - u_s| · d_p / μ_g(T)` at local gas temperature
+    /// `t_g` \[K\] (returns `None` for [`Self::ConstantSurface`]).
+    #[inline]
+    pub fn reynolds_p_state(
+        &self,
+        rho_g: f64,
+        rel_speed: f64,
+        eps: f64,
+        t_g: f64,
+    ) -> Option<f64> {
+        match *self {
+            Self::WakaoKaguei { d_p, mu_g, .. } | Self::Gunn { d_p, mu_g, .. } => {
+                let re = (eps * rho_g * rel_speed * d_p / mu_g).max(0.0);
+                Some(if re < 1e-12 { 0.0 } else { re })
+            }
+            Self::WakaoKagueiRealGas { d_p, viscosity, .. } => {
+                let mu_g = viscosity.mu(t_g.max(1.0)).max(1.0e-30);
+                let re = (eps * rho_g * rel_speed * d_p / mu_g).max(0.0);
+                Some(if re < 1e-12 { 0.0 } else { re })
+            }
+            Self::ConstantSurface { .. } => None,
+        }
+    }
+
     /// Superficial-velocity particle Reynolds number
     /// `Re_p = ε · ρ_g · |u_g - u_s| · d_p / μ_g` (returns `None` for
     /// [`Self::ConstantSurface`]).
@@ -147,26 +245,26 @@ impl HeatTransferCorrelation {
     /// thermo-acoustic waves.
     #[inline]
     pub fn reynolds_p(&self, rho_g: f64, rel_speed: f64, eps: f64) -> Option<f64> {
-        match *self {
-            Self::WakaoKaguei { d_p, mu_g, .. } | Self::Gunn { d_p, mu_g, .. } => {
-                let re = (eps * rho_g * rel_speed * d_p / mu_g).max(0.0);
-                Some(if re < 1e-12 { 0.0 } else { re })
-            }
-            Self::ConstantSurface { .. } => None,
-        }
+        self.reynolds_p_state(rho_g, rel_speed, eps, REF_AIR_T_300K)
     }
 
-    /// Interphase Nusselt number `Nu = h_sf · d_p / k_g` (returns `None` for
-    /// [`Self::ConstantSurface`]).
+    /// Interphase Nusselt number `Nu = h_sf · d_p / k_g` at local gas
+    /// temperature `t_g` \[K\] (returns `None` for [`Self::ConstantSurface`]).
     #[inline]
-    pub fn nusselt(&self, rho_g: f64, rel_speed: f64, eps: f64) -> Option<f64> {
+    pub fn nusselt_state(
+        &self,
+        rho_g: f64,
+        rel_speed: f64,
+        eps: f64,
+        t_g: f64,
+    ) -> Option<f64> {
         match *self {
-            Self::WakaoKaguei { pr, .. } => {
-                let re_p = self.reynolds_p(rho_g, rel_speed, eps).unwrap();
+            Self::WakaoKaguei { pr, .. } | Self::WakaoKagueiRealGas { pr, .. } => {
+                let re_p = self.reynolds_p_state(rho_g, rel_speed, eps, t_g).unwrap();
                 Some(2.0 + 1.1 * re_p.powf(0.6) * pr.cbrt())
             }
             Self::Gunn { pr, .. } => {
-                let re_p = self.reynolds_p(rho_g, rel_speed, eps).unwrap();
+                let re_p = self.reynolds_p_state(rho_g, rel_speed, eps, t_g).unwrap();
                 let pr_13 = pr.cbrt();
                 let c1 = 7.0 - 10.0 * eps + 5.0 * eps * eps;
                 let c2 = 1.33 - 2.4 * eps + 1.2 * eps * eps;
@@ -176,19 +274,63 @@ impl HeatTransferCorrelation {
         }
     }
 
-    /// Volumetric heat-transfer coefficient per unit **solid** volume
-    /// `h_sf · a_s` [W/(m³_solid · K)].
+    /// Interphase Nusselt number `Nu = h_sf · d_p / k_g` (returns `None` for
+    /// [`Self::ConstantSurface`]).
     #[inline]
-    pub fn h_per_solid_vol(&self, rho_g: f64, rel_speed: f64, eps: f64) -> f64 {
+    pub fn nusselt(&self, rho_g: f64, rel_speed: f64, eps: f64) -> Option<f64> {
+        self.nusselt_state(rho_g, rel_speed, eps, REF_AIR_T_300K)
+    }
+
+    /// Volumetric heat-transfer coefficient per unit **solid** volume
+    /// `h_sf · a_s` [W/(m³_solid · K)] evaluated at the local gas state
+    /// `(ρ_g, |u_g - u_s|, ε, T_g, c_{p,g})`.
+    #[inline]
+    pub fn h_per_solid_vol_state(
+        &self,
+        rho_g: f64,
+        rel_speed: f64,
+        eps: f64,
+        t_g: f64,
+        cp_g: f64,
+    ) -> f64 {
         match *self {
             Self::WakaoKaguei { d_p, k_g, .. } | Self::Gunn { d_p, k_g, .. } => {
-                let nu = self.nusselt(rho_g, rel_speed, eps).unwrap();
+                let nu = self.nusselt_state(rho_g, rel_speed, eps, t_g).unwrap();
+                let h_sf = nu * k_g / d_p;
+                let a_s = 6.0 / d_p;
+                h_sf * a_s
+            }
+            Self::WakaoKagueiRealGas { d_p, .. } => {
+                let nu = self.nusselt_state(rho_g, rel_speed, eps, t_g).unwrap();
+                let k_g = self.k_g_state(t_g, cp_g).unwrap();
                 let h_sf = nu * k_g / d_p;
                 let a_s = 6.0 / d_p;
                 h_sf * a_s
             }
             Self::ConstantSurface { h_sf, a_s } => h_sf * a_s,
         }
+    }
+
+    /// Volumetric heat-transfer coefficient per unit **solid** volume
+    /// `h_sf · a_s` [W/(m³_solid · K)].
+    #[inline]
+    pub fn h_per_solid_vol(&self, rho_g: f64, rel_speed: f64, eps: f64) -> f64 {
+        self.h_per_solid_vol_state(rho_g, rel_speed, eps, REF_AIR_T_300K, REF_AIR_CP_300K)
+    }
+
+    /// Bulk volumetric heat-transfer coefficient `h_v = (1 - ε) · h_sf · a_s`
+    /// [W/(m³_bulk · K)] evaluated at the local gas state
+    /// `(ρ_g, |u_g - u_s|, ε, T_g, c_{p,g})`.
+    #[inline]
+    pub fn bulk_hv_state(
+        &self,
+        rho_g: f64,
+        rel_speed: f64,
+        eps: f64,
+        t_g: f64,
+        cp_g: f64,
+    ) -> f64 {
+        (1.0 - eps) * self.h_per_solid_vol_state(rho_g, rel_speed, eps, t_g, cp_g)
     }
 
     /// Bulk volumetric heat-transfer coefficient `h_v = (1 - ε) · h_sf · a_s`
@@ -273,12 +415,23 @@ impl InterphaseHeatTransfer {
     }
 }
 
-/// Per-cell volumetric gas energy source `S_{E,c}` [W/m³_bulk] deposited on
-/// `CfdNs` and added to `CfdState.rhs[c].rho_e` during `PostFlux`.
+/// Per-cell volumetric gas energy source `S_{E,c}` [W/m³_bulk] and
+/// cell-consistent deposited volumetric heat-transfer coefficient `h_{v,c}`
+/// [W/(m³_bulk·K)] deposited on `CfdNs`.
+///
+/// `s_e` is added to `CfdState.rhs[c].rho_e` during `PostFlux`, and `h_v` is
+/// consumed by [`point_implicit_ltne_pre_update_system`] during `PreUpdate` so
+/// the point-implicit LTNE Jacobian matches the exact deposited source stencil
+/// (including real-gas `k_g(T)`, interface sharpening, and low-`φ` redeposit
+/// sliver cells).
 #[derive(Clone, Debug, Default)]
 pub struct CfdEnergySourceField {
     /// Volumetric gas energy source `S_{E,c} = -(1/V_c) Σ_p w_{p,c} Q̇_{gs,p}` [W/m³].
     pub s_e: Vec<f64>,
+    /// Cell-consistent deposited volumetric heat-transfer coefficient
+    /// `h_{v,c} = (1/V_c) Σ_p w_{p,c} (h_sf · a_s)_p V_p` [W/(m³_bulk·K)],
+    /// deposited with the exact same stencil weights `w_{p,c}` as `s_e`.
+    pub h_v: Vec<f64>,
     /// Compensated sum `Σ_c V_c S_{E,c}` \[W\] over all local cells (equals
     /// `-total_q_watts` to floating-point round-off).
     pub total_s_e_watts: f64,
@@ -449,6 +602,8 @@ pub fn compute_interphase_heat_exchange_global_with_config(
     let n_total = mesh.n_cells_total();
     out_cfd_source.s_e.resize(n_total, 0.0);
     out_cfd_source.s_e.fill(0.0);
+    out_cfd_source.h_v.resize(n_total, 0.0);
+    out_cfd_source.h_v.fill(0.0);
 
     let n_pts = points.len();
     out_heat.point_indices.clear();
@@ -624,11 +779,13 @@ pub fn compute_interphase_heat_exchange_global_with_config(
             }
         }
 
-        // Pass 1: interpolate intrinsic gas state (rho, vel, T, eps) at point p.
+        // Pass 1: interpolate intrinsic gas state (rho, vel, T, eps, and optional c_p) at point p.
+        let need_cp = corr.needs_state_properties();
         let mut rho_g = 0.0;
         let mut vel_g = [0.0; 3];
         let mut t_g = 0.0;
         let mut eps_g = 0.0;
+        let mut cp_g = 0.0;
 
         for &(c, w) in &stencil_cells[..n_stencil] {
             if w == 0.0 {
@@ -643,6 +800,9 @@ pub fn compute_interphase_heat_exchange_global_with_config(
             vel_g[2] += w * prim.w;
             t_g += w * prim.t;
             eps_g += w * eps;
+            if need_cp {
+                cp_g += w * eos.cp_state(&u_intr);
+            }
         }
 
         let du = vel_g[0] - p.vel[0];
@@ -650,9 +810,10 @@ pub fn compute_interphase_heat_exchange_global_with_config(
         let dw = vel_g[2] - p.vel[2];
         let rel_speed = (du * du + dv * dv + dw * dw).sqrt();
 
-        let h_solid = corr.h_per_solid_vol(rho_g, rel_speed, eps_g);
+        let h_solid = corr.h_per_solid_vol_state(rho_g, rel_speed, eps_g, t_g, cp_g);
         let q_dot_solid = h_solid * (t_g - solid_temps[k]);
         let q_w = q_dot_solid * p.volume;
+        let hv_w = h_solid * p.volume;
 
         out_heat.q_dot_solid[k] = q_dot_solid;
         out_heat.q_watts[k] = q_w;
@@ -661,12 +822,15 @@ pub fn compute_interphase_heat_exchange_global_with_config(
         neumaier_add(&mut q_sum, &mut q_comp, q_w);
 
         // Pass 2: deposit equal-and-opposite volumetric source -Q_p * w_{p,c} / V_c
+        // and cell-consistent volumetric h_v = (h_solid * V_p) * w_{p,c} / V_c
         // onto CFD cells using the exact same stencil weights.
         for &(c, w) in &stencil_cells[..n_stencil] {
             if w == 0.0 {
                 continue;
             }
-            out_cfd_source.s_e[c] -= q_w * w / mesh.cell_volume(c);
+            let inv_vc = 1.0 / mesh.cell_volume(c);
+            out_cfd_source.s_e[c] -= q_w * w * inv_vc;
+            out_cfd_source.h_v[c] += hv_w * w * inv_vc;
         }
     }
 
@@ -1359,6 +1523,61 @@ pub fn compute_heat_exchange_all_stages_mpi_system(
 /// `MeshScheduleSet::PreUpdate`.
 pub const POINT_IMPLICIT_LTNE_PRE_UPDATE_LABEL: &str = "peri_cfd_point_implicit_ltne_pre_update";
 
+/// Compute the tangent isochoric specific heat `c_v = (∂e / ∂T)_ρ` [J/(kg·K)]
+/// at an intrinsic conserved state `u_intr` via central finite differences of
+/// `eos.temperature(&u)` at fixed density and velocity.
+///
+/// For calorically perfect (`IdealGas`) and thermally perfect
+/// (`ThermallyPerfectGas`) gases this matches `c_v(T) = c_p(T) - R`; for
+/// dissociating equilibrium real gases (`EquilibriumAir`) it captures the true
+/// local `(∂T / ∂e)_ρ^{-1}` slope (which is strictly smaller than `c_p / γ_s`
+/// whenever `(∂Z / ∂ρ)_T < 0`), preventing under-damped point-implicit LTNE
+/// updates and non-finite overshoot in high-enthalpy flows.
+#[inline]
+pub fn tangent_cv_state<E: Eos + ?Sized>(eos: &E, u_intr: &ConsVar) -> f64 {
+    let fallback = || {
+        let cp = eos.cp_state(u_intr);
+        let gamma = eos.gamma_state(u_intr).clamp(1.01, 3.0);
+        if cp.is_finite() && cp > 0.0 {
+            (cp / gamma).max(1.0)
+        } else {
+            717.0
+        }
+    };
+    let cv_fb = fallback();
+    if u_intr.rho <= 0.0 || !u_intr.rho.is_finite() || !u_intr.rho_e.is_finite() {
+        return cv_fb;
+    }
+    let e_int = (u_intr.rho_e - u_intr.kinetic_energy()) / u_intr.rho;
+    if e_int <= 0.0 || !e_int.is_finite() {
+        return cv_fb;
+    }
+    let de = (1.0e-4 * e_int).max(1.0).min(0.25 * e_int);
+    let d_rho_e = u_intr.rho * de;
+    let mut u_plus = *u_intr;
+    let mut u_minus = *u_intr;
+    u_plus.rho_e += d_rho_e;
+    u_minus.rho_e -= d_rho_e;
+    let t_plus = eos.temperature(&u_plus);
+    let t_minus = eos.temperature(&u_minus);
+    let dt = t_plus - t_minus;
+    if dt > 0.0 && dt.is_finite() {
+        let cv = (2.0 * de) / dt;
+        if cv.is_finite() && cv > 0.0 && cv <= 1.0e5 {
+            // Preserve exact bit-identical `cp / gamma` for calorically perfect
+            // ideal gases (avoiding O(1e-12) finite-difference cancellation noise
+            // in sensitive Krylov/Anderson trajectories) while retaining the
+            // full finite-difference tangent `(de/dT)_rho` whenever the EOS
+            // departs from `cp / gamma`.
+            if (cv - cv_fb).abs() <= 1.0e-9 * cv_fb {
+                return cv_fb;
+            }
+            return cv.max(1.0);
+        }
+    }
+    cv_fb
+}
+
 /// Apply the exact Sherman–Morrison rank-1 point-implicit LTNE operator fused
 /// with Weiss–Smith low-Mach preconditioning and dual-time BDF diagonal
 /// scaling to a cell's preconditioned conserved residual `rhs_in`.
@@ -1464,12 +1683,14 @@ pub fn apply_point_implicit_ltne_precond(
 /// Operates purely cell-locally in allocation-free SoA layout with no `f64`
 /// atomics, preserving exact MPI decomposition invariance and the exact
 /// steady / dual-time fixed point (`rhs == 0`).
+#[allow(clippy::too_many_arguments)]
 pub fn point_implicit_ltne_pre_update_system<M: FvMesh>(
     mesh: Res<M>,
     reg: Res<FieldRegistry>,
     eos: Res<EosResource>,
     solver: Res<SolverState>,
     heat_cfg: Res<HeatExchangeConfig>,
+    cfd_source: Option<Res<CfdEnergySourceField>>,
     qs_bufs: Option<Res<QuasiSteadySoaBuffers>>,
 ) {
     let mut state = reg.expect_mut::<CfdState>("CfdState not registered");
@@ -1517,15 +1738,29 @@ pub fn point_implicit_ltne_pre_update_system<M: FvMesh>(
         && qs_bufs
             .as_deref()
             .is_some_and(|b| b.dps_dt_diff.len() >= n_total);
+    let deposited_hv_slice = cfd_source
+        .as_deref()
+        .filter(|src| src.h_v.len() >= n_total)
+        .map(|src| src.h_v.as_slice());
 
     for c in 0..n_total {
         if !mesh.is_local_cell(c) {
             continue;
         }
         let eps = por.eps[c];
-        let phi = 1.0 - eps;
-        if phi <= 1.0e-12 || eps <= 1.0e-12 {
+        if eps <= 1.0e-12 || !eps.is_finite() {
             continue;
+        }
+        let deposited_hv = deposited_hv_slice.map(|s| s[c]);
+        if let Some(hv) = deposited_hv {
+            if hv <= 0.0 || !hv.is_finite() {
+                continue;
+            }
+        } else {
+            let phi = 1.0 - eps;
+            if phi <= 1.0e-12 {
+                continue;
+            }
         }
         let u_intr = state.u[c] * (1.0 / eps);
         if u_intr.rho <= 0.0 || !u_intr.rho.is_finite() {
@@ -1535,17 +1770,28 @@ pub fn point_implicit_ltne_pre_update_system<M: FvMesh>(
         if prim.t <= 0.0 || !prim.t.is_finite() {
             continue;
         }
-        let q2 = prim.u * prim.u + prim.v * prim.v + prim.w * prim.w;
-        let speed = q2.sqrt();
-        let h_v = heat_cfg.correlation.bulk_hv(prim.rho, speed, eps);
+        let h_v = match deposited_hv {
+            Some(hv) => hv,
+            None => {
+                let q2 = prim.u * prim.u + prim.v * prim.v + prim.w * prim.w;
+                let speed = q2.sqrt();
+                let cp_cell = if heat_cfg.correlation.needs_state_properties() {
+                    eos_ref.cp_state(&u_intr)
+                } else {
+                    0.0
+                };
+                heat_cfg
+                    .correlation
+                    .bulk_hv_state(prim.rho, speed, eps, prim.t, cp_cell)
+            }
+        };
         if h_v <= 0.0 || !h_v.is_finite() {
             continue;
         }
-        // Intrinsic volumetric heat capacity rho * c_v from EOS state (exact for
-        // calorically perfect, thermally perfect, and equilibrium real gases).
-        let cp_cell = eos_ref.cp_state(&u_intr);
-        let gamma_cell = eos_ref.gamma_state(&u_intr).clamp(1.01, 3.0);
-        let cv_cell = (cp_cell / gamma_cell).max(1.0);
+        // Tangent isochoric specific heat c_v = (de/dT)_rho from EOS state
+        // (exact for calorically perfect, thermally perfect, and dissociating
+        // equilibrium real gases where c_p / gamma_s > (de/dT)_rho).
+        let cv_cell = tangent_cv_state(eos_ref, &u_intr);
         let rho_cv = prim.rho * cv_cell;
         let denom_cap = (eps * rho_cv).max(1.0e-30);
 
@@ -1590,16 +1836,32 @@ pub fn point_implicit_ltne_pre_update_system<M: FvMesh>(
             beta_eff_sq,
             sigma,
         );
-        // Positivity-preserving under-relaxation for extreme cold-to-hot
-        // isobaric Weiss-Smith jumps (where linearized `d(rho)/rho = -dT/T`
-        // would drop bulk density below 0.5 * rho in a single pseudo-step).
-        // Multiplying by a strictly positive scalar preserves the exact
-        // fixed point (`rhs == 0`) and MPI decomposition invariance.
+        // Positivity-preserving under-relaxation for extreme jumps and low-phi
+        // redeposit sliver cells: ensure a single stage cannot drop bulk
+        // density below 50% of its current positive value or drop bulk total
+        // energy by more than 50% of the current bulk internal energy.
+        // We intentionally do NOT form a trial kinetic energy from
+        // `rhs_new.rho_u/v/w` here because `PointImplicitDragPrecondPlugin`
+        // runs after `PointImplicitLtnePlugin` in `PreUpdate`, so momentum
+        // residuals may still carry un-preconditioned stiff Darcy drag.
+        // Multiplying by a strictly positive scalar preserves the exact fixed
+        // point (`rhs == 0`) and exact MPI decomposition invariance.
+        let u_bulk = state.u[c];
         let drho_step = dt * rhs_new.rho;
-        let rho_bulk = state.u[c].rho;
+        let rho_bulk = u_bulk.rho;
         if drho_step < -0.5 * rho_bulk {
             let relax = (0.5 * rho_bulk) / (-drho_step);
             rhs_new = rhs_new * relax;
+        }
+        let e_int_bulk = u_bulk.rho_e - u_bulk.kinetic_energy();
+        if e_int_bulk > 0.0 && e_int_bulk.is_finite() {
+            let de_step = dt * rhs_new.rho_e;
+            if !de_step.is_finite() {
+                rhs_new = rhs_new * 1.0e-6;
+            } else if de_step < -0.5 * e_int_bulk {
+                let relax_e = ((0.5 * e_int_bulk) / (-de_step)).clamp(1.0e-6, 1.0);
+                rhs_new = rhs_new * relax_e;
+            }
         }
         state.rhs[c] = rhs_new;
     }
