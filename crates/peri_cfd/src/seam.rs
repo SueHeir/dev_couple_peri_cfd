@@ -1186,8 +1186,68 @@ mod mpi_routing {
         }
     }
 
+    /// Recycle the heap allocation of an (empty) `SendRecvOp` vector across
+    /// borrow lifetimes.
+    ///
+    /// The vector is cleared first, so the `map` closure never runs; the
+    /// standard library's in-place `collect` then reuses the existing buffer
+    /// because source and target element types differ only by lifetime (same
+    /// size and alignment). This lets the reverse-reduction hot path keep its
+    /// per-peer op list in [`MpiCouplingBuffers`] without per-call heap
+    /// allocation and without `unsafe`.
+    fn recycle_send_recv_ops<'a, 'b>(mut ops: Vec<SendRecvOp<'a>>) -> Vec<SendRecvOp<'b>> {
+        ops.clear();
+        ops.into_iter()
+            .map(|_| -> SendRecvOp<'b> { unreachable!("ops vector was cleared") })
+            .collect()
+    }
+
+    /// Reusable, lifetime-erased storage for the per-peer `SendRecvOp` list of
+    /// the sparse reverse reduction (always empty between calls; only its
+    /// capacity is retained).
+    #[derive(Default)]
+    pub(crate) struct ReverseOpsStore(Vec<SendRecvOp<'static>>);
+
+    impl Clone for ReverseOpsStore {
+        /// Capacity is a cache, not state: clones start empty.
+        fn clone(&self) -> Self {
+            Self::default()
+        }
+    }
+
+    impl std::fmt::Debug for ReverseOpsStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("ReverseOpsStore")
+                .field("capacity", &self.0.capacity())
+                .finish()
+        }
+    }
+
+    /// Bit-exact, order-independent minimum used by
+    /// [`MpiCouplingBuffers::reverse_reduce_min_f64`].
+    ///
+    /// Orders `-0.0 < +0.0` and propagates NaN (any NaN copy yields NaN), so
+    /// for non-NaN inputs the result is a pure function of the multiset of
+    /// routed copies and therefore bit-identical under any rank decomposition
+    /// (plain `f64::min` may return either signed zero on a tie, and silently
+    /// drops NaN).
+    #[inline(always)]
+    fn min_f64_total(acc: f64, x: f64) -> f64 {
+        if acc.is_nan() || x.is_nan() {
+            f64::NAN
+        } else if x < acc || (x == acc && x.is_sign_negative()) {
+            x
+        } else {
+            acc
+        }
+    }
+
     /// Core allocation-free sparse reverse scatter-reduce of `stride` `f64`s
     /// per routed point back to owning PD ranks in deterministic CFD-rank order.
+    ///
+    /// Every owned slot starts at `identity` and each routed copy is folded in
+    /// with `combine(acc, copy)`, visiting source CFD ranks in ascending order
+    /// (`identity = 0.0`, `combine = +` reproduces the historical sum exactly).
     #[allow(clippy::too_many_arguments)]
     fn reverse_reduce_slices(
         num_ranks: usize,
@@ -1199,19 +1259,25 @@ mod mpi_routing {
         recv_counts: &[usize],
         recv_displs: &[usize],
         recv_flat: &mut Vec<f64>,
+        ops_store: &mut ReverseOpsStore,
         comm: &dyn CommBackend,
         stride: usize,
         routed_partials: &[f64],
         owned_reduced_out: &mut [f64],
+        identity: f64,
+        combine: impl Fn(f64, f64) -> f64,
     ) {
         if stride == 0 {
             return;
         }
         let size = num_ranks.max(1);
         let rank = local_rank;
-        owned_reduced_out.fill(0.0);
+
+        owned_reduced_out.fill(identity);
 
         if size <= 1 {
+            // One rank: every owned point is its own single routed copy, and a
+            // reduction over one copy is that copy (bit-for-bit, for any op).
             let n = local_count * stride;
             if n > 0 {
                 owned_reduced_out.copy_from_slice(&routed_partials[..n]);
@@ -1222,7 +1288,8 @@ mod mpi_routing {
         let total_send = send_point_indices.len();
         recv_flat.resize(total_send * stride, 0.0);
         {
-            let mut ops = Vec::with_capacity(size.saturating_sub(1));
+            let mut ops: Vec<SendRecvOp<'_>> =
+                recycle_send_recv_ops(std::mem::take(&mut ops_store.0));
             let mut recv_rest = recv_flat.as_mut_slice();
             for r in 0..size {
                 let sc = send_counts[r];
@@ -1256,9 +1323,10 @@ mod mpi_routing {
             if !ops.is_empty() {
                 comm.sendrecv_batch_f64_into(&mut ops);
             }
+            ops_store.0 = recycle_send_recv_ops(ops);
         }
 
-        // Sum contributions from overlapping CFD ranks in deterministic rank order.
+        // Fold contributions from overlapping CFD ranks in deterministic rank order.
         for r in 0..size {
             let d = send_displs[r];
             let c = send_counts[r];
@@ -1267,7 +1335,8 @@ mod mpi_routing {
                 let src_off = (d + j) * stride;
                 let dst_off = k * stride;
                 for m in 0..stride {
-                    owned_reduced_out[dst_off + m] += recv_flat[src_off + m];
+                    owned_reduced_out[dst_off + m] =
+                        combine(owned_reduced_out[dst_off + m], recv_flat[src_off + m]);
                 }
             }
         }
@@ -1372,6 +1441,8 @@ mod mpi_routing {
         box_recv_flat: Vec<f64>,
         send_flat: Vec<f64>,
         recv_flat: Vec<f64>,
+        /// Recycled per-peer op list for the sparse reverse reductions.
+        reverse_ops: ReverseOpsStore,
         partial_soa: Vec<f64>,
         owned_reduced_soa: Vec<f64>,
         owned_closure_flat: Vec<f64>,
@@ -1946,10 +2017,94 @@ mod mpi_routing {
                 &self.recv_counts,
                 &self.recv_displs,
                 &mut self.recv_flat,
+                &mut self.reverse_ops,
                 comm,
                 stride,
                 routed_partials,
                 owned_reduced_out,
+                0.0,
+                |acc, x| acc + x,
+            );
+        }
+
+        /// Sparse reverse min-reduction of `stride` `f64`s per routed point:
+        /// every owning PD rank receives, per owned point and component, the
+        /// minimum over all routed copies of that point (one copy per CFD rank
+        /// whose subdomain the point's stencil overlaps).
+        ///
+        /// Same routing, argument layout and panics as
+        /// [`Self::reverse_reduce_f64`]; only the combine step differs. This
+        /// replaces the "one `(flag, value)` slot pair per rank in a
+        /// `2 * n_ranks` stride, then sum" encoding, which costs `O(n_ranks)`
+        /// traffic per point, with an `O(1)`-per-point native min.
+        ///
+        /// Semantics, chosen so the result is **bit-identical under any rank
+        /// decomposition** (min is exact and associative; source ranks are
+        /// still folded in ascending order):
+        /// - `-0.0` is treated as smaller than `+0.0` on a tie;
+        /// - any NaN copy makes the result NaN (it is never silently dropped);
+        /// - an owned point with no routed copy (possible only with more than
+        ///   one rank, when its stencil overlaps no CFD subdomain) yields
+        ///   `f64::INFINITY`, the identity of min. With one rank every owned
+        ///   point is its own single copy and is returned unchanged.
+        ///
+        /// Allocation-free once the internal receive buffer and op list have
+        /// been sized by a first call (the communicator backend may still
+        /// allocate internally).
+        ///
+        /// # Panics
+        ///
+        /// Panics if `routed_partials.len() != self.routed_point_count() * stride`,
+        /// `owned_min_out.len() != self.local_point_count() * stride`, or the
+        /// communicator size does not match the rank count recorded at the last
+        /// [`Self::sync_points`].
+        pub fn reverse_reduce_min_f64(
+            &mut self,
+            comm: &dyn CommBackend,
+            stride: usize,
+            routed_partials: &[f64],
+            owned_min_out: &mut [f64],
+        ) {
+            assert_eq!(
+                routed_partials.len(),
+                self.global_points.len() * stride,
+                "routed_partials length ({}) must equal routed_point_count ({}) * stride ({stride})",
+                routed_partials.len(),
+                self.global_points.len(),
+            );
+            assert_eq!(
+                owned_min_out.len(),
+                self.local_count * stride,
+                "owned_min_out length ({}) must equal local_point_count ({}) * stride ({stride})",
+                owned_min_out.len(),
+                self.local_count,
+            );
+            if self.points_synced {
+                assert_eq!(
+                    comm.size().max(1) as usize,
+                    self.num_ranks,
+                    "communicator size ({}) must match synced rank count ({})",
+                    comm.size().max(1),
+                    self.num_ranks,
+                );
+            }
+            reverse_reduce_slices(
+                self.num_ranks,
+                self.local_rank,
+                self.local_count,
+                &self.send_counts,
+                &self.send_displs,
+                &self.send_point_indices,
+                &self.recv_counts,
+                &self.recv_displs,
+                &mut self.recv_flat,
+                &mut self.reverse_ops,
+                comm,
+                stride,
+                routed_partials,
+                owned_min_out,
+                f64::INFINITY,
+                min_f64_total,
             );
         }
 
@@ -1988,10 +2143,13 @@ mod mpi_routing {
                 &self.recv_counts,
                 &self.recv_displs,
                 &mut self.recv_flat,
+                &mut self.reverse_ops,
                 comm,
                 stride,
                 &self.partial_soa[..n_routed * stride],
                 &mut self.owned_reduced_soa[..self.local_count * stride],
+                0.0,
+                |acc, x| acc + x,
             );
         }
 
