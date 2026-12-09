@@ -4834,6 +4834,10 @@ impl Plugin for DarcyForchheimerPlugin {
                 MeshScheduleSet::PreFlux,
             );
             app.add_update_system(
+                crate::seam::record_drag_sharpening_mpi_system,
+                MeshScheduleSet::PreFlux,
+            );
+            app.add_update_system(
                 crate::seam::darcy_forchheimer_source_mpi_system,
                 MeshScheduleSet::PostFlux,
             );

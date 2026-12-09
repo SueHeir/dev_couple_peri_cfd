@@ -1043,10 +1043,16 @@ pub fn couple_peri_cfd_multirate(
         cfd.add_resource(permeability.unwrap_or_default());
         cfd.add_resource(InterphaseForceField::default());
         #[cfg(feature = "mpi-routing")]
-        cfd.add_update_system(
-            darcy_forchheimer_source_mpi_system,
-            MeshScheduleSet::PostFlux,
-        );
+        {
+            cfd.add_update_system(
+                crate::seam::record_drag_sharpening_mpi_system,
+                MeshScheduleSet::PreFlux,
+            );
+            cfd.add_update_system(
+                darcy_forchheimer_source_mpi_system,
+                MeshScheduleSet::PostFlux,
+            );
+        }
         #[cfg(not(feature = "mpi-routing"))]
         cfd.add_update_system(darcy_forchheimer_source_system, MeshScheduleSet::PostFlux);
     }
