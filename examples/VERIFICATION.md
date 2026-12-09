@@ -757,7 +757,7 @@ printed values on the two platforms.
 | `plenum_correction_without_carry_outside_stable_envelope_is_rejected` | carry off, `ω = 0.5`, `K = 0` | panics before the first substep | `should_panic` | **PASS** |
 | `small_cutoff_plenum_p10000_path_conductance_4_of_4_at_darcy_balance` (unchanged) | carry on, path step, `ω = 0.5`, `K = 0` | 4/4, `[46350, 240, 160, 160]`, ratio `0.981`, mismatch `3.0–3.1 %` | unchanged | **PASS** |
 | `small_cutoff_plenum_p10000_path_step_fills_plenum_half_cell_step_does_not` (unchanged) | carry on, 500 substeps | path ratio `0.941`, `p_up = 10560.1 Pa`; half-cell ratio `2.385`, `p_up = 10179.8 Pa` | unchanged | **PASS** |
-| `f3_mpi_weiss_smith_sstar_and_lts_ratio`, `mpirun -np 1/2/4` (Macs) | adds `fixed_400_plenum_path_nocarry_k20_parity` (carry off, `ω = 0.05`, `K = 20`) to the existing per-stage, windowed and half-cell plenum cases | __MPI__ | the test's existing tolerances (`1e-10` fixed-substep parity) | __MPI_VERDICT__ |
+| `f3_mpi_weiss_smith_sstar_and_lts_ratio`, `mpirun -np 1/2/4` (Macs) | adds `fixed_400_plenum_path_nocarry_k20_parity` (carry off, `ω = 0.05`, `K = 20`) to the existing per-stage, windowed and half-cell plenum cases | np = 1: `rc = 0`, all 8 cases pass, no-carry case `max_u_rel = 0`. np = 2: `rc = 0`, no-carry case `max_u_rel = 1.97e-12`, `G_path = 2.260746e-10`, 10 CG iterations and `δp = 1.861 Pa`, all identical to serial. np = 4: started on mini-1 but did not finish within the goal time budget (both Macs saturated by other jobs); killed, result withheld. The previous attempt measured np = 4 for the carry-on cases (`max_u_rel <= 7.4e-13`). | the test's existing tolerances (`1e-10` fixed-substep parity) | **PASS** at np = 1, 2; np = 4 **WITHHELD** |
 
 Envelope sweep, carry off, path step (`plenum_rung_explore`, `LADDER_CARRY=0`, Macs):
 
@@ -767,7 +767,13 @@ Envelope sweep, carry off, path step (`plenum_rung_explore`, `LADDER_CARRY=0`, M
 | 0.2 | 0/4 | 0/4 | 0/4 | 0/4 |
 | 0.5 | 0/4 | 0/4 | 0/4 | 0/4 |
 
-__EXTRA__
+Goal command, carry off (Macs, mini-2):
+`LADDER_P=10000 LADDER_CFG=pstar:4:0 LADDER_PLENUM=0.05 LADDER_PLENUM_K=20 LADDER_BAL=1 cargo test --release -p peri_cfd --test weiss_smith_sstar_and_lts_ratio_tests ladder_history_explore -- --ignored --nocapture`
+converges in chunk 9 (10 000-substep chunks), at Darcy ratio `1.016` and
+mismatch `0.58 %`. Without `LADDER_PLENUM` it is still unconverged after
+18 chunks (180 000 substeps): residual `4.2e-6`, `p_up = 10000.36 Pa`
+(plenum not filled, ratio `0.02`). `ladder_explore` with the same env vars
+(4 macro steps): path 4/4 `[92610, 1390, 2470, 2180]`; `LADDER_HALF=1` 1/4.
 
 **Honest read.** The path conductance is what moves the 10 kPa rung from 0/4
 to 4/4 without the carry. The half-cell denominator in the same command
