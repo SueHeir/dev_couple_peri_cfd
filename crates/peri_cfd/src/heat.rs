@@ -1514,6 +1514,12 @@ pub fn compute_heat_exchange_all_stages_system(
 /// so the `RkStage::First` thermal sync keeps `MpiCouplingBuffers` current for
 /// all stages while reusing all SoA scratch buffers without per-stage heap
 /// allocations or `f64` atomics.
+///
+/// Like its serial twin [`compute_heat_exchange_all_stages_system`], it honours
+/// an optional [`InterfaceSharpeningConfig`] resource (`phi_threshold` and
+/// `surface_only_heat_exchange`), with the stencil weights `W_s,p` / `W_i,p`
+/// reduced across rank cuts by
+/// `crate::seam::compute_interphase_heat_exchange_mpi_with_config`.
 #[cfg(feature = "mpi-routing")]
 #[allow(clippy::too_many_arguments)]
 pub fn compute_heat_exchange_all_stages_mpi_system(
@@ -1523,6 +1529,7 @@ pub fn compute_heat_exchange_all_stages_mpi_system(
     por_cfg: Res<PorosityConfig>,
     heat_cfg: Res<HeatExchangeConfig>,
     comm: Res<grass_mpi::CommResource>,
+    sharpening: Option<Res<InterfaceSharpeningConfig>>,
     mut mpi_bufs: ResMut<crate::seam::MpiCouplingBuffers>,
     mut out_heat: ResMut<InterphaseHeatTransfer>,
     mut out_cfd_source: ResMut<CfdEnergySourceField>,
@@ -1533,7 +1540,8 @@ pub fn compute_heat_exchange_all_stages_mpi_system(
         .global_grid
         .clone()
         .unwrap_or_else(|| GlobalUniformGrid::from_serial_mesh(&mesh));
-    crate::seam::compute_interphase_heat_exchange_mpi(
+    let sharp = sharpening.map_or(InterfaceSharpeningConfig::DISABLED, |s| *s);
+    crate::seam::compute_interphase_heat_exchange_mpi_with_config(
         &mesh,
         &global,
         &state,
@@ -1541,6 +1549,7 @@ pub fn compute_heat_exchange_all_stages_mpi_system(
         &*eos.0,
         *por_cfg,
         &heat_cfg.correlation,
+        sharp,
         comm.0.as_ref(),
         &mut mpi_bufs,
         &mut out_heat,
