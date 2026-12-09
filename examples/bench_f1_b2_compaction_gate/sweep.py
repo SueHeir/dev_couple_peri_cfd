@@ -6,13 +6,8 @@ import pathlib
 import subprocess
 import sys
 
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-
 HERE = pathlib.Path(__file__).resolve().parent
 PLOTS = HERE / "plots"
-PLOTS.mkdir(parents=True, exist_ok=True)
 
 
 def run_or_read():
@@ -167,6 +162,44 @@ def main():
     if mms_neg_64_e < 50.0 * mms_pos_64_e:
         failures.append(f"TRANSIENT_MMS neg_control={mms_neg_64_e:.3e} vs pos={mms_pos_64_e:.3e}")
 
+    # Plots are a by-product; the verdict above must not depend on them. The
+    # Mac minis and the local box have no matplotlib in their system python,
+    # and a top-level import used to kill the sweep before anything was gated.
+    try:
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    except ImportError as exc:
+        plt = None
+        plot_note = f"SKIPPED ({exc}; gate verdict unaffected)"
+    else:
+        plot_note = f"written to {PLOTS}"
+
+    if plt is not None:
+        _plot(plt, aliasing, interp, b2_i, ord_p, ord_gp, compaction_on, compaction_off,
+              rk3_ord, mms_on, mms_off, mms_ord_r, mms_ord_m, mms_ord_e)
+
+    print("=== bench_f1_b2_compaction_gate summary ===")
+    print(f"B2 deform max vol err : {max_deform_err:.3e} (clamped={max_clamped})")
+    print(f"B2 decomp max vol err : {max_decomp_vol:.3e}, max |dphi|={max_phi_diff:.3e}")
+    print(f"B2 adjoint err        : {max_adj_err:.3e}")
+    print(f"B2 interp L2 orders   : p={ord_p:.3f}, u={ord_u:.3f}, grad_p={ord_gp:.3f}")
+    print(f"Aliasing RMS max      : trilinear={max_rms_tri:.3e}, B2={max_rms_b2:.3e} ({suppression:.1f}x reduction)")
+    print(f"Compaction ODE (RK3)  : order={rk3_ord:.3f}, finest p/T/s err={finest_p_err:.3e}/{finest_t_err:.3e}/{finest_s_err:.3e}, neg_ctrl p_err={neg_p_err:.3e}")
+    print(f"Transient MMS orders  : rho={mms_ord_r:.3f}, rhou={mms_ord_m:.3f}, rhoE={mms_ord_e:.3f}, neg_ctrl={mms_neg_64_e:.3e} vs pos={mms_pos_64_e:.3e}")
+    print(f"Plots                 : {plot_note}")
+
+    if failures:
+        print("GATE STATUS: FAIL")
+        for f in failures:
+            print(f"  - {f}")
+        sys.exit(1)
+    print("GATE STATUS: PASS")
+
+
+def _plot(plt, aliasing, interp, b2_i, ord_p, ord_gp, compaction_on, compaction_off,
+          rk3_ord, mms_on, mms_off, mms_ord_r, mms_ord_m, mms_ord_e):
+    PLOTS.mkdir(parents=True, exist_ok=True)
     # ── Plot 1: B2 aliasing suppression & interpolation convergence ──
     fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.4))
     ax = axes[0]
@@ -185,7 +218,7 @@ def main():
 
     ax = axes[1]
     ns = [r[0] for r in b2_i]
-    ax.loglog(ns, [r[1] for r in interp["trilinear"]], "^--", label="Trilinear $p$")
+    ax.loglog([r[0] for r in interp["trilinear"]], [r[1] for r in interp["trilinear"]], "^--", label="Trilinear $p$")
     ax.loglog(ns, [r[1] for r in b2_i], "o-", label=f"B2 $p$ (ord {ord_p:.2f})")
     ax.loglog(ns, [r[3] for r in b2_i], "s-", label=f"B2 $\\nabla p$ (ord {ord_gp:.2f})")
     ref = [b2_i[0][1] * (ns[0] / n) ** 2 for n in ns]
@@ -230,23 +263,6 @@ def main():
     fig.tight_layout()
     fig.savefig(PLOTS / "compaction_work_convergence.png", dpi=150)
     plt.close(fig)
-
-    print("=== bench_f1_b2_compaction_gate summary ===")
-    print(f"B2 deform max vol err : {max_deform_err:.3e} (clamped={max_clamped})")
-    print(f"B2 decomp max vol err : {max_decomp_vol:.3e}, max |dphi|={max_phi_diff:.3e}")
-    print(f"B2 adjoint err        : {max_adj_err:.3e}")
-    print(f"B2 interp L2 orders   : p={ord_p:.3f}, u={ord_u:.3f}, grad_p={ord_gp:.3f}")
-    print(f"Aliasing RMS max      : trilinear={max_rms_tri:.3e}, B2={max_rms_b2:.3e} ({suppression:.1f}x reduction)")
-    print(f"Compaction ODE (RK3)  : order={rk3_ord:.3f}, finest p/T/s err={finest_p_err:.3e}/{finest_t_err:.3e}/{finest_s_err:.3e}, neg_ctrl p_err={neg_p_err:.3e}")
-    print(f"Transient MMS orders  : rho={mms_ord_r:.3f}, rhou={mms_ord_m:.3f}, rhoE={mms_ord_e:.3f}, neg_ctrl={mms_neg_64_e:.3e} vs pos={mms_pos_64_e:.3e}")
-
-    if failures:
-        print("GATE STATUS: FAIL")
-        for f in failures:
-            print(f"  - {f}")
-        sys.exit(1)
-    print("GATE STATUS: PASS")
-
 
 if __name__ == "__main__":
     main()
