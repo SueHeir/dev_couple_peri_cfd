@@ -581,3 +581,59 @@ host, not across hosts. The `grass` substrate finding recorded in the section
 above still holds: `MpiCommBackend::sendrecv_batch_f64_into` allocates `5` times
 per batch per rank with links, so a quasi-steady MPI stage is still not
 allocation-free end to end. That code is in `grass` and is not changed here.
+## Convergence Criterion — Opt-In Physical Steadiness for the Quasi-Steady Driver (`QuasiSteadyPhysicalConvergence`)
+
+**What changed.** By default `QuasiSteady` mode stops when the normalised L2
+residual and the per-step state change meet their tolerances. A slow
+reservoir-filling mode can meet that test far from steady state, and on a cold
+first macro step it can stop before any pressure difference has formed. A new
+CFD-App resource, `QuasiSteadyPhysicalConvergence`, makes the driver also
+require three things at the same check:
+
+1. The solver's own MUSCL + Riemann face mass fluxes at the up- and downstream
+   control-volume faces agree to `≤ 1e-3` and changed by `≤ 1e-4` since the
+   last check.
+2. The pressure spread `Δp = p_max − p_min` has stopped changing (`≤ 1e-4`
+   relative).
+3. On the first macro step only, `Δp / p_max ≥ 1e-6`.
+
+The criterion is opt-in. Its pressure extrema and fluxes are all-reduced
+across ranks. It does not apply in `DualTime` mode, where a physical step is a
+transient. Every report now also records:
+
+- `residual_criterion_met_at`: where the residual test alone would have
+  stopped;
+- `physical_refusals`;
+- `headroom_exceeded`: a soft check, which also prints a warning on rank 0,
+  set when a step needs more than half of `max_substeps`.
+
+| Check | Evidence | Result | Band | Status |
+|---|---|---|---|---|
+| `crates/peri_cfd/tests/qs_physical_convergence_tests.rs`: cold start from rest, 1-D DF channel (`N_x = 40`, inlet plenum + slab), loose residual tolerances (`rel 0.2`) | Regression (`mini-2`, `--release`) | Residual test alone stops at `275` substeps. At that point the face-flux mismatch is `14.0%` and the slab `Δp = 3573 Pa` against the compressible DF integral's `3214 Pa` (`+11%`), so this is **false convergence**. With the criterion: `403` refusals, stop at `10,350`, mismatch `8.1e-4`, `Δp = 2634` against `2601 Pa` (`1.3%`). The warm step 2 converges faster | mismatch `≤ 1e-3`; DF `≤ 2%` | **PASS** |
+| Same file: gas at rest, no inflow | Regression | `Δp`-change check alone converges at `50` substeps (`Δp/p = 1.1e-15`). Adding the first-step guard refuses all `400` substeps (`17` refusals), and step 2 then converges | refuse on step 1; accept on step 2 | **PASS** |
+| Same file: disabled criterion and headroom | Regression | `disabled()` gives the same `substeps` and the same `final_residual_l2` / `final_state_change_l2` bits as no resource. A cap `1.25×` the converged count sets `headroom_exceeded` | bit-identical | **PASS** |
+| `f2_mpi_quasi_steady_advance` with `QS_PHYSICAL=1`, `mpirun -np 1/2/4` (`mini-2`) | Decomposition invariance | Every rank exits on the same substep as the serial oracle with the criterion active. `quasi_steady_ws` `1300` (`0` refusals). `quasi_steady_ws_aa`: residual test at `900`, `4` refusals, exit `1000` at every `np`. Final mismatch `4.8e-6` (serial) and `4.5e-6`/`4.6e-6` (`np = 2/4`). The existing state-vs-oracle checks pass. `QS_PHYSICAL=0` runs are unchanged | identical exit step; existing state band | **PASS** |
+| Full `cargo test --release -p peri_cfd -- --test-threads=1` (`mini-1`) | Regression | `245` passed, `0` failed | all pass | **PASS** |
+
+**Ladder audit: which rows had passed only through false convergence.** Every
+quasi-steady ladder on `main` was re-run on the Macs with and without the
+criterion. Bands are unchanged. The audit logs are committed under
+`examples/bench_f2_quasi_steady_advance/audit/` and
+`examples/bench_multirate_long_duration/audit/`.
+
+| Ladder | Rows | Finding | Gates |
+|---|---|---|---|
+| `bench_f2_quasi_steady_advance` Gate 1a/1c (`QuasiSteady`) | 5 ratios + 3 grids | The residual test stopped one check (`25` substeps) early on each cold and warm step: cold `2,800 → 2,825`, vs RK3 `1.36e-4 → 8.82e-5` | PASS both; **no** false-convergence pass |
+| `bench_f2_quasi_steady_advance` Gate 2 LTNE (`QuasiSteady`) | `100×/1000×/10^4×` | On every warm macro step the residual test stopped while the flux mismatch was `> 1e-3` (`≈ 3` refusals per step; mean substeps `10.2 → ≈ 46`). The solid-steady march absorbs this: `L2(T_g) 9.951e-4 → 9.960e-4` | PASS both; **no** false-convergence pass. The "10.2 substeps/step" figure is residual-only |
+| `bench_f2_quasi_steady_advance` Gates 1b, 1d, 3 | `DualTime` / negative control | Criterion not applicable / still unconverged | PASS both |
+| `bench_multirate_long_duration` initial `QuasiSteady` gas relax (Gate 6 serial, Gate 7 `np = 1/2/4`) | 7 + 7 relaxes | `0` refusals; the residual stop is the physical stop (mismatch `≤ 2.5e-5`) | all 7 gates PASS |
+| `weiss_smith_flux_and_ltne_dt_diff_tests` step-1 `p_out = 1/3/10 kPa` | 3 | `DualTime BDF2`, so the criterion does not apply. `2000/2500/1500` of `12000` substeps, no headroom flag | PASS |
+
+**Where this is weak.** None of the ladders on `main` contains the
+low-pressure plenum-filling case that motivated this change. That ladder
+(`weiss_smith_sstar_and_lts_ratio_tests::ladder_history_explore`) lives on an
+unmerged branch, so the defect is evidenced here only by the new regression
+test. The first-step `Δp` guard is a heuristic: a through-flow problem whose
+true `Δp/p` is below `1e-6` would need a smaller threshold. The criterion
+covers axis-aligned through-flow only (one `OpenChannelCvSpec`). Multi-inlet
+geometries would need several control volumes.

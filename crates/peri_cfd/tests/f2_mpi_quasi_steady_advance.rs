@@ -221,6 +221,20 @@ fn verify_mode(
             "{label} step={macro_step}: serial oracle did not converge: {rep_ser:?}"
         );
 
+        if rank == 0 {
+            eprintln!(
+                "QS_REPORT,{label},np={size},step={macro_step},substeps={},residual_met_at={:?},refusals={},imbalance={:.6e},dp_rel={:.6e},serial_substeps={},serial_refusals={},serial_imbalance={:.6e}",
+                rep_mpi.substeps,
+                rep_mpi.residual_criterion_met_at,
+                rep_mpi.physical_refusals,
+                rep_mpi.mass_flux_rel_imbalance,
+                rep_mpi.pressure_spread_rel,
+                rep_ser.substeps,
+                rep_ser.physical_refusals,
+                rep_ser.mass_flux_rel_imbalance,
+            );
+        }
+
         // 1. Identical convergence exit step across all MPI ranks.
         let min_steps = comm.all_reduce_min_f64(rep_mpi.substeps as f64).round() as usize;
         let max_steps = (-comm.all_reduce_min_f64(-(rep_mpi.substeps as f64))).round() as usize;

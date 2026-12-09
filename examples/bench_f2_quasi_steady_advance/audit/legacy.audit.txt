@@ -1,0 +1,15 @@
+AUDIT,df,QuasiSteady,nx=80,dt_solid=1.121450e-5,max_substeps=25000,physical=0,macro_steps=2,unconverged=0,residual_only_early=0,refusals=0,headroom_exceeded=0,max_imbalance=0.000e0,first_step_dp_rel=NaN
+AUDIT,df,QuasiSteady,nx=80,dt_solid=1.121450e-4,max_substeps=25000,physical=0,macro_steps=2,unconverged=0,residual_only_early=0,refusals=0,headroom_exceeded=0,max_imbalance=0.000e0,first_step_dp_rel=NaN
+AUDIT,df,QuasiSteady,nx=80,dt_solid=1.121450e-3,max_substeps=25000,physical=0,macro_steps=2,unconverged=0,residual_only_early=0,refusals=0,headroom_exceeded=0,max_imbalance=0.000e0,first_step_dp_rel=NaN
+AUDIT,df,QuasiSteady,nx=80,dt_solid=1.121450e-2,max_substeps=25000,physical=0,macro_steps=2,unconverged=0,residual_only_early=0,refusals=0,headroom_exceeded=0,max_imbalance=0.000e0,first_step_dp_rel=NaN
+AUDIT,df,QuasiSteady,nx=80,dt_solid=1.121450e-1,max_substeps=25000,physical=0,macro_steps=2,unconverged=0,residual_only_early=0,refusals=0,headroom_exceeded=0,max_imbalance=0.000e0,first_step_dp_rel=NaN
+AUDIT,df,DualTime { order: Bdf2, point_implicit_scale: true },nx=80,dt_solid=1.121450e-3,max_substeps=25000,physical=0,macro_steps=221,unconverged=0,residual_only_early=0,refusals=0,headroom_exceeded=0,max_imbalance=0.000e0,first_step_dp_rel=NaN
+AUDIT,df,DualTime { order: Bdf2, point_implicit_scale: true },nx=80,dt_solid=1.121450e-2,max_substeps=25000,physical=0,macro_steps=26,unconverged=0,residual_only_early=0,refusals=0,headroom_exceeded=0,max_imbalance=0.000e0,first_step_dp_rel=NaN
+AUDIT,df,DualTime { order: Bdf2, point_implicit_scale: true },nx=80,dt_solid=1.121450e-1,max_substeps=25000,physical=0,macro_steps=5,unconverged=0,residual_only_early=0,refusals=0,headroom_exceeded=0,max_imbalance=0.000e0,first_step_dp_rel=NaN
+AUDIT,df,QuasiSteady,nx=40,dt_solid=2.839104e-1,max_substeps=30000,physical=0,macro_steps=2,unconverged=0,residual_only_early=0,refusals=0,headroom_exceeded=0,max_imbalance=0.000e0,first_step_dp_rel=NaN
+AUDIT,df,QuasiSteady,nx=80,dt_solid=1.419552e-1,max_substeps=30000,physical=0,macro_steps=2,unconverged=0,residual_only_early=0,refusals=0,headroom_exceeded=0,max_imbalance=0.000e0,first_step_dp_rel=NaN
+AUDIT,df,QuasiSteady,nx=160,dt_solid=7.097760e-2,max_substeps=30000,physical=0,macro_steps=2,unconverged=0,residual_only_early=0,refusals=0,headroom_exceeded=0,max_imbalance=0.000e0,first_step_dp_rel=NaN
+AUDIT,df,QuasiSteady,nx=80,dt_solid=1.121450e-1,max_substeps=5,physical=0,macro_steps=1,unconverged=1,residual_only_early=0,refusals=0,headroom_exceeded=1,max_imbalance=0.000e0,first_step_dp_rel=NaN
+AUDIT,ltne,nx=64,ratio_target=100.0,physical=0,macro_steps=7200,unconverged=0,residual_only_early=0,refusals=0,headroom_exceeded=0,max_imbalance=0.000e0,first_step_dp_rel=NaN
+AUDIT,ltne,nx=64,ratio_target=1000.0,physical=0,macro_steps=7200,unconverged=0,residual_only_early=0,refusals=0,headroom_exceeded=0,max_imbalance=0.000e0,first_step_dp_rel=NaN
+AUDIT,ltne,nx=64,ratio_target=10000.0,physical=0,macro_steps=7200,unconverged=0,residual_only_early=0,refusals=0,headroom_exceeded=0,max_imbalance=0.000e0,first_step_dp_rel=NaN
