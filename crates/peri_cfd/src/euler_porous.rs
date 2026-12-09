@@ -1436,7 +1436,7 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
             // characteristic BC, and the full form's `Δp / (2 ρ β c)` mass
             // dissipation would turn any ghost pressure mismatch at an
             // inflow / outlet into an `O(1/β)` mass-flux spike.
-            match cell_beta {
+            let f_ws = match cell_beta {
                 Some(beta) if reconstruct => weiss_smith_preconditioned_flux_normal_with_beta(
                     &u_l,
                     &u_r,
@@ -1447,7 +1447,8 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
                 ),
                 Some(_) => weiss_smith_pstar_only_flux_normal(&u_l, &u_r, eos, nhat, ws_cfg),
                 None => weiss_smith_preconditioned_flux_normal(&u_l, &u_r, eos, nhat, ws_cfg),
-            } * eps_f
+            };
+            f_ws * eps_f
         } else {
             flux.flux_normal(&u_l, &u_r, eos, nhat) * eps_f
         };
