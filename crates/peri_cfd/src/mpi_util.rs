@@ -264,6 +264,50 @@ impl std::fmt::Debug for SendRecvOpsStore {
     }
 }
 
+/// One batched sparse halo exchange over `links`, with the op list built on
+/// recycled storage (`store`), so it performs no heap allocation on the
+/// `peri_cfd` side once `store` has been sized by a first call.
+///
+/// `send` holds every link's packed send cells back to back (in link order,
+/// `stride` values per cell); `recv` receives every link's ghost cells the
+/// same way. A link with no send (receive) cells posts `dest` (`source`)
+/// `-1`, i.e. no message in that direction. The op list, its order and the
+/// buffers it points at are exactly those of the former per-call
+/// `Vec::with_capacity(links.len())` pattern, so results are bitwise
+/// unchanged; only the op list's heap buffer is reused.
+///
+/// # Panics
+/// If `send` / `recv` are shorter than the links require.
+#[cfg(feature = "mpi-routing")]
+pub fn halo_sendrecv_batch(
+    comm: &dyn CommBackend,
+    links: &[field_core::HaloLink],
+    store: &mut SendRecvOpsStore,
+    stride: usize,
+    send: &[f64],
+    recv: &mut [f64],
+) {
+    let mut ops: Vec<SendRecvOp<'_>> = store.take();
+    let mut send_rest = send;
+    let mut recv_rest = recv;
+    for link in links {
+        let s_len = link.send_cells.len() * stride;
+        let r_len = link.recv_cells.len() * stride;
+        let (s_seg, s_tail) = send_rest.split_at(s_len);
+        let (r_seg, r_tail) = recv_rest.split_at_mut(r_len);
+        send_rest = s_tail;
+        recv_rest = r_tail;
+        ops.push(SendRecvOp {
+            dest: if s_len > 0 { link.rank } else { -1 },
+            send_buf: s_seg,
+            source: if r_len > 0 { link.rank } else { -1 },
+            recv_buf: r_seg,
+        });
+    }
+    comm.sendrecv_batch_f64_into(&mut ops);
+    store.restore(ops);
+}
+
 /// Recycle the heap allocation of a `SendRecvOp` vector across borrow
 /// lifetimes (clears it first; see [`SendRecvOpsStore`]).
 #[cfg(feature = "mpi-routing")]
