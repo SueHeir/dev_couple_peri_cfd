@@ -64,3 +64,47 @@ python3 examples/bench_f2_quasi_steady_advance/sweep.py \
   unchanged steady-state accuracy (`O(10⁻⁴)` vs explicit RK3); multigrid or
   implicit linear solvers would be required for `O(10¹)` cold-start counts on
   very fine (`N_x ≥ 160`) meshes.
+
+## Convergence-criterion audit (`QuasiSteadyPhysicalConvergence`, 2026-12-09)
+
+The driver's default stop test is the normalised residual plus the per-step
+state change. That test can be met before the flow is steady. The opt-in
+`QuasiSteadyPhysicalConvergence` resource adds three checks: the up/downstream
+solver face mass-flux mismatch must be steady and `≤ 1e-3`, the pressure
+spread `Δp` must stop changing, and on the first macro step `Δp/p_max` must be
+`≥ 1e-6`. This audit re-ran every row of this ladder with the criterion on
+(`QS_PHYSICAL=1`, control volume `x_span(2, nx-2)`) to find any row that had
+passed only because the residual test stopped too early. Bands are unchanged.
+
+```bash
+cargo run --release --example bench_f2_quasi_steady_advance \
+    > audit/legacy.csv 2> legacy.err                        # residual test only
+QS_PHYSICAL=1 cargo run --release --example bench_f2_quasi_steady_advance \
+    > audit/physical.csv 2> physical.err                    # + physical criterion
+uv run --with matplotlib --with numpy python sweep.py --from-csv audit/<run>.csv
+```
+
+Legacy: `mini-1`, 151 s. Physical: `mini-2`, 281 s. Both use `--release`. The
+`AUDIT` lines are in `audit/*.audit.txt`.
+
+| Row | Residual-only stop vs physical stop | Gate values, legacy → physical | Verdict |
+|---|---|---|---|
+| Gate 1a `QuasiSteady`, `1×–10^4×` (5 rows) | The residual test stopped one check (25 substeps) before the face-flux balance held, on both the cold and the warm step (`2` refusals per row). Cold `2,800 → 2,825`, warm `25 → 50` | analytic `5.500e-3 → 5.499e-3`, vs RK3 `1.360e-4 → 8.820e-5`, profile L2 `2.393e-6 → 1.543e-6`, load `0.99986` | PASS both. **Not** false convergence: the gates pass by a wide margin either way |
+| Gate 1b `DualTime BDF2` (3 rows) | Criterion not applied (`DualTime`) | identical | PASS both |
+| Gate 1c grid ladder `N_x = 40/80/160` | `2/2/1` refusals, stop one check later | `1.276e-2 → 5.500e-3 → 2.480e-3` vs `1.276e-2 → 5.499e-3 → 2.480e-3` | PASS both. Not false convergence |
+| Gate 1d negative control (`max_substeps = 5`) | Unconverged under both | err `92.05%` both | PASS both (still unconverged) |
+| Gate 2 LTNE slab `100×/1000×/10^4×` | Every warm macro step: the residual test (`rel 1e-4`) stopped while the face-flux mismatch was still `> 1e-3` (`≈ 3` refusals per step). Mean CFD substeps `10.2 → 45.8 / 45.8 / 46.1`; macro steps to solid steady state `7,200 → 7,150` | `L2(T_g) 9.951e-4 → 9.960e-4`, `L2(T_s) 3.636e-4 → 3.667e-4`, vs RK3 `(1.409e-4, 2.213e-4) → (1.451e-4, 2.287e-4)`, flux `5.744e-4 → 5.956e-4` | PASS both. The per-step stop was premature in flux terms, but the macro-step march absorbs it, so no gate value depended on it |
+| Gate 3 dual-time orders | Not applied (`DualTime`) | identical | PASS both |
+
+**Result: no row of this ladder passed only through false convergence.** The
+LTNE "mean `10.2` CFD substeps per macro step" figure in the gate table above
+is the residual-only count. With the physical criterion on, it is `≈ 46`.
+
+**Weak points of this audit:** this ladder starts every case from a gas
+already moving at `u_in`, with a short (`0.5 m`) plenum and `p ≈ 1 atm`. It
+does not exercise the slow low-pressure plenum-filling mode that motivated the
+criterion. That mode is covered by the new regression test
+`crates/peri_cfd/tests/qs_physical_convergence_tests.rs`, which starts from
+rest. The low-pressure plenum ladder (`weiss_smith_sstar_and_lts_ratio_tests`,
+`ladder_history_explore`) is not on `main` at the time of this audit, so it
+could not be re-run here.

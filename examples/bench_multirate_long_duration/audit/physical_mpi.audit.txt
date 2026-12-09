@@ -1,0 +1,7 @@
+AUDIT,multirate_init_relax,gate7,physical=1,converged=true,substeps=1860,residual_met_at=Some(1860),refusals=0,imbalance=6.081e-9,dp_rel=2.332e-3,headroom_exceeded=false
+AUDIT,multirate_init_relax,gate7,physical=1,converged=true,substeps=1580,residual_met_at=Some(1580),refusals=0,imbalance=2.062e-8,dp_rel=2.332e-3,headroom_exceeded=false
+AUDIT,multirate_init_relax,gate7,physical=1,converged=true,substeps=1580,residual_met_at=Some(1580),refusals=0,imbalance=2.062e-8,dp_rel=2.332e-3,headroom_exceeded=false
+AUDIT,multirate_init_relax,gate7,physical=1,converged=true,substeps=1680,residual_met_at=Some(1680),refusals=0,imbalance=5.292e-9,dp_rel=2.332e-3,headroom_exceeded=false
+AUDIT,multirate_init_relax,gate7,physical=1,converged=true,substeps=1680,residual_met_at=Some(1680),refusals=0,imbalance=5.292e-9,dp_rel=2.332e-3,headroom_exceeded=false
+AUDIT,multirate_init_relax,gate7,physical=1,converged=true,substeps=1680,residual_met_at=Some(1680),refusals=0,imbalance=5.292e-9,dp_rel=2.332e-3,headroom_exceeded=false
+AUDIT,multirate_init_relax,gate7,physical=1,converged=true,substeps=1680,residual_met_at=Some(1680),refusals=0,imbalance=5.292e-9,dp_rel=2.332e-3,headroom_exceeded=false

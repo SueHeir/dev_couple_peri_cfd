@@ -55,6 +55,7 @@ fn build_porous_slab_subapps(
     phi: f64,
     use_mpi: bool,
 ) -> App {
+    let nx_global = cfg_mesh.nx;
     let lx = cfg_mesh.bounds_hi[0] - cfg_mesh.bounds_lo[0];
     let x0 = 0.25 * lx;
     let x1 = 0.75 * lx;
@@ -131,6 +132,14 @@ fn build_porous_slab_subapps(
     cfd.add_resource(PointPermeability::uniform(law));
     cfd.add_resource(InterphaseForceField::default());
     cfd.add_resource(MpiCouplingBuffers::default());
+    // `QS_PHYSICAL=1`: run every case with the opt-in physical convergence
+    // criterion, so its all-reduced pressure extrema and face fluxes are held
+    // to the same identical-exit / serial-oracle checks at every rank count.
+    if std::env::var("QS_PHYSICAL").as_deref() == Ok("1") {
+        cfd.add_resource(QuasiSteadyPhysicalConvergence::through_flow(
+            OpenChannelCvSpec::x_span(2, nx_global - 2),
+        ));
+    }
 
     cfd.add_update_system(deposit_points_system, MeshScheduleSet::PreHalo);
     cfd.add_update_system(darcy_forchheimer_source_mpi_system, MeshScheduleSet::PostFlux);
@@ -211,6 +220,20 @@ fn verify_mode(
             rep_ser.converged && !rep_ser.diverged,
             "{label} step={macro_step}: serial oracle did not converge: {rep_ser:?}"
         );
+
+        if rank == 0 {
+            eprintln!(
+                "QS_REPORT,{label},np={size},step={macro_step},substeps={},residual_met_at={:?},refusals={},imbalance={:.6e},dp_rel={:.6e},serial_substeps={},serial_refusals={},serial_imbalance={:.6e}",
+                rep_mpi.substeps,
+                rep_mpi.residual_criterion_met_at,
+                rep_mpi.physical_refusals,
+                rep_mpi.mass_flux_rel_imbalance,
+                rep_mpi.pressure_spread_rel,
+                rep_ser.substeps,
+                rep_ser.physical_refusals,
+                rep_ser.mass_flux_rel_imbalance,
+            );
+        }
 
         // 1. Identical convergence exit step across all MPI ranks.
         let min_steps = comm.all_reduce_min_f64(rep_mpi.substeps as f64).round() as usize;

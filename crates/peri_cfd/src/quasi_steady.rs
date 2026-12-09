@@ -32,6 +32,21 @@
 //!   dual-time stepping smoothly recovers exact quasi-steady equilibrium; as
 //!   `Δt_solid` is refined, it recovers time-accurate transient trajectories.
 //!
+//! ## Convergence: residual test and opt-in physical criterion
+//!
+//! By default a `QuasiSteady` advance stops when the normalised L2 residual
+//! and per-step state change meet the [`QuasiSteadyConfig`] tolerances. That
+//! test is normalised, so it can be met far from steady state: a slow
+//! reservoir-filling mode has a small per-cell residual while mass is still
+//! accumulating, and a cold first macro step can stop before a pressure
+//! difference has formed. Registering [`QuasiSteadyPhysicalConvergence`] on
+//! the CFD App adds physical checks (steady up/downstream mass-flux balance,
+//! steady pressure spread, and a first-step `Δp ≈ 0` refusal). The report
+//! records where the residual test alone would have stopped
+//! ([`QuasiSteadyReport::residual_criterion_met_at`]) and how often the
+//! physical criterion refused, and flags any step that used more than half of
+//! `max_substeps` ([`QuasiSteadyReport::headroom_exceeded`]).
+//!
 //! ## GPU-aware memory layout
 //!
 //! All scratch and physical-time history buffers live in
@@ -258,6 +273,162 @@ impl Default for QuasiSteadyConfig {
             zero_porosity_rate: true,
         }
     }
+}
+
+// ─── Physical convergence criterion (opt-in CFD-App resource) ───────────────
+
+/// Through-flow part of [`QuasiSteadyPhysicalConvergence`]: the integrated
+/// axial mass flux entering the control volume at `spec.i_up` must match the
+/// flux leaving at `spec.i_dn`, and both must have stopped changing.
+///
+/// Choose the two sampling planes so the control volume encloses every gas
+/// reservoir that can fill or drain (for example one cell inside the inlet
+/// and one cell inside the outlet). A reservoir outside the control volume can
+/// fill slowly while the fluxes through the control volume already agree.
+///
+/// When the CFD App carries [`RiemannFluxResource`] and [`IntrinsicLimiter`]
+/// (registered by [`crate::euler_porous::VolumeAveragedMusclPlugin`]) the
+/// fluxes are the solver's own MUSCL + Riemann face fluxes at faces
+/// `i_up - 1/2` and `i_dn - 1/2`, so the mismatch equals the rate of change of
+/// the control-volume mass and vanishes at the discrete steady state. Use
+/// `i_up >= 2` and `i_dn <= n - 2` so the face stencils stay inside the
+/// domain. Otherwise the cell-centred physical fluxes `ε ρ u_n` on planes
+/// `i_up` and `i_dn` are used; these differ from the face fluxes by the
+/// discretisation error, so a steady state can show a small residual mismatch.
+/// Fluxes are all-reduced over ranks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ThroughFlowCriterion {
+    /// Control volume whose upstream/downstream planes are sampled.
+    pub spec: OpenChannelCvSpec,
+    /// Upper bound on [`OpenChannelCvFluxes::steady_mass_rel_imbalance`],
+    /// `|F_dn - F_up| / max(|F_up|, |F_dn|)`.
+    pub mass_imbalance_tol: f64,
+    /// Upper bound on the change of the fluxes between two consecutive
+    /// convergence checks, `(|ΔF_up| + |ΔF_dn|) / max(|F_up|, |F_dn|)`.
+    pub flux_steadiness_tol: f64,
+    /// Absolute floor (kg/s) on the flux scale `max(|F_up|, |F_dn|)` used by
+    /// both relative measures. `0.0` (default) means purely relative; set it
+    /// to a small fraction of the expected through-flow when a state with no
+    /// flow at all must be accepted, otherwise round-off fluxes of a gas at
+    /// rest make the relative mismatch `O(1)`.
+    pub flux_floor: f64,
+}
+
+impl ThroughFlowCriterion {
+    /// Through-flow criterion on `spec` with the default tolerances
+    /// (`mass_imbalance_tol = 1e-3`, `flux_steadiness_tol = 1e-4`).
+    pub fn new(spec: OpenChannelCvSpec) -> Self {
+        Self {
+            spec,
+            mass_imbalance_tol: 1.0e-3,
+            flux_steadiness_tol: 1.0e-4,
+            flux_floor: 0.0,
+        }
+    }
+}
+
+/// Physical convergence criterion for [`PorousFlowAdvanceMode::QuasiSteady`].
+///
+/// Register this as a resource on the CFD App to make the quasi-steady driver
+/// require physical steadiness in addition to the normalised residual and
+/// state-change tolerances of [`QuasiSteadyConfig`]. The residual test alone
+/// can be met far from steady state: a slow reservoir-filling mode has a small
+/// per-cell residual and a small per-step state change while mass is still
+/// accumulating, and on a cold first macro step the test can pass before any
+/// pressure difference has formed. Each enabled check below must hold at the
+/// same convergence check as the residual test, for `consecutive_checks`
+/// checks in a row:
+///
+/// - `through_flow`: up/downstream mass-flux mismatch below a tolerance and
+///   steady between checks ([`ThroughFlowCriterion`]).
+/// - `dp_change_tol`: the global intrinsic pressure spread
+///   `Δp = p_max - p_min` changes by at most
+///   `dp_change_tol · max(Δp, 1e-9 · p_max)` between consecutive checks (the
+///   floor keeps round-off in a gas at rest from failing the check).
+/// - `first_step_min_rel_dp`: on the first macro step advanced with these
+///   buffers, convergence is refused while `Δp / p_max` is below this value.
+///
+/// With the resource absent the driver behaves exactly as before. The checks
+/// are opt-in because a problem without through-flow (a closed box relaxing to
+/// rest, for instance) has `Δp ≈ 0` and no flux at its true steady state. They
+/// apply only in `QuasiSteady` mode: a `DualTime` physical step is a transient
+/// in which the flux mismatch is legitimately non-zero.
+///
+/// The first-step detection uses [`QuasiSteadySoaBuffers::macro_steps_completed`];
+/// without [`QuasiSteadyAdvancePlugin`] every advance is treated as a first step.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct QuasiSteadyPhysicalConvergence {
+    /// Up/downstream mass-flux mismatch criterion.
+    pub through_flow: Option<ThroughFlowCriterion>,
+    /// Relative tolerance on the change of the pressure spread between checks.
+    pub dp_change_tol: Option<f64>,
+    /// Minimum `Δp / p_max` before convergence may be declared on the first
+    /// macro step.
+    pub first_step_min_rel_dp: Option<f64>,
+}
+
+impl QuasiSteadyPhysicalConvergence {
+    /// All three checks for a through-flow problem: [`ThroughFlowCriterion::new`]
+    /// on `spec`, `dp_change_tol = 1e-4` and `first_step_min_rel_dp = 1e-6`.
+    /// For an `n`-cell axis, `OpenChannelCvSpec::new(axis, 2, n - 2)` encloses
+    /// everything but the two cells next to each boundary.
+    pub fn through_flow(spec: OpenChannelCvSpec) -> Self {
+        Self {
+            through_flow: Some(ThroughFlowCriterion::new(spec)),
+            dp_change_tol: Some(1.0e-4),
+            first_step_min_rel_dp: Some(1.0e-6),
+        }
+    }
+
+    /// A criterion with every check disabled (equivalent to not registering it).
+    pub fn disabled() -> Self {
+        Self {
+            through_flow: None,
+            dp_change_tol: None,
+            first_step_min_rel_dp: None,
+        }
+    }
+
+    fn any_enabled(&self) -> bool {
+        self.through_flow.is_some()
+            || self.dp_change_tol.is_some()
+            || self.first_step_min_rel_dp.is_some()
+    }
+}
+
+/// Global intrinsic pressure extrema `(p_min, p_max)` over owned cells.
+fn local_pressure_extrema<M: FvMesh>(
+    mesh: &M,
+    state: &CfdState,
+    por: &PorosityField,
+    eos: &dyn Eos,
+) -> (f64, f64) {
+    let mut p_min = f64::INFINITY;
+    let mut p_max = f64::NEG_INFINITY;
+    for (c, &u_c) in state.u.iter().enumerate().take(mesh.n_cells_total()) {
+        if !mesh.is_local_cell(c) {
+            continue;
+        }
+        let eps = por.eps.get(c).copied().unwrap_or(1.0);
+        if !(eps.is_finite() && eps > 0.0) {
+            continue;
+        }
+        let p = eos.pressure(&(u_c * (1.0 / eps)));
+        if p.is_finite() {
+            p_min = p_min.min(p);
+            p_max = p_max.max(p);
+        }
+    }
+    (p_min, p_max)
+}
+
+/// Values of the physical criterion measured at one convergence check.
+#[derive(Clone, Copy, Debug)]
+struct PhysicalSample {
+    mass_flux_up: f64,
+    mass_flux_dn: f64,
+    dp: f64,
+    p_max: f64,
 }
 
 // ─── Weiss–Smith (1995) low-Mach preconditioning math ────────────────────────
@@ -597,6 +768,31 @@ pub struct QuasiSteadyReport {
     /// which intrinsic gas-state preservation (`U_ε *= ε_new / ε_old`) was
     /// applied before pseudo-time relaxation (`0.0` if porosity did not change).
     pub max_eps_change_rescaled: f64,
+    /// Zero-based index of this macro step among advances that used the same
+    /// [`QuasiSteadySoaBuffers`] (always `0` without [`QuasiSteadyAdvancePlugin`]).
+    pub macro_step_index: usize,
+    /// Pseudo-step at which the residual/state-change criterion alone first
+    /// held for `consecutive_checks` checks, i.e. where the driver would have
+    /// stopped without [`QuasiSteadyPhysicalConvergence`]. `None` if it never did.
+    pub residual_criterion_met_at: Option<usize>,
+    /// Number of convergence checks at which the residual/state-change test
+    /// passed but the physical criterion refused convergence.
+    pub physical_refusals: usize,
+    /// `|F_dn - F_up| / max(|F_up|, |F_dn|)` at the last check (`NaN` when the
+    /// through-flow criterion is not configured).
+    pub mass_flux_rel_imbalance: f64,
+    /// `(|ΔF_up| + |ΔF_dn|) / max(|F_up|, |F_dn|)` between the last two checks
+    /// (`NaN` when not configured or fewer than two checks ran).
+    pub mass_flux_rel_change: f64,
+    /// Global intrinsic pressure spread `p_max - p_min` (Pa) at the last check
+    /// (`NaN` when no physical criterion is configured).
+    pub pressure_spread: f64,
+    /// `Δp / p_max` at the last check (`NaN` when not configured).
+    pub pressure_spread_rel: f64,
+    /// Soft headroom check: `true` when the advance used more than half of
+    /// `max_substeps`. A converged step with this set is still converged, but
+    /// the run is approaching the hard cap.
+    pub headroom_exceeded: bool,
 }
 
 // ─── Allocation-free SoA scratch & history buffers ───────────────────────────
@@ -702,6 +898,9 @@ pub struct QuasiSteadySoaBuffers {
     pub prev_eps: Vec<f64>,
     /// Whether `PorosityField` has been populated by a prior advance/deposition.
     pub has_deposited_eps: bool,
+    /// Number of macro-step advances completed with these buffers (used by
+    /// [`QuasiSteadyPhysicalConvergence::first_step_min_rel_dp`]).
+    pub macro_steps_completed: usize,
 
     // Flat SoA scratch columns for the Darcy-diffusion-aware implicit
     // tridiagonal pressure-diffusion smoother (allocation-free after first use).
@@ -3209,6 +3408,36 @@ fn advance_host<H: CfdAdvanceHost>(
     let check_interval = cfg.check_interval.max(1);
     let consecutive_needed = cfg.consecutive_checks.max(1);
 
+    // Optional physical convergence criterion (QuasiSteady mode only).
+    let physical = if matches!(cfg.mode, PorousFlowAdvanceMode::QuasiSteady) {
+        host.with_res::<QuasiSteadyPhysicalConvergence, QuasiSteadyPhysicalConvergence>(|c| *c)
+            .filter(QuasiSteadyPhysicalConvergence::any_enabled)
+    } else {
+        None
+    };
+    let macro_step_index = if fallback_bufs.is_some() {
+        0
+    } else {
+        host.with_res::<QuasiSteadySoaBuffers, usize>(|b| b.macro_steps_completed)
+            .unwrap_or(0)
+    };
+    // Built once per advance (not in the pseudo-step loop).
+    let physical_grid = physical
+        .and_then(|p| p.through_flow)
+        .map(|_| {
+            host.with_res::<UniformMeshConfig, GlobalUniformGrid>(GlobalUniformGrid::from_mesh_config)
+                .or_else(|| host.with_res::<UniformMesh, GlobalUniformGrid>(GlobalUniformGrid::from_serial_mesh))
+                .expect("UniformMesh not registered on CFD App")
+        });
+    let mut prev_sample: Option<PhysicalSample> = None;
+    let mut legacy_streak = 0usize;
+    let mut residual_criterion_met_at: Option<usize> = None;
+    let mut physical_refusals = 0usize;
+    let mut mass_flux_rel_imbalance = f64::NAN;
+    let mut mass_flux_rel_change = f64::NAN;
+    let mut pressure_spread = f64::NAN;
+    let mut pressure_spread_rel = f64::NAN;
+
     let mut substeps = 0usize;
     let mut pseudo_time_elapsed = 0.0f64;
     let mut acoustic_time_elapsed = 0.0f64;
@@ -3360,7 +3589,74 @@ fn advance_host<H: CfdAdvanceHost>(
                         && res_l2 / initial_residual_l2 <= cfg.rel_residual_tol));
             let du_ok = du_per_step.is_finite() && du_per_step <= cfg.state_change_tol;
 
-            if step >= cfg.min_substeps && res_ok && du_ok {
+            let legacy_ok = step >= cfg.min_substeps && res_ok && du_ok;
+            if legacy_ok {
+                legacy_streak += 1;
+                if legacy_streak >= consecutive_needed && residual_criterion_met_at.is_none() {
+                    residual_criterion_met_at = Some(step);
+                }
+            } else {
+                legacy_streak = 0;
+            }
+
+            let physical_ok = match physical {
+                None => true,
+                Some(phys) => {
+                    let sample = measure_physical_sample(
+                        host,
+                        phys.through_flow.as_ref().map(|t| &t.spec),
+                        physical_grid.as_ref(),
+                    );
+                    let mut ok = true;
+                    pressure_spread = sample.dp;
+                    pressure_spread_rel = sample.dp / sample.p_max.abs().max(1.0e-300);
+                    if let Some(tf) = phys.through_flow {
+                        let scale = sample
+                            .mass_flux_up
+                            .abs()
+                            .max(sample.mass_flux_dn.abs())
+                            .max(tf.flux_floor)
+                            .max(1.0e-30);
+                        mass_flux_rel_imbalance =
+                            (sample.mass_flux_dn - sample.mass_flux_up).abs() / scale;
+                        ok &= mass_flux_rel_imbalance.is_finite()
+                            && mass_flux_rel_imbalance <= tf.mass_imbalance_tol;
+                        match prev_sample {
+                            Some(prev) => {
+                                mass_flux_rel_change = ((sample.mass_flux_up - prev.mass_flux_up)
+                                    .abs()
+                                    + (sample.mass_flux_dn - prev.mass_flux_dn).abs())
+                                    / scale;
+                                ok &= mass_flux_rel_change.is_finite()
+                                    && mass_flux_rel_change <= tf.flux_steadiness_tol;
+                            }
+                            None => ok = false,
+                        }
+                    }
+                    if let Some(tol) = phys.dp_change_tol {
+                        match prev_sample {
+                            Some(prev) => {
+                                let floor = sample.dp.abs().max(1.0e-9 * sample.p_max.abs());
+                                let change = (sample.dp - prev.dp).abs();
+                                ok &= change.is_finite() && change <= tol * floor;
+                            }
+                            None => ok = false,
+                        }
+                    }
+                    if let Some(min_rel) = phys.first_step_min_rel_dp {
+                        if macro_step_index == 0 {
+                            ok &= pressure_spread_rel.is_finite() && pressure_spread_rel >= min_rel;
+                        }
+                    }
+                    prev_sample = Some(sample);
+                    ok
+                }
+            };
+            if legacy_ok && !physical_ok {
+                physical_refusals += 1;
+            }
+
+            if legacy_ok && physical_ok {
                 pass_streak += 1;
                 if pass_streak >= consecutive_needed {
                     converged = true;
@@ -3407,7 +3703,26 @@ fn advance_host<H: CfdAdvanceHost>(
             bufs.active_dt_solid = 0.0;
             bufs.active_precond = LowMachPrecond::None;
             bufs.has_deposited_eps = true;
+            bufs.macro_steps_completed += 1;
         });
+    }
+
+    // Soft headroom check: a step that needs more than half of the hard cap is
+    // flagged (and reported once on rank 0) before a run reaches the cap.
+    let headroom_exceeded = substeps.saturating_mul(2) > cfg.max_substeps;
+    if headroom_exceeded && converged {
+        #[allow(unused_mut)]
+        let mut is_root = true;
+        #[cfg(feature = "mpi-routing")]
+        if let Some(r) = host.with_res::<CommResource, i32>(|c| c.rank()) {
+            is_root = r == 0;
+        }
+        if is_root {
+            eprintln!(
+                "[peri_cfd::quasi_steady] WARNING: macro step {macro_step_index} converged in {substeps} of max_substeps = {} pseudo-steps (more than half); convergence headroom is shrinking",
+                cfg.max_substeps
+            );
+        }
     }
 
     // Synchronize physical CFD clock to `t_start + dt_solid`.
@@ -3492,6 +3807,88 @@ fn advance_host<H: CfdAdvanceHost>(
         min_pressure,
         min_density,
         max_eps_change_rescaled,
+        macro_step_index,
+        residual_criterion_met_at,
+        physical_refusals,
+        mass_flux_rel_imbalance,
+        mass_flux_rel_change,
+        pressure_spread,
+        pressure_spread_rel,
+        headroom_exceeded,
+    }
+}
+
+/// Measure the global pressure spread and (if `spec` is given) the
+/// up/downstream integrated mass fluxes, all-reduced over ranks.
+fn measure_physical_sample<H: CfdAdvanceHost>(
+    host: &H,
+    spec: Option<&OpenChannelCvSpec>,
+    grid: Option<&GlobalUniformGrid>,
+) -> PhysicalSample {
+    let (p_min_l, p_max_l, f_up_l, f_dn_l) = host
+        .with_res::<UniformMesh, (f64, f64, f64, f64)>(|mesh| {
+            host.with_res::<FieldRegistry, (f64, f64, f64, f64)>(|reg| {
+                host.with_res::<EosResource, (f64, f64, f64, f64)>(|eos| {
+                    let state = reg.expect::<CfdState>("CfdState");
+                    let por = reg.expect::<PorosityField>("PorosityField");
+                    let (p_min, p_max) = local_pressure_extrema(mesh, &state, &por, &*eos.0);
+                    let (f_up, f_dn) = match (spec, grid) {
+                        (Some(spec), Some(grid)) => {
+                            let muscl = host.with_res::<RiemannFluxResource, Option<_>>(|fl| {
+                                host.with_res::<IntrinsicLimiter, _>(|lim| {
+                                    measure_open_channel_cv_fluxes_muscl_local(
+                                        mesh,
+                                        &state,
+                                        &por,
+                                        &*eos.0,
+                                        fl.0.as_ref(),
+                                        *lim,
+                                        grid,
+                                        spec,
+                                    )
+                                })
+                            });
+                            let f = match muscl.flatten() {
+                                Some(f) => f,
+                                None => measure_open_channel_cv_fluxes_local(
+                                    mesh, &state, &por, &*eos.0, grid, spec,
+                                ),
+                            };
+                            (f.mass_flux_up, f.mass_flux_dn)
+                        }
+                        _ => (0.0, 0.0),
+                    };
+                    (p_min, p_max, f_up, f_dn)
+                })
+                .expect("EosResource not registered on CFD App")
+            })
+            .expect("FieldRegistry not registered on CFD App")
+        })
+        .expect("UniformMesh not registered on CFD App");
+
+    #[allow(unused_mut)]
+    let (mut p_min, mut p_max, mut f_up, mut f_dn) = (p_min_l, p_max_l, f_up_l, f_dn_l);
+    #[cfg(feature = "mpi-routing")]
+    if let Some(g) = host.with_res::<CommResource, (f64, f64, f64, f64)>(|comm_res| {
+        if comm_res.size() > 1 {
+            let c = &comm_res.0;
+            (
+                c.all_reduce_min_f64(p_min_l),
+                -c.all_reduce_min_f64(-p_max_l),
+                c.all_reduce_sum_f64(f_up_l),
+                c.all_reduce_sum_f64(f_dn_l),
+            )
+        } else {
+            (p_min_l, p_max_l, f_up_l, f_dn_l)
+        }
+    }) {
+        (p_min, p_max, f_up, f_dn) = g;
+    }
+    PhysicalSample {
+        mass_flux_up: f_up,
+        mass_flux_dn: f_dn,
+        dp: p_max - p_min,
+        p_max,
     }
 }
 

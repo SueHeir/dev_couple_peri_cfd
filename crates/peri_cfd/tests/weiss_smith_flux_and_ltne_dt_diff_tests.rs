@@ -558,6 +558,13 @@ fn intermediate_low_pressure_ltne_compaction_step1_no_overshoot() {
         app.add_resource(InterpolatedGasField::default());
         app.add_resource(DepositionStats::default());
         app.add_resource(PorosityRateTracker::default());
+        // `QS_PHYSICAL=1` audits this ladder with the opt-in physical
+        // convergence criterion (see `QuasiSteadyPhysicalConvergence`).
+        if std::env::var("QS_PHYSICAL").as_deref() == Ok("1") {
+            app.add_resource(QuasiSteadyPhysicalConvergence::through_flow(
+                OpenChannelCvSpec::x_span(2, nx - 2),
+            ));
+        }
         app.add_update_system(deposit_points_system, MeshScheduleSet::PreHalo);
         app.add_update_system(
             compute_heat_exchange_all_stages_system,
@@ -630,6 +637,18 @@ fn intermediate_low_pressure_ltne_compaction_step1_no_overshoot() {
         };
 
         let rep = advance_porous_flow_quasi_steady(&mut app, 5e-3, &qs_cfg);
+        eprintln!(
+            "AUDIT,ws_ltne_step1,p_out={p_out},physical={},converged={},substeps={},max_substeps={},residual_met_at={:?},refusals={},imbalance={:.3e},dp_rel={:.3e},headroom_exceeded={}",
+            u8::from(std::env::var("QS_PHYSICAL").as_deref() == Ok("1")),
+            rep.converged,
+            rep.substeps,
+            qs_cfg.max_substeps,
+            rep.residual_criterion_met_at,
+            rep.physical_refusals,
+            rep.mass_flux_rel_imbalance,
+            rep.pressure_spread_rel,
+            rep.headroom_exceeded,
+        );
         assert!(
             rep.converged && !rep.diverged,
             "p_out={p_out} Pa step-1 compaction + LTNE failed to converge: {rep:?}"

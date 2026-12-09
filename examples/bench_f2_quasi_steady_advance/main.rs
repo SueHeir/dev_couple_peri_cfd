@@ -50,6 +50,67 @@ struct DfSlabOut {
     p_profile: Vec<f64>,
 }
 
+/// `QS_PHYSICAL=1` re-runs the ladder with the opt-in physical convergence
+/// criterion (`QuasiSteadyPhysicalConvergence::through_flow` on a control
+/// volume two cells inside the inlet and the outlet). Unset: legacy driver.
+fn physical_criterion(nx: usize) -> Option<QuasiSteadyPhysicalConvergence> {
+    match std::env::var("QS_PHYSICAL").as_deref() {
+        Ok("1") => Some(QuasiSteadyPhysicalConvergence::through_flow(
+            OpenChannelCvSpec::x_span(2, nx - 2),
+        )),
+        _ => None,
+    }
+}
+
+/// Per-row audit of the convergence criterion, printed to stderr so the
+/// stdout CSV consumed by `sweep.py` is unchanged.
+#[derive(Default)]
+struct ConvAudit {
+    macro_steps: usize,
+    unconverged: usize,
+    /// Macro steps where the residual test alone would have stopped earlier
+    /// than the driver actually did (or the driver never converged).
+    residual_only_early: usize,
+    refusals: usize,
+    headroom_exceeded: usize,
+    max_imbalance: f64,
+    first_step_dp_rel: f64,
+}
+
+impl ConvAudit {
+    fn record(&mut self, rep: &QuasiSteadyReport) {
+        if self.macro_steps == 0 {
+            self.first_step_dp_rel = rep.pressure_spread_rel;
+        }
+        self.macro_steps += 1;
+        self.unconverged += usize::from(!rep.converged);
+        let early = match rep.residual_criterion_met_at {
+            Some(k) => k < rep.substeps || !rep.converged,
+            None => false,
+        };
+        self.residual_only_early += usize::from(early);
+        self.refusals += rep.physical_refusals;
+        self.headroom_exceeded += usize::from(rep.headroom_exceeded);
+        if rep.mass_flux_rel_imbalance.is_finite() {
+            self.max_imbalance = self.max_imbalance.max(rep.mass_flux_rel_imbalance);
+        }
+    }
+
+    fn print(&self, tag: &str) {
+        eprintln!(
+            "AUDIT,{tag},physical={},macro_steps={},unconverged={},residual_only_early={},refusals={},headroom_exceeded={},max_imbalance={:.3e},first_step_dp_rel={:.3e}",
+            u8::from(std::env::var("QS_PHYSICAL").as_deref() == Ok("1")),
+            self.macro_steps,
+            self.unconverged,
+            self.residual_only_early,
+            self.refusals,
+            self.headroom_exceeded,
+            self.max_imbalance,
+            self.first_step_dp_rel,
+        );
+    }
+}
+
 fn build_df_cfd_and_peri(
     nx: usize,
     phi: f64,
@@ -272,8 +333,12 @@ fn run_df_quasi_steady(
     n_macro_cold: usize,
     max_substeps: usize,
 ) -> DfSlabOut {
-    let (peri, cfd, slab_i0, slab_i1, slab_len, area) =
+    let (peri, mut cfd, slab_i0, slab_i1, slab_len, area) =
         build_df_cfd_and_peri(nx, phi, u_in, p_out, t0, dt_solid);
+    if let Some(p) = physical_criterion(nx) {
+        cfd.add_resource(p);
+    }
+    let mut audit = ConvAudit::default();
     let porosity_cfg = PorosityConfig {
         kernel: DepositionKernel::Trilinear,
         wrap: BoundaryWrap::NONE,
@@ -320,21 +385,24 @@ fn run_df_quasi_steady(
             .unwrap()
             .last_report
             .unwrap();
+        audit.record(&last_rep);
         total_cold_substeps += last_rep.substeps;
     }
 
     // Measure warm-start substeps on one additional macroscopic step at fixed solid state.
     let substeps_warm = if max_substeps > 50 {
         parent.run();
-        parent
+        let rep = parent
             .get_resource_ref::<QuasiSteadyDriverState>()
             .unwrap()
             .last_report
-            .unwrap()
-            .substeps
+            .unwrap();
+        audit.record(&rep);
+        rep.substeps
     } else {
         0
     };
+    audit.print(&format!("df,{mode:?},nx={nx},dt_solid={dt_solid:.6e},max_substeps={max_substeps}"));
 
     let (dp_sim, dp_analytic, rel_err_analytic, load_ratio, p_profile) =
         measure_df_slab(&parent, nx, slab_i0, slab_i1, slab_len, area, phi, law, mu);
@@ -518,6 +586,13 @@ fn run_ltne_slab(nx: usize, ratio_target: Option<f64>) -> LtneSlabOut {
             IntrinsicLimiter::VanAlbada,
         ));
 
+    if ratio_target.is_some() {
+        if let Some(p) = physical_criterion(nx) {
+            cfd.add_resource(p);
+        }
+    }
+    let mut audit = ConvAudit::default();
+
     let por_cfg = PorosityConfig {
         kernel: DepositionKernel::Trilinear,
         wrap: BoundaryWrap {
@@ -560,6 +635,14 @@ fn run_ltne_slab(nx: usize, ratio_target: Option<f64>) -> LtneSlabOut {
         let todo = check_every.min(max_macro - macro_steps);
         for _ in 0..todo {
             parent.run();
+            if ratio_target.is_some() {
+                if let Some(rep) = parent
+                    .get_resource_ref::<QuasiSteadyDriverState>()
+                    .and_then(|st| st.last_report)
+                {
+                    audit.record(&rep);
+                }
+            }
         }
         macro_steps += todo;
 
@@ -583,6 +666,9 @@ fn run_ltne_slab(nx: usize, ratio_target: Option<f64>) -> LtneSlabOut {
         }
     }
 
+    if let Some(r) = ratio_target {
+        audit.print(&format!("ltne,nx={nx},ratio_target={r:.1}"));
+    }
     let (total_substeps, ratio_actual) = if ratio_target.is_some() {
         let st = parent.get_resource_ref::<QuasiSteadyDriverState>().unwrap();
         let r = st.last_report.map(|rep| rep.timestep_ratio).unwrap_or(0.0);
