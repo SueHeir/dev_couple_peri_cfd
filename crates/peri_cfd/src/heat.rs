@@ -1842,7 +1842,26 @@ pub fn point_implicit_ltne_pre_update_system<M: FvMesh>(
             let dt_diff = bufs.dps_dt_diff[c];
             if dt_diff > 0.0 && dt_diff.is_finite() {
                 let sigma_diff = bufs.dps_sigma_diff.get(c).copied().unwrap_or(0.0).max(0.0);
-                let beta_dps_sq = (dt_diff / (1.0 + sigma_diff)) * (1.0 + sigma) / dt_c.max(1e-30);
+                // `beta_dps_sq = eta * beta_eff^2 / (1 + sigma_diff)` is the
+                // Darcy smoother's pressure-mode gain for residuals that are
+                // *smooth* over its tridiagonal stencil (the diffusive part of
+                // `(1 + sigma_diff - dt_diff div(D grad))^{-1}` cancels). The
+                // cell-local LTNE deposition `S_{E,c} = -h_{v,c} (T_{g,c} - T_s)`
+                // makes the stiff energy residual cell-sharp, and on a
+                // cell-sharp residual the smoother's realised gain is smaller by
+                // ~`sqrt(1 + 4 g)` (g = dt_diff D / h^2, ~25 in stiff porous
+                // cells). Feeding the smooth-mode `beta_dps_sq` (~10) into the
+                // rank-1 Sherman-Morrison inverse then over-corrects the
+                // cell-local LTNE energy/density mode every stage, and the
+                // pseudo-time residual stalls in an undamped limit cycle next to
+                // porous/pure-gas edges. Cap the smoother-driven coupling at the
+                // exact unpreconditioned constant-volume limit `beta_eff^2 = 1`,
+                // where the operator reduces to the cell-local LTNE Jacobian
+                // `dS_{E,c}/dT_{g,c} = -h_{v,c}` acting on `rho_e` alone and makes
+                // no assumption about the non-local smoother. The fixed point
+                // (`rhs == 0`) and cell-locality (MPI invariance) are unchanged.
+                let beta_dps_sq =
+                    ((dt_diff / (1.0 + sigma_diff)) * (1.0 + sigma) / dt_c.max(1e-30)).min(1.0);
                 if beta_dps_sq.is_finite() {
                     beta_eff_sq = beta_eff_sq.max(beta_dps_sq);
                 }
