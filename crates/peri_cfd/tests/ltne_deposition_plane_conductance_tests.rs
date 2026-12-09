@@ -13,7 +13,7 @@
 //! form `-(1/V_c) Σ_p w_{p,c} H_p (T_{g,c} - T_{s,p})` (commit 4b5df1f) couples
 //! every point to every stencil cell with conductance `w_{p,c} H_p`, so a
 //! multi-cell stencil conducts `G ~ w w H` between neighbouring planes; with a
-//! QuadraticBSpline stencil at cell centres that is about `0.19 H`, i.e. the
+//! QuadraticBSpline stencil at cell centres that is `3H/16`, i.e. the
 //! ~37 W/K reported for `H ≈ 200 W/K` per plane.
 
 use cfd_eos::{Eos, IdealGas};
@@ -189,12 +189,17 @@ fn plane_conductance(kernel: DepositionKernel, offset: f64, delta: f64) -> (f64,
     )
 }
 
-/// The deposition alone must not conduct heat between solid planes. Fails on
-/// the cell-local deposition of 4b5df1f with `G ≈ 0.19 H` (QuadraticBSpline at
-/// cell centres) and `G ≈ 0.16 H` (Trilinear offset 0.3), against a band of
-/// `1e-6 H`.
+/// The deposition alone must not conduct heat between solid planes. On the
+/// cell-local deposition of 4b5df1f (main at 673f55f) this measures
+/// `G = 37.5 W/K = 3H/16` (QuadraticBSpline at cell centres), `44.9 W/K`
+/// (QuadraticBSpline, offset 0.2), `42.0 W/K` (Trilinear, offset 0.8) and
+/// `32.0 W/K` (Trilinear, offset 0.3) at every `δ`, against a band of
+/// `1e-6 H = 2e-4 W/K`. The sliver-guarded adjoint deposition gives
+/// `G ≤ 6e-6 W/K`, which is the residual of the stiff-limit gas solve.
 #[test]
 fn deposition_has_no_plane_to_plane_conductance_in_the_stiff_limit() {
+    let band = 1.0e-6 * H_PLANE;
+    let mut failures = Vec::new();
     for (kernel, offset) in [
         (DepositionKernel::QuadraticBSpline, 0.5),
         (DepositionKernel::QuadraticBSpline, 0.2),
@@ -207,14 +212,16 @@ fn deposition_has_no_plane_to_plane_conductance_in_the_stiff_limit() {
                 "{kernel:?} offset {offset} dT {delta}: G(k->k+1) = {g_down:.6e} W/K, \
                  G(k->k-1) = {g_up:.6e} W/K (H = {H_PLANE} W/K)"
             );
-            for g in [g_down, g_up] {
-                assert!(
-                    g.abs() < 1.0e-6 * H_PLANE,
-                    "{kernel:?} offset {offset} dT {delta}: deposition conducts \
-                     {g:.4e} W/K between neighbouring planes (band 1e-6 H = {:.1e} W/K)",
-                    1.0e-6 * H_PLANE
-                );
+            if g_down.abs() >= band || g_up.abs() >= band {
+                failures.push(format!(
+                    "{kernel:?} offset {offset} dT {delta}: G = {g_down:.4e} / {g_up:.4e} W/K"
+                ));
             }
         }
     }
+    assert!(
+        failures.is_empty(),
+        "deposition conducts heat between neighbouring planes (band 1e-6 H = {band:.1e} W/K):\n{}",
+        failures.join("\n")
+    );
 }
