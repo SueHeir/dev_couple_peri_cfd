@@ -2237,7 +2237,7 @@ fn face_area_and_half_distances<M: FvMesh>(
 /// all-reduced dot products per iteration, so 1/2/4-rank results agree to
 /// round-off. SoA; after the first call (which sizes the CG columns and the
 /// halo staging columns) this crate's code does not allocate: the halo batch
-/// is built on the stack (see [`exchange_cell_scalar_halo`]). The MPI
+/// is built on the stack (see `exchange_cell_scalar_halo`). The MPI
 /// backend's own `sendrecv_batch_f64_into` still builds its request list
 /// inside `grass_mpi`, which is outside this crate.
 ///
@@ -2752,7 +2752,7 @@ pub fn dual_time_pre_update_system<M: FvMesh>(
                 bufs.plenum_substep_count += 1;
                 bufs.plenum_dp_hold = 0.0;
                 bufs.plenum_mdot_acc += m_dot;
-                if bufs.plenum_substep_count % plenum_interval == 0 {
+                if bufs.plenum_substep_count.is_multiple_of(plenum_interval) {
                     let m_mean = bufs.plenum_mdot_acc / plenum_interval as f64;
                     bufs.plenum_mdot_acc = 0.0;
                     if m_mean.is_finite() {

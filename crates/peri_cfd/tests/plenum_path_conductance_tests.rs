@@ -60,10 +60,12 @@ fn channel(n_pl: usize, n_por: usize, n_dn: usize, lambda: f64) -> (UniformMesh,
         ..Default::default()
     });
     let n_total = mesh.n_cells_total();
-    let mut b = QuasiSteadySoaBuffers::default();
-    b.cell_darcy_cond = vec![0.0; n_total];
-    b.cell_darcy_beta_sq = vec![0.0; n_total];
-    b.plenum_mask = vec![0.0; n_total];
+    let mut b = QuasiSteadySoaBuffers {
+        cell_darcy_cond: vec![0.0; n_total],
+        cell_darcy_beta_sq: vec![0.0; n_total],
+        plenum_mask: vec![0.0; n_total],
+        ..Default::default()
+    };
     for c in 0..n_total {
         if !mesh.is_local_cell(c) {
             continue;
