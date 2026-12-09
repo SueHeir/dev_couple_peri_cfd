@@ -237,52 +237,47 @@ pub struct WeissSmithPrecondConfig {
     /// registered condition prescribes pressure (an outlet, outflow, far
     /// field or pressure condition; see `BoundaryCondition::name`); it is labelled by an
     /// MPI-invariant flood fill at the first RK stage of every
-    /// [`advance_porous_flow_quasi_steady`] call. The raw (unpreconditioned)
-    /// plenum mass imbalance `Ṁ = Σ_{c ∈ plenum} V_c R_ρ,c` (the sum runs over
-    /// the plenum cells only) is all-reduced, and every plenum cell, and no
-    /// other cell, receives the isentropic pressure-subspace increment
-    /// `δp = ω Ṁ / G` (capped at `±20 %` of the cell pressure) on top of its
-    /// preconditioned residual. Porous and downstream cells are not moved
-    /// directly; the slab pressure profile follows the plenum through the
-    /// ordinary pseudo-time march. `G`, the cadence of the step and whether
-    /// `Ṁ` is the instantaneous or a window-averaged value are set by
-    /// [`Self::plenum_correction_interval`].
+    /// [`advance_porous_flow_quasi_steady`] call.
+    ///
+    /// The correction is a one-unknown Galerkin (two-level) Newton step on
+    /// the raw (unpreconditioned) mass balance, with the coarse basis
+    /// function `w` = the series Darcy path potential from the plenum to the
+    /// pinned gas (`w = 1` on the plenum, the harmonic `φ` of
+    /// [`solve_plenum_path_conductance`] on porous cells, `0` elsewhere):
+    /// the restricted imbalance `Ṁ_w = Σ_c w_c V_c R_ρ,c` is all-reduced, the
+    /// coarse operator is `wᵀ A w = G` (the series path conductance), and
+    /// every cell with `w_c > 0` receives the isentropic pressure-subspace
+    /// increment `w_c δp`, `δp = ω Ṁ_w / G` (capped at `±20 %` of the cell
+    /// pressure) on top of its preconditioned residual. The cadence is set
+    /// by [`Self::plenum_correction_interval`].
     ///
     /// Why: a plenum upstream of a stiff Darcy slab is an RC filling mode with
     /// time constant `C R` (gas capacitance `V / c²`, slab resistance), and an
     /// explicit pseudo-time march needs `O(C R c / h)` steps for it however
     /// `β` is chosen (measured: 0/4 macro steps in 180 000 substeps at
-    /// `p_out = 1000-10000 Pa` with `M_cut = 1e-3`). This one-unknown Newton
-    /// step on the plenum mass balance removes the mode. `Ṁ = 0` at a steady state, so the
-    /// discrete fixed point `R(U) = 0` is unchanged.
+    /// `p_out = 1000-10000 Pa` with `M_cut = 1e-3`). `G` is the correct
+    /// Newton denominator only if the whole slab profile moves with the
+    /// plenum; raising the plenum alone against the path `G` overshoots
+    /// (the slab outflow lags), and against the half-cell conductance of the
+    /// smeared slab-edge cell (`≈ 340×` the path `G` on the 10 kPa channel)
+    /// the step is orders of magnitude too small. `Ṁ_w = 0` at a steady
+    /// state, so the discrete fixed point `R(U) = 0` is unchanged.
     pub plenum_pressure_correction: f64,
-    /// Plenum correction mode (only read when `plenum_pressure_correction > 0`).
+    /// Cadence of the plenum correction (only read when
+    /// `plenum_pressure_correction > 0`).
     ///
-    /// `0` (default, bit-identical to the earlier behavior): `G` is the
-    /// half-cell conductance of the plenum / porous interface faces
-    /// `Σ_f ρ_b ε_b² / γ_b · |A_f| / d_fb` and `δp = ω Ṁ / G` is applied on
-    /// every RK stage.
-    ///
-    /// `K > 0`: `G` is the series Darcy *path* conductance from the plenum
-    /// through every porous cell to the pressure-pinned gas (a matrix-free
-    /// Jacobi-PCG solve of the linearised steady Darcy balance, refreshed at
-    /// every relabel and every 50 plenum updates; see
-    /// [`QuasiSteadySoaBuffers::plenum_conductance`]), `Ṁ` is averaged over
-    /// the first RK stages of `K` pseudo-time substeps, and `δp = ω Ṁ̄ / G`
-    /// is applied once, held over the RK stages of every `K`-th substep.
-    ///
-    /// Why: on a smeared, weakly porous slab edge the half-cell conductance
-    /// over-estimates the path conductance by orders of magnitude (measured
-    /// `344×` on the 10 kPa channel, where the path value agrees with the
-    /// measured `ṁ / Δp` to 7 %), so each step is that much too small. The
-    /// path value is the correct Newton denominator only for an
-    /// *equilibrated* `Ṁ`: the instantaneous `Ṁ` carries the fast acoustic
-    /// transients, and the outflow lags the plenum by the slab's own pseudo-time
-    /// diffusion, so the full-strength step applied per stage or every
-    /// `20..=200` substeps diverges or limit-cycles (measured, 10 kPa). The
-    /// window average and a small `ω` (e.g. `K = 1000`, `ω = 0.2`) are
-    /// stable there; `ω = 0.5` with `K = 1000..=3000` still limit-cycles.
+    /// `0` (default): `δp = ω Ṁ_w / G` from the instantaneous `Ṁ_w` on every
+    /// RK stage. `K > 0`: `Ṁ_w` is averaged over the first RK stages of `K`
+    /// pseudo-time substeps and `δp` is applied once, held over the RK
+    /// stages of every `K`-th substep (filters the acoustic transients of
+    /// the instantaneous `Ṁ_w`).
     pub plenum_correction_interval: usize,
+    /// Ablation only (default `false`): use the earlier plenum-only step
+    /// (`w = 1` on the plenum, `0` elsewhere) with the plenum / porous
+    /// interface half-cell conductance `Σ_f ρ_b ε_b² / γ_b · |A_f| / d_fb` as
+    /// `G`, instead of the path profile and path conductance. Kept so the
+    /// two can be compared with the same command.
+    pub plenum_half_cell_step: bool,
 }
 
 impl Default for WeissSmithPrecondConfig {
@@ -304,6 +299,7 @@ impl Default for WeissSmithPrecondConfig {
             darcy_beta_gas_carry: false,
             plenum_pressure_correction: 0.0,
             plenum_correction_interval: 0,
+            plenum_half_cell_step: false,
         }
     }
 }
@@ -946,12 +942,19 @@ pub struct QuasiSteadySoaBuffers {
     /// Number of plenum cells (global) of the current label.
     pub plenum_n_cells: usize,
     /// Newton denominator `G` \[kg/(s Pa)\] of the plenum correction (global):
-    /// the half-cell conductance when
-    /// `WeissSmithPrecondConfig::plenum_correction_interval == 0`, the series
-    /// path conductance otherwise.
+    /// the series path conductance, or the half-cell conductance when
+    /// `WeissSmithPrecondConfig::plenum_half_cell_step` is set.
     pub plenum_conductance: f64,
     /// Last applied plenum pressure increment `δp = ω Ṁ / G` \[Pa\] (global).
     pub last_plenum_dp: f64,
+    /// Plenum pressure increment `δp` \[Pa\] of the current RK stage, applied
+    /// by [`plenum_correction_pre_update_system`].
+    pub plenum_stage_dp: f64,
+    /// Whether the current stage's increment uses the path profile `w`.
+    pub plenum_stage_profile: bool,
+    /// Last measured (first-stage) restricted plenum mass imbalance `Ṁ_w`
+    /// \[kg/s\] (global).
+    pub last_plenum_mdot: f64,
     /// Plenum / porous interface half-cell conductance
     /// `Σ_f ρ_b ε_b² / γ_b · |A_f| / d_fb` \[kg/(s Pa)\] (global, diagnostic
     /// only; the previous, too large Newton denominator).
@@ -1803,7 +1806,7 @@ pub fn precond_cfl_system<M: FvMesh>(
         update_plenum_label_and_conductance(
             &*mesh,
             pinned,
-            ws.plenum_correction_interval > 0,
+            !ws.plenum_half_cell_step,
             &mut bufs,
             #[cfg(feature = "mpi-routing")]
             comm.as_deref(),
@@ -2716,9 +2719,12 @@ pub fn dual_time_pre_update_system<M: FvMesh>(
         _ => 0.0,
     };
     let mut plenum_dp = 0.0_f64;
-    let plenum_interval = match bufs.active_precond {
-        LowMachPrecond::WeissSmith(ws) => ws.plenum_correction_interval,
-        LowMachPrecond::None => 0,
+    let (plenum_interval, use_profile) = match bufs.active_precond {
+        LowMachPrecond::WeissSmith(ws) => (
+            ws.plenum_correction_interval,
+            !ws.plenum_half_cell_step && bufs.plenum_phi.len() >= n_total,
+        ),
+        LowMachPrecond::None => (0, false),
     };
     if plenum_omega > 0.0 {
         #[allow(unused_mut)]
@@ -2726,8 +2732,11 @@ pub fn dual_time_pre_update_system<M: FvMesh>(
         let first = solver.rk_stage == RkStage::First;
         if plenum_interval == 0 || first {
             for c in 0..n_total {
-                if mesh.is_local_cell(c) && bufs.plenum_mask[c] > 0.0 {
-                    m_dot += mesh.cell_volume(c) * state.rhs[c].rho;
+                if mesh.is_local_cell(c) {
+                    let w = plenum_weight(&bufs, use_profile, c);
+                    if w > 0.0 {
+                        m_dot += w * mesh.cell_volume(c) * state.rhs[c].rho;
+                    }
                 }
             }
             #[cfg(feature = "mpi-routing")]
@@ -2737,14 +2746,17 @@ pub fn dual_time_pre_update_system<M: FvMesh>(
                 }
             }
         }
+        if first {
+            bufs.last_plenum_mdot = m_dot;
+        }
         if plenum_interval == 0 {
-            // Per-stage step with the half-cell conductance.
+            // Per-stage step from the instantaneous restricted imbalance.
             if m_dot.is_finite() {
                 plenum_dp = plenum_omega * m_dot / bufs.plenum_conductance;
             }
             bufs.last_plenum_dp = plenum_dp;
         } else {
-            // Window-averaged step with the path conductance, applied once
+            // Window-averaged step, applied once
             // (held over every RK stage of the firing substep, so the
             // SSP-RK3 stage weights sum to one) every `plenum_interval`
             // substeps.
@@ -2813,13 +2825,57 @@ pub fn dual_time_pre_update_system<M: FvMesh>(
         }
     }
 
+    // Applied by `plenum_correction_pre_update_system`, after every
+    // downstream PreUpdate preconditioner (see its doc comment).
+    bufs.plenum_stage_dp = plenum_dp;
+    bufs.plenum_stage_profile = use_profile;
+}
+
+/// Schedule label for [`plenum_correction_pre_update_system`] in
+/// `MeshScheduleSet::PreUpdate`.
+pub const PLENUM_CORRECTION_LABEL: &str = "peri_cfd_plenum_correction";
+
+/// `MeshScheduleSet::PreUpdate` system applying the plenum correction
+/// increment `w_c δp` computed by [`dual_time_pre_update_system`]
+/// (`bufs.plenum_stage_dp`; see
+/// `WeissSmithPrecondConfig::plenum_pressure_correction`) to `CfdState.rhs`.
+///
+/// Runs after [`DUAL_TIME_PRE_UPDATE_LABEL`], [`DARCY_PRESSURE_SMOOTHER_LABEL`],
+/// [`crate::heat::POINT_IMPLICIT_LTNE_PRE_UPDATE_LABEL`] and
+/// [`crate::drag::POINT_IMPLICIT_DRAG_PRE_UPDATE_LABEL`]. Why: the increment
+/// is already a Newton update, not a residual. On porous cells the Darcy
+/// pressure smoother rescales the pressure residual (by up to
+/// `darcy_pressure_smoother_max_eta`) and the point-implicit preconditioners
+/// rescale the rows, so an increment injected before them is amplified and
+/// the profile step diverges even at `ω = 0.002` (measured, 10 kPa channel).
+/// Gas cells are untouched by those operators, so the plenum-only ablation
+/// step is unaffected by the move.
+pub fn plenum_correction_pre_update_system<M: FvMesh>(
+    mesh: Res<M>,
+    reg: Res<FieldRegistry>,
+    eos: Option<Res<EosResource>>,
+    solver: Res<SolverState>,
+    bufs: Res<QuasiSteadySoaBuffers>,
+) {
+    let plenum_dp = bufs.plenum_stage_dp;
+    let use_profile = bufs.plenum_stage_profile;
+    let n_total = mesh.n_cells_total();
+    if plenum_dp == 0.0 || eos.is_none() || !(solver.dt > 0.0) || bufs.plenum_mask.len() < n_total {
+        return;
+    }
+    let mut state = reg.expect_mut::<CfdState>("CfdState not registered");
+    let por = reg.get::<PorosityField>();
     if plenum_dp != 0.0 {
         // Isentropic pressure-subspace increment `δU_ε = ε δp / c² [1, u, v, w, H]`
         // spread over this RK stage (`Δτ = solver.dt`), capped at ±20 % of p.
         let eos_ref: &dyn Eos = &*eos.as_deref().unwrap().0;
         let inv_dt = 1.0 / solver.dt;
         for c in 0..n_total {
-            if !mesh.is_local_cell(c) || bufs.plenum_mask[c] <= 0.0 {
+            if !mesh.is_local_cell(c) {
+                continue;
+            }
+            let w = plenum_weight(&bufs, use_profile, c);
+            if w <= 0.0 {
                 continue;
             }
             let eps = por
@@ -2836,7 +2892,7 @@ pub fn dual_time_pre_update_system<M: FvMesh>(
             if !(p > 0.0 && c2 > 0.0) {
                 continue;
             }
-            let dp = plenum_dp.clamp(-0.2 * p, 0.2 * p);
+            let dp = (w * plenum_dp).clamp(-0.2 * p, 0.2 * p);
             let a = eps * dp / c2 * inv_dt;
             let inv_rho = 1.0 / u_intr.rho;
             let h_tot = (u_intr.rho_e + p) * inv_rho;
@@ -2847,6 +2903,20 @@ pub fn dual_time_pre_update_system<M: FvMesh>(
             r.rho_w += a * u_intr.rho_w * inv_rho;
             r.rho_e += a * h_tot;
         }
+    }
+}
+
+/// Coarse basis weight `w_c` of the plenum correction: `1` on the plenum,
+/// the path potential `φ_c ∈ [0, 1]` on porous cells when `profile`, `0`
+/// elsewhere (see `WeissSmithPrecondConfig::plenum_pressure_correction`).
+#[inline]
+fn plenum_weight(bufs: &QuasiSteadySoaBuffers, profile: bool, c: usize) -> f64 {
+    if bufs.plenum_mask[c] > 0.0 {
+        1.0
+    } else if profile {
+        bufs.plenum_phi[c].clamp(0.0, 1.0)
+    } else {
+        0.0
     }
 }
 
@@ -3750,6 +3820,15 @@ impl<M: FvMesh> Plugin for QuasiSteadyAdvancePlugin<M> {
                 MeshScheduleSet::PreUpdate,
             );
         }
+        app.add_update_system(
+            plenum_correction_pre_update_system::<M>
+                .after(DUAL_TIME_PRE_UPDATE_LABEL)
+                .after(DARCY_PRESSURE_SMOOTHER_LABEL)
+                .after(crate::heat::POINT_IMPLICIT_LTNE_PRE_UPDATE_LABEL)
+                .after(crate::drag::POINT_IMPLICIT_DRAG_PRE_UPDATE_LABEL)
+                .label(PLENUM_CORRECTION_LABEL),
+            MeshScheduleSet::PreUpdate,
+        );
     }
 }
 

@@ -718,6 +718,7 @@ fn plenum_rung_explore() {
         plenum_pressure_correction: std::env::var("LADDER_PLENUM").map_or(0.5, |v| v.parse().unwrap()),
         darcy_beta_gas_carry: std::env::var("LADDER_CARRY").map_or(true, |v| v == "1"),
         plenum_correction_interval: std::env::var("LADDER_PLENUM_K").map_or(0, |v| v.parse().unwrap()),
+        plenum_half_cell_step: std::env::var("LADDER_HALF").is_ok_and(|v| v == "1"),
         ..plenum_ws()
     };
     let t0 = std::time::Instant::now();
@@ -993,12 +994,15 @@ fn ladder_history_explore() {
         darcy_beta_gas_carry: std::env::var("LADDER_CARRY").is_ok_and(|v| v == "1"),
         plenum_pressure_correction: std::env::var("LADDER_PLENUM").ok().map_or(0.0, |v| v.parse().unwrap()),
         plenum_correction_interval: std::env::var("LADDER_PLENUM_K").map_or(0, |v| v.parse().unwrap()),
+        plenum_half_cell_step: std::env::var("LADDER_HALF").is_ok_and(|v| v == "1"),
         ..ws
     };
     let nchunk: usize = std::env::var("LADDER_NCHUNK").map_or(18, |v| v.parse().unwrap());
+    let chunk: usize = std::env::var("LADDER_CHUNK").map_or(10_000, |v| v.parse().unwrap());
+    let tol: f64 = std::env::var("LADDER_TOL").map_or(1e-7, |v| v.parse().unwrap());
     let mut app = build_channel(&ladder_spec(p_out, true));
     for k in 0..nchunk {
-        let r = advance_porous_flow_quasi_steady(&mut app, 0.25, &qs_cfg(ws, 10_000, 1e-7));
+        let r = advance_porous_flow_quasi_steady(&mut app, 0.25, &qs_cfg(ws, chunk, tol));
         let bufs = app.get_resource_ref::<QuasiSteadySoaBuffers>().unwrap();
         let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
         let mut smax = 1.0f64;
@@ -1012,10 +1016,15 @@ fn ladder_history_explore() {
             }
         }
         eprintln!(
-            "[hist] {c}@{m_cut} p={p_out} chunk={k} conv={} res={:.3e} du={:.3e} dtau={:.3e} smax={smax:.2} beta2=[{bmin:.2e},{bmax:.2e}] plenum_n={} G={:.3e} dp={:.3e}",
+            "[hist] {c}@{m_cut} p={p_out} chunk={k} conv={} res={:.3e} du={:.3e} dtau={:.3e} smax={smax:.2} beta2=[{bmin:.2e},{bmax:.2e}] plenum_n={} G={:.3e} dp={:.3e} mdot_w={:.3e}",
             r.converged, r.final_residual_l2, r.final_state_change_l2, r.dt_acoustic_mean,
-            bufs.plenum_n_cells, bufs.plenum_conductance, bufs.last_plenum_dp
+            bufs.plenum_n_cells, bufs.plenum_conductance, bufs.last_plenum_dp, bufs.last_plenum_mdot
         );
+        if std::env::var("LADDER_BAL").is_ok_and(|v| v == "1") {
+            drop(bufs);
+            drop(mesh);
+            measure_plenum_balance(&app, &ladder_spec(p_out, true));
+        }
         if r.converged || r.diverged {
             break;
         }
