@@ -212,6 +212,7 @@ fn build_porous_channel_cfd_app(
     periodic_yz: bool,
     fixed_dt: Option<f64>,
 ) -> App {
+    let nx_global = mesh_cfg.nx;
     let rho_in = P_OUT / (R_GAS * t_in);
     let mut bcs = BoundaryRegistry::default();
     bcs.set(
@@ -263,7 +264,7 @@ fn build_porous_channel_cfd_app(
     // exchanges ignore it.
     if std::env::var("QS_PHYSICAL").as_deref() == Ok("1") {
         cfd.add_resource(QuasiSteadyPhysicalConvergence::through_flow(
-            OpenChannelCvSpec::x_span(2, mesh_cfg.nx - 2),
+            OpenChannelCvSpec::x_span(2, nx_global - 2),
         ));
     }
     cfd

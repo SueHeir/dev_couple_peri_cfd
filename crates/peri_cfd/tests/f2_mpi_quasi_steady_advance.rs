@@ -55,6 +55,7 @@ fn build_porous_slab_subapps(
     phi: f64,
     use_mpi: bool,
 ) -> App {
+    let nx_global = cfg_mesh.nx;
     let lx = cfg_mesh.bounds_hi[0] - cfg_mesh.bounds_lo[0];
     let x0 = 0.25 * lx;
     let x1 = 0.75 * lx;
@@ -131,6 +132,14 @@ fn build_porous_slab_subapps(
     cfd.add_resource(PointPermeability::uniform(law));
     cfd.add_resource(InterphaseForceField::default());
     cfd.add_resource(MpiCouplingBuffers::default());
+    // `QS_PHYSICAL=1`: run every case with the opt-in physical convergence
+    // criterion, so its all-reduced pressure extrema and face fluxes are held
+    // to the same identical-exit / serial-oracle checks at every rank count.
+    if std::env::var("QS_PHYSICAL").as_deref() == Ok("1") {
+        cfd.add_resource(QuasiSteadyPhysicalConvergence::through_flow(
+            OpenChannelCvSpec::x_span(2, nx_global - 2),
+        ));
+    }
 
     cfd.add_update_system(deposit_points_system, MeshScheduleSet::PreHalo);
     cfd.add_update_system(darcy_forchheimer_source_mpi_system, MeshScheduleSet::PostFlux);

@@ -1,0 +1,21 @@
+[1m[92m   Compiling[0m field_efvm_ibm v0.1.0 (https://github.com/SueHeir/dev_field_efvm.git?branch=main#44263876)
+[1m[92m   Compiling[0m dev_couple_peri_cfd v0.1.0 (/Users/suehr/compute/work/dev_couple_peri_cfd-fleet-cfd-pcfd-qs-convergence-physical-criterion)
+[1m[91merror[E0382][0m[1m: use of moved value: `mesh_cfg`[0m
+   [1m[94m--> [0mexamples/bench_multirate_long_duration/main.rs:266:42
+    [1m[94m|[0m
+[1m[94m206[0m [1m[94m|[0m     mesh_cfg: UniformMeshConfig,
+    [1m[94m|[0m     [1m[94m--------[0m [1m[94mmove occurs because `mesh_cfg` has type `UniformMeshConfig`, which does not implement the `Copy` trait[0m
+[1m[94m...[0m
+[1m[94m238[0m [1m[94m|[0m     cfd.add_plugins(FieldDefaultPlugins { mesh: mesh_cfg })
+    [1m[94m|[0m                                                 [1m[94m--------[0m [1m[94mvalue moved here[0m
+[1m[94m...[0m
+[1m[94m266[0m [1m[94m|[0m             OpenChannelCvSpec::x_span(2, mesh_cfg.nx - 2),
+    [1m[94m|[0m                                          [1m[91m^^^^^^^^^^^[0m [1m[91mvalue used here after move[0m
+    [1m[94m|[0m
+[1m[96mhelp[0m: consider cloning the value if the performance cost is acceptable
+    [1m[94m|[0m
+[1m[94m238[0m [1m[94m| [0m    cfd.add_plugins(FieldDefaultPlugins { mesh: mesh_cfg[92m.clone()[0m })
+    [1m[94m|[0m                                                         [92m++++++++[0m
+
+[1mFor more information about this error, try `rustc --explain E0382`.[0m
+[1m[91merror[0m: could not compile `dev_couple_peri_cfd` (example "bench_multirate_long_duration") due to 1 previous error
