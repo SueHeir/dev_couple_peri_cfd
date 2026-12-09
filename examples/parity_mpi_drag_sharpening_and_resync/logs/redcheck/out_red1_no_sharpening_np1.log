@@ -1,0 +1,9 @@
+running 1 test
+test mpi_drag_sharpening_and_resync_parity_suite ... FAILED
+failures:
+---- mpi_drag_sharpening_and_resync_parity_suite stdout ----
+thread 'mpi_drag_sharpening_and_resync_parity_suite' (769345) panicked at crates/peri_cfd/tests/mpi_drag_sharpening_and_resync_parity.rs:614:9:
+rank 0/1 (moving_explicit_sharpened): dt_rel=6.949e-7
+failures:
+    mpi_drag_sharpening_and_resync_parity_suite
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s

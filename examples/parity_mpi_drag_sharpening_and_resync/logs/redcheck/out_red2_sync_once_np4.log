@@ -1,0 +1,68 @@
+running 1 test
+running 1 test
+running 1 test
+running 1 test
+[elizabeth-hpc][[57074,1],2][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[57074,1],2][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[57074,1],0][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[57074,1],2][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[57074,1],1][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[57074,1],2][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[57074,1],1][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[57074,1],2][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[57074,1],0][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[57074,1],1][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[57074,1],3][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[57074,1],2][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[57074,1],1][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[57074,1],0][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[57074,1],3][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[57074,1],1][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[57074,1],0][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[57074,1],1][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[57074,1],3][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[57074,1],0][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[57074,1],3][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[57074,1],0][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[57074,1],3][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[57074,1],3][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+test mpi_drag_sharpening_and_resync_parity_suite ... FAILED
+test mpi_drag_sharpening_and_resync_parity_suite ... FAILED
+test mpi_drag_sharpening_and_resync_parity_suite ... FAILED
+failures:
+---- mpi_drag_sharpening_and_resync_parity_suite stdout ----
+thread 'mpi_drag_sharpening_and_resync_parity_suite' (769772) panicked at crates/peri_cfd/tests/mpi_drag_sharpening_and_resync_parity.rs:614:9:
+rank 0/4 (moving_explicit_unsharpened): dt_rel=2.203e-6
+failures:
+    mpi_drag_sharpening_and_resync_parity_suite
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+test mpi_drag_sharpening_and_resync_parity_suite ... FAILED
+failures:
+failures:
+---- mpi_drag_sharpening_and_resync_parity_suite stdout ----
+thread 'mpi_drag_sharpening_and_resync_parity_suite' (769771) panicked at crates/peri_cfd/tests/mpi_drag_sharpening_and_resync_parity.rs:614:9:
+rank 1/4 (moving_explicit_unsharpened): dt_rel=2.203e-6
+failures:
+    mpi_drag_sharpening_and_resync_parity_suite
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+failures:
+---- mpi_drag_sharpening_and_resync_parity_suite stdout ----
+thread 'mpi_drag_sharpening_and_resync_parity_suite' (769774) panicked at crates/peri_cfd/tests/mpi_drag_sharpening_and_resync_parity.rs:614:9:
+rank 2/4 (moving_explicit_unsharpened): dt_rel=2.203e-6
+failures:
+    mpi_drag_sharpening_and_resync_parity_suite
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+---- mpi_drag_sharpening_and_resync_parity_suite stdout ----
+thread 'mpi_drag_sharpening_and_resync_parity_suite' (769773) panicked at crates/peri_cfd/tests/mpi_drag_sharpening_and_resync_parity.rs:614:9:
+rank 3/4 (moving_explicit_unsharpened): dt_rel=2.203e-6
+failures:
+    mpi_drag_sharpening_and_resync_parity_suite
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+--------------------------------------------------------------------------
+Sorry!  You were supposed to get help about:
+    prun:non-zero-exit
+But I couldn't open the help file:
+    /usr/lib/x86_64-linux-gnu/pmix2/share/pmix/help-prun.txt: No such file or directory
+    /usr/lib/x86_64-linux-gnu/prrte3/share/prte/help-prun.txt: No such file or directory.
+Sorry!
+--------------------------------------------------------------------------
