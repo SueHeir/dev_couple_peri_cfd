@@ -758,14 +758,24 @@ fn compare_lts_diagnostics(
         (mpi_b.lts_rhs_l2 - ser_b.lts_rhs_l2).abs() / ser_b.lts_rhs_l2.abs().max(1e-30);
     let rel_linf =
         (mpi_b.lts_rhs_linf - ser_b.lts_rhs_linf).abs() / ser_b.lts_rhs_linf.abs().max(1e-30);
+    let rel_pl2 = (mpi_b.lts_porous_rhs_l2 - ser_b.lts_porous_rhs_l2).abs()
+        / ser_b.lts_porous_rhs_l2.abs().max(1e-30);
+    let rel_plinf = (mpi_b.lts_porous_rhs_linf - ser_b.lts_porous_rhs_linf).abs()
+        / ser_b.lts_porous_rhs_linf.abs().max(1e-30);
 
     let g_ratio = comm.all_reduce_max(rel_ratio);
     let g_l2 = comm.all_reduce_max(rel_l2);
     let g_linf = comm.all_reduce_max(rel_linf);
+    let g_pl2 = comm.all_reduce_max(rel_pl2);
+    let g_plinf = comm.all_reduce_max(rel_plinf);
 
     assert!(
-        g_ratio <= ratio_tol && g_l2 <= res_tol && g_linf <= res_tol,
-        "rank {}/{}: {label} LTS diagnostics mismatch vs serial: ratio_rel={g_ratio:.3e} (tol={ratio_tol:.1e}), l2_rel={g_l2:.3e}, linf_rel={g_linf:.3e} (res_tol={res_tol:.1e})",
+        g_ratio <= ratio_tol
+            && g_l2 <= res_tol
+            && g_linf <= res_tol
+            && g_pl2 <= res_tol
+            && g_plinf <= res_tol,
+        "rank {}/{}: {label} LTS diagnostics mismatch vs serial: ratio_rel={g_ratio:.3e} (tol={ratio_tol:.1e}), l2_rel={g_l2:.3e}, linf_rel={g_linf:.3e}, porous_l2_rel={g_pl2:.3e}, porous_linf_rel={g_plinf:.3e} (res_tol={res_tol:.1e})",
         comm.rank(),
         comm.size()
     );
@@ -1220,9 +1230,10 @@ fn run_axisym_lts_clamp_porous_mpi(comm: &CommHandle) {
         }
     };
 
-    for (label, threshold) in [
-        ("axisym_lts_clamp_porous_zero_thresh", 0.0_f64),
-        ("axisym_lts_clamp_porous_nonzero_thresh", 1e-2_f64),
+    for (label, threshold, iface_rings, smooth_ratio, taper_steps) in [
+        ("axisym_lts_clamp_porous_zero_thresh", 0.0_f64, 0usize, 0.0_f64, 0usize),
+        ("axisym_lts_clamp_porous_nonzero_thresh", 1e-2_f64, 0usize, 0.0_f64, 0usize),
+        ("axisym_lts_clamp_interface_smooth_taper", 0.0_f64, 1usize, 1.5_f64, 4usize),
     ] {
         let build_app = |use_mpi: bool| -> App {
             let eos_init = ThermallyPerfectGas::air();
@@ -1259,7 +1270,7 @@ fn run_axisym_lts_clamp_porous_mpi(comm: &CommHandle) {
                     .add_plugins(mesh_plugin);
             }
 
-            let lts_cfg = if threshold == 0.0 {
+            let mut lts_cfg = if threshold == 0.0 {
                 AxisymLtsConfig::new(50.0)
                     .with_cfl_ramp(4, 0.5)
                     .with_clamp_porous_cells(true)
@@ -1268,6 +1279,15 @@ fn run_axisym_lts_clamp_porous_mpi(comm: &CommHandle) {
                     .with_cfl_ramp(4, 0.5)
                     .with_clamp_porous_above(threshold)
             };
+            if iface_rings > 0 {
+                lts_cfg = lts_cfg.with_porous_interface_rings(iface_rings);
+            }
+            if smooth_ratio > 1.0 {
+                lts_cfg = lts_cfg.with_max_neighbor_ratio(smooth_ratio);
+            }
+            if taper_steps > 0 {
+                lts_cfg = lts_cfg.with_lts_taper(3, taper_steps);
+            }
 
             app.add_plugins(ThermallyPerfectGasPlugin::air())
                 .add_plugins(CfdStatePlugin::new(init_fn))
