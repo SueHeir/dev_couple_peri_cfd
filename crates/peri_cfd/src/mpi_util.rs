@@ -172,12 +172,35 @@ impl CommHandle {
     }
 }
 
+/// Serialise library unit tests that touch process-global communicator state.
+///
+/// The default libtest runner executes `#[test]` functions on parallel threads
+/// within one process. Under `--features mpi-routing`, any test that builds a
+/// SOIL sub-App with `CommunicationPlugin` calls `grass_mpi::get_mpi_world()`
+/// (lazily `MPI_Init`) and then issues collectives (`NeighborPlugin`'s
+/// `all_reduce_min_f64`). MPI is initialised at the default thread level, so a
+/// second thread entering `MPI_Init` while another issues `MPI_Allreduce` is
+/// undefined behaviour; in practice it aborts intermittently with
+/// `MPI_ERR_OP: the reduction operation MPI_MIN is not defined on the
+/// MPI_DOUBLE datatype` or a glibc `free(): invalid size`.
+///
+/// Every unit test that constructs a [`CommHandle`] or an App with an
+/// MPI-backed communicator must hold this guard for its whole body. The lock
+/// is poison-tolerant so one failing test does not cascade into unrelated
+/// `PoisonError` failures.
+#[cfg(test)]
+pub(crate) fn mpi_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static MPI_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    MPI_TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn serial_handle_metadata_and_lifecycle() {
+        let _mpi = mpi_test_guard();
         let comm = CommHandle::serial();
         assert_eq!(comm.rank(), 0);
         assert_eq!(comm.size(), 1);
@@ -190,6 +213,7 @@ mod tests {
 
     #[test]
     fn serial_all_reduce_sum_min_max_identity() {
+        let _mpi = mpi_test_guard();
         let comm = CommHandle::serial();
         for &v in &[0.0_f64, 1.0, -42.5, 3.125e-12, 1.0e18, -1.0e18, f64::MIN, f64::MAX] {
             assert_eq!(comm.all_reduce_sum(v), v, "sum mismatch for {v}");
@@ -200,6 +224,7 @@ mod tests {
 
     #[test]
     fn serial_all_reduce_vec3_identity() {
+        let _mpi = mpi_test_guard();
         let comm = CommHandle::serial();
         let v = [-1.25, 0.0, 9.75e4];
         assert_eq!(comm.all_reduce_vec3(v), v);
@@ -208,6 +233,7 @@ mod tests {
     #[cfg(not(feature = "mpi-routing"))]
     #[test]
     fn non_mpi_new_and_default_match_serial() {
+        let _mpi = mpi_test_guard();
         let c1 = CommHandle::new();
         let c2 = CommHandle::default();
         assert_eq!(c1.rank(), 0);

@@ -50,6 +50,13 @@ cargo run --release --example bench_f1_b2_compaction_gate > examples/bench_f1_b2
 python3 examples/bench_f1_b2_compaction_gate/sweep.py examples/bench_f1_b2_compaction_gate/results.csv
 ```
 
+`sweep.py` with no argument runs the bench binary itself (this is how
+`examples/ci_validation.py --suite full` calls it); `sweep.py -` reads the bench
+output from stdin. stdin is never read implicitly. If any required row group is
+missing (empty input, wrong file, truncated run), the script prints which groups
+are missing and `GATE STATUS: FAIL (incomplete input; nothing was gated)`, then
+exits 2. It never crashes and never passes silently.
+
 ## Honest read
 
 - B2 conservation, adjointness, and aliasing suppression are verified on uniform

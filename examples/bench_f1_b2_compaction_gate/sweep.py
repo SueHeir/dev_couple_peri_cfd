@@ -16,17 +16,33 @@ PLOTS.mkdir(parents=True, exist_ok=True)
 
 
 def run_or_read():
-    if len(sys.argv) > 1 and sys.argv[1] != "-":
+    """Return the bench's CSV lines.
+
+    * ``sweep.py <file>`` reads a saved ``results.csv``.
+    * ``sweep.py -`` reads the bench output from stdin (explicit opt-in only).
+    * ``sweep.py`` with no argument runs the bench binary.
+
+    stdin is deliberately *not* sniffed with ``isatty()``: under
+    ``ci_validation.py``, ``mac-run`` or CI the inherited stdin is a non-tty
+    that carries no data, which used to make this script parse zero rows and
+    crash with ``max() iterable argument is empty``.
+    """
+    if len(sys.argv) > 1:
+        if sys.argv[1] == "-":
+            return sys.stdin.read().splitlines()
         return pathlib.Path(sys.argv[1]).read_text().splitlines()
-    if not sys.stdin.isatty():
-        return sys.stdin.read().splitlines()
     proc = subprocess.run(
         ["cargo", "run", "--release", "--example", "bench_f1_b2_compaction_gate"],
         cwd=HERE.parent.parent,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
     )
+    if proc.returncode != 0:
+        sys.stderr.write(proc.stderr[-4000:])
+        print(f"GATE STATUS: FAIL (bench binary exited {proc.returncode}; nothing was gated)")
+        sys.exit(proc.returncode or 1)
     return proc.stdout.splitlines()
 
 
@@ -68,10 +84,36 @@ def main():
             else:
                 mms_off = rec
 
+    # Refuse to gate on incomplete input. A missing row group means the bench
+    # did not run (or the wrong file was passed), which is a FAIL with a
+    # reason, never a crash and never a silent PASS.
+    b2_deform = [r for r in deform if r[0] == "quadratic_bspline"]
+    required = [
+        ("B2_DEFORM quadratic_bspline rows", len(b2_deform), 1),
+        ("B2_DECOMP rows", len(decomp), 1),
+        ("B2_ADJOINT rows", len(adjoint), 1),
+        ("B2_INTERP quadratic_bspline rows", len(interp["quadratic_bspline"]), 2),
+        ("B2_INTERP trilinear rows", len(interp["trilinear"]), 2),
+        ("ALIASING trilinear rows", len(aliasing["trilinear"]), 1),
+        ("ALIASING quadratic_bspline rows", len(aliasing["quadratic_bspline"]), 1),
+        ("COMPACTION compaction_on rows", len(compaction_on), 3),
+        ("COMPACTION negative-control row", 0 if compaction_off is None else 1, 1),
+        ("TRANSIENT_MMS muscl2_on rows", len(mms_on), 2),
+        ("TRANSIENT_MMS muscl2_on N=64 row", sum(1 for r in mms_on if r[0] == 64), 1),
+        ("TRANSIENT_MMS negative-control row", 0 if mms_off is None else 1, 1),
+    ]
+    missing = [f"{name}: got {got}, need >= {need}" for name, got, need in required if got < need]
+    if missing:
+        print("=== bench_f1_b2_compaction_gate summary ===")
+        print(f"Parsed {len(lines)} input lines; required result rows are missing:")
+        for m in missing:
+            print(f"  - {m}")
+        print("GATE STATUS: FAIL (incomplete input; nothing was gated)")
+        sys.exit(2)
+
     failures = []
 
     # 1. Volume conservation, rank invariance & adjointness
-    b2_deform = [r for r in deform if r[0] == "quadratic_bspline"]
     max_deform_err = max(r[3] for r in b2_deform)
     max_clamped = max(r[4] for r in b2_deform)
     max_decomp_vol = max(r[2] for r in decomp)
