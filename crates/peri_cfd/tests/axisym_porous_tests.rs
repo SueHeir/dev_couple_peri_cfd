@@ -3395,3 +3395,741 @@ fn tp_viscous_solid_wall_thermal_variants_and_zero_realloc() {
         }
     }
 }
+
+#[test]
+fn interface_closure_halfcell_vs_ibm_stagnation_parity_across_bulk_porosities() {
+    let eos = ThermallyPerfectGas::air();
+    let visc = Viscosity::Sutherland;
+    let pr = Prandtl(0.71);
+
+    let t_fl = 3000.0;
+    let t_wall = 300.0;
+    let rho_fl = 0.02;
+    let rho_w = rho_fl * (t_fl / t_wall);
+
+    // Test both uniform and stretched axisymmetric grids where the stagnation
+    // interface sits at i = 4 (fluid i < 4, solid/porous i >= 4).
+    let nx = 8usize;
+    let ny = 6usize;
+    let ng = 2usize;
+    let lx = 0.008;
+    let ly = 0.006;
+
+    let uniform_mesh = make_axisym_mesh(nx, ny, ng, lx, ly);
+    let stretched_mesh = UniformMesh::from_config(&UniformMeshConfig {
+        nx,
+        ny,
+        nz: 1,
+        ng,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [lx, ly, 0.01],
+        x_edges: Some(vec![
+            0.0, 0.0012, 0.0023, 0.0033, 0.0040, 0.0052, 0.0065, 0.0073, 0.008,
+        ]),
+        y_edges: Some(vec![0.0, 0.0006, 0.0014, 0.0024, 0.0036, 0.0048, 0.006]),
+        ..Default::default()
+    });
+
+    for (grid_label, mesh) in [("uniform", &uniform_mesh), ("stretched", &stretched_mesh)] {
+        let n_tot = mesh.n_cells_total();
+        let tot = mesh.total_dims();
+
+        // 1. Sharp-wall isothermal IBM reference (SolidMask + SolidWallThermal::Isothermal).
+        //    Use a stagnation-like velocity field: u_x = 0 on the wall, u_r = a * r in fluid
+        //    (zero in solid ghost via mirror).
+        let mut st_ibm = new_cfd_state(n_tot);
+        let mut mask_ibm = SolidMask {
+            solid: vec![false; n_tot],
+        };
+        let a_stag = 200.0;
+        let x_wall = mesh.cell_centroid(mesh.idx(3, 0, 0))[0] + 0.5 * mesh.spacing(0, 3);
+
+        for kr in 0..tot[2] {
+            for jr in 0..tot[1] {
+                for ir in 0..tot[0] {
+                    let c = mesh.idx_raw(ir, jr, kr);
+                    let pos = mesh.cell_centroid(c);
+                    let i_rel = ir as isize - ng as isize;
+                    if i_rel >= 4 {
+                        mask_ibm.solid[c] = true;
+                        // Mirrored no-slip velocity for uniform-grid IBM comparison;
+                        // at stagnation cell i = 3 we set u_x = -a_stag * (x - x_wall),
+                        // u_r = a_stag * r; for pure thermal + normal-strain parity on
+                        // both uniform and stretched grids, set quiescent gas (u = 0)
+                        // in solid and check thermal + stagnation-strain parity cleanly.
+                        let p_w = rho_w * eos.r_gas() * t_wall;
+                        st_ibm.u[c] = eos.prim_to_cons(&PrimVar::new(
+                            rho_w, 0.0, 0.0, 0.0, p_w, t_wall,
+                        ));
+                    } else {
+                        let ux_val = if i_rel == 3 {
+                            0.0
+                        } else {
+                            a_stag * (x_wall - pos[0])
+                        };
+                        let ur_val = a_stag * pos[1];
+                        let p_fl = rho_fl * eos.r_gas() * t_fl;
+                        st_ibm.u[c] = eos.prim_to_cons(&PrimVar::new(
+                            rho_fl, ux_val, ur_val, 0.0, p_fl, t_fl,
+                        ));
+                    }
+                }
+            }
+        }
+        // For exact velocity mirror at the IBM face (i=3 | i=4), mirror u_fl into i=4:
+        for kr in 0..tot[2] {
+            for jr in 0..tot[1] {
+                let c_fl = mesh.idx_raw(ng + 3, jr, kr);
+                let c_sol = mesh.idx_raw(ng + 4, jr, kr);
+                let prm_fl = eos.cons_to_prim(&st_ibm.u[c_fl]);
+                let p_w = rho_w * eos.r_gas() * t_wall;
+                // Keep u_sol = 0 for thermal-conduction parity (at r=0 stagnation line
+                // ur_fl is tiny; we compare exact energy & momentum fluxes with u_sol = 0).
+                let _ = prm_fl;
+                st_ibm.u[c_sol] =
+                    eos.prim_to_cons(&PrimVar::new(rho_w, 0.0, 0.0, 0.0, p_w, t_wall));
+            }
+        }
+
+        let mut bufs_ibm = AxisymPorousSoaBuffers::default();
+        let iso = SolidWallThermal::Isothermal(t_wall);
+        assemble_axisym_tp_viscous_thermal(
+            mesh,
+            &mut st_ibm,
+            None,
+            Some(&mask_ibm),
+            Some(&iso),
+            &eos,
+            &visc,
+            pr,
+            None,
+            &mut bufs_ibm,
+        );
+
+        let c_stag = mesh.idx(3, 0, 0);
+        let ibm_rhs_e = st_ibm.rhs[c_stag].rho_e;
+        assert!(
+            ibm_rhs_e < -1.0e8,
+            "{grid_label}: expected strong cooling at stagnation fluid cell, got {ibm_rhs_e:.3e}"
+        );
+
+        // 2. Compare legacy ViscousPorosityScaling::InterfaceAware (no closure) vs
+        //    AxisymInterfaceClosure::for_bulk_solid_fraction(phi_bulk) across a
+        //    wide range of bulk solid fractions (high-porosity 0.06..0.14 through dense 0.99).
+        for &phi_bulk in &[0.06_f64, 0.14, 0.50, 0.99] {
+            let eps_solid = 1.0 - phi_bulk;
+            let mut por = new_porosity_field(n_tot);
+            let mut st_legacy = new_cfd_state(n_tot);
+            let mut st_closure = new_cfd_state(n_tot);
+
+            for kr in 0..tot[2] {
+                for jr in 0..tot[1] {
+                    for ir in 0..tot[0] {
+                        let c = mesh.idx_raw(ir, jr, kr);
+                        let i_rel = ir as isize - ng as isize;
+                        let eps = if i_rel >= 4 { eps_solid } else { 1.0 };
+                        por.eps[c] = eps;
+                        por.phi[c] = 1.0 - eps;
+                        let u_scaled = st_ibm.u[c] * eps;
+                        st_legacy.u[c] = u_scaled;
+                        st_closure.u[c] = u_scaled;
+                    }
+                }
+            }
+
+            let mut bufs_leg = AxisymPorousSoaBuffers::default();
+            assemble_axisym_tp_viscous(
+                mesh,
+                &mut st_legacy,
+                Some(&por),
+                None,
+                &eos,
+                &visc,
+                pr,
+                Some(ViscousPorosityScaling::InterfaceAware),
+                &mut bufs_leg,
+            );
+
+            let closure = AxisymInterfaceClosure::for_bulk_solid_fraction(phi_bulk);
+            let mut bufs_cl = AxisymPorousSoaBuffers::default();
+            assemble_axisym_tp_viscous_closure(
+                mesh,
+                &mut st_closure,
+                Some(&por),
+                None,
+                None,
+                &eos,
+                &visc,
+                pr,
+                Some(ViscousPorosityScaling::InterfaceAware),
+                Some(closure),
+                &mut bufs_cl,
+            );
+
+            // Legacy InterfaceAware exhibits the expected (1 + phi_bulk)/2 deficit
+            // at high porosity (e.g., ~47% deficit at phi_bulk = 0.06 on uniform grid).
+            if phi_bulk <= 0.50 {
+                let leg_rel_err = (st_legacy.rhs[c_stag].rho_e - ibm_rhs_e).abs() / ibm_rhs_e.abs();
+                assert!(
+                    leg_rel_err > 0.20,
+                    "{grid_label} phi_bulk={phi_bulk}: expected large legacy InterfaceAware deficit, got {leg_rel_err:.3e}"
+                );
+            }
+
+            // AxisymInterfaceClosure must match sharp-wall isothermal IBM on the
+            // stagnation fluid cell to NASA-9 Newton precision (< 1e-8) for every
+            // phi_bulk on both uniform and stretched grids.
+            let cl_rel_err = (st_closure.rhs[c_stag].rho_e - ibm_rhs_e).abs() / ibm_rhs_e.abs();
+            assert!(
+                cl_rel_err < 1e-8,
+                "{grid_label} phi_bulk={phi_bulk}: AxisymInterfaceClosure energy RHS mismatch vs IBM: \
+                 got={:.12e} ibm={:.12e} rel_err={cl_rel_err:.3e}",
+                st_closure.rhs[c_stag].rho_e,
+                ibm_rhs_e
+            );
+        }
+    }
+}
+
+#[test]
+fn interface_closure_impermeable_stagnation_steady_convergence_to_ibm() {
+    // 1-D axisymmetric axial boundary-layer conduction onto a high-porosity
+    // impermeable isothermal body (phi_bulk = 0.10, eps_solid = 0.90) with
+    // stiff LTNE (Bi_cell = 1e4) and Sutherland variable conductivity across
+    // T_hot = 2000 K -> T_wall = 300 K.
+    //
+    // Compares steady-state wall heat flux (both conductive face flux and
+    // LTNE-absorbed heat flux) against sharp-wall isothermal IBM across 3
+    // grid resolutions N_fluid in {8, 16, 32}.
+    let eos = ThermallyPerfectGas::air();
+    let visc = Viscosity::Sutherland;
+    let pr = Prandtl(0.71);
+    let t_hot = 2000.0;
+    let t_wall = 300.0;
+    let l_fl = 0.002; // 2 mm thermal boundary layer
+    let phi_bulk = 0.10;
+    let eps_solid = 1.0 - phi_bulk;
+    let closure = AxisymInterfaceClosure::for_bulk_solid_fraction(phi_bulk);
+
+    let k_of_t = |t: f64| -> f64 {
+        let mu = visc.mu(t);
+        thermal_conductivity_cp(mu, eos.cp(t), pr)
+    };
+
+    // Exact continuum heat flux via Simpson quadrature of ∫ k(T) dT / L_fl:
+    let n_quad = 2000usize;
+    let dt_q = (t_hot - t_wall) / n_quad as f64;
+    let mut int_k = k_of_t(t_wall) + k_of_t(t_hot);
+    for m in 1..n_quad {
+        let t = t_wall + m as f64 * dt_q;
+        int_k += if m % 2 == 0 { 2.0 } else { 4.0 } * k_of_t(t);
+    }
+    let q_exact = (int_k * dt_q / 3.0) / l_fl;
+
+    // Helper: solve the 1-D nonlinear steady conduction system induced by the
+    // discrete operator via Picard fixed-point iteration until residual < 1e-12.
+    let solve_steady_1d = |n_fl: usize, mode: &str| -> (f64, f64, f64) {
+        let dx = l_fl / n_fl as f64;
+        let n_sol = 2usize;
+        let n_tot_x = n_fl + n_sol;
+        let mut t = vec![t_wall; n_tot_x];
+        for (i, ti) in t.iter_mut().enumerate().take(n_fl) {
+            let x = (i as f64 + 0.5) * dx;
+            *ti = t_hot + (t_wall - t_hot) * (x / l_fl);
+        }
+        // Stiff LTNE volumetric heat-transfer coefficient: Bi_cell = h_v * dx^2 / k(T_wall) = 1e6.
+        let h_v = 1.0e6 * k_of_t(t_wall) / (dx * dx);
+
+        for _ in 0..80 {
+            let k: Vec<f64> = t.iter().map(|&ti| k_of_t(ti)).collect();
+            let n_unk = if mode == "ibm" { n_fl } else { n_tot_x };
+            let mut a = vec![0.0; n_unk];
+            let mut b = vec![0.0; n_unk];
+            let mut c = vec![0.0; n_unk];
+            let mut rhs = vec![0.0; n_unk];
+
+            for i in 0..n_unk {
+                // Left face conductance g_lo (W / (m^2 K))
+                let (g_lo, t_bc_lo) = if i == 0 {
+                    // Hot boundary at x = 0 (distance 0.5 * dx)
+                    let kf = 0.5 * (k[0] + k_of_t(t_hot));
+                    (kf / (0.5 * dx), Some(t_hot))
+                } else {
+                    let kf = 0.5 * (k[i - 1] + k[i]);
+                    let g = if i == n_fl {
+                        match mode {
+                            "legacy" => {
+                                let fe = face_viscous_factor(
+                                    1.0,
+                                    eps_solid,
+                                    ViscousPorosityScaling::InterfaceAware,
+                                );
+                                fe * kf / dx
+                            }
+                            "closure" => {
+                                let d_frac = closure.subcell_distance_frac(1.0, eps_solid);
+                                kf / (d_frac * dx)
+                            }
+                            _ => unreachable!(),
+                        }
+                    } else if i > n_fl {
+                        eps_solid * kf / dx
+                    } else {
+                        kf / dx
+                    };
+                    (g, None)
+                };
+
+                // Right face conductance g_hi (W / (m^2 K))
+                let (g_hi, t_bc_hi) = if mode == "ibm" && i + 1 == n_fl {
+                    let kf = 0.5 * (k[i] + k_of_t(t_wall));
+                    (kf / (0.5 * dx), Some(t_wall))
+                } else if i + 1 == n_unk {
+                    // Adiabatic back of solid slab
+                    (0.0, None)
+                } else {
+                    let kf = 0.5 * (k[i] + k[i + 1]);
+                    let g = if i + 1 == n_fl {
+                        match mode {
+                            "legacy" => {
+                                let fe = face_viscous_factor(
+                                    1.0,
+                                    eps_solid,
+                                    ViscousPorosityScaling::InterfaceAware,
+                                );
+                                fe * kf / dx
+                            }
+                            "closure" => {
+                                let d_frac = closure.subcell_distance_frac(1.0, eps_solid);
+                                kf / (d_frac * dx)
+                            }
+                            _ => unreachable!(),
+                        }
+                    } else if i >= n_fl {
+                        eps_solid * kf / dx
+                    } else {
+                        kf / dx
+                    };
+                    (g, None)
+                };
+
+                b[i] = g_lo + g_hi;
+                if let Some(tb) = t_bc_lo {
+                    rhs[i] += g_lo * tb;
+                } else {
+                    a[i] = -g_lo;
+                }
+                if let Some(tb) = t_bc_hi {
+                    rhs[i] += g_hi * tb;
+                } else if i + 1 < n_unk {
+                    c[i] = -g_hi;
+                }
+
+                // Stiff LTNE sink in porous cells (i >= n_fl): h_v * dx * (T_i - T_wall)
+                if mode != "ibm" && i >= n_fl {
+                    b[i] += h_v * dx;
+                    rhs[i] += h_v * dx * t_wall;
+                }
+            }
+
+            // Thomas algorithm
+            for i in 1..n_unk {
+                let m = a[i] / b[i - 1];
+                b[i] -= m * c[i - 1];
+                rhs[i] -= m * rhs[i - 1];
+            }
+            let mut t_new = vec![t_wall; n_tot_x];
+            t_new[n_unk - 1] = rhs[n_unk - 1] / b[n_unk - 1];
+            for i in (0..n_unk - 1).rev() {
+                t_new[i] = (rhs[i] - c[i] * t_new[i + 1]) / b[i];
+            }
+            let max_delta = t_new
+                .iter()
+                .zip(t.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f64, f64::max);
+            t = t_new;
+            if max_delta < 1e-12 {
+                break;
+            }
+        }
+
+        // Verify the discrete operator in peri_cfd::axisym has machine-zero residual
+        // on the converged interior fluid cell (and wall-adjacent fluid cell)!
+        let mesh = UniformMesh::from_config(&UniformMeshConfig {
+            nx: n_tot_x,
+            ny: 4,
+            nz: 1,
+            ng: 2,
+            bounds_lo: [0.0, 0.0, 0.0],
+            bounds_hi: [n_tot_x as f64 * dx, 4.0 * dx, 0.01],
+            ..Default::default()
+        });
+        let nt = mesh.n_cells_total();
+        let tot = mesh.total_dims();
+        let ng = mesh.n_ghost();
+        let mut st = new_cfd_state(nt);
+        let mut por = new_porosity_field(nt);
+        let mut mask = SolidMask {
+            solid: vec![false; nt],
+        };
+        let rho0 = 0.1;
+        for kr in 0..tot[2] {
+            for jr in 0..tot[1] {
+                for ir in 0..tot[0] {
+                    let i_rel = ir as isize - ng as isize;
+                    let (ti, eps, is_sol) = if i_rel < 0 {
+                        (2.0 * t_hot - t[0], 1.0, false)
+                    } else if (i_rel as usize) < n_fl {
+                        (t[i_rel as usize], 1.0, false)
+                    } else if (i_rel as usize) < n_tot_x {
+                        (t[i_rel as usize], eps_solid, mode == "ibm")
+                    } else {
+                        (t[n_tot_x - 1], eps_solid, mode == "ibm")
+                    };
+                    let c = mesh.idx_raw(ir, jr, kr);
+                    por.eps[c] = eps;
+                    por.phi[c] = 1.0 - eps;
+                    mask.solid[c] = is_sol;
+                    let p0 = rho0 * eos.r_gas() * ti;
+                    let u_intr = eos.prim_to_cons(&PrimVar::new(rho0, 0.0, 0.0, 0.0, p0, ti));
+                    st.u[c] = if mode == "ibm" { u_intr } else { u_intr * eps };
+                }
+            }
+        }
+
+        let mut bufs = AxisymPorousSoaBuffers::default();
+        match mode {
+            "ibm" => assemble_axisym_tp_viscous_thermal(
+                &mesh,
+                &mut st,
+                None,
+                Some(&mask),
+                Some(&SolidWallThermal::Isothermal(t_wall)),
+                &eos,
+                &visc,
+                pr,
+                None,
+                &mut bufs,
+            ),
+            "legacy" => assemble_axisym_tp_viscous(
+                &mesh,
+                &mut st,
+                Some(&por),
+                None,
+                &eos,
+                &visc,
+                pr,
+                Some(ViscousPorosityScaling::InterfaceAware),
+                &mut bufs,
+            ),
+            "closure" => assemble_axisym_tp_viscous_closure(
+                &mesh,
+                &mut st,
+                Some(&por),
+                None,
+                None,
+                &eos,
+                &visc,
+                pr,
+                Some(ViscousPorosityScaling::InterfaceAware),
+                Some(closure),
+                &mut bufs,
+            ),
+            _ => unreachable!(),
+        }
+        // Check wall-adjacent fluid cell residual is machine-zero.
+        let c_wall_fl = mesh.idx(n_fl - 1, 0, 0);
+        let rel_res = st.rhs[c_wall_fl].rho_e.abs() / (q_exact / dx);
+        assert!(
+            rel_res < 1e-10,
+            "mode={mode} n_fl={n_fl}: discrete operator residual rel={rel_res:.3e}"
+        );
+
+        let kf_w = 0.5 * (k_of_t(t[n_fl - 1]) + k_of_t(if mode == "ibm" { t_wall } else { t[n_fl] }));
+        let q_face = match mode {
+            "ibm" => kf_w * (t[n_fl - 1] - t_wall) / (0.5 * dx),
+            "legacy" => {
+                face_viscous_factor(1.0, eps_solid, ViscousPorosityScaling::InterfaceAware)
+                    * kf_w
+                    * (t[n_fl - 1] - t[n_fl])
+                    / dx
+            }
+            "closure" => {
+                kf_w * (t[n_fl - 1] - t[n_fl]) / (closure.subcell_distance_frac(1.0, eps_solid) * dx)
+            }
+            _ => unreachable!(),
+        };
+        let q_ltne = if mode == "ibm" {
+            q_face
+        } else {
+            (n_fl..n_tot_x).map(|i| h_v * dx * (t[i] - t_wall)).sum()
+        };
+        (q_face, q_ltne, t[n_fl - 1])
+    };
+
+    let mut errs_closure = Vec::new();
+    for &n_fl in &[8usize, 16, 32] {
+        let (q_ibm, _, _) = solve_steady_1d(n_fl, "ibm");
+        let (q_leg, _, _) = solve_steady_1d(n_fl, "legacy");
+        let (q_cl_face, q_cl_ltne, _) = solve_steady_1d(n_fl, "closure");
+
+        // Legacy InterfaceAware has a large O(dx) deficit vs IBM at phi_bulk = 0.10.
+        let leg_vs_ibm = (q_leg - q_ibm).abs() / q_ibm;
+        if n_fl == 8 {
+            assert!(
+                leg_vs_ibm > 0.04,
+                "expected significant legacy InterfaceAware deficit at N=8, got {leg_vs_ibm:.4e}"
+            );
+        }
+
+        // AxisymInterfaceClosure matches sharp-wall IBM in BOTH q_face and q_ltne
+        // to < 1e-4 on every grid (limited only by finite Bi_cell = 1e6).
+        let cl_face_vs_ibm = (q_cl_face - q_ibm).abs() / q_ibm;
+        let cl_ltne_vs_ibm = (q_cl_ltne - q_ibm).abs() / q_ibm;
+        assert!(
+            cl_face_vs_ibm < 1e-4 && cl_ltne_vs_ibm < 1e-4,
+            "n_fl={n_fl}: closure vs IBM mismatch: face={cl_face_vs_ibm:.3e}, ltne={cl_ltne_vs_ibm:.3e}"
+        );
+        errs_closure.push((q_cl_face - q_exact).abs() / q_exact);
+    }
+
+    // Verify monotonic superlinear convergence to continuum exact heat flux
+    // (matching sharp-wall IBM's variable-k(T) wall-face arithmetic-mean order ~1.7)
+    // and sub-0.02% error on the finest grid.
+    let order_1 = (errs_closure[0] / errs_closure[1]).log2();
+    let order_2 = (errs_closure[1] / errs_closure[2]).log2();
+    assert!(
+        order_1 > 1.65 && order_2 > 1.65 && errs_closure[2] < 2e-4,
+        "expected strong convergence with AxisymInterfaceClosure, got orders ({order_1:.3}, {order_2:.3}) from errs={errs_closure:?}"
+    );
+}
+
+#[test]
+fn interface_closure_conservation_freestream_subcell_cfl_and_zero_realloc() {
+    // 1. Subcell distance fraction and conversion from InterfaceDiffusiveClosure.
+    let cl_dense = AxisymInterfaceClosure::IMPERMEABLE_DEFAULT;
+    assert!((cl_dense.subcell_distance_frac(1.0, 0.0) - 0.5).abs() < 1e-15);
+    assert!((cl_dense.subcell_distance_frac(0.75, 0.25) - 0.5).abs() < 1e-15);
+    assert!((cl_dense.subcell_distance_frac(0.75, 0.0) - 0.25).abs() < 1e-15);
+    assert!((cl_dense.subcell_distance_frac(1.0, 0.25) - 0.75).abs() < 1e-15);
+    assert_eq!(
+        AxisymInterfaceClosure::from_diffusive_closure(InterfaceDiffusiveClosure::SUBCELL_DEFAULT),
+        Some(cl_dense)
+    );
+    assert_eq!(
+        AxisymInterfaceClosure::from_diffusive_closure(InterfaceDiffusiveClosure::Arithmetic),
+        None
+    );
+
+    let cl_porous = AxisymInterfaceClosure::for_bulk_solid_fraction(0.10);
+    assert!((cl_porous.subcell_distance_frac(1.0, 0.90) - 0.5).abs() < 1e-15);
+    assert!((cl_porous.subcell_distance_frac(0.975, 0.925) - 0.5).abs() < 1e-15);
+    assert!((cl_porous.subcell_distance_frac(0.975, 0.90) - 0.25).abs() < 1e-15);
+    assert!((cl_porous.subcell_distance_frac(1.0, 0.925) - 0.75).abs() < 1e-15);
+
+    // 2. Free-stream preservation, exact cylindrical conservation on a stepped
+    //    axisymmetric body (stretched grid), CFL tightening, and zero-realloc reuse.
+    let eos = ThermallyPerfectGas::air();
+    let visc = Viscosity::Sutherland;
+    let pr = Prandtl(0.71);
+    let mesh = UniformMesh::from_config(&UniformMeshConfig {
+        nx: 10,
+        ny: 8,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [0.10, 0.08, 0.01],
+        x_edges: Some(vec![
+            0.0, 0.008, 0.017, 0.027, 0.038, 0.050, 0.061, 0.071, 0.081, 0.090, 0.10,
+        ]),
+        y_edges: Some(vec![0.0, 0.007, 0.015, 0.024, 0.034, 0.045, 0.056, 0.068, 0.08]),
+        ..Default::default()
+    });
+    let n_tot = mesh.n_cells_total();
+    let tot = mesh.total_dims();
+    let ng = mesh.n_ghost();
+
+    let mut por = new_porosity_field(n_tot);
+    let mut st_fs = new_cfd_state(n_tot);
+    let mut st_cons = new_cfd_state(n_tot);
+
+    let p_inf = 50_000.0;
+    let t_inf = 600.0;
+    let rho_inf = p_inf / (eos.r_gas() * t_inf);
+    let u_fs = eos.prim_to_cons(&PrimVar::new(rho_inf, 120.0, 0.0, 0.0, p_inf, t_inf));
+
+    for kr in 0..tot[2] {
+        for jr in 0..tot[1] {
+            for ir in 0..tot[0] {
+                let c = mesh.idx_raw(ir, jr, kr);
+                let pos = mesh.cell_centroid(c);
+                // Stepped/curved impermeable porous body in the interior:
+                let in_body = pos[0] >= 0.04 && pos[0] <= 0.08 && pos[1] <= 0.045 && (pos[0] - 0.04 + pos[1]) >= 0.02;
+                let eps = if in_body { 0.88 } else { 1.0 };
+                por.eps[c] = eps;
+                por.phi[c] = 1.0 - eps;
+                st_fs.u[c] = u_fs * eps;
+
+                // Non-uniform smooth interior state with uniform boundary values
+                // (so outer boundary fluxes vanish and interior cylindrical sum == 0).
+                let i_rel = ir as isize - ng as isize;
+                let j_rel = jr as isize - ng as isize;
+                let interior_bump = if (2..8).contains(&i_rel) && (1..6).contains(&j_rel) {
+                    1.0
+                } else {
+                    0.0
+                };
+                let t_c = 500.0 + 400.0 * interior_bump * (PI * pos[0] / 0.10).sin();
+                let ux_c = 25.0 * interior_bump * (PI * pos[1] / 0.08).sin();
+                let rho_c = p_inf / (eos.r_gas() * t_c);
+                st_cons.u[c] =
+                    eos.prim_to_cons(&PrimVar::new(rho_c, ux_c, 0.0, 0.0, p_inf, t_c)) * eps;
+            }
+        }
+    }
+
+    let cl = AxisymInterfaceClosure::for_bulk_solid_fraction(0.12);
+    let mut bufs = AxisymPorousSoaBuffers::default();
+    assemble_axisym_tp_viscous_closure(
+        &mesh,
+        &mut st_fs,
+        Some(&por),
+        None,
+        None,
+        &eos,
+        &visc,
+        pr,
+        Some(ViscousPorosityScaling::InterfaceAware),
+        Some(cl),
+        &mut bufs,
+    );
+    let k_inf = thermal_conductivity_cp(visc.mu(t_inf), eos.cp(t_inf), pr);
+    let dx_min = mesh.spacing(0, 0).min(mesh.spacing(1, 0));
+    let e_scale = k_inf * t_inf / (dx_min * dx_min);
+    for j in 0..8 {
+        for i in 0..10 {
+            let c = mesh.idx(i, j, 0);
+            let r = st_fs.rhs[c];
+            assert!(
+                r.rho.abs() < 1e-14
+                    && r.rho_u.abs() < 1e-12
+                    && r.rho_v.abs() < 1e-12
+                    && r.rho_w.abs() < 1e-14
+                    && r.rho_e.abs() / e_scale < 1e-12,
+                "free-stream preservation violated at ({i},{j}): {:?} (e_scale={e_scale:.3e})",
+                r
+            );
+        }
+    }
+
+    let ptr_ux = bufs.ux.as_ptr();
+    let ptr_ge = bufs.grad_eps_x.as_ptr();
+    let ptr_wx = bufs.width_x.as_ptr();
+    assemble_axisym_tp_viscous_closure(
+        &mesh,
+        &mut st_cons,
+        Some(&por),
+        None,
+        None,
+        &eos,
+        &visc,
+        pr,
+        Some(ViscousPorosityScaling::InterfaceAware),
+        Some(cl),
+        &mut bufs,
+    );
+    assert_eq!(bufs.ux.as_ptr(), ptr_ux, "ux buffer must not reallocate");
+    assert_eq!(bufs.grad_eps_x.as_ptr(), ptr_ge, "grad_eps_x must not reallocate");
+    assert_eq!(bufs.width_x.as_ptr(), ptr_wx, "width_x must not reallocate");
+
+    // Cylindrical volume-weighted sum of energy & axial momentum RHS must vanish
+    // (outer boundary faces have uniform T = 500 K, u = 0).
+    let mut sum_e = 0.0;
+    let mut sum_u = 0.0;
+    let mut norm_e = 0.0;
+    let mut norm_u = 0.0;
+    for j in 0..8 {
+        let dy = mesh.spacing(1, j);
+        for i in 0..10 {
+            let dx = mesh.spacing(0, i);
+            let c = mesh.idx(i, j, 0);
+            let r_m = mesh.cell_centroid(c)[1];
+            let vol = r_m * dx * dy;
+            sum_e += vol * st_cons.rhs[c].rho_e;
+            sum_u += vol * st_cons.rhs[c].rho_u;
+            norm_e += vol * st_cons.rhs[c].rho_e.abs();
+            norm_u += vol * st_cons.rhs[c].rho_u.abs();
+        }
+    }
+    assert!(norm_e > 1e-3 && norm_u > 1e-6);
+    assert!(
+        sum_e.abs() / norm_e < 1e-13,
+        "cylindrical energy conservation mismatch: sum_e={sum_e:.3e} norm_e={norm_e:.3e}"
+    );
+    assert!(
+        sum_u.abs() / norm_u < 1e-13,
+        "cylindrical axial-momentum conservation mismatch: sum_u={sum_u:.3e} norm_u={norm_u:.3e}"
+    );
+
+    // 3. Diffusive CFL tightens appropriately with AxisymInterfaceClosure at phi_bulk = 0.12.
+    let cfg_leg = AxisymViscousConfig::porous(ViscousPorosityScaling::InterfaceAware, 0.3);
+    let cfg_cl = cfg_leg.clone().with_interface_closure(cl);
+    let dt_leg = axisym_tp_viscous_cfl_dt(&mesh, &st_cons, Some(&por), None, &eos, &visc, pr, &cfg_leg);
+    let dt_cl = axisym_tp_viscous_cfl_dt(&mesh, &st_cons, Some(&por), None, &eos, &visc, pr, &cfg_cl);
+    assert!(
+        dt_cl > 0.0 && dt_cl < dt_leg,
+        "expected closure diffusive CFL dt ({dt_cl:.4e}) < legacy dt ({dt_leg:.4e})"
+    );
+
+    let visc_diff = Viscosity::Constant(0.05);
+    let _ = compute_axisym_lts_local_dt(
+        &mesh,
+        &st_cons,
+        Some(&por),
+        None,
+        &eos,
+        &visc_diff,
+        pr,
+        Some(ViscousPorosityScaling::InterfaceAware),
+        0.3,
+        0.3,
+        &mut bufs,
+    );
+    // Find an interface-straddling solid cell (i, j) where eps < 0.95 and a neighbor has eps == 1.0:
+    let mut c_iface = None;
+    for j in 0..8 {
+        for i in 1..9 {
+            let c = mesh.idx(i, j, 0);
+            let cm = mesh.idx(i - 1, j, 0);
+            if por.eps[c] < 0.95 && por.eps[cm] > 0.99 {
+                c_iface = Some(c);
+                break;
+            }
+        }
+        if c_iface.is_some() {
+            break;
+        }
+    }
+    let c_iface = c_iface.expect("expected an axial fluid->solid interface cell");
+    let dt_iface_leg = bufs.lts_scale[c_iface];
+    let _ = compute_axisym_lts_local_dt_with_closure(
+        &mesh,
+        &st_cons,
+        Some(&por),
+        None,
+        &eos,
+        &visc_diff,
+        pr,
+        Some(ViscousPorosityScaling::InterfaceAware),
+        Some(cl.with_normal_projection(false)),
+        0.3,
+        0.3,
+        &mut bufs,
+    );
+    let dt_iface_cl = bufs.lts_scale[c_iface];
+    assert!(
+        dt_iface_cl > 0.0 && dt_iface_cl < dt_iface_leg,
+        "expected closure LTS interface-cell dt ({dt_iface_cl:.4e}) < legacy ({dt_iface_leg:.4e})"
+    );
+}
