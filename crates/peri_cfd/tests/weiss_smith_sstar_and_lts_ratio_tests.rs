@@ -585,3 +585,45 @@ fn neighbor_bounded_lts_scales_respect_ratio() {
         }
     }
 }
+
+/// Exploration driver (reported only). `LADDER_P` = comma-separated p_out,
+/// `LADDER_CFG` = comma-separated `{pstar|full}:{max_ratio}:{nbr_ratio}`,
+/// `LADDER_MMACH` = M_cut, `LADDER_CFL` = pseudo CFL.
+#[test]
+#[ignore = "exploration; run with --ignored --nocapture and LADDER_* env vars"]
+fn ladder_explore() {
+    let ps: Vec<f64> = std::env::var("LADDER_P")
+        .unwrap_or_else(|_| "1000".into())
+        .split(',')
+        .map(|s| s.parse().unwrap())
+        .collect();
+    let cfgs = std::env::var("LADDER_CFG").unwrap_or_else(|_| "pstar:4:0".into());
+    let m_cut: f64 = std::env::var("LADDER_MMACH")
+        .unwrap_or_else(|_| "1e-3".into())
+        .parse()
+        .unwrap();
+    let cfl: f64 = std::env::var("LADDER_CFL")
+        .unwrap_or_else(|_| "0.35".into())
+        .parse()
+        .unwrap();
+    let max_sub: usize = std::env::var("LADDER_MAXSUB")
+        .unwrap_or_else(|_| "180000".into())
+        .parse()
+        .unwrap();
+    for &p_out in &ps {
+        for c in cfgs.split(',') {
+            let parts: Vec<&str> = c.split(':').collect();
+            let full = parts[0] == "full";
+            let mr: f64 = parts[1].parse().unwrap();
+            let nb: f64 = parts[2].parse().unwrap();
+            let ws = WeissSmithPrecondConfig {
+                min_mach: m_cut,
+                ..ladder_ws(full, mr, nb, 15.0, cfl)
+            };
+            let t0 = std::time::Instant::now();
+            let reps = run_ladder_case(&ladder_spec(p_out, true), &qs_cfg(ws, max_sub, 1e-7));
+            summarize(&format!("{c}@{m_cut}"), p_out, &reps);
+            eprintln!("  wall={:.1}s diverged={:?}", t0.elapsed().as_secs_f64(), reps.iter().map(|r| r.diverged).collect::<Vec<_>>());
+        }
+    }
+}
