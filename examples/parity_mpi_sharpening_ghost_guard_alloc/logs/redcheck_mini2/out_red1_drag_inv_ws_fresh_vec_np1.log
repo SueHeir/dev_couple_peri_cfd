@@ -1,0 +1,17 @@
+
+running 1 test
+
+thread 'mpi_seam_and_porous_halo_sendrecv_ops_allocation_free_after_warmup' (20761063) panicked at crates/peri_cfd/tests/mpi_seam_sendrecv_ops_reuse.rs:653:13:
+assertion `left == right` failed: [drag/impermeable/Explicit] rank 0/1: sharpened MPI drag allocated 5 times in 5 warm steps
+  left: 5
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test mpi_seam_and_porous_halo_sendrecv_ops_allocation_free_after_warmup ... FAILED
+
+failures:
+
+failures:
+    mpi_seam_and_porous_halo_sendrecv_ops_allocation_free_after_warmup
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+

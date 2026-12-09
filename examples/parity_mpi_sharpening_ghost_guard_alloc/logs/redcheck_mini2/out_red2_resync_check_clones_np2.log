@@ -1,0 +1,41 @@
+
+running 1 test
+
+running 1 test
+
+thread 'mpi_seam_and_porous_halo_sendrecv_ops_allocation_free_after_warmup' (20761509) panicked at crates/peri_cfd/tests/mpi_seam_sendrecv_ops_reuse.rs:735:5:
+assertion `left == right` failed: [resync/static] rank 0/2: re-sync check allocated 10 times in 5 calls
+  left: 10
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'mpi_seam_and_porous_halo_sendrecv_ops_allocation_free_after_warmup' (20761508) panicked at crates/peri_cfd/tests/mpi_seam_sendrecv_ops_reuse.rs:735:5:
+assertion `left == right` failed: [resync/static] rank 1/2: re-sync check allocated 10 times in 5 calls
+  left: 10
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test mpi_seam_and_porous_halo_sendrecv_ops_allocation_free_after_warmup ... FAILED
+
+failures:
+
+failures:
+    mpi_seam_and_porous_halo_sendrecv_ops_allocation_free_after_warmup
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+test mpi_seam_and_porous_halo_sendrecv_ops_allocation_free_after_warmup ... FAILED
+
+failures:
+
+failures:
+    mpi_seam_and_porous_halo_sendrecv_ops_allocation_free_after_warmup
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+--------------------------------------------------------------------------
+prterun detected that one or more processes exited with non-zero status,
+thus causing the job to be terminated. The first process to do so was:
+
+   Process name: [prterun-Elizabeths-Mac-Mini-2-30544@1,1]
+   Exit code:    101
+--------------------------------------------------------------------------

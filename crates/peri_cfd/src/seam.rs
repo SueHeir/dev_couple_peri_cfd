@@ -4309,28 +4309,52 @@ mod mpi_routing {
         let Some(points) = points.as_deref() else {
             return;
         };
-        let local_stale = !mpi_bufs.points_synced
-            || mpi_bufs.local_points.as_slice() != points.points.as_slice();
+        resync_points_if_stale(
+            &mesh,
+            mesh_cfg.as_deref(),
+            &points.points,
+            *porosity_cfg,
+            comm.0.as_ref(),
+            &mut mpi_bufs,
+        );
+    }
+
+    /// Body of [`sync_unsynced_points_mpi_system`], callable without an App:
+    /// (re)sync `bufs` to `points` when they have never been synced or when
+    /// `points` differs on any rank from the owned points of the last sync.
+    /// Returns whether a re-sync happened (the same on every rank).
+    ///
+    /// Collective when `comm.size() > 1` (one scalar all-reduce, plus the
+    /// `sync_points` exchange when stale). On a uniform mesh it makes no heap
+    /// allocation once `bufs` has seen the largest routed set of the run.
+    pub fn resync_points_if_stale(
+        mesh: &UniformMesh,
+        mesh_cfg: Option<&field_core::UniformMeshConfig>,
+        points: &[PeriPoint],
+        porosity_cfg: PorosityConfig,
+        comm: &dyn CommBackend,
+        bufs: &mut MpiCouplingBuffers,
+    ) -> bool {
+        let local_stale = !bufs.points_synced || bufs.local_points.as_slice() != points;
         let stale = if comm.size() > 1 {
-            comm.0
-                .all_reduce_sum_f64(if local_stale { 1.0 } else { 0.0 })
-                > 0.0
+            comm.all_reduce_sum_f64(if local_stale { 1.0 } else { 0.0 }) > 0.0
         } else {
             local_stale
         };
         if !stale {
-            return;
+            return false;
         }
         // Global grid as in `deposit_points_system`: from `UniformMeshConfig`
         // when registered. `from_serial_mesh` on a decomposed mesh would
         // describe only this rank's subdomain.
-        let global = match (mesh_cfg.as_deref(), mpi_bufs.global_grid.as_ref()) {
+        let global = match (mesh_cfg, bufs.global_grid.as_ref()) {
             (Some(c), _) => GlobalUniformGrid::from_mesh_config(c),
             (None, Some(g)) => g.clone(),
-            (None, None) => GlobalUniformGrid::from_serial_mesh(&mesh),
+            (None, None) => GlobalUniformGrid::from_serial_mesh(mesh),
         };
-        mpi_bufs.configure_subdomain(&mesh, &global, *porosity_cfg);
-        mpi_bufs.sync_points(comm.0.as_ref(), &points.points);
+        bufs.configure_subdomain(mesh, &global, porosity_cfg);
+        bufs.sync_points(comm, points);
+        true
     }
 
     /// `PreFlux` system (`feature = "mpi-routing"`): record
@@ -4480,6 +4504,83 @@ mod mpi_routing {
         }
     }
 
+    /// Configuration error: surface-only interphase heat exchange
+    /// (`InterfaceSharpeningConfig { surface_only_heat_exchange: true,
+    /// phi_threshold > 0, .. }`) on an MPI-routed CFD App whose mesh has no
+    /// ghost layer.
+    ///
+    /// The surface-only interface mask of
+    /// [`compute_interphase_heat_exchange_mpi_with_config`] classifies each
+    /// owned solid cell by its six face neighbours. On a rank cut the neighbour
+    /// `i - 1` (or `i + 1`, `j ± 1`, `k ± 1`) of the first (last) owned cell
+    /// belongs to the next rank and is read from this rank's ghost band, so
+    /// at least one ghost layer is required. The rank decomposition is chosen
+    /// in `PreSetup`, after the App is built, so the check is made for every
+    /// rank count: the same App must stay valid when run on more ranks.
+    ///
+    /// Returned by [`check_surface_only_heat_ghost_layers`]; the multirate
+    /// builder `couple_peri_cfd_multirate` panics with this message.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct SurfaceOnlyGhostLayerError {
+        /// Ghost layers the CFD mesh was configured with (`0`).
+        pub n_ghost: usize,
+    }
+
+    impl std::fmt::Display for SurfaceOnlyGhostLayerError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(
+                f,
+                "surface-only MPI heat exchange needs at least 1 ghost layer to read face \
+                 neighbours across rank cuts, but the CFD mesh has n_ghost = {} \
+                 (set UniformMeshConfig::ng >= 1, or disable \
+                 InterfaceSharpeningConfig::surface_only_heat_exchange)",
+                self.n_ghost
+            )
+        }
+    }
+
+    impl std::error::Error for SurfaceOnlyGhostLayerError {}
+
+    /// Build-time guard for [`compute_interphase_heat_exchange_mpi_with_config`]
+    /// with surface-only exchange: check that the CFD App's mesh has at least
+    /// one ghost layer.
+    ///
+    /// Reads the `InterfaceSharpeningConfig` resource (absent = sharpening off,
+    /// as in the systems) and the ghost count from `UniformMeshConfig::ng`
+    /// (registered by `UniformMeshPlugin`), falling back to the `UniformMesh`
+    /// resource. Call it after the mesh plugin and the sharpening resource are
+    /// registered; `couple_peri_cfd_multirate` does so for the all-stages MPI
+    /// heat exchange it wires.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SurfaceOnlyGhostLayerError`] when surface-only exchange is
+    /// active (`surface_only_heat_exchange && phi_threshold > 0`) and the mesh
+    /// has `ng == 0`. Returns `Ok(())` when surface-only exchange is off, when
+    /// `ng >= 1`, or when no mesh resource is registered yet.
+    pub fn check_surface_only_heat_ghost_layers(
+        cfd: &grass_app::prelude::App,
+    ) -> Result<(), SurfaceOnlyGhostLayerError> {
+        let surface_only = cfd
+            .get_resource_ref::<InterfaceSharpeningConfig>()
+            .is_some_and(|s| s.surface_only_heat_exchange && s.phi_threshold > 0.0);
+        if !surface_only {
+            return Ok(());
+        }
+        let n_ghost = if let Some(c) = cfd.get_resource_ref::<field_core::UniformMeshConfig>() {
+            c.ng
+        } else if let Some(m) = cfd.get_resource_ref::<UniformMesh>() {
+            m.n_ghost()
+        } else {
+            return Ok(());
+        };
+        if n_ghost >= 1 {
+            Ok(())
+        } else {
+            Err(SurfaceOnlyGhostLayerError { n_ghost })
+        }
+    }
+
     /// Sparse neighborhood-routed conservative LTNE gas ↔ solid interphase heat
     /// exchange on a decomposed [`UniformMesh`].
     ///
@@ -4550,6 +4651,18 @@ mod mpi_routing {
     /// With `phi_threshold == 0.0` the routine is the unsharpened one,
     /// operation for operation, with no extra communication. All scratch
     /// lives in `bufs`, so the call is allocation-free after warm-up.
+    ///
+    /// # Ghost layers
+    ///
+    /// Surface-only exchange on a decomposed mesh reads the face neighbour
+    /// `i - 1` (and `j - 1`, `k - 1`, `+ 1`) of the first/last owned cell, which
+    /// lies on the neighbouring rank and is only present as a ghost cell. With
+    /// `mesh.n_ghost() == 0` that read leaves the local array (in a release
+    /// build the index arithmetic wraps and silently reads a wrong cell), so a
+    /// debug build asserts `n_ghost() >= 1` here. Use
+    /// [`check_surface_only_heat_ghost_layers`] at app-build time for a
+    /// documented error in every build profile; `couple_peri_cfd_multirate`
+    /// calls it for you.
     #[allow(clippy::too_many_arguments)]
     pub fn compute_interphase_heat_exchange_mpi_with_config(
         mesh: &UniformMesh,
@@ -4565,6 +4678,15 @@ mod mpi_routing {
         out_heat: &mut InterphaseHeatTransfer,
         out_cfd_source: &mut CfdEnergySourceField,
     ) {
+        debug_assert!(
+            !(sharpening.surface_only_heat_exchange && sharpening.phi_threshold > 0.0)
+                || mesh.n_ghost() >= 1
+                || mesh.dims() == global.dims,
+            "{}",
+            SurfaceOnlyGhostLayerError {
+                n_ghost: mesh.n_ghost()
+            }
+        );
         bufs.ensure_routing_matches(mesh, global, cfg, comm);
 
         assert_eq!(
@@ -5151,8 +5273,9 @@ pub use mpi_routing::{
     darcy_forchheimer_source_mpi_system,
     deposit_point_mass_energy_rates_mpi, deposit_point_mass_energy_sources_mpi,
     deposit_solid_fraction_mpi, interpolate_gas_to_points_mpi_into,
-    record_drag_sharpening_mpi_system, sync_mpi_thermal_system, sync_unsynced_points_mpi_system,
-    MpiCouplingBuffers,
+    check_surface_only_heat_ghost_layers, record_drag_sharpening_mpi_system,
+    resync_points_if_stale, sync_mpi_thermal_system, sync_unsynced_points_mpi_system,
+    MpiCouplingBuffers, SurfaceOnlyGhostLayerError,
 };
 
 #[cfg(all(test, feature = "mpi-routing"))]

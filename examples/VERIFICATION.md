@@ -768,3 +768,30 @@ comment states this precondition.
 `own_iface` is reported only by ranks that hold a routed copy of the point.
 For the three kernels the host cell is always inside the stencil, so the
 owning rank receives it.
+
+## MPI Sharpening — Ghost-Layer Guard and Allocation Checks
+
+Evidence: `examples/parity_mpi_sharpening_ghost_guard_alloc/`. With
+surface-only heat exchange, `compute_interphase_heat_exchange_mpi_with_config`
+reads face neighbours (`i - 1`, …) across rank cuts from the ghost band. With
+`ng = 0` that read leaves the array. In release it wraps and silently reads a
+wrong cell. There is now a `debug_assert!` in the kernel and a documented
+build-time error, `check_surface_only_heat_ghost_layers` →
+`SurfaceOnlyGhostLayerError`, which `couple_peri_cfd_multirate` enforces. The
+counting-allocator harness now also covers the sharpened MPI drag (PR #88) and
+the point re-sync check (`resync_points_if_stale`, the body of
+`sync_unsynced_points_mpi_system`).
+
+| Test | Evidence tier | Measured result | Pass band | Status |
+|---|---|---|---|---|
+| `crates/peri_cfd/tests/mpi_surface_only_ghost_guard.rs` (mini-2, debug and release; mini-1 under `mpirun -np 1/2/4`) | Direct trigger with `0` ghost layers | Build check: `Err(SurfaceOnlyGhostLayerError { n_ghost: 0 })` for `CONJUGATE_IMPERMEABLE` with `ng = 0`, and `Ok` for sharpening off, plain sharpening, `φ_th = 0`, and `ng = 1, 2`. `couple_peri_cfd_multirate` panics with the documented message. Debug: the kernel asserts on a decomposed `ng = 0` subdomain and does not fire on an undecomposed `ng = 0` mesh | each case as stated | **PASS** |
+| `crates/peri_cfd/tests/mpi_seam_sendrecv_ops_reuse.rs`, sections 7–8 (mini-1, `--release`, `np = 1, 2, 4`) | Counting global allocator, backend excluded as in sections 1–6 | Section 7: `sync_points + sync_permeability + sharpened drag`, `5` calls after warm-up × `φ_th ∈ {0, 0.5}` × three `DragIntegration` modes, makes `0` allocations. Calls are bit-identical, with drag pair `< 1e-12`. **Control:** sharpening changes the global drag by `3.9e-2`. Section 8: static points, `5` not-stale checks, make `0` allocations. Moving points, `8` re-syncs after one warm-up cycle, make `0` allocations and route identically to a fresh buffer; the routed set changes `10` / `24` times at `np = 2 / 4` | `0` allocations | **PASS** |
+| Red check (`redcheck.sh`, mini-2) | Two realistic allocating regressions | Fix: `rc = 0`. A fresh-`Vec` drag `1/W_s` column fails at `np = 1, 2, 4` (`5` allocations). A cloning staleness check fails at `np = 1, 2, 4` (`10` allocations) | each break must fail | **PASS** |
+| Mac gates (`run_mpi.sh` and `check_ws.sh`, mini-1) | Full MPI suite and workspace gates | `90`/`90` MPI runs `rc = 0` (`30` binaries × `np = 1, 2, 4`). `cargo test --workspace --release`: `245` passed. clippy and rustdoc at `-D warnings`, with and without `mpi-routing`: all `rc = 0` | all pass | **PASS** |
+
+**Honest read:** apps that wire the all-stages MPI heat system by hand
+get only the debug assertion unless they call the check themselves. The
+build-time check rejects `ng = 0` with surface-only exchange even on one rank.
+The allocation checks are at function level. The scheduled-system wrappers
+clone `global_grid` on every call, which allocates on stretched meshes; that
+is not covered here.
