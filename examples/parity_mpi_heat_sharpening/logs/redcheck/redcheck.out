@@ -1,0 +1,30 @@
+## variant=fixed bin=/home/suehr/scratch/fleet-tmp/cfd-pcfd-mpi-heat-sharpening-parity/redtree/target/release/deps/mpi_heat_sharpening_parity-d6beefdb4c95aa61
+    Finished `release` profile [optimized] target(s) in 25.19s
+variant=fixed np=1 rc=0 :: 
+variant=fixed np=2 rc=0 :: 
+variant=fixed np=4 rc=0 :: 
+1
+## variant=red1_system_ignores_resource bin=/home/suehr/scratch/fleet-tmp/cfd-pcfd-mpi-heat-sharpening-parity/redtree/target/release/deps/mpi_heat_sharpening_parity-d6beefdb4c95aa61
+    Finished `release` profile [optimized] target(s) in 5.45s
+variant=red1_system_ignores_resource np=1 rc=101 :: rank 0/1 (system/impermeable): MPI vs serial state max_rel=4.063e-2
+grep: out_red1_system_ignores_resource_np2.log: binary file matches
+variant=red1_system_ignores_resource np=2 rc=101 :: 
+grep: out_red1_system_ignores_resource_np4.log: binary file matches
+variant=red1_system_ignores_resource np=4 rc=101 :: 
+1
+## variant=red2_kernel_ignores_config bin=/home/suehr/scratch/fleet-tmp/cfd-pcfd-mpi-heat-sharpening-parity/redtree/target/release/deps/mpi_heat_sharpening_parity-d6beefdb4c95aa61
+    Finished `release` profile [optimized] target(s) in 5.38s
+variant=red2_kernel_ignores_config np=1 rc=101 :: rank 0/1 (NearestCell/conjugate): total Q mismatch 4.036e-1
+grep: out_red2_kernel_ignores_config_np2.log: binary file matches
+variant=red2_kernel_ignores_config np=2 rc=101 :: 
+grep: out_red2_kernel_ignores_config_np4.log: binary file matches
+variant=red2_kernel_ignores_config np=4 rc=101 :: 
+1
+## variant=red3_mask_local_only bin=/home/suehr/scratch/fleet-tmp/cfd-pcfd-mpi-heat-sharpening-parity/redtree/target/release/deps/mpi_heat_sharpening_parity-d6beefdb4c95aa61
+    Finished `release` profile [optimized] target(s) in 5.32s
+variant=red3_mask_local_only np=1 rc=0 :: 
+grep: out_red3_mask_local_only_np2.log: binary file matches
+variant=red3_mask_local_only np=2 rc=101 :: 
+grep: out_red3_mask_local_only_np4.log: binary file matches
+variant=red3_mask_local_only np=4 rc=101 :: 
+REDDONE

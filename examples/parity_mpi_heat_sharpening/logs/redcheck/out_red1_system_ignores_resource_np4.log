@@ -1,0 +1,102 @@
+
+running 1 test
+
+running 1 test
+
+running 1 test
+
+running 1 test
+[elizabeth-hpc][[18170,1],3][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[18170,1],2][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[18170,1],3][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[18170,1],1][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[18170,1],2][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[18170,1],3][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[18170,1],1][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[18170,1],2][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[18170,1],0][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[18170,1],3][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[18170,1],1][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[18170,1],2][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[18170,1],0][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[18170,1],3][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[18170,1],1][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[18170,1],2][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[18170,1],3][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[18170,1],0][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[18170,1],1][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[18170,1],2][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[18170,1],0][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[18170,1],1][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[18170,1],0][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[18170,1],0][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+HEAT_SHARPEN np=4 NearestCell/disabled: per-point max rel=0.000e0, per-cell max rel=2.121e-17
+HEAT_SHARPEN np=4 NearestCell/impermeable: per-point max rel=0.000e0, per-cell max rel=2.121e-17
+HEAT_SHARPEN np=4 NearestCell/conjugate: deep-interior points=61, interface solid points exchanging=9, per-point max rel=0.000e0, per-cell max rel=0.000e0
+HEAT_SHARPEN np=4 Trilinear/disabled: per-point max rel=3.951e-16, per-cell max rel=2.007e-16
+HEAT_SHARPEN np=4 Trilinear/impermeable: per-point max rel=3.951e-16, per-cell max rel=1.930e-16
+HEAT_SHARPEN np=4 Trilinear/conjugate: deep-interior points=72, interface solid points exchanging=9, per-point max rel=3.951e-16, per-cell max rel=2.007e-16
+HEAT_SHARPEN np=4 QuadraticBSpline/disabled: per-point max rel=8.173e-16, per-cell max rel=2.082e-16
+HEAT_SHARPEN np=4 QuadraticBSpline/impermeable: per-point max rel=8.266e-16, per-cell max rel=3.037e-16
+HEAT_SHARPEN np=4 QuadraticBSpline/conjugate: deep-interior points=77, interface solid points exchanging=9, per-point max rel=4.350e-16, per-cell max rel=3.085e-16
+HEAT_SHARPEN_SYSTEM np=4 disabled: state max_rel=0.000e0, total Q rel=1.775e-16, per-point Q rel=1.133e-15, sharpened-vs-plain serial=0.000e0
+
+thread 'mpi_heat_sharpening_parity_suite' (848719) panicked at crates/peri_cfd/tests/mpi_heat_sharpening_parity.rs:588:9:
+rank 0/4 (system/impermeable): MPI vs serial state max_rel=4.063e-2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'mpi_heat_sharpening_parity_suite' (848721) panicked at crates/peri_cfd/tests/mpi_heat_sharpening_parity.rs:588:9:
+rank 2/4 (system/impermeable): MPI vs serial state max_rel=4.063e-2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'mpi_heat_sharpening_parity_suite' (848722) panicked at crates/peri_cfd/tests/mpi_heat_sharpening_parity.rs:588:9:
+rank 3/4 (system/impermeable): MPI vs serial state max_rel=4.063e-2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'mpi_heat_sharpening_parity_suite' (848720) panicked at crates/peri_cfd/tests/mpi_heat_sharpening_parity.rs:588:9:
+rank 1/4 (system/impermeable): MPI vs serial state max_rel=4.063e-2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test mpi_heat_sharpening_parity_suite ... FAILED
+test mpi_heat_sharpening_parity_suite ... FAILED
+test mpi_heat_sharpening_parity_suite ... FAILED
+test mpi_heat_sharpening_parity_suite ... FAILED
+
+failures:
+
+failures:
+    mpi_heat_sharpening_parity_suite
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+
+failures:
+
+failures:
+    mpi_heat_sharpening_parity_suite
+
+test result: FAILED
+failures:
+
+failures:
+    mpi_heat_sharpening_parity_suite
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+
+failures:
+
+failures:
+    mpi_heat_sharpening_parity_suite
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+--------------------------------------------------------------------------
+Sorry!  You were supposed to get help about:
+    prun:non-zero-exit
+But I couldn't open the help file:
+    /usr/lib/x86_64-linux-gnu/pmix2/share/pmix/help-prun.txt: No such file or directory
+    /usr/lib/x86_64-linux-gnu/prrte3/share/prte/help-prun.txt: No such file or directory.
+Sorry!
+--------------------------------------------------------------------------
