@@ -2736,11 +2736,11 @@ pub fn dual_time_pre_update_system<M: FvMesh>(
         let mut m_dot = 0.0_f64;
         let first = solver.rk_stage == RkStage::First;
         if plenum_interval == 0 || first {
-            for c in 0..n_total {
+            for (c, r) in state.rhs.iter().enumerate().take(n_total) {
                 if mesh.is_local_cell(c) {
                     let w = plenum_weight(&bufs, use_profile, c);
                     if w > 0.0 {
-                        m_dot += w * mesh.cell_volume(c) * state.rhs[c].rho;
+                        m_dot += w * mesh.cell_volume(c) * r.rho;
                     }
                 }
             }
@@ -2865,7 +2865,7 @@ pub fn plenum_correction_pre_update_system<M: FvMesh>(
     let plenum_dp = bufs.plenum_stage_dp;
     let use_profile = bufs.plenum_stage_profile;
     let n_total = mesh.n_cells_total();
-    if plenum_dp == 0.0 || eos.is_none() || !(solver.dt > 0.0) || bufs.plenum_mask.len() < n_total {
+    if plenum_dp == 0.0 || eos.is_none() || solver.dt <= 0.0 || solver.dt.is_nan() || bufs.plenum_mask.len() < n_total {
         return;
     }
     let mut state = reg.expect_mut::<CfdState>("CfdState not registered");
