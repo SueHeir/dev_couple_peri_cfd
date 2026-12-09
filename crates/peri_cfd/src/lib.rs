@@ -24,6 +24,7 @@ pub mod deposit;
 pub mod drag;
 pub mod euler_porous;
 pub mod heat;
+pub mod interface_flux;
 pub mod interp;
 pub mod mpi_util;
 pub mod multirate;
@@ -115,6 +116,14 @@ pub mod prelude {
         PeriPointThermal, PointImplicitLtnePlugin, SolidPointImplicitLtnePlugin,
         SolidPointImplicitLtneSoa, APPLY_INTERPHASE_HEAT_SOURCE_LABEL, PERI_THERMAL_SUBCYCLE_CFL,
         POINT_IMPLICIT_LTNE_PRE_UPDATE_LABEL, SOLID_POINT_IMPLICIT_LTNE_LABEL,
+    };
+    #[cfg(feature = "mpi-routing")]
+    pub use crate::interface_flux::compute_interface_face_flux_mpi;
+    pub use crate::interface_flux::{
+        compute_interface_face_flux, interface_face_flux_config_system, interface_face_flux_system,
+        InterfaceFaceFlux,
+        InterfaceFaceFluxConfig, InterfaceFaceFluxPlugin, InterfaceFluxInputs,
+        INTERFACE_FACE_FLUX_CONFIG_LABEL, INTERFACE_FACE_FLUX_LABEL,
     };
     pub use crate::interp::{
         cell_intrinsic_pressure, cell_pressure_gradient, interpolate_gas_to_points,
