@@ -234,8 +234,42 @@ fn evaluate_now(app: &App, impermeable: bool) -> (InterfaceFaceFlux, f64, f64) {
     let visc = app.get_resource_ref::<Viscosity>().unwrap();
     let pts = app.get_resource_ref::<PeriPointSet>().unwrap();
     let por_cfg = *app.get_resource_ref::<PorosityConfig>().unwrap();
-    let state = reg.expect::<CfdState>("CfdState");
+    let live = reg.expect::<CfdState>("CfdState");
     let por = reg.expect::<PorosityField>("PorosityField");
+    // After `App::run` the owned cells have been updated but ghost cells hold
+    // the pre-update halo; refresh the periodic copies so periodic faces
+    // telescope (physical-boundary ghosts are handled below).
+    let mut u = live.u.clone();
+    {
+        // x and z are periodic in this case (filled by the `Periodic` BC).
+        let [ni, nj, nk] = mesh.dims();
+        let ng = mesh.n_ghost();
+        let wrap = |r: usize, n: usize| -> usize {
+            if r < ng {
+                r + n
+            } else if r >= ng + n {
+                r - n
+            } else {
+                r
+            }
+        };
+        for kr in 0..(nk + 2 * ng) {
+            for jr in 0..(nj + 2 * ng) {
+                for ir in 0..(ni + 2 * ng) {
+                    let (is, ks) = (wrap(ir, ni), wrap(kr, nk));
+                    if (is, ks) != (ir, kr) {
+                        u[mesh.idx_raw(ir, jr, kr)] = u[mesh.idx_raw(is, jr, ks)];
+                    }
+                }
+            }
+        }
+    }
+    let state = CfdState {
+        rhs: vec![ConsVar::ZERO; u.len()],
+        u0: live.u0.clone(),
+        u,
+    };
+    drop(live);
     let closure = InterfaceDiffusiveClosure::SUBCELL_DEFAULT;
     let global = GlobalUniformGrid::from_serial_mesh(&mesh);
     let hllc = Hllc;
@@ -287,7 +321,30 @@ fn evaluate_now(app: &App, impermeable: bool) -> (InterfaceFaceFlux, f64, f64) {
             }
         }
     }
-    (out, e_op, scale)
+    // The slab also touches the YLo wall: subtract the diffusive energy the
+    // operator passes through those physical-boundary faces (not interface
+    // faces) so the remainder telescopes to the interface faces only.
+    let cells = volume_averaged_viscous_cell_states_pr(
+        &*mesh,
+        &state.u,
+        &por,
+        eos.0.as_ref(),
+        &visc,
+        Prandtl(PR),
+        closure,
+    );
+    let mut e_bnd = 0.0f64;
+    for k in 0..nk {
+        for i in 0..ni {
+            let c_g = mesh.idx_raw(i + ng, ng - 1, k + ng);
+            let c = mesh.idx_raw(i + ng, ng, k + ng);
+            let h = mesh.cell_centroid(c)[1] - mesh.cell_centroid(c_g)[1];
+            let (chi, side) = face_diffusive_weight(por.eps[c_g], por.eps[c], false, false, closure);
+            let f = volume_averaged_viscous_face_flux(1, &cells[c_g], &cells[c], h, chi, side);
+            e_bnd += -f.energy * mesh.cell_volume(c) / mesh.spacing(1, 0);
+        }
+    }
+    (out, e_op - e_bnd, scale)
 }
 
 fn gate1_one(kernel: DepositionKernel) {
@@ -299,7 +356,9 @@ fn gate1_one(kernel: DepositionKernel) {
     // (a) Resource produced by the plugin during the run.
     {
         let res = case.app.get_resource_ref::<InterfaceFaceFlux>().unwrap();
-        assert_eq!(res.evaluations(), n_steps as u64, "one evaluation per step");
+        // `App::run` advances one RK3 stage; the export runs once per full
+        // step (on `RkStage::First`), i.e. once every three `run` calls.
+        assert_eq!(res.evaluations(), n_steps as u64 / 3, "one evaluation per RK3 step");
         let f = res.total_face();
         let p = res.total_point();
         let scale = res
@@ -347,6 +406,7 @@ fn gate1_one(kernel: DepositionKernel) {
         let k = case.k_g;
         -(k * (COUETTE_T1 - COUETTE_T0) / COUETTE_H + COUETTE_MU * COUETTE_U * COUETTE_U / (2.0 * COUETTE_H))
     };
+    let _ = &case;
     println!(
         "GATE1-IND kernel={kernel:?} face(cond+work)={face_diff:.15e} operator Σ_solid V RHS_E={e_op:.15e} rel={e_ind:.3e}; q_face/A={:.6e} (steady exact |q|={:.6e}, transient)",
         f[0] / case.area_wall,
