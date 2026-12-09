@@ -178,6 +178,38 @@ pub struct WeissSmithPrecondConfig {
     /// factor `η_c >= 1.0` used by the tridiagonal pressure-diffusion smoother
     /// (default `100.0`).
     pub darcy_pressure_smoother_max_eta: f64,
+    /// When `true`, [`weiss_smith_preconditioned_flux_normal`] uses
+    /// the full Weiss–Smith preconditioned acoustic wave speeds
+    /// `u'_n ± c'` (Luo, Baum & Löhner 2005) for `s_l`, `s_r`, the contact
+    /// speed `s_star`, and the star pressure `p_star`, so the mass-flux
+    /// pressure dissipation scales as `Δp / (ρ β c)` and the momentum
+    /// velocity-jump dissipation as `ρ β c Δu`, consistently with the
+    /// preconditioned pseudo-time operator `P⁻¹ = M Γ⁻¹`. When `false`
+    /// (default, bit-identical to the earlier behavior), only `p_star` is
+    /// β-scaled with physical wave speeds (the Fleischmann-style HLLC-LM form,
+    /// [`weiss_smith_pstar_only_flux_normal`]).
+    ///
+    /// Opt-in: the full form is validated with a moderate cutoff
+    /// (`min_mach = 0.5`) on low-Mach `SubsonicInflow` porous channels at
+    /// `p_out = 334..10000 Pa`. Inside `VolumeAveragedMusclPlugin` the face
+    /// `β²` is floored by the halo-exchanged cell `β²` used in `P⁻¹`, each
+    /// cell's pseudo-time step is taken at its neighbor face `β²`, and
+    /// physical boundary faces keep the `p_star`-only form; this removes the
+    /// `inf` blow-up at small cutoffs, but at `min_mach <= 0.2` the full form
+    /// can still settle into a non-physical odd-even state (density collapse
+    /// at `min_mach = 1e-3`, `p_out = 1000..3000 Pa`), so do not enable it
+    /// with small cutoffs.
+    pub preconditioned_flux_wave_speeds: bool,
+    /// Optional MPI-invariant cell-to-cell bound on the local pseudo-time
+    /// scale `Δτ_c / Δτ_global` when `local_time_stepping` is `true`: after the
+    /// `max_local_dt_ratio` clamp, each owned cell is limited to
+    /// `max(1, ratio * min(neighbor scales))`, one Jacobi pass reading the
+    /// clamped-but-unbounded, halo-exchanged neighbor scales (so the result is
+    /// independent of face order and MPI decomposition). Values `<= 1.0` disable the bound (default `0.0`).
+    /// Use together with a larger `max_local_dt_ratio` (e.g. `16..=64`) so
+    /// pure-gas cells march at their local preconditioned CFL limit without
+    /// abrupt pseudo-time jumps next to stiff porous cells.
+    pub max_local_dt_neighbor_ratio: f64,
 }
 
 impl Default for WeissSmithPrecondConfig {
@@ -194,6 +226,8 @@ impl Default for WeissSmithPrecondConfig {
             darcy_peclet_cutoff: false,
             darcy_pressure_smoother_cfl: 0.0,
             darcy_pressure_smoother_max_eta: 100.0,
+            preconditioned_flux_wave_speeds: false,
+            max_local_dt_neighbor_ratio: 0.0,
         }
     }
 }
@@ -460,19 +494,186 @@ fn euler_physical_normal_flux(u: &ConsVar, p: f64, nhat: [f64; 3]) -> ConsVar {
     }
 }
 
-/// Weiss–Smith (1995) / Fleischmann–Adami–Adams (2020) low-Mach preconditioned
-/// HLLC normal flux (HLLC-LM) for intrinsic states `(u_l, u_r)`.
+/// Weiss–Smith (1995) low-Mach preconditioned HLLC normal flux for intrinsic
+/// states `(u_l, u_r)`.
+///
+/// When `cfg.preconditioned_flux_wave_speeds` is `true` (opt-in) this is the
+/// full preconditioned HLLC of Luo, Baum & Löhner (2005, AIAA J. 43(6)): the
+/// standard HLLC contact speed `s_star` and star pressure `p_star` are built
+/// from the Weiss–Smith preconditioned acoustic wave speeds
+///
+/// ```text
+///   λ± = u'_n ± c',   u'_n = ½ (1 + β²) u_n,
+///   c' = ½ sqrt((1 - β²)² u_n² + 4 β² c²),
+/// ```
+///
+/// so that at low Mach number the mass-flux pressure dissipation in `s_star`
+/// scales as `Δp / (2 ρ β c)` (instead of the unpreconditioned `Δp / (2 ρ c)`,
+/// which leaves pressure / odd-even modes under-damped by a factor `β` under
+/// `P⁻¹` pseudo-time marching) while the momentum velocity-jump dissipation in
+/// `p_star` scales as `ρ β c Δu` (instead of `ρ c Δu`). The face parameter is
+/// `β² = max(β²_L, β²_R, |p_R - p_L| / min(ρ_L c_L², ρ_R c_R²))`, i.e. the
+/// Weiss–Smith (1995) Eq. (17) pressure-jump cutoff evaluated face-locally
+/// (no halo data), which keeps `s_l < s_star < s_r` across strong Darcy
+/// pressure jumps. Should a pathological state still place `s_star` outside
+/// `(s_l, s_r)`, the face falls back to [`weiss_smith_pstar_only_flux_normal`]
+/// (physical wave bounds, positivity-preserving).
+///
+/// Both forms recover standard HLLC identically at `β = 1`, preserve strict
+/// `L ↔ R` symmetry (`F(U_L, U_R; n̂) = -F(U_R, U_L; -n̂)`, MPI rank-boundary
+/// invariance), and exact well-balancing (`F(U, U; n̂) = F_phys(U) · n̂`).
+#[inline]
+pub fn weiss_smith_preconditioned_flux_normal(
+    u_l: &ConsVar,
+    u_r: &ConsVar,
+    eos: &dyn Eos,
+    nhat: [f64; 3],
+    cfg: &WeissSmithPrecondConfig,
+) -> ConsVar {
+    weiss_smith_preconditioned_flux_normal_with_beta(u_l, u_r, eos, nhat, cfg, 0.0)
+}
+
+/// [`weiss_smith_preconditioned_flux_normal`] with an additional face floor
+/// `beta_sq_floor` on the Weiss–Smith parameter used for the full
+/// preconditioned wave speeds.
+///
+/// The pseudo-time operator applies `P⁻¹(β_c²)` with the *cell* parameter
+/// `β_c²` from [`precond_cfl_system`], which includes the Darcy-Peclet /
+/// viscous cutoff and the Weiss–Smith Eq. (17) neighbor pressure-jump cutoff.
+/// The full-form mass-flux dissipation `Δp / (2 ρ β_f c)` contributes
+/// `β_c² c / β_f` to the pressure-mode eigenvalue of a cell, which is bounded by
+/// the cell's preconditioned wave speed `β_c c` only if `β_f >= β_c`. Passing
+/// `beta_sq_floor = max(β²_owner, β²_other)` (the cell columns, halo-exchanged)
+/// therefore makes the face flux consistent with `P⁻¹` and the local
+/// pseudo-time step for any cutoff `min_mach`; a face `β_f` built from the
+/// face-local Mach number alone can be orders of magnitude below a porous
+/// cell's Darcy `β_c` and diverges at small cutoffs. The floor is symmetric in
+/// `L ↔ R`, so conservation and MPI invariance are unaffected. Ignored (and
+/// the function reduces to [`weiss_smith_pstar_only_flux_normal`]) when
+/// `cfg.preconditioned_flux_wave_speeds` is `false`.
+#[inline]
+pub fn weiss_smith_preconditioned_flux_normal_with_beta(
+    u_l: &ConsVar,
+    u_r: &ConsVar,
+    eos: &dyn Eos,
+    nhat: [f64; 3],
+    cfg: &WeissSmithPrecondConfig,
+    beta_sq_floor: f64,
+) -> ConsVar {
+    if !cfg.preconditioned_flux_wave_speeds {
+        return weiss_smith_pstar_only_flux_normal(u_l, u_r, eos, nhat, cfg);
+    }
+    let p_l = eos.pressure(u_l).max(1e-30);
+    let p_r = eos.pressure(u_r).max(1e-30);
+    let rho_l = u_l.rho.max(1e-30);
+    let rho_r = u_r.rho.max(1e-30);
+    let inv_rho_l = 1.0 / rho_l;
+    let inv_rho_r = 1.0 / rho_r;
+
+    let ul = [
+        u_l.rho_u * inv_rho_l,
+        u_l.rho_v * inv_rho_l,
+        u_l.rho_w * inv_rho_l,
+    ];
+    let ur = [
+        u_r.rho_u * inv_rho_r,
+        u_r.rho_v * inv_rho_r,
+        u_r.rho_w * inv_rho_r,
+    ];
+    let q2_l = ul[0] * ul[0] + ul[1] * ul[1] + ul[2] * ul[2];
+    let q2_r = ur[0] * ur[0] + ur[1] * ur[1] + ur[2] * ur[2];
+    let c_l = eos.sound_speed(u_l).max(1e-12);
+    let c_r = eos.sound_speed(u_r).max(1e-12);
+
+    // Face-local Weiss–Smith Eq. (17) pressure-jump cutoff (symmetric in L/R).
+    let rho_c2_min = (rho_l * c_l * c_l).min(rho_r * c_r * c_r).max(1e-30);
+    let dp_beta_sq = ((p_r - p_l).abs() / rho_c2_min).min(1.0);
+    let beta_sq = weiss_smith_beta_sq(q2_l, c_l, cfg)
+        .max(weiss_smith_beta_sq(q2_r, c_r, cfg))
+        .max(dp_beta_sq)
+        .max(if beta_sq_floor.is_finite() { beta_sq_floor } else { 1.0 })
+        .min(1.0);
+    let un_l = ul[0] * nhat[0] + ul[1] * nhat[1] + ul[2] * nhat[2];
+    let un_r = ur[0] * nhat[0] + ur[1] * nhat[1] + ur[2] * nhat[2];
+
+    // Preconditioned acoustic eigenvalues λ± = u'_n ± c' on each side.
+    let half_1p = 0.5 * (1.0 + beta_sq);
+    let one_m = 1.0 - beta_sq;
+    let cp_l = 0.5 * ((one_m * un_l) * (one_m * un_l) + 4.0 * beta_sq * c_l * c_l).sqrt();
+    let cp_r = 0.5 * ((one_m * un_r) * (one_m * un_r) + 4.0 * beta_sq * c_r * c_r).sqrt();
+    let up_l = half_1p * un_l;
+    let up_r = half_1p * un_r;
+    let s_l = (up_l - cp_l).min(up_r - cp_r);
+    let s_r = (up_l + cp_l).max(up_r + cp_r);
+
+    let f_l = euler_physical_normal_flux(u_l, p_l, nhat);
+    if s_l >= 0.0 {
+        return f_l;
+    }
+    let f_r = euler_physical_normal_flux(u_r, p_r, nhat);
+    if s_r <= 0.0 {
+        return f_r;
+    }
+
+    // λ- <= u_n <= λ+ holds identically for β > 0, so dl < 0 < dr.
+    let dl = rho_l * (s_l - un_l);
+    let dr = rho_r * (s_r - un_r);
+    let denom = dl - dr;
+    if denom.is_nan() || denom >= -1e-30 {
+        return weiss_smith_pstar_only_flux_normal(u_l, u_r, eos, nhat, cfg);
+    }
+    let s_star = (p_r - p_l + dl * un_l - dr * un_r) / denom;
+    if !(s_star > s_l && s_star < s_r) {
+        return weiss_smith_pstar_only_flux_normal(u_l, u_r, eos, nhat, cfg);
+    }
+    let p_star = 0.5 * (p_l + p_r) + 0.5 * (dl * (s_star - un_l) + dr * (s_star - un_r));
+
+    if s_star >= 0.0 {
+        let factor = dl / (s_l - s_star);
+        let e_l = u_l.rho_e * inv_rho_l;
+        let u_star_u = ul[0] + (s_star - un_l) * nhat[0];
+        let u_star_v = ul[1] + (s_star - un_l) * nhat[1];
+        let u_star_w = ul[2] + (s_star - un_l) * nhat[2];
+        let u_star_e = factor * (e_l + (s_star - un_l) * (s_star + p_l / dl));
+        ConsVar {
+            rho: factor * s_star,
+            rho_u: factor * u_star_u * s_star + p_star * nhat[0],
+            rho_v: factor * u_star_v * s_star + p_star * nhat[1],
+            rho_w: factor * u_star_w * s_star + p_star * nhat[2],
+            rho_e: (u_star_e + p_star) * s_star,
+        }
+    } else {
+        let factor = dr / (s_r - s_star);
+        let e_r = u_r.rho_e * inv_rho_r;
+        let u_star_u = ur[0] + (s_star - un_r) * nhat[0];
+        let u_star_v = ur[1] + (s_star - un_r) * nhat[1];
+        let u_star_w = ur[2] + (s_star - un_r) * nhat[2];
+        let u_star_e = factor * (e_r + (s_star - un_r) * (s_star + p_r / dr));
+        ConsVar {
+            rho: factor * s_star,
+            rho_u: factor * u_star_u * s_star + p_star * nhat[0],
+            rho_v: factor * u_star_v * s_star + p_star * nhat[1],
+            rho_w: factor * u_star_w * s_star + p_star * nhat[2],
+            rho_e: (u_star_e + p_star) * s_star,
+        }
+    }
+}
+
+/// Weiss–Smith (1995) / Fleischmann–Adami–Adams (2020) low-Mach HLLC-LM
+/// normal flux scaling only the star-pressure dissipation.
 ///
 /// Retains the physical acoustic wave bounds `s_l, s_r` and contact speed
 /// `s_star` (guaranteeing `s_l < s_star < s_r` and positivity even across
 /// strong Darcy pressure gradients), while scaling the acoustic velocity-jump
 /// dissipation in the star pressure `p_star` by `β = U_r / c ∈ [M_cut, 1]`.
-/// This reduces low-Mach momentum dissipation from `O(ρ c Δu)` to `O(ρ U_r Δu)`,
-/// recovers standard HLLC identically at `β = 1`, preserves sharp contact
-/// resolution, strict `L ↔ R` symmetry (MPI rank-boundary invariance), and
-/// exact well-balancing (`F(U, U; n̂) = F_phys(U) · n̂`).
+/// This reduces low-Mach momentum dissipation from `O(ρ c Δu)` to `O(ρ U_r Δu)`
+/// but leaves the `s_star` mass-flux pressure dissipation unpreconditioned at
+/// `O(Δp / c)`. Recovers standard HLLC identically at `β = 1`, preserves strict
+/// `L ↔ R` symmetry, and exact well-balancing. Used by
+/// [`weiss_smith_preconditioned_flux_normal`] when
+/// `cfg.preconditioned_flux_wave_speeds` is `false` and as its robust fallback.
 #[inline]
-pub fn weiss_smith_preconditioned_flux_normal(
+pub fn weiss_smith_pstar_only_flux_normal(
     u_l: &ConsVar,
     u_r: &ConsVar,
     eos: &dyn Eos,
@@ -633,6 +834,13 @@ pub struct QuasiSteadySoaBuffers {
     // Per-cell Weiss–Smith preconditioning & local pseudo-time stepping SoA columns.
     pub cell_beta_sq: Vec<f64>,
     pub local_dt_scale: Vec<f64>,
+    /// Scratch copy of `local_dt_scale` (owned + halo-exchanged ghosts) used by
+    /// the optional `max_local_dt_neighbor_ratio` Jacobi bound.
+    pub lts_scale_scratch: Vec<f64>,
+    /// Per-cell `β²` used for the pseudo-time step when the full
+    /// preconditioned-wave-speed flux is active: the max over the cell's
+    /// interior faces of `max(β²_owner, β²_other)`.
+    pub cell_beta_sq_dt: Vec<f64>,
     pub inv_hx: Vec<f64>,
     pub inv_hy: Vec<f64>,
     pub inv_hz: Vec<f64>,
@@ -799,6 +1007,8 @@ impl QuasiSteadySoaBuffers {
 
             self.cell_beta_sq.resize(n_cells, 1.0);
             self.local_dt_scale.resize(n_cells, 1.0);
+            self.lts_scale_scratch.resize(n_cells, 1.0);
+            self.cell_beta_sq_dt.resize(n_cells, 1.0);
             self.inv_hx.resize(n_cells, 0.0);
             self.inv_hy.resize(n_cells, 0.0);
             self.inv_hz.resize(n_cells, 0.0);
@@ -1271,55 +1481,18 @@ pub fn precond_cfl_system<M: FvMesh>(
                 }
             }
         });
-        let plan = mesh.halo_plan();
-        for copy in &plan.local_copies {
-            for (&src, &dst) in copy.src_cells.iter().zip(copy.dst_cells.iter()) {
-                bufs.cell_p_scratch[dst] = bufs.cell_p_scratch[src];
-            }
-        }
-        #[cfg(feature = "mpi-routing")]
-        if let Some(comm_res) = comm.as_deref() {
-            if !plan.is_serial() && !plan.links.is_empty() {
-                let total_send: usize = plan.links.iter().map(|l| l.send_cells.len()).sum();
-                let total_recv: usize = plan.links.iter().map(|l| l.recv_cells.len()).sum();
-                bufs.dps_halo_send.resize(total_send, 0.0);
-                bufs.dps_halo_recv.resize(total_recv, 0.0);
-                let mut cursor = 0usize;
-                for link in &plan.links {
-                    for &c in &link.send_cells {
-                        bufs.dps_halo_send[cursor] = bufs.cell_p_scratch[c];
-                        cursor += 1;
-                    }
-                }
-                {
-                    let bufs_split = &mut *bufs;
-                    let mut ops = Vec::with_capacity(plan.links.len());
-                    let mut send_rest = bufs_split.dps_halo_send.as_slice();
-                    let mut recv_rest = bufs_split.dps_halo_recv.as_mut_slice();
-                    for link in &plan.links {
-                        let s_len = link.send_cells.len();
-                        let r_len = link.recv_cells.len();
-                        let (s_seg, s_tail) = send_rest.split_at(s_len);
-                        let (r_seg, r_tail) = recv_rest.split_at_mut(r_len);
-                        send_rest = s_tail;
-                        recv_rest = r_tail;
-                        ops.push(SendRecvOp {
-                            dest: if s_len > 0 { link.rank } else { -1 },
-                            send_buf: s_seg,
-                            source: if r_len > 0 { link.rank } else { -1 },
-                            recv_buf: r_seg,
-                        });
-                    }
-                    comm_res.0.sendrecv_batch_f64_into(&mut ops);
-                }
-                let mut rcursor = 0usize;
-                for link in &plan.links {
-                    for &c in &link.recv_cells {
-                        bufs.cell_p_scratch[c] = bufs.dps_halo_recv[rcursor];
-                        rcursor += 1;
-                    }
-                }
-            }
+        {
+            let b = &mut *bufs;
+            exchange_cell_scalar_halo(
+                &*mesh,
+                &mut b.cell_p_scratch,
+                #[cfg(feature = "mpi-routing")]
+                comm.as_deref(),
+                #[cfg(feature = "mpi-routing")]
+                &mut b.dps_halo_send,
+                #[cfg(feature = "mpi-routing")]
+                &mut b.dps_halo_recv,
+            );
         }
         mesh.for_each_face(&mut |f| {
             let p_l = bufs.cell_p_scratch[f.owner];
@@ -1338,6 +1511,7 @@ pub fn precond_cfl_system<M: FvMesh>(
 
     #[allow(unused_mut)]
     let mut dt_min = f64::INFINITY;
+    let full_flux = ws.preconditioned_flux_wave_speeds;
 
     for c in 0..n_total {
         if !mesh.is_local_cell(c) {
@@ -1408,6 +1582,10 @@ pub fn precond_cfl_system<M: FvMesh>(
             weiss_smith_beta_sq(q2, c_snd, &ws)
         };
         bufs.cell_beta_sq[c] = beta_sq;
+        if full_flux {
+            // Deferred: the pseudo-time step needs the neighbor face β (below).
+            continue;
+        }
 
         let lam_x = weiss_smith_max_wave_speed(ux, c_snd, beta_sq);
         let lam_y = weiss_smith_max_wave_speed(uy, c_snd, beta_sq);
@@ -1419,6 +1597,77 @@ pub fn precond_cfl_system<M: FvMesh>(
             dt_min = dt_min.min(dt_c);
         } else {
             bufs.local_dt_scale[c] = 0.0;
+        }
+    }
+
+    if full_flux {
+        // Full preconditioned-wave-speed flux: the face flux uses
+        // `β_f² = max(β²_owner, β²_other, ...)` (see
+        // `weiss_smith_preconditioned_flux_normal_with_beta`), so (i) the cell
+        // `β²` column is halo-exchanged across periodic / MPI cuts for the flux
+        // system, and (ii) each cell's pseudo-time step is taken at
+        // `β_dt² = max over interior faces of β_f²`, which bounds the
+        // `ρ β_f c Δu` momentum dissipation of every face by the cell's
+        // preconditioned CFL. One Jacobi pass over the halo-exchanged column:
+        // independent of face order and MPI decomposition.
+        let b = &mut *bufs;
+        exchange_cell_scalar_halo(
+            &*mesh,
+            &mut b.cell_beta_sq,
+            #[cfg(feature = "mpi-routing")]
+            comm.as_deref(),
+            #[cfg(feature = "mpi-routing")]
+            &mut b.dps_halo_send,
+            #[cfg(feature = "mpi-routing")]
+            &mut b.dps_halo_recv,
+        );
+        if b.cell_beta_sq_dt.len() < n_total {
+            b.cell_beta_sq_dt.resize(n_total, 1.0);
+        }
+        b.cell_beta_sq_dt[..n_total].copy_from_slice(&b.cell_beta_sq[..n_total]);
+        {
+            let beta = &b.cell_beta_sq;
+            let beta_dt = &mut b.cell_beta_sq_dt;
+            mesh.for_each_face(&mut |f| {
+                if f.patch.is_some() {
+                    return;
+                }
+                let bf = beta[f.owner].max(beta[f.other]);
+                if mesh.is_local_cell(f.owner) && bf > beta_dt[f.owner] {
+                    beta_dt[f.owner] = bf;
+                }
+                if mesh.is_local_cell(f.other) && bf > beta_dt[f.other] {
+                    beta_dt[f.other] = bf;
+                }
+            });
+        }
+        for c in 0..n_total {
+            if !mesh.is_local_cell(c) {
+                continue;
+            }
+            let eps = por.eps.get(c).copied().unwrap_or(1.0).max(1e-12);
+            let u_intr = state.u[c] * (1.0 / eps);
+            if u_intr.rho <= 0.0 || !u_intr.rho.is_finite() {
+                b.local_dt_scale[c] = 1.0;
+                continue;
+            }
+            let inv_rho = 1.0 / u_intr.rho;
+            let ux = u_intr.rho_u * inv_rho;
+            let uy = u_intr.rho_v * inv_rho;
+            let uz = u_intr.rho_w * inv_rho;
+            let c_snd = eos.sound_speed(&u_intr).max(1e-12);
+            let beta_sq = b.cell_beta_sq_dt[c];
+            let lam_x = weiss_smith_max_wave_speed(ux, c_snd, beta_sq);
+            let lam_y = weiss_smith_max_wave_speed(uy, c_snd, beta_sq);
+            let lam_z = weiss_smith_max_wave_speed(uz, c_snd, beta_sq);
+            let lam_c = lam_x * b.inv_hx[c] + lam_y * b.inv_hy[c] + lam_z * b.inv_hz[c];
+            if lam_c > 0.0 && lam_c.is_finite() {
+                let dt_c = cfl / lam_c;
+                b.local_dt_scale[c] = dt_c;
+                dt_min = dt_min.min(dt_c);
+            } else {
+                b.local_dt_scale[c] = 0.0;
+            }
         }
     }
 
@@ -1447,9 +1696,125 @@ pub fn precond_cfl_system<M: FvMesh>(
                 *scale = 1.0;
             }
         }
+        let nbr_ratio = ws.max_local_dt_neighbor_ratio;
+        if nbr_ratio > 1.0 && nbr_ratio.is_finite() && max_ratio > 1.0 {
+            let b = &mut *bufs;
+            if b.lts_scale_scratch.len() < n_total {
+                b.lts_scale_scratch.resize(n_total, 1.0);
+            }
+            b.lts_scale_scratch[..n_total].copy_from_slice(&b.local_dt_scale[..n_total]);
+            exchange_cell_scalar_halo(
+                &*mesh,
+                &mut b.lts_scale_scratch,
+                #[cfg(feature = "mpi-routing")]
+                comm.as_deref(),
+                #[cfg(feature = "mpi-routing")]
+                &mut b.dps_halo_send,
+                #[cfg(feature = "mpi-routing")]
+                &mut b.dps_halo_recv,
+            );
+            limit_local_dt_scale_by_neighbors(
+                &*mesh,
+                &b.lts_scale_scratch,
+                &mut b.local_dt_scale,
+                nbr_ratio,
+            );
+        }
     } else {
         bufs.local_dt_scale[..n_total].fill(1.0);
     }
+}
+
+/// Fill periodic (`local_copies`) and MPI rank-cut halo ghosts of a per-cell
+/// scalar SoA column from their owning cells, allocation-free after the first
+/// call (the send / receive staging columns are reused).
+fn exchange_cell_scalar_halo<M: FvMesh>(
+    mesh: &M,
+    column: &mut [f64],
+    #[cfg(feature = "mpi-routing")] comm: Option<&CommResource>,
+    #[cfg(feature = "mpi-routing")] send: &mut Vec<f64>,
+    #[cfg(feature = "mpi-routing")] recv: &mut Vec<f64>,
+) {
+    let plan = mesh.halo_plan();
+    for copy in &plan.local_copies {
+        for (&src, &dst) in copy.src_cells.iter().zip(copy.dst_cells.iter()) {
+            column[dst] = column[src];
+        }
+    }
+    #[cfg(feature = "mpi-routing")]
+    if let Some(comm_res) = comm {
+        if !plan.is_serial() && !plan.links.is_empty() {
+            let total_send: usize = plan.links.iter().map(|l| l.send_cells.len()).sum();
+            let total_recv: usize = plan.links.iter().map(|l| l.recv_cells.len()).sum();
+            send.resize(total_send, 0.0);
+            recv.resize(total_recv, 0.0);
+            let mut cursor = 0usize;
+            for link in &plan.links {
+                for &c in &link.send_cells {
+                    send[cursor] = column[c];
+                    cursor += 1;
+                }
+            }
+            {
+                let mut ops = Vec::with_capacity(plan.links.len());
+                let mut send_rest = send.as_slice();
+                let mut recv_rest = recv.as_mut_slice();
+                for link in &plan.links {
+                    let s_len = link.send_cells.len();
+                    let r_len = link.recv_cells.len();
+                    let (s_seg, s_tail) = send_rest.split_at(s_len);
+                    let (r_seg, r_tail) = recv_rest.split_at_mut(r_len);
+                    send_rest = s_tail;
+                    recv_rest = r_tail;
+                    ops.push(SendRecvOp {
+                        dest: if s_len > 0 { link.rank } else { -1 },
+                        send_buf: s_seg,
+                        source: if r_len > 0 { link.rank } else { -1 },
+                        recv_buf: r_seg,
+                    });
+                }
+                comm_res.0.sendrecv_batch_f64_into(&mut ops);
+            }
+            let mut rcursor = 0usize;
+            for link in &plan.links {
+                for &c in &link.recv_cells {
+                    column[c] = recv[rcursor];
+                    rcursor += 1;
+                }
+            }
+        }
+    }
+}
+
+/// One Jacobi pass bounding each owned cell's local pseudo-time scale by
+/// `ratio * min(neighbor scales)` across every non-boundary face, reading the
+/// unmodified, halo-exchanged `scratch` column so the result is independent of
+/// face ordering and of the MPI decomposition. Scales never drop below `1.0`.
+fn limit_local_dt_scale_by_neighbors<M: FvMesh>(
+    mesh: &M,
+    scratch: &[f64],
+    scale: &mut [f64],
+    ratio: f64,
+) {
+    mesh.for_each_face(&mut |f| {
+        if f.patch.is_some() {
+            return;
+        }
+        let s_o = scratch[f.owner];
+        let s_n = scratch[f.other];
+        if mesh.is_local_cell(f.owner) {
+            let cap = (ratio * s_n).max(1.0);
+            if scale[f.owner] > cap {
+                scale[f.owner] = cap;
+            }
+        }
+        if mesh.is_local_cell(f.other) {
+            let cap = (ratio * s_o).max(1.0);
+            if scale[f.other] > cap {
+                scale[f.other] = cap;
+            }
+        }
+    });
 }
 
 // ─── PreUpdate dual-time source & residual-monitoring system ─────────────────
