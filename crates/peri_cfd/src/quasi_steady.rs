@@ -178,15 +178,22 @@ pub struct WeissSmithPrecondConfig {
     /// factor `η_c >= 1.0` used by the tridiagonal pressure-diffusion smoother
     /// (default `100.0`).
     pub darcy_pressure_smoother_max_eta: f64,
-    /// When `true` (default), [`weiss_smith_preconditioned_flux_normal`] uses
+    /// When `true`, [`weiss_smith_preconditioned_flux_normal`] uses
     /// the full Weiss–Smith preconditioned acoustic wave speeds
     /// `u'_n ± c'` (Luo, Baum & Löhner 2005) for `s_l`, `s_r`, the contact
     /// speed `s_star`, and the star pressure `p_star`, so the mass-flux
     /// pressure dissipation scales as `Δp / (ρ β c)` and the momentum
     /// velocity-jump dissipation as `ρ β c Δu`, consistently with the
-    /// preconditioned pseudo-time operator `P⁻¹ = M Γ⁻¹`. When `false`, only
-    /// `p_star` is β-scaled with physical wave speeds (the earlier
-    /// Fleischmann-style HLLC-LM form, [`weiss_smith_pstar_only_flux_normal`]).
+    /// preconditioned pseudo-time operator `P⁻¹ = M Γ⁻¹`. When `false`
+    /// (default, bit-identical to the earlier behavior), only `p_star` is
+    /// β-scaled with physical wave speeds (the Fleischmann-style HLLC-LM form,
+    /// [`weiss_smith_pstar_only_flux_normal`]).
+    ///
+    /// Opt-in: the full form is validated with a moderate cutoff
+    /// (`min_mach = 0.5`) on low-Mach `SubsonicInflow` porous channels at
+    /// `p_out = 1000..10000 Pa`. With a very small cutoff (`min_mach = 1e-3`)
+    /// its `Δp / (ρ β c)` mass-flux dissipation is not stable under the
+    /// current pseudo-time step and must not be enabled.
     pub preconditioned_flux_wave_speeds: bool,
     /// Optional MPI-invariant cell-to-cell bound on the local pseudo-time
     /// scale `Δτ_c / Δτ_global` when `local_time_stepping` is `true`: after the
@@ -214,7 +221,7 @@ impl Default for WeissSmithPrecondConfig {
             darcy_peclet_cutoff: false,
             darcy_pressure_smoother_cfl: 0.0,
             darcy_pressure_smoother_max_eta: 100.0,
-            preconditioned_flux_wave_speeds: true,
+            preconditioned_flux_wave_speeds: false,
             max_local_dt_neighbor_ratio: 0.0,
         }
     }
@@ -485,7 +492,7 @@ fn euler_physical_normal_flux(u: &ConsVar, p: f64, nhat: [f64; 3]) -> ConsVar {
 /// Weiss–Smith (1995) low-Mach preconditioned HLLC normal flux for intrinsic
 /// states `(u_l, u_r)`.
 ///
-/// When `cfg.preconditioned_flux_wave_speeds` is `true` (default) this is the
+/// When `cfg.preconditioned_flux_wave_speeds` is `true` (opt-in) this is the
 /// full preconditioned HLLC of Luo, Baum & Löhner (2005, AIAA J. 43(6)): the
 /// standard HLLC contact speed `s_star` and star pressure `p_star` are built
 /// from the Weiss–Smith preconditioned acoustic wave speeds
