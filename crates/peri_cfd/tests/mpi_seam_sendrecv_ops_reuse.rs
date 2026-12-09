@@ -45,6 +45,21 @@
 //!    `W_i` reduction, the `[mode, scale]` forward exchange and the
 //!    surface-only interface mask) make zero allocations after one warm-up
 //!    call, and repeated calls are bit-identical.
+//! 7. **Sharpened MPI Darcy–Forchheimer drag**
+//!    (`assemble_darcy_forchheimer_exchange_mpi_sharpened_with_dt`) with
+//!    `phi_threshold` 0 and `IMPERMEABLE_DEFAULT` for every `DragIntegration`
+//!    mode, on the same oblique interface: `sync_points` +
+//!    `sync_permeability` + the assembly (the `RkStage::First` work of
+//!    `darcy_forchheimer_source_mpi_system`, including the extra `W_s`
+//!    reduction and `1/W_s` forward exchange) make zero allocations after one
+//!    warm-up call; repeated calls are bit-identical; the drag pair balances;
+//!    and a control asserts that sharpening changes the global drag.
+//! 8. **Point re-sync check** (`resync_points_if_stale`, the body of
+//!    `sync_unsynced_points_mpi_system`): static points cost one all-reduce
+//!    and zero allocations per call; points under prescribed motion through a
+//!    4-phase cycle (crossing rank cuts) are re-synced on every call with zero
+//!    allocations after one warm-up cycle, and the recycled buffers route
+//!    exactly as a fresh buffer does.
 //!
 //! Run with:
 //! `mpirun --oversubscribe -np 4 <test-bin> --nocapture`
@@ -58,7 +73,7 @@ use cfd_boundary::{BoundaryRegistry, PressureOutlet, SlipWall, StructuredBoundar
 use cfd_eos::{Eos, IdealGas};
 use cfd_riemann::Hllc;
 use cfd_solver::{CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin};
-use cfd_state::{CfdState, PrimVar};
+use cfd_state::{CfdState, ConsVar, PrimVar};
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, MeshScheduleSet, UniformMesh,
     UniformMeshConfig, Vec3,
@@ -495,6 +510,268 @@ fn run_heat_sharpening_loop(
         }
     }
     n_deep
+}
+
+// ── 7. Sharpened MPI Darcy–Forchheimer drag ─────────────────────────────────
+
+/// Zero peri_cfd-side allocations per sharpened MPI drag step after warm-up,
+/// for `phi_threshold` 0 (unsharpened) and `IMPERMEABLE_DEFAULT` (0.5) and every
+/// `DragIntegration` mode, on the oblique `heat_eps` interface (so `W_s,p` is
+/// reduced across the rank cuts). Each step is what
+/// `darcy_forchheimer_source_mpi_system` does on `RkStage::First`:
+/// `sync_points` + `sync_permeability` + the sharpened assembly. Repeated
+/// calls from the same input state are bit-identical. Returns the relative
+/// difference of the global explicit drag total between sharpened and
+/// unsharpened runs (a control that the fixture really sharpens).
+fn run_drag_sharpening_loop(
+    comm: &MpiCommBackend,
+    counted: &StaticUncounted,
+    sub_mesh: &UniformMesh,
+    global: &GlobalUniformGrid,
+    local_points: &[PeriPoint],
+) -> f64 {
+    let rank = comm.rank();
+    let size = comm.size();
+    let pcfg = PorosityConfig {
+        kernel: DepositionKernel::QuadraticBSpline,
+        wrap: BoundaryWrap::NONE,
+        eps_min: 1e-6,
+    };
+    let eos = IdealGas::air();
+    let n = sub_mesh.n_cells_total();
+    let mut por = PorosityField::default();
+    por.eps.resize(n, 1.0);
+    por.phi.resize(n, 0.0);
+    for c in 0..n {
+        let e = heat_eps(sub_mesh.cell_centroid(c));
+        por.eps[c] = e;
+        por.phi[c] = 1.0 - e;
+    }
+    let u0: Vec<ConsVar> = (0..n)
+        .map(|c| {
+            let x = sub_mesh.cell_centroid(c);
+            let t = 400.0 + 80.0 * x[0];
+            let p = 101_325.0 + 900.0 * (1.0 - x[0]) + 300.0 * (3.0 * x[1]).sin();
+            eos.prim_to_cons(&PrimVar::new(p / (eos.r_gas * t), 3.0, -1.0, 0.5, p, t))
+                * por.eps[c]
+        })
+        .collect();
+    let rhs0: Vec<ConsVar> = (0..n)
+        .map(|c| {
+            let x = sub_mesh.cell_centroid(c);
+            ConsVar::new(0.1 * x[0], 20.0 * x[1], -15.0 * x[0], 5.0 * x[2], 90.0 * x[0])
+        })
+        .collect();
+    let mut state = CfdState {
+        u: u0.clone(),
+        u0: vec![ConsVar::ZERO; n],
+        rhs: rhs0.clone(),
+    };
+    let palette = [
+        PermeabilityLaw::KozenyCarman {
+            k_ref: 2.5e-8,
+            eps_ref: 0.78,
+            forchheimer_ref: 110.0,
+        },
+        PermeabilityLaw::Constant {
+            permeability: 1.5e-8,
+            forchheimer: 140.0,
+        },
+        PermeabilityLaw::Ergun { diameter: 1.8e-3 },
+    ];
+    let perm = PointPermeability::per_point(
+        local_points
+            .iter()
+            .map(|p| palette[(p.id % 3) as usize].clone())
+            .collect(),
+    );
+
+    let mut bufs = MpiCouplingBuffers::default();
+    bufs.set_global_grid(global.clone());
+    bufs.configure_subdomain(sub_mesh, global, pcfg);
+    let mut forces: Vec<PointForce> = Vec::new();
+    let dt = 3e-5;
+    let mut explicit_totals: Vec<[f64; 3]> = Vec::new();
+
+    for (sname, phi_th) in [
+        ("unsharpened", 0.0),
+        ("impermeable", InterfaceSharpeningConfig::IMPERMEABLE_DEFAULT.phi_threshold),
+    ] {
+        for integration in [
+            DragIntegration::Explicit,
+            DragIntegration::PointImplicit,
+            DragIntegration::CellExactPointImplicit,
+        ] {
+            let label = format!("drag/{sname}/{integration:?}");
+            let dcfg = DragConfig {
+                viscosity: 1.85e-5,
+                include_pressure_grad: true,
+                include_drag_work: true,
+                stage_weights: StageWeightScheme::TvdRk3,
+                phi_min: 1e-12,
+                integration,
+            };
+            let step = |bufs: &mut MpiCouplingBuffers,
+                        state: &mut CfdState,
+                        forces: &mut Vec<PointForce>|
+             -> DragExchangeTotals {
+                state.u.copy_from_slice(&u0);
+                state.rhs.copy_from_slice(&rhs0);
+                bufs.sync_points(counted, local_points);
+                bufs.sync_permeability(counted, &perm);
+                assemble_darcy_forchheimer_exchange_mpi_sharpened_with_dt(
+                    sub_mesh, global, state, &por, &eos, &perm, pcfg, dcfg, dt, phi_th, counted,
+                    bufs, forces,
+                )
+            };
+            // Warm-up (sizes the W_s column, gamma scratch and force list).
+            let t_first = step(&mut bufs, &mut state, &mut forces);
+            let f_first: Vec<([f64; 3], [f64; 3])> =
+                forces.iter().map(|f| (f.drag, f.pressure_grad)).collect();
+            let rhs_first = state.rhs.clone();
+            comm.barrier();
+            let mut n_alloc = 0usize;
+            for _ in 0..5 {
+                let mut t = None;
+                n_alloc += count_allocs(|| t = Some(step(&mut bufs, &mut state, &mut forces)));
+                let t = t.unwrap();
+                assert_eq!(t.pd_drag_force, t_first.pd_drag_force, "[{label}] rank {rank}");
+                assert_eq!(t.cfd_drag_sink, t_first.cfd_drag_sink, "[{label}] rank {rank}");
+                assert_eq!(forces.len(), f_first.len(), "[{label}] rank {rank}");
+                for (f, (d, g)) in forces.iter().zip(f_first.iter()) {
+                    assert_eq!(f.drag, *d, "[{label}] rank {rank}: repeat drag differs");
+                    assert_eq!(f.pressure_grad, *g, "[{label}] rank {rank}: repeat grad differs");
+                }
+                for (a, b) in state.rhs.iter().zip(rhs_first.iter()) {
+                    assert_eq!(
+                        [a.rho, a.rho_u, a.rho_v, a.rho_w, a.rho_e],
+                        [b.rho, b.rho_u, b.rho_v, b.rho_w, b.rho_e],
+                        "[{label}] rank {rank}: repeat rhs differs"
+                    );
+                }
+            }
+            assert_eq!(
+                n_alloc, 0,
+                "[{label}] rank {rank}/{size}: sharpened MPI drag allocated {n_alloc} times \
+                 in 5 warm steps"
+            );
+            let pair = ((t_first.cfd_drag_sink[0] + t_first.pd_drag_force[0]).powi(2)
+                + (t_first.cfd_drag_sink[1] + t_first.pd_drag_force[1]).powi(2)
+                + (t_first.cfd_drag_sink[2] + t_first.pd_drag_force[2]).powi(2))
+            .sqrt()
+                / (t_first.pd_drag_force[0].powi(2)
+                    + t_first.pd_drag_force[1].powi(2)
+                    + t_first.pd_drag_force[2].powi(2))
+                .sqrt()
+                .max(1e-30);
+            assert!(pair < 1e-12, "[{label}] rank {rank}/{size}: pair_err={pair:.3e}");
+            if integration == DragIntegration::Explicit {
+                explicit_totals.push(t_first.pd_drag_force);
+            }
+        }
+    }
+    let (a, b) = (explicit_totals[0], explicit_totals[1]);
+    let d = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+    d / (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt().max(1e-30)
+}
+
+// ── 8. Point re-sync check (`sync_unsynced_points_mpi_system` body) ─────────
+
+/// Prescribed motion of `base` at phase `n` of a 4-phase cycle: displacements
+/// of up to 0.09 in x (more than one cell, 1/16) and 0.07 in y, so points cross
+/// the rank cuts and change their routed copies from phase to phase.
+fn cycle_points(base: &[PeriPoint], n: usize) -> Vec<PeriPoint> {
+    let t = std::f64::consts::FRAC_PI_2 * n as f64;
+    base.iter()
+        .map(|p| {
+            let ph = 0.37 * p.id as f64;
+            PeriPoint {
+                pos: [
+                    (p.pos[0] + 0.09 * (t + ph).sin()).clamp(0.02, 0.98),
+                    (p.pos[1] + 0.07 * (t + ph).cos()).clamp(0.02, 0.78),
+                    p.pos[2],
+                ],
+                vel: [(t + ph).cos(), -(t + ph).sin(), 0.0],
+                ..*p
+            }
+        })
+        .collect()
+}
+
+/// `resync_points_if_stale` (the body of `sync_unsynced_points_mpi_system`):
+/// (a) static points: after the first sync, every call agrees "not stale",
+/// re-syncs nothing and allocates nothing; (b) prescribed motion through a
+/// 4-phase cycle: after one warm-up cycle, every call re-syncs, allocates
+/// nothing, and leaves exactly the routed set a fresh buffer gets for the same
+/// points. Returns the number of routed-count changes this rank saw over the
+/// counted cycles (the motion really re-routes).
+fn run_resync_loop(
+    comm: &MpiCommBackend,
+    counted: &StaticUncounted,
+    sub_mesh: &UniformMesh,
+    cfg_mesh: &UniformMeshConfig,
+    local_points: &[PeriPoint],
+) -> usize {
+    let rank = comm.rank();
+    let size = comm.size();
+    let pcfg = PorosityConfig {
+        kernel: DepositionKernel::QuadraticBSpline,
+        wrap: BoundaryWrap::NONE,
+        eps_min: 1e-6,
+    };
+    let mut bufs = MpiCouplingBuffers::default();
+
+    // (a) Static points.
+    assert!(resync_points_if_stale(sub_mesh, Some(cfg_mesh), local_points, pcfg, counted, &mut bufs));
+    comm.barrier();
+    let mut n_alloc = 0usize;
+    for _ in 0..5 {
+        let mut r = true;
+        n_alloc += count_allocs(|| {
+            r = resync_points_if_stale(sub_mesh, Some(cfg_mesh), local_points, pcfg, counted, &mut bufs)
+        });
+        assert!(!r, "rank {rank}/{size}: static points reported stale");
+    }
+    assert_eq!(
+        n_alloc, 0,
+        "[resync/static] rank {rank}/{size}: re-sync check allocated {n_alloc} times in 5 calls"
+    );
+
+    // (b) Prescribed motion.
+    let phases: Vec<Vec<PeriPoint>> = (0..4).map(|n| cycle_points(local_points, n)).collect();
+    for ph in &phases {
+        assert!(resync_points_if_stale(sub_mesh, Some(cfg_mesh), ph, pcfg, counted, &mut bufs));
+    }
+    comm.barrier();
+    let mut n_alloc = 0usize;
+    let mut n_changes = 0usize;
+    let mut last_routed = bufs.routed_point_count();
+    for step in 0..8 {
+        let ph = &phases[step % 4];
+        let mut r = false;
+        n_alloc += count_allocs(|| {
+            r = resync_points_if_stale(sub_mesh, Some(cfg_mesh), ph, pcfg, counted, &mut bufs)
+        });
+        assert!(r, "rank {rank}/{size} step {step}: moved points not re-synced");
+        assert_eq!(bufs.local_points(), ph.as_slice());
+        let mut fresh = MpiCouplingBuffers::default();
+        assert!(resync_points_if_stale(sub_mesh, Some(cfg_mesh), ph, pcfg, comm, &mut fresh));
+        assert_eq!(
+            bufs.routed_points(),
+            fresh.routed_points(),
+            "rank {rank}/{size} step {step}: recycled re-sync routes differently from a fresh one"
+        );
+        if bufs.routed_point_count() != last_routed {
+            n_changes += 1;
+            last_routed = bufs.routed_point_count();
+        }
+    }
+    assert_eq!(
+        n_alloc, 0,
+        "[resync/moving] rank {rank}/{size}: re-sync of moving points allocated {n_alloc} \
+         times in 8 warm calls"
+    );
+    n_changes
 }
 
 // ── 2/3. Porous halo batch (euler_porous / viscous_porous pattern) ───────────
@@ -953,6 +1230,20 @@ fn mpi_seam_and_porous_halo_sendrecv_ops_allocation_free_after_warmup() {
     let (wire_links, wire_cap) = run_quasi_steady_wiring(comm);
     let heat_deep = run_heat_sharpening_loop(comm, &counted, &sub_mesh, &global, &local_rr);
     let heat_deep_g = comm.all_reduce_sum_f64(heat_deep as f64);
+    let drag_sharpen_effect =
+        run_drag_sharpening_loop(comm, &counted, &sub_mesh, &global, &local_rr);
+    assert!(
+        drag_sharpen_effect > 1e-3,
+        "np={size}: sharpening does not change the MPI drag ({drag_sharpen_effect:.3e}); \
+         the drag fixture does not exercise sharpening"
+    );
+    let resync_changes = run_resync_loop(comm, &counted, &sub_mesh, &cfg_mesh, &local_rr);
+    let resync_changes_g = comm.all_reduce_sum_f64(resync_changes as f64);
+    assert!(
+        resync_changes_g >= 1.0,
+        "np={size}: prescribed motion never changed a routed set; the re-sync check is not \
+         exercised"
+    );
     assert!(
         heat_deep_g >= 1.0,
         "np={size}: surface-only heat fixture has no deep-interior solid point"
@@ -985,6 +1276,17 @@ fn mpi_seam_and_porous_halo_sendrecv_ops_allocation_free_after_warmup() {
             "HEAT_SHARPEN_ALLOC np={size}: peri_cfd-side allocs after warm-up = 0 \
              (sync_points+sync_thermal+heat exchange, 5 calls x DISABLED/IMPERMEABLE_DEFAULT/\
              CONJUGATE_IMPERMEABLE); surface-only deep-interior points = {heat_deep_g}"
+        );
+        println!(
+            "DRAG_SHARPEN_ALLOC np={size}: peri_cfd-side allocs after warm-up = 0 \
+             (sync_points+sync_permeability+sharpened drag, 5 calls x phi_th 0/0.5 x \
+             Explicit/PointImplicit/CellExactPointImplicit); sharpened-vs-unsharpened \
+             explicit drag rel diff = {drag_sharpen_effect:.3e}"
+        );
+        println!(
+            "RESYNC_ALLOC np={size}: peri_cfd-side allocs after warm-up = 0 \
+             (static: 5 not-stale checks; moving: 8 re-syncs over a 4-phase cycle); \
+             routed-count changes summed over ranks = {resync_changes_g}"
         );
         for (stride, (n_old, n_backend, n_links)) in &halo_report {
             println!(

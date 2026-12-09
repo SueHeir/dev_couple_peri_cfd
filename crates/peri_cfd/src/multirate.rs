@@ -994,6 +994,17 @@ fn prepare_coupled_subapps(parent: &App) {
 ///
 /// Both `peri` and `cfd` must be passed **unprepared**; this function calls
 /// `parent.prepare()` and prepares both sub-Apps once through `SubApps`.
+///
+/// # Panics
+///
+/// Under `feature = "mpi-routing"`, with `spec.heat.is_some()` and
+/// `spec.point_implicit_ltne`, panics with
+/// `peri_cfd::seam::SurfaceOnlyGhostLayerError` if `cfd` carries an
+/// `InterfaceSharpeningConfig` with surface-only heat exchange and its mesh
+/// has no ghost layer (`UniformMeshConfig::ng == 0`); see
+/// `peri_cfd::seam::check_surface_only_heat_ghost_layers`. Register the
+/// sharpening resource on `cfd` before calling this function so the check
+/// sees it.
 pub fn couple_peri_cfd_multirate(
     mut peri: App,
     mut cfd: App,
@@ -1001,6 +1012,14 @@ pub fn couple_peri_cfd_multirate(
     permeability: Option<PointPermeability>,
     qs_cfg: QuasiSteadyConfig,
 ) -> App {
+    // ── Build-time configuration checks ──────────────────────────────────────
+    #[cfg(feature = "mpi-routing")]
+    if spec.heat.is_some() && spec.point_implicit_ltne {
+        if let Err(e) = crate::seam::check_surface_only_heat_ghost_layers(&cfd) {
+            panic!("couple_peri_cfd_multirate: {e}");
+        }
+    }
+
     // ── PeriNs resources ─────────────────────────────────────────────────────
     if peri.get_resource_ref::<InterpolatedGasField>().is_none() {
         peri.add_resource(InterpolatedGasField::default());

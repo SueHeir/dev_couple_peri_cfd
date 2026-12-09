@@ -185,7 +185,9 @@ pub mod prelude {
         darcy_forchheimer_source_mpi_system,
         deposit_point_mass_energy_rates_mpi, deposit_point_mass_energy_sources_mpi,
         deposit_solid_fraction_mpi, interpolate_gas_to_points_mpi_into,
-        record_drag_sharpening_mpi_system, sync_mpi_thermal_system, MpiCouplingBuffers,
+        check_surface_only_heat_ghost_layers, record_drag_sharpening_mpi_system,
+        resync_points_if_stale, sync_mpi_thermal_system, MpiCouplingBuffers,
+        SurfaceOnlyGhostLayerError,
     };
     pub use crate::seam::{
         add_interphase_forces_system, apply_interphase_forces_system,
