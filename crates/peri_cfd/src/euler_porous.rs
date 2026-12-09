@@ -83,7 +83,8 @@ use grass_mpi::{CommBackend, CommResource, SendRecvOp};
 
 use crate::deposit::PorosityField;
 use crate::quasi_steady::{
-    weiss_smith_preconditioned_flux_normal, LowMachPrecond, QuasiSteadySoaBuffers,
+    weiss_smith_preconditioned_flux_normal, weiss_smith_preconditioned_flux_normal_with_beta,
+    LowMachPrecond, QuasiSteadySoaBuffers,
     WeissSmithPrecondConfig,
 };
 
@@ -1245,6 +1246,18 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
     };
 
     let n_total = mesh.n_cells_total();
+    // Cell β² column (valid only while quasi-steady Weiss–Smith preconditioning
+    // is active and the full preconditioned-wave-speed flux is selected).
+    let cell_beta: Option<&[f64]> = match (&ws_flux_cfg, qs_bufs.as_deref()) {
+        (Some(ws), Some(qb))
+            if ws.preconditioned_flux_wave_speeds
+                && matches!(qb.active_precond, LowMachPrecond::WeissSmith(_))
+                && qb.cell_beta_sq.len() >= n_total =>
+        {
+            Some(&qb.cell_beta_sq[..n_total])
+        }
+        _ => None,
+    };
     let need_ref = cfg.impermeable_phi_threshold.is_some();
     let mut local_bufs;
     let b: &mut PorousEulerSoaBuffers = match bufs.as_deref_mut() {
@@ -1416,7 +1429,16 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
             u_other_intr
         };
         let fn_ = if let Some(ref ws_cfg) = ws_flux_cfg {
-            weiss_smith_preconditioned_flux_normal(&u_l, &u_r, eos, nhat, ws_cfg) * eps_f
+            // Full preconditioned flux: floor the face β² by the cell β²
+            // used in `P⁻¹` (halo-exchanged in `precond_cfl_system`).
+            let beta_floor = match cell_beta {
+                Some(beta) if reconstruct => beta[f.owner].max(beta[f.other]),
+                Some(beta) => beta[f.owner],
+                None => 0.0,
+            };
+            weiss_smith_preconditioned_flux_normal_with_beta(
+                &u_l, &u_r, eos, nhat, ws_cfg, beta_floor,
+            ) * eps_f
         } else {
             flux.flux_normal(&u_l, &u_r, eos, nhat) * eps_f
         };
