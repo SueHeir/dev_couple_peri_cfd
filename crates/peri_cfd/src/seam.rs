@@ -4624,8 +4624,7 @@ pub use mpi_routing::{
     compute_interphase_heat_exchange_mpi, darcy_forchheimer_source_mpi_system,
     deposit_point_mass_energy_rates_mpi, deposit_point_mass_energy_sources_mpi,
     deposit_solid_fraction_mpi, interpolate_gas_to_points_mpi_into, sync_mpi_thermal_system,
-    sync_unsynced_points_mpi_system,
-    MpiCouplingBuffers,
+    sync_unsynced_points_mpi_system, MpiCouplingBuffers,
 };
 
 #[cfg(all(test, feature = "mpi-routing"))]

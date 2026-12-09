@@ -18,6 +18,21 @@ use grass_app::prelude::*;
 use peri_cfd::prelude::*;
 use soil_core::ParticleSimScheduleSet;
 
+/// Serialise every test in this binary.
+///
+/// Under `--features mpi-routing` these Apps reach MPI. The CFD solver's CFL
+/// reduction and SOIL's `CommunicationPlugin` lazily `MPI_Init` through
+/// `grass_mpi::get_mpi_world()` and then issue `MPI_Allreduce`. MPI runs at the
+/// default thread level, so libtest's parallel threads entering MPI at the
+/// same time is undefined behaviour. In practice the binary aborts
+/// intermittently with `MPI_ERR_OP` or SIGABRT. This is the same defect the
+/// lib-side `mpi_util::mpi_test_guard` fixes, which integration tests cannot
+/// reach. Poison-tolerant, so one failing test does not cascade.
+fn mpi_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_df_slab_parent(
     nx: usize,
@@ -136,6 +151,7 @@ fn build_df_slab_parent(
 
 #[test]
 fn soa_buffers_zero_allocation_and_clock_sync() {
+    let _mpi = mpi_test_guard();
     let law = PermeabilityLaw::Constant {
         permeability: 1e-7,
         forchheimer: 150.0,
@@ -224,6 +240,7 @@ fn soa_buffers_zero_allocation_and_clock_sync() {
 
 #[test]
 fn quasi_steady_df_slab_accuracy_and_warm_start() {
+    let _mpi = mpi_test_guard();
     let phi = 0.14;
     let eps = 1.0 - phi;
     let u_in = 5.0;
@@ -309,6 +326,7 @@ fn quasi_steady_df_slab_accuracy_and_warm_start() {
 
 #[test]
 fn dual_time_bdf1_and_bdf2_temporal_convergence_and_stiff_stability() {
+    let _mpi = mpi_test_guard();
     // Spatially uniform periodic porous channel with Darcy-Forchheimer drag:
     // gas velocity relaxes analytically via `darcy_forchheimer_relaxation_analytic`.
     let phi = 0.25;
@@ -481,6 +499,7 @@ fn dual_time_bdf1_and_bdf2_temporal_convergence_and_stiff_stability() {
 
 #[test]
 fn quasi_steady_fixed_point_mass_source_conservation() {
+    let _mpi = mpi_test_guard();
     // 1-D porous slab with fixed PointMassEnergySourceField injecting mass mdot_src.
     // At quasi-steady equilibrium, mdot_out - mdot_in == mdot_src.
     let nx = 32;
@@ -656,6 +675,7 @@ fn quasi_steady_fixed_point_mass_source_conservation() {
 
 #[test]
 fn negative_control_truncated_substeps_reports_unconverged() {
+    let _mpi = mpi_test_guard();
     let law = PermeabilityLaw::Constant {
         permeability: 1e-7,
         forchheimer: 150.0,
@@ -688,6 +708,7 @@ fn negative_control_truncated_substeps_reports_unconverged() {
 
 #[test]
 fn weiss_smith_precond_operator_identities_and_well_balanced_flux() {
+    let _mpi = mpi_test_guard();
     use cfd_state::ConsVar;
 
     let eos = IdealGas::air();
@@ -740,6 +761,7 @@ fn weiss_smith_precond_operator_identities_and_well_balanced_flux() {
 
 #[test]
 fn weiss_smith_precond_cuts_cold_start_substeps_with_unchanged_steady_accuracy() {
+    let _mpi = mpi_test_guard();
     let phi = 0.14;
     let eps = 1.0 - phi;
     let u_in = 5.0;
@@ -1038,6 +1060,7 @@ fn build_minimal_cfd_subapp_with_setup_counter() -> App {
 
 #[test]
 fn couple_peri_cfd_momentum_quasi_steady_prepares_plugin_backed_subapps_exactly_once() {
+    let _mpi = mpi_test_guard();
     use soil_core::Atom;
 
     let peri = build_plugin_soil_subapp_4x4(false);
@@ -1108,6 +1131,7 @@ fn couple_peri_cfd_momentum_quasi_steady_prepares_plugin_backed_subapps_exactly_
 
 #[test]
 fn couple_peri_cfd_thermal_quasi_steady_prepares_plugin_backed_subapps_exactly_once() {
+    let _mpi = mpi_test_guard();
     use soil_core::Atom;
 
     let peri = build_plugin_soil_subapp_4x4(true);
@@ -1180,6 +1204,7 @@ fn couple_peri_cfd_thermal_quasi_steady_prepares_plugin_backed_subapps_exactly_o
 
 #[test]
 fn moving_bed_quasi_steady_refresh_preserves_intrinsic_pressure_and_soa_capacity() {
+    let _mpi = mpi_test_guard();
     use field_core::FvMesh;
     use grass_multi::SubApps;
     use soil_core::Atom;
@@ -1433,6 +1458,7 @@ fn moving_bed_quasi_steady_refresh_preserves_intrinsic_pressure_and_soa_capacity
 
 #[test]
 fn direct_porosity_update_preserve_intrinsic_helper_avoids_pressure_shock() {
+    let _mpi = mpi_test_guard();
     use field_core::FvMesh;
     let nx = 16usize;
     let cfg_mesh = UniformMeshConfig {
