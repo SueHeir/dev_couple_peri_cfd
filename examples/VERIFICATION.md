@@ -795,6 +795,7 @@ build-time check rejects `ng = 0` with surface-only exchange even on one rank.
 The allocation checks are at function level. The scheduled-system wrappers
 clone `global_grid` on every call, which allocates on stretched meshes; that
 is not covered here.
+
 ## LTNE Deposition — No Plane-to-Plane Conductance in the Stiff Limit (`compute_interphase_heat_exchange_*`)
 
 Commit `4b5df1f` replaced the gas-side deposition `-w_{p,c} Q̇_p / V_c` with the
