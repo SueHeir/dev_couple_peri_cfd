@@ -63,4 +63,12 @@ it does not. That is recorded as a follow-up.
   - `red3`: the surface-only mask ignores face neighbours across rank cuts.
 - `logs/redcheck/`: red-check output from `elizabeth-hpc`.
 - `logs/linux_alloc/`: Linux run of the counting-allocator test.
-- `logs/<host>_*`: Mac runs (see `SUMMARY.txt` in each).
+- `alloc.sh`: the Linux run of the counting-allocator test
+  (`mpi_seam_sendrecv_ops_reuse`, section 6), at `np = 1/2/4`.
+- `logs/mac_mpi/`: `run_mpi.sh` on mini-1. `29` binaries × `np = 1/2/4`,
+  `87`/`87` runs `rc = 0`.
+- `logs/mini2_ws/`: `check_ws.sh` on mini-2. Workspace tests `245` passed and
+  `0` failed. Both clippy gates `rc = 0`.
+
+The F1/F2/F3 gate sweeps were not re-run (see the honest read in
+`examples/VERIFICATION.md`).

@@ -1,0 +1,24 @@
+
+running 1 test
+
+running 1 test
+HEAT_SHARPEN np=2 NearestCell/disabled: per-point max rel=0.000e0, per-cell max rel=1.697e-16
+HEAT_SHARPEN np=2 NearestCell/impermeable: per-point max rel=0.000e0, per-cell max rel=1.697e-16
+HEAT_SHARPEN np=2 NearestCell/conjugate: deep-interior points=61, interface solid points exchanging=9, per-point max rel=0.000e0, per-cell max rel=1.697e-16
+HEAT_SHARPEN np=2 Trilinear/disabled: per-point max rel=4.265e-16, per-cell max rel=2.007e-16
+HEAT_SHARPEN np=2 Trilinear/impermeable: per-point max rel=4.265e-16, per-cell max rel=1.930e-16
+HEAT_SHARPEN np=2 Trilinear/conjugate: deep-interior points=72, interface solid points exchanging=9, per-point max rel=0.000e0, per-cell max rel=2.007e-16
+HEAT_SHARPEN np=2 QuadraticBSpline/disabled: per-point max rel=8.173e-16, per-cell max rel=2.082e-16
+HEAT_SHARPEN np=2 QuadraticBSpline/impermeable: per-point max rel=8.175e-16, per-cell max rel=1.518e-16
+HEAT_SHARPEN np=2 QuadraticBSpline/conjugate: deep-interior points=77, interface solid points exchanging=9, per-point max rel=2.231e-16, per-cell max rel=1.543e-16
+HEAT_SHARPEN_SYSTEM np=2 disabled: state max_rel=0.000e0, total Q rel=1.775e-16, per-point Q rel=1.133e-15, sharpened-vs-plain serial=0.000e0
+HEAT_SHARPEN_SYSTEM np=2 impermeable: state max_rel=0.000e0, total Q rel=0.000e0, per-point Q rel=1.116e-15, sharpened-vs-plain serial=4.063e-2
+HEAT_SHARPEN_SYSTEM np=2 conjugate: state max_rel=0.000e0, total Q rel=0.000e0, per-point Q rel=1.039e-15, sharpened-vs-plain serial=1.350e-2
+test mpi_heat_sharpening_parity_suite ... ok
+test mpi_heat_sharpening_parity_suite ... ok
+
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+

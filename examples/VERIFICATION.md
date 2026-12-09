@@ -747,9 +747,14 @@ both sides: the serial `compute_heat_exchange_system` does not read
 | Red check (`examples/parity_mpi_heat_sharpening/redcheck.sh`, `elizabeth-hpc`, `x86_64-linux`, OpenMPI, `--release`, tree `5c2cee8`) | Each part of the fix broken in turn, in a scratch copy | Fix: `rc = 0` at `np = 1, 2, 4`. `red1`, the system ignores the resource (old behaviour): fails at `np = 1, 2, 4` (`system/impermeable: state max_rel = 4.063e-2`). `red2`, the kernel drops the config: fails at `np = 1, 2, 4` (`NearestCell/conjugate: total Q mismatch 4.036e-1`). `red3`, the interface mask ignores face neighbours across rank cuts: passes at `np = 1` (no cuts) and fails at `np = 2, 4` (`total Q mismatch 2.857e-2`) | Each break must fail wherever it changes the physics | **PASS** |
 | `crates/peri_cfd/tests/mpi_seam_sendrecv_ops_reuse.rs`, section 6 (counting global allocator; backend allocations excluded as in sections 1–5) | `sync_points` + `sync_thermal` + `compute_interphase_heat_exchange_mpi_with_config`, `5` calls after one warm-up, for each of the three presets, on a 3-D `16×12×8` mesh with an oblique interface | `0` `peri_cfd`-side allocations at `np = 1, 2, 4`. Repeat calls are bit-identical, and heat pair `< 1e-12`. `210` surface-only deep-interior points summed over ranks, so the skip branch runs | `0` allocations | **PASS** (`elizabeth-hpc`) |
 
+| Mac gates (`examples/parity_mpi_heat_sharpening/run_mpi.sh`, `check_ws.sh`). `Elizabeths-Mac-Mini` (mini-1) and `Elizabeths-Mac-Mini-2` (mini-2), both `aarch64-apple-darwin`, OpenMPI 5.0.11, `--release` | mini-1: every `mpi` integration-test binary at `np = 1/2/4`. mini-2: workspace tests and clippy | mini-1: `29`/`29` binaries (the `28` from before plus the new test) pass at `np = 1, 2, 4`, `87`/`87` runs `rc = 0`. The new test and section 6 print the same numbers as on Linux, including `0` allocations. mini-2: `cargo test --workspace --release` passed `245`, failed `0`. `cargo clippy --workspace --all-targets -- -D warnings` and `cargo clippy -p peri_cfd --features mpi-routing --all-targets -- -D warnings` both `rc = 0`. Logs: `examples/parity_mpi_heat_sharpening/logs/{mac_mpi,mini2_ws}/` | all pass | **PASS** |
+
 **Honest read:** no F1/F2/F3 bench registers `InterfaceSharpeningConfig`
 together with the all-stages MPI heat system (by grep), so the benches do not
-exercise this fix. The new test is the evidence. MPI and serial sharpened
+exercise this fix. The new test is the evidence. The F1/F2/F3 gate sweeps were
+not re-run on this branch. With no sharpening resource, the kernel runs the
+same operations as before (`φ_th = 0`), but that equivalence is argued from
+the code, not shown by an A/B. MPI and serial sharpened
 weights agree to round-off, not bitwise, at `np > 1`: `W_s,p` and `W_i,p` are
 summed per rank and then across ranks. With sharpening on, each call also pays
 two extra sparse exchanges.

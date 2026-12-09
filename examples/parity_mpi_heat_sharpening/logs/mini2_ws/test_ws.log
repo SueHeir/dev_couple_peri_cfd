@@ -1,0 +1,709 @@
+[1m[92m   Compiling[0m proc-macro2 v1.0.107
+[1m[92m   Compiling[0m quote v1.0.47
+[1m[92m   Compiling[0m unicode-ident v1.0.27
+[1m[92m   Compiling[0m glob v0.3.4
+[1m[92m   Compiling[0m shlex v2.0.1
+[1m[92m   Compiling[0m find-msvc-tools v0.1.17
+[1m[92m   Compiling[0m clang-sys v1.9.1
+[1m[92m   Compiling[0m cc v1.13.0
+[1m[92m   Compiling[0m serde_core v1.0.229
+[1m[92m   Compiling[0m libc v0.2.191
+[1m[92m   Compiling[0m minimal-lexical v0.2.1
+[1m[92m   Compiling[0m memchr v2.8.4
+[1m[92m   Compiling[0m regex-syntax v0.8.12
+[1m[92m   Compiling[0m cfg-if v1.0.5
+[1m[92m   Compiling[0m serde v1.0.229
+[1m[92m   Compiling[0m libloading v0.8.9
+[1m[92m   Compiling[0m regex-automata v0.4.19
+[1m[92m   Compiling[0m nom v7.1.3
+[1m[92m   Compiling[0m bindgen v0.72.1
+[1m[92m   Compiling[0m syn v2.0.119
+[1m[92m   Compiling[0m syn v3.0.10
+[1m[92m   Compiling[0m shell-words v1.1.1
+[1m[92m   Compiling[0m pkg-config v0.3.34
+[1m[92m   Compiling[0m either v1.19.0
+[1m[92m   Compiling[0m serde_derive v1.0.229
+[1m[92m   Compiling[0m build-probe-mpi v0.1.6
+[1m[92m   Compiling[0m itertools v0.13.0
+[1m[92m   Compiling[0m cexpr v0.6.0
+[1m[92m   Compiling[0m regex v1.13.2
+[1m[92m   Compiling[0m bitflags v2.13.2
+[1m[92m   Compiling[0m shlex v1.3.0
+[1m[92m   Compiling[0m rustc-hash v2.1.4
+[1m[92m   Compiling[0m libffi-sys v2.3.0
+[1m[92m   Compiling[0m heck v0.5.0
+[1m[92m   Compiling[0m autocfg v1.5.1
+[1m[92m   Compiling[0m grass_derive v0.1.2 (https://github.com/SueHeir/grass.git?rev=3e00781a357a0793c17dcadc61d418b4c849785e#3e00781a)
+[1m[92m   Compiling[0m memoffset v0.9.1
+[1m[92m   Compiling[0m thiserror v1.0.69
+[1m[92m   Compiling[0m mpi v0.8.0
+[1m[92m   Compiling[0m grass_scheduler v0.1.2 (https://github.com/SueHeir/grass.git?rev=3e00781a357a0793c17dcadc61d418b4c849785e#3e00781a)
+[1m[92m   Compiling[0m thiserror-impl v1.0.69
+[1m[92m   Compiling[0m downcast-rs v1.2.1
+[1m[92m   Compiling[0m custom_derive v0.1.7
+[1m[92m   Compiling[0m grass_app v0.1.2 (https://github.com/SueHeir/grass.git?rev=3e00781a357a0793c17dcadc61d418b4c849785e#3e00781a)
+[1m[92m   Compiling[0m libffi v3.2.0
+[1m[92m   Compiling[0m conv v0.3.3
+[1m[92m   Compiling[0m mpi-derive v0.1.4
+[1m[92m   Compiling[0m once_cell v1.21.4
+[1m[92m   Compiling[0m smallvec v1.16.6
+[1m[92m   Compiling[0m equivalent v1.0.3
+[1m[92m   Compiling[0m hashbrown v0.17.2
+[1m[92m   Compiling[0m getrandom v0.3.4
+[1m[92m   Compiling[0m zerocopy v0.8.66
+[1m[92m   Compiling[0m indexmap v2.14.2
+[1m[92m   Compiling[0m winnow v0.7.15
+[1m[92m   Compiling[0m toml_write v0.1.2
+[1m[92m   Compiling[0m field_mesh_derive v0.1.0 (https://github.com/SueHeir/field.git?rev=5c26fda8478ada20ab5886fe33b02f2cd82faca5#f289139a)
+[1m[92m   Compiling[0m rand_core v0.9.5
+[1m[92m   Compiling[0m soil_derive v0.1.5 (https://github.com/SueHeir/soil.git?rev=7316cc8bd9f1ad3573a7ac89b972689e46bd0bc0#7316cc8b)
+[1m[92m   Compiling[0m serde_spanned v0.6.9
+[1m[92m   Compiling[0m toml_datetime v0.6.11
+[1m[92m   Compiling[0m ppv-lite86 v0.2.21
+[1m[92m   Compiling[0m rand_chacha v0.9.0
+[1m[92m   Compiling[0m toml_edit v0.22.27
+[1m[92m   Compiling[0m rand v0.9.5
+[1m[92m   Compiling[0m mpi-sys v0.2.4
+[1m[92m   Compiling[0m toml v0.8.23
+[1m[92m   Compiling[0m grass_multi v0.1.2 (https://github.com/SueHeir/grass.git?rev=3e00781a357a0793c17dcadc61d418b4c849785e#3e00781a)
+[1m[92m   Compiling[0m grass_io v0.1.2 (https://github.com/SueHeir/grass.git?rev=3e00781a357a0793c17dcadc61d418b4c849785e#3e00781a)
+[1m[92m   Compiling[0m grass_mpi v0.1.2 (https://github.com/SueHeir/grass.git?rev=3e00781a357a0793c17dcadc61d418b4c849785e#3e00781a)
+[1m[92m   Compiling[0m field_core v0.1.0 (https://github.com/SueHeir/field.git?rev=5c26fda8478ada20ab5886fe33b02f2cd82faca5#f289139a)
+[1m[92m   Compiling[0m soil_core v0.1.5 (https://github.com/SueHeir/soil.git?rev=7316cc8bd9f1ad3573a7ac89b972689e46bd0bc0#7316cc8b)
+[1m[92m   Compiling[0m field_efvm_state v0.1.0 (https://github.com/SueHeir/dev_field_efvm.git?branch=main#44263876)
+[1m[92m   Compiling[0m field_efvm_eos v0.1.0 (https://github.com/SueHeir/dev_field_efvm.git?branch=main#44263876)
+[1m[92m   Compiling[0m soil_peri_atom v0.1.0 (https://github.com/SueHeir/dev_soil_peri.git?branch=main#53d998d3)
+[1m[92m   Compiling[0m soil_verlet v0.1.5 (https://github.com/SueHeir/soil.git?rev=7316cc8bd9f1ad3573a7ac89b972689e46bd0bc0#7316cc8b)
+[1m[92m   Compiling[0m field_efvm_riemann v0.1.0 (https://github.com/SueHeir/dev_field_efvm.git?branch=main#44263876)
+[1m[92m   Compiling[0m field_efvm_boundary v0.1.0 (https://github.com/SueHeir/dev_field_efvm.git?branch=main#44263876)
+[1m[92m   Compiling[0m soil_peri_bond v0.1.0 (https://github.com/SueHeir/dev_soil_peri.git?branch=main#53d998d3)
+[1m[92m   Compiling[0m soil_peri_state v0.1.0 (https://github.com/SueHeir/dev_soil_peri.git?branch=main#53d998d3)
+[1m[92m   Compiling[0m field_efvm_solver v0.1.0 (https://github.com/SueHeir/dev_field_efvm.git?branch=main#44263876)
+[1m[92m   Compiling[0m soil_peri_thermal v0.1.0 (https://github.com/SueHeir/dev_soil_peri.git?branch=main#53d998d3)
+[1m[92m   Compiling[0m field_efvm_ibm v0.1.0 (https://github.com/SueHeir/dev_field_efvm.git?branch=main#44263876)
+[1m[92m   Compiling[0m peri_cfd v0.1.0 (/Users/suehr/compute/work/dev_couple_peri_cfd-fleet-cfd-pcfd-mpi-heat-sharpening-parity/crates/peri_cfd)
+[1m[92m   Compiling[0m dev_couple_peri_cfd v0.1.0 (/Users/suehr/compute/work/dev_couple_peri_cfd-fleet-cfd-pcfd-mpi-heat-sharpening-parity)
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 36.41s
+[1m[92m     Running[0m unittests src/lib.rs (target/release/build/peri_cfd/449cb6cd8e9fca3b/out/peri_cfd-449cb6cd8e9fca3b)
+
+running 22 tests
+test deposit::builder_tests::slab_and_block_builders_preserve_volume_and_bounds ... ok
+test euler_porous::tests::curved_interface_normal_depends_on_both_side_gradients ... ok
+test euler_porous::tests::projected_slip_reflection_eliminates_tangential_staircase_compression ... ok
+test euler_porous::tests::projected_slip_reflection_matches_cartesian_on_planar_wall ... ok
+test euler_porous::tests::projected_slip_reflection_preserves_quiescent_pressure_both_orientations ... ok
+test heat::tests::bessel_i_scaled_all_matches_power_series ... ok
+test heat::tests::bessel_i_scaled_all_zero_normalization_and_recurrence ... ok
+test heat::tests::build_peri_thermal_plugin_subapp_scales_volume_applies_ramp_and_records_back_plane_flux ... ok
+test heat::tests::build_peri_thermal_plugin_subapp_without_optional_ramp_or_back_flux ... ok
+test heat::tests::cell_local_deposition_conserves_near_equilibrium ... ok
+test heat::tests::conjugate_impermeable_surface_only_zeroes_interior_and_conserves ... ok
+test heat::tests::schumann_analytic_limits_duality_continuity_and_pde ... ok
+test mpi_util::tests::non_mpi_new_and_default_match_serial ... ok
+test mpi_util::tests::serial_all_reduce_sum_min_max_identity ... ok
+test mpi_util::tests::serial_all_reduce_vec3_identity ... ok
+test mpi_util::tests::serial_handle_metadata_and_lifecycle ... ok
+test viscous_porous::tests::ghost_ring_eps_gradients_and_solid_adjacent_flags_populated_when_ng_ge_2 ... ok
+test viscous_porous::tests::impermeable_inviscid_reflection_blocks_mass_and_enthalpy_and_preserves_quiescent_state ... ok
+test viscous_porous::tests::sharpened_heat_and_drag_conserve_energy_and_momentum_to_roundoff ... ok
+test viscous_porous::tests::subcell_closure_exact_for_sharp_offset_and_symmetric_diffuse_walls ... ok
+test viscous_porous::tests::sutherland_uniform_porosity_and_conservation ... ok
+test viscous_porous::tests::viscous_operator_telescopes_to_roundoff_for_all_closures ... ok
+
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/anisotropic_principal_rotation_tests.rs (target/release/build/peri_cfd/8a662f04de2b8468/out/anisotropic_principal_rotation_tests-8a662f04de2b8468)
+
+running 8 tests
+test analytical_rotated_frame_darcy_forchheimer_invariance ... ok
+test axis_aligned_parity_90deg_permutation_and_isotropic_invariance ... ok
+test cell_exact_point_implicit_heterogeneous_rotation_single_cell ... ok
+test cell_local_3x3_spd_drag_preconditioner_invariants ... ok
+test coupled_cfd_rotated_frame_darcy_pressure_drop_invariance ... ok
+test coupled_point_implicit_and_cell_exact_3x3_spd_and_zero_allocs ... ok
+test principal_rotation_constructors_validation_and_compact_size ... ok
+test spd_tensor_identities_and_soa_batch ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+[1m[92m     Running[0m tests/anisotropic_tensor_drag_tests.rs (target/release/build/peri_cfd/e98cea102be1783a/out/anisotropic_tensor_drag_tests-e98cea102be1783a)
+
+running 5 tests
+test analytical_anisotropic_darcy_pressure_drop_all_axes ... ok
+test anisotropic_isotropic_scalar_k_assembly_parity ... ok
+test anisotropic_point_implicit_and_cell_exact_conservation_and_axis_decoupling ... ok
+test anisotropic_soa_batch_and_zero_hot_loop_allocation ... ok
+test anisotropic_tensor_algebra_and_isotropic_scalar_k_parity ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.47s
+
+[1m[92m     Running[0m tests/axisym_lts_steady_state_parity_tests.rs (target/release/build/peri_cfd/1d11ffa15f6bff24/out/axisym_lts_steady_state_parity_tests-1d11ffa15f6bff24)
+
+running 2 tests
+test hypersonic_m15_6_stretched_axisym_porous_overlap_lts_steady_state_parity ... ok
+test lts_interface_rings_neighbor_smooth_taper_and_soa_zero_realloc ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.50s
+
+[1m[92m     Running[0m tests/axisym_porous_tests.rs (target/release/build/peri_cfd/fa681e790df0463f/out/axisym_porous_tests-fa681e790df0463f)
+
+running 32 tests
+test axisym_corner_ghost_bcs_fills_physical_corners_and_porosity ... ok
+test axisym_corner_ghost_bcs_periodic_full26_preserves_and_face_only_averages ... ok
+test axisym_corner_ghost_bcs_ylo_symmetry_fallback_without_registry ... ok
+test axisym_porous_plugin_auto_registers_corner_ghost_bcs_in_preflux ... ok
+test freestream_preservation_multistep_rk3_app ... ok
+test freestream_preservation_single_step_all_scalings ... ok
+test geometric_radial_source_cylindrical_continuity_balance_second_order ... ok
+test geometric_radial_source_exact_identity_and_mask ... ok
+test interface_aware_jump_conductance_and_cylindrical_conservation ... ok
+test interface_closure_conservation_freestream_subcell_cfl_and_zero_realloc ... ok
+test interface_closure_halfcell_vs_ibm_stagnation_parity_across_bulk_porosities ... ok
+test interface_closure_impermeable_stagnation_steady_convergence_to_ibm ... ok
+test lts_cfl_ramp_monotone_schedule ... ok
+test lts_clamp_porous_cells_config_and_threshold_unit ... ok
+test lts_clamp_porous_cells_stiff_cell_exact_drag_no_overshoot ... ok
+test lts_clamp_porous_cells_stiff_point_implicit_ltne_no_overshoot ... ok
+test lts_impermeable_limit_porous_interface_steady_state ... ok
+test lts_pure_fluid_solid_mask_impermeable_steady_state ... ok
+test lts_soa_buffers_allocation_free_and_freestream_preservation ... ok
+test lts_stretched_grid_viscous_porous_steady_state_acceleration ... ok
+test ng2_first_ghost_ring_centred_gradients_exact_across_subdomain_cut ... ok
+test porous_viscous_2d_axisym_hoop_and_shear_second_order ... ok
+test porous_viscous_cylindrical_poiseuille_and_fourier_machine_exact ... ok
+test soa_buffers_allocation_free_reuse ... ok
+test tp_viscous_cfl_dt_scaling_and_stretched_mesh ... ok
+test tp_viscous_high_temp_variable_cp_and_sutherland_conduction ... ok
+test tp_viscous_ideal_gas_parity_exact ... ok
+test tp_viscous_isothermal_heat_flux_accuracy_stretched_and_cylindrical_convergence ... ok
+test tp_viscous_isothermal_t_ratio_10_positivity_and_no_underflow ... ok
+test tp_viscous_plugin_end_to_end_rk3_freestream_and_cfl ... ok
+test tp_viscous_solid_mask_pure_fluid_mode ... ok
+test tp_viscous_solid_wall_thermal_variants_and_zero_realloc ... ok
+
+test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.97s
+
+[1m[92m     Running[0m tests/b2_kernel_and_compaction_tests.rs (target/release/build/peri_cfd/c072ad68cab7181b/out/b2_kernel_and_compaction_tests-c072ad68cab7181b)
+
+running 9 tests
+test b2_adjointness_and_allocation_free_interp ... ok
+test b2_axis_stencil_linear_reproduction_and_c1_continuity ... ok
+test b2_axis_stencil_partition_of_unity_and_bounds ... ok
+test b2_deposition_volume_conservation_and_rank_invariance ... ok
+test b2_eliminates_trilinear_beat_frequency_aliasing ... ok
+test compaction_work_adiabatic_compression_exact_isentropic ... ok
+test compaction_work_rk3_temporal_convergence ... ok
+test compaction_work_transient_mms_order ... ok
+test porosity_update_deps_dt_and_freestream_invariance ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+[1m[92m     Running[0m tests/boundary_tests.rs (target/release/build/peri_cfd/ae540d860b96cac4/out/boundary_tests-ae540d860b96cac4)
+
+running 20 tests
+test characteristic_far_field_branches_and_tangential_advection ... ok
+test characteristic_far_field_preserves_freestream_all_sides_and_regimes ... ok
+test characteristic_far_field_rejects_invalid_gamma - should panic ... ok
+test characteristic_far_field_rejects_nonpositive_p_inf - should panic ... ok
+test characteristic_far_field_transverse_2d_euler_freestream_and_acoustic_transmission ... ok
+test characteristic_inflow_and_outlet_preserve_uniform_flow_total_pressure_in_1d_euler ... ok
+test characteristic_pressure_outlet_absorbs_outgoing_acoustic_pulse ... ok
+test characteristic_pressure_outlet_rejects_invalid_alpha - should panic ... ok
+test characteristic_subsonic_inflow_preserves_uniform_total_pressure_all_sides ... ok
+test characteristic_subsonic_inflow_rejects_nonpositive_p0 - should panic ... ok
+test characteristic_velocity_relaxed_and_outlet_steady_equivalence_and_orientation ... ok
+test volume_averaged_bc_custom_gas_constant ... ok
+test volume_averaged_bc_rejects_eps_above_one - should panic ... ok
+test volume_averaged_bc_rejects_nan_eps - should panic ... ok
+test volume_averaged_bc_rejects_zero_eps - should panic ... ok
+test volume_averaged_bc_wraps_stock_and_porous_bcs ... ok
+test volume_averaged_boundary_plugin_matches_porous_bcs_in_1d_throughflow ... ok
+test volume_averaged_boundary_plugin_preserves_freestream_across_spatially_varying_eps ... ok
+test volume_averaged_boundary_plugin_supersonic_throughflow ... ok
+test volume_averaged_boundary_plugin_tracks_time_varying_eps ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.37s
+
+[1m[92m     Running[0m tests/cv_flux_diagnostic_tests.rs (target/release/build/peri_cfd/c1c01fab5440984c/out/cv_flux_diagnostic_tests-c1c01fab5440984c)
+
+running 6 tests
+test cv_balance_tracker_exact_conservation_and_imbalance_detection ... ok
+test cv_fluxes_exact_analytic_3d_all_axes_and_porosity ... ok
+test cv_fluxes_muscl_exact_discrete_rhs_telescoping_to_machine_precision ... ok
+test cv_fluxes_muscl_riemann_exact_3d_all_axes_and_limiters ... ok
+test cv_fluxes_steady_porous_slab_mass_and_energy_conservation ... ok
+test cv_spec_from_coords_maps_and_clamps_safely ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.37s
+
+[1m[92m     Running[0m tests/darcy_diff_precond_and_cell_drag_tests.rs (target/release/build/peri_cfd/069d076f91bdf395/out/darcy_diff_precond_and_cell_drag_tests-069d076f91bdf395)
+
+running 4 tests
+test deposited_gamma_cell_eliminates_bspline_boundary_overdamping_and_honors_per_point_laws ... ok
+test low_pressure_low_mach_porous_channel_converges_with_darcy_diff_smoother ... ok
+test tridiagonal_thomas_solver_exact_and_fixed_point_preserved ... ok
+test weiss_smith_darcy_viscous_peclet_cutoff_limits ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+[1m[92m     Running[0m tests/f0_solid_and_davies_tests.rs (target/release/build/peri_cfd/c58ea25d8f496f60/out/f0_solid_and_davies_tests-c58ea25d8f496f60)
+
+running 2 tests
+test davies_fibrous_permeability_formula_and_compaction_monotonicity ... ok
+test state_based_lps_column_compacts_and_balances_clamp_reaction ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.73s
+
+[1m[92m     Running[0m tests/f1_mpi_volume_conservation.rs (target/release/build/peri_cfd/ea63e2eebf7e7175/out/f1_mpi_volume_conservation-ea63e2eebf7e7175)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/f1_seam_tests.rs (target/release/build/peri_cfd/a2613be46d06fd72/out/f1_seam_tests-a2613be46d06fd72)
+
+running 7 tests
+test adjoint_interpolation_exact_constants_linear_and_duality ... ok
+test couple_peri_cfd_momentum_prepares_plugin_backed_subapps_exactly_once ... ok
+test couple_peri_cfd_prepares_plugin_backed_subapps_exactly_once ... ok
+test freestream_preservation_and_negative_control ... ok
+test grass_multi_host_roundtrip_and_moving_solid ... ok
+test volume_conservation_decomposed_ranks_matches_serial ... ok
+test volume_conservation_static_and_deforming ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+[1m[92m     Running[0m tests/f2_drag_tests.rs (target/release/build/peri_cfd/73ece030129b9513/out/f2_drag_tests-73ece030129b9513)
+
+running 8 tests
+test cell_exact_point_implicit_conservation_stability_and_no_slip_limit ... ok
+test coupled_total_momentum_conserved_to_roundoff_euler_and_rk3 ... ok
+test permeability_law_ergun_and_quadratic_inversion ... ok
+test point_implicit_matches_explicit_rk3_in_non_stiff_regime ... ok
+test point_implicit_quadratic_algebra_limits_and_steady_state ... ok
+test point_implicit_stiff_drag_stability_at_high_phi_and_speed ... ok
+test point_implicit_stiff_slab_steady_pressure_drop ... ok
+test steady_slab_pressure_drop_and_static_load_with_negative_control ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.31s
+
+[1m[92m     Running[0m tests/f2_mpi_anisotropic_principal_rotation.rs (target/release/build/peri_cfd/1bf37189a94033ee/out/f2_mpi_anisotropic_principal_rotation-1bf37189a94033ee)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/f2_mpi_anisotropic_tensor_drag.rs (target/release/build/peri_cfd/c9a97bcf2aa485ac/out/f2_mpi_anisotropic_tensor_drag-c9a97bcf2aa485ac)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/f2_mpi_coupled_exchange.rs (target/release/build/peri_cfd/62e0c9b3dd23228c/out/f2_mpi_coupled_exchange-62e0c9b3dd23228c)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/f2_mpi_cv_flux_conservation.rs (target/release/build/peri_cfd/c42df100b1c74d54/out/f2_mpi_cv_flux_conservation-c42df100b1c74d54)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/f2_mpi_darcy_diff_precond_and_cell_drag.rs (target/release/build/peri_cfd/18370da63752b899/out/f2_mpi_darcy_diff_precond_and_cell_drag-18370da63752b899)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/f2_mpi_klinkenberg_shoulder_positivity.rs (target/release/build/peri_cfd/14450c67ad84a37f/out/f2_mpi_klinkenberg_shoulder_positivity-14450c67ad84a37f)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/f2_mpi_quasi_steady_advance.rs (target/release/build/peri_cfd/e060d55e349496fd/out/f2_mpi_quasi_steady_advance-e060d55e349496fd)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/f2_mpi_tabulated_permeability.rs (target/release/build/peri_cfd/e81ef7dfe93c1a5e/out/f2_mpi_tabulated_permeability-e81ef7dfe93c1a5e)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/f3_ltne_tests.rs (target/release/build/peri_cfd/003545e604f28922/out/f3_ltne_tests-003545e604f28922)
+
+running 8 tests
+test active_conduction_plus_compressible_flow_conserves_energy_to_roundoff ... ok
+test equilibration_coupled_euler_and_rk3_conserves_energy ... ok
+test interphase_heat_exchange_discrete_conservation ... ok
+test schumann_analytic_satisfies_pde_duality_and_limits ... ok
+test steady_ltne_slab_analytic_satisfies_odes_and_bcs ... ok
+test transient_ltne_schumann_constant_hv_matches_analytic ... ok
+test transient_ltne_schumann_wakao_kaguei_matches_analytic ... ok
+test wakao_kaguei_and_gunn_limits ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.53s
+
+[1m[92m     Running[0m tests/f3_mpi_ltne_exchange.rs (target/release/build/peri_cfd/6858164141837d53/out/f3_mpi_ltne_exchange-6858164141837d53)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/f3_mpi_point_implicit_ltne.rs (target/release/build/peri_cfd/704f9b3da08a7ad0/out/f3_mpi_point_implicit_ltne-704f9b3da08a7ad0)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/f3_mpi_real_gas_ltne_sliver.rs (target/release/build/peri_cfd/00a11594d3535324/out/f3_mpi_real_gas_ltne_sliver-00a11594d3535324)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/f3_mpi_solid_point_implicit_ltne.rs (target/release/build/peri_cfd/565fd8c89508138a/out/f3_mpi_solid_point_implicit_ltne-565fd8c89508138a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/f3_mpi_weiss_smith_flux_and_ltne_dt_diff.rs (target/release/build/peri_cfd/059cd7c2e28269b2/out/f3_mpi_weiss_smith_flux_and_ltne_dt_diff-059cd7c2e28269b2)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/interface_face_flux_tests.rs (target/release/build/peri_cfd/1d4991ed9f0d3b31/out/interface_face_flux_tests-1d4991ed9f0d3b31)
+
+running 5 tests
+test export_is_allocation_free_after_warmup ... ok
+test gate1_impermeable_couette_bspline ... ok
+test gate1_impermeable_couette_nearest ... ok
+test gate1_impermeable_couette_trilinear ... ok
+test permeable_interface_convective_flux_attributed ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.30s
+
+[1m[92m     Running[0m tests/klinkenberg_shoulder_positivity_tests.rs (target/release/build/peri_cfd/34657dba967ccdd8/out/klinkenberg_shoulder_positivity_tests-34657dba967ccdd8)
+
+running 5 tests
+test klinkenberg_slip_ramp_smoothness_and_limits ... ok
+test low_pressure_shoulder_positivity_with_100x_klinkenberg_slip_jump ... ok
+test porous_positivity_preserves_freestream_and_steady_fixed_point ... ok
+test porous_positivity_recovers_from_aggressive_stage2_stress ... ok
+test positivity_preserving_increment_scale_exact_bounds ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+
+[1m[92m     Running[0m tests/mpi_axisym_porous.rs (target/release/build/peri_cfd/c76c628b7a58b62b/out/mpi_axisym_porous-c76c628b7a58b62b)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/mpi_buffers_routing_tests.rs (target/release/build/peri_cfd/37d2f691f7e0dc22/out/mpi_buffers_routing_tests-37d2f691f7e0dc22)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/mpi_cell_exact_drag_and_porous_rank_cut.rs (target/release/build/peri_cfd/a95dab04893ea111/out/mpi_cell_exact_drag_and_porous_rank_cut-a95dab04893ea111)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/mpi_characteristic_farfield.rs (target/release/build/peri_cfd/e7dab33557137187/out/mpi_characteristic_farfield-e7dab33557137187)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/mpi_drag_sharpening_and_resync_parity.rs (target/release/build/peri_cfd/fc6d70302a63f284/out/mpi_drag_sharpening_and_resync_parity-fc6d70302a63f284)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/mpi_euler_porous_impermeable.rs (target/release/build/peri_cfd/023b81bce691142d/out/mpi_euler_porous_impermeable-023b81bce691142d)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/mpi_heat_sharpening_parity.rs (target/release/build/peri_cfd/86618663783dac2f/out/mpi_heat_sharpening_parity-86618663783dac2f)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/mpi_interface_face_flux.rs (target/release/build/peri_cfd/5f4aba335e8c64da/out/mpi_interface_face_flux-5f4aba335e8c64da)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/mpi_redeposit.rs (target/release/build/peri_cfd/a98d6c5aa74e34b9/out/mpi_redeposit-a98d6c5aa74e34b9)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/mpi_reverse_reduce_min_tests.rs (target/release/build/peri_cfd/ffc55ff2678e8265/out/mpi_reverse_reduce_min_tests-ffc55ff2678e8265)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/mpi_seam_sendrecv_ops_reuse.rs (target/release/build/peri_cfd/defecff7de4ca333/out/mpi_seam_sendrecv_ops_reuse-defecff7de4ca333)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/mpi_stretched_mesh_deposit_interp.rs (target/release/build/peri_cfd/6e74cfaf9aba7b20/out/mpi_stretched_mesh_deposit_interp-6e74cfaf9aba7b20)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/mpi_util_tests.rs (target/release/build/peri_cfd/6bf134d020dd8fbd/out/mpi_util_tests-6bf134d020dd8fbd)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/mpi_viscous_porous.rs (target/release/build/peri_cfd/cceba795b84db6d1/out/mpi_viscous_porous-cceba795b84db6d1)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/multirate_mpi_tests.rs (target/release/build/peri_cfd/9b77c953ef690dfe/out/multirate_mpi_tests-9b77c953ef690dfe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/multirate_tests.rs (target/release/build/peri_cfd/73bbc47db52a0286/out/multirate_tests-73bbc47db52a0286)
+
+running 9 tests
+test adaptive_controller_shrinks_grows_and_clamps ... ok
+test conservation_tracker_closes_exact_synthetic_budget ... ok
+test multirate_coupled_slab_exchanges_fraction_drag_heat_and_mass_sources ... ok
+test porosity_rate_tracker_locks_macro_deps_dt_across_pseudo_substeps ... ok
+test relax_initial_gas_equilibrium_converges_without_advancing_solid_and_seeds_cleanly ... ok
+test seed_cfd_state_panics_on_length_mismatch - should panic ... ok
+test solid_snapshot_measures_temp_phi_and_mdot_changes ... ok
+test thermo_mechanical_2d_deforming_multirate_live_deps_dt ... ok
+test thermo_mechanical_3d_deforming_multirate_live_deps_dt ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.99s
+
+[1m[92m     Running[0m tests/point_implicit_bspline_invariance_tests.rs (target/release/build/peri_cfd/2c1add3bb06e9642/out/point_implicit_bspline_invariance_tests-2c1add3bb06e9642)
+
+running 3 tests
+test point_implicit_overlapping_bspline_and_trilinear_zero_steady_bias_across_dt ... ok
+test point_implicit_overlapping_bspline_steady_channel_is_dt_pseudo_invariant_and_matches_explicit ... ok
+test point_implicit_overlapping_bspline_unconditional_stiff_stability_moving_solid ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+
+[1m[92m     Running[0m tests/point_implicit_drag_precond_tests.rs (target/release/build/peri_cfd/4bfc09ea9b7c8b9a/out/point_implicit_drag_precond_tests-4bfc09ea9b7c8b9a)
+
+running 5 tests
+test apply_point_implicit_drag_precond_exact_algebraic_properties ... ok
+test dual_time_porous_flow_with_weiss_smith_ltne_and_drag_precond_is_dt_pseudo_independent ... ok
+test point_implicit_drag_pre_update_operates_standalone_without_qs_buffers ... ok
+test point_implicit_drag_precond_unconditional_l_stability_and_lts ... ok
+test steady_porous_flow_with_weiss_smith_ltne_and_drag_precond_is_dt_pseudo_independent ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+[1m[92m     Running[0m tests/point_implicit_ltne_tests.rs (target/release/build/peri_cfd/5c6ab819b6fe0ce3/out/point_implicit_ltne_tests-5c6ab819b6fe0ce3)
+
+running 5 tests
+test compute_heat_exchange_all_stages_updates_on_every_rk_stage ... ok
+test fused_operator_preserves_zero_fixed_point_and_is_l_stable_at_stiff_alpha ... ok
+test fused_sherman_morrison_is_exact_inverse_across_eos_beta_sigma_and_alpha ... ok
+test open_channel_stiff_ltne_throughflow_matches_between_none_and_weiss_smith ... ok
+test stiff_high_hv_ltne_converges_with_none_and_weiss_smith_and_dual_time ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.55s
+
+[1m[92m     Running[0m tests/point_source_tests.rs (target/release/build/peri_cfd/9cea52d0c94d687f/out/point_source_tests-9cea52d0c94d687f)
+
+running 8 tests
+test deposit_rates_rejects_mismatched_edot_len - should panic ... ok
+test deposit_sources_rejects_mismatched_mdot_len - should panic ... ok
+test direct_rate_deposition_supports_independent_mass_and_energy_rates ... ok
+test discrete_conservation_interior_and_boundary_adjacent_non_periodic ... ok
+test discrete_conservation_periodic_wrapping ... ok
+test plugin_rk3_mass_and_energy_conservation_closed_box_boundary_adjacent ... ok
+test plugin_rk3_mass_and_energy_conservation_periodic_domain ... ok
+test repeated_deposition_is_allocation_free_and_clears_stale_values ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/qs_physical_convergence_tests.rs (target/release/build/peri_cfd/fd9315fcfcbd032c/out/qs_physical_convergence_tests-fd9315fcfcbd032c)
+
+running 3 tests
+test cold_start_residual_only_stops_on_unestablished_flow_physical_criterion_refuses ... ok
+test disabled_criterion_reproduces_legacy_driver_and_headroom_flag ... ok
+test first_step_dp_guard_refuses_cold_flow_free_state_and_is_opt_in ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.55s
+
+[1m[92m     Running[0m tests/quasi_steady_advance_tests.rs (target/release/build/peri_cfd/e1cfd852f2d3bfe6/out/quasi_steady_advance_tests-e1cfd852f2d3bfe6)
+
+running 11 tests
+test couple_peri_cfd_momentum_quasi_steady_prepares_plugin_backed_subapps_exactly_once ... ok
+test couple_peri_cfd_thermal_quasi_steady_prepares_plugin_backed_subapps_exactly_once ... ok
+test direct_porosity_update_preserve_intrinsic_helper_avoids_pressure_shock ... ok
+test dual_time_bdf1_and_bdf2_temporal_convergence_and_stiff_stability ... ok
+test moving_bed_quasi_steady_refresh_preserves_intrinsic_pressure_and_soa_capacity ... ok
+test negative_control_truncated_substeps_reports_unconverged ... ok
+test quasi_steady_df_slab_accuracy_and_warm_start ... ok
+test quasi_steady_fixed_point_mass_source_conservation ... ok
+test soa_buffers_zero_allocation_and_clock_sync ... ok
+test weiss_smith_precond_cuts_cold_start_substeps_with_unchanged_steady_accuracy ... ok
+test weiss_smith_precond_operator_identities_and_well_balanced_flux ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.61s
+
+[1m[92m     Running[0m tests/real_gas_eos_tests.rs (target/release/build/peri_cfd/f05358eddfb815f9/out/real_gas_eos_tests-f05358eddfb815f9)
+
+running 6 tests
+test axisym_porous_freestream_preservation_real_gas ... ok
+test freestream_preservation_thermally_perfect_and_equilibrium_air ... ok
+test high_enthalpy_ltne_equilibration_thermally_perfect_and_equilibrium_air ... ok
+test high_enthalpy_quasi_steady_porous_throughflow_real_gas ... ok
+test porous_viscous_conduction_matches_real_gas_cp_and_unscales_intrinsic_density ... ok
+test weiss_smith_and_point_implicit_ltne_exact_identities_real_gas ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s
+
+[1m[92m     Running[0m tests/real_gas_ltne_hardening_tests.rs (target/release/build/peri_cfd/b341ebd584a7d7b6/out/real_gas_ltne_hardening_tests-b341ebd584a7d7b6)
+
+running 6 tests
+test cross_cell_shock_to_expansion_sliver_stays_positive_with_equilibrium_air_both_kernels ... ok
+test cross_cell_sliver_energy_deposition_bounds_cold_cell_sink_and_conserves_q ... ok
+test deposited_hv_is_cell_consistent_on_low_phi_sliver_cells_and_conserves_energy ... ok
+test fine_pore_equilibrium_air_deforming_sliver_redeposit_converges_positive_and_finite ... ok
+test tangent_cv_matches_ideal_thermally_perfect_and_is_strictly_below_cp_over_gamma_in_dissociation ... ok
+test wakao_kaguei_real_gas_uses_temperature_and_real_gas_cp_conductivity ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.93s
+
+[1m[92m     Running[0m tests/redeposit_tests.rs (target/release/build/peri_cfd/d642e118cd9c37dc/out/redeposit_tests-d642e118cd9c37dc)
+
+running 6 tests
+test intrinsic_state_preserved_single_and_multi_substep ... ok
+test nonuniform_state_exact_geometric_mass_energy_budget ... ok
+test plugin_config_thermal_volume_and_mismatch_fallback ... ok
+test positivity_under_large_displacement_high_speed_flow ... ok
+test rescale_helper_respects_eps_floor ... ok
+test uniform_state_mass_and_energy_conservation_static_and_ramped ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+[1m[92m     Running[0m tests/seam_porosity_rate_tests.rs (target/release/build/peri_cfd/134ec3f9fbf01955/out/seam_porosity_rate_tests-134ec3f9fbf01955)
+
+running 4 tests
+test coupled_deforming_solid_exact_discrete_work_energy_and_mass_conservation ... ok
+test coupled_live_seam_adiabatic_compaction_converges_to_isentropic_law ... ok
+test porosity_rate_tracker_unit_and_allocation_free_soa ... ok
+test seam_deposit_points_populates_live_deps_dt_and_conserves_volume_rate ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/snapshot_tests.rs (target/release/build/peri_cfd/1c3387180e8fc290/out/snapshot_tests-1c3387180e8fc290)
+
+running 4 tests
+test cfd_slice_2d_extract_roundtrip_and_shape_check ... ok
+test f64_slice_roundtrip_and_truncation_error ... ok
+test pd_slice_2d_extract_roundtrip_and_stride_check ... ok
+test snapshot_series_writer_and_reader_end_to_end ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+[1m[92m     Running[0m tests/solid_point_implicit_ltne_tests.rs (target/release/build/peri_cfd/af3a51e97754d3a7/out/solid_point_implicit_ltne_tests-af3a51e97754d3a7)
+
+running 4 tests
+test peri_thermal_stable_dt_accounts_for_surface_correction_scaling ... ok
+test solid_point_implicit_ltne_plugin_removes_explicit_stability_limit_and_matches_steady_state ... ok
+test solid_point_implicit_ltne_soa_exact_bdf1_for_arbitrary_stiffness ... ok
+test step_peri_thermal_subcycled_conserves_energy_and_clamps ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+[1m[92m     Running[0m tests/stretched_mesh_deposit_interp_tests.rs (target/release/build/peri_cfd/8409672be901d195/out/stretched_mesh_deposit_interp_tests-8409672be901d195)
+
+running 5 tests
+test stretched_3d_adjoint_momentum_and_heat_conservation ... ok
+test stretched_3d_freestream_preservation_interp_and_porous_euler ... ok
+test stretched_3d_volume_conservation_and_soa_equivalence ... ok
+test stretched_axis_stencil_linear_reproduction_and_b2_c1_continuity ... ok
+test stretched_axis_stencil_partition_of_unity_bounds_and_distinct_indices ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+[1m[92m     Running[0m tests/tabulated_permeability_tests.rs (target/release/build/peri_cfd/9154801e7ec2f57b/out/tabulated_permeability_tests-9154801e7ec2f57b)
+
+running 6 tests
+test allocation_free_soa_hot_loops_and_compact_layout ... ok
+test boundary_clamping_below_min_and_above_max ... ok
+test exact_table_recovery_across_all_modes ... ok
+test piecewise_monotonicity_and_plateau_preservation ... ok
+test tabulated_point_implicit_and_coupled_slab_steady_dp ... ok
+test tabulated_validation_rejects_malformed_inputs ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.41s
+
+[1m[92m     Running[0m tests/vanalbada_limiter_tests.rs (target/release/build/peri_cfd/38ae308362279213/out/vanalbada_limiter_tests-38ae308362279213)
+
+running 5 tests
+test limiter_freestream_preservation_across_porosity_jump ... ok
+test limiter_second_order_smooth_flow_accuracy ... ok
+test limiter_symmetry_consistency_and_van_albada_c1_smoothness ... ok
+test limiter_tvd_monotonicity_on_step_contact ... ok
+test limiter_tvd_sweby_bounds_and_ordering ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+
+[1m[92m     Running[0m tests/viscous_porous_tests.rs (target/release/build/peri_cfd/e478f35fb29973f1/out/viscous_porous_tests-e478f35fb29973f1)
+
+running 8 tests
+test discrete_conservation_telescopes_on_periodic_domain ... ok
+test face_viscous_factor_identities ... ok
+test freestream_preservation_multistep_plugin ... ok
+test freestream_preservation_varied_porosity_operator ... ok
+test subcell_closure_viscous_cfl_system_bounds_and_fixed_dt ... ok
+test uniform_porosity_limit_matches_cfd_solver_3d_and_stretched ... ok
+test viscous_cfl_bound_matches_cfd_solver_and_scales_correctly ... ok
+test viscous_plugin_tightens_dt_and_respects_fixed_dt ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+[1m[92m     Running[0m tests/weiss_smith_flux_and_ltne_dt_diff_tests.rs (target/release/build/peri_cfd/fca6005f90bfb0ad/out/weiss_smith_flux_and_ltne_dt_diff_tests-fca6005f90bfb0ad)
+
+running 4 tests
+test intermediate_low_pressure_ltne_compaction_step1_no_overshoot ... ok
+test ltne_sherman_morrison_exact_for_amplified_beta_above_unity ... ok
+test muscl_weiss_smith_flux_low_mach_darcy_accuracy_and_positivity ... ok
+test muscl_weiss_smith_flux_well_balanced_and_opt_in_default ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.61s
+
+[1m[92m   Doc-tests[0m peri_cfd
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
