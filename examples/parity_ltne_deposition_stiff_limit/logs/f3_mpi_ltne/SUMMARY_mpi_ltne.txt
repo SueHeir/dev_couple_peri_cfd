@@ -1,0 +1,4 @@
+host=Elizabeths-Mac-Mini-2 arch=arm64-Darwin
+python=uv run --quiet --with matplotlib --with numpy python
+SWEEP rc=0
+DONE

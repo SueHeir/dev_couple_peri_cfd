@@ -42,23 +42,43 @@ OpenMPI runs at `1`, `2`, and `4` ranks (`1×1×1`, `2×1×1`, `2×2×1`) for bo
 
 ## Results & Pass Band
 
-Executed in `--release` mode on **`Elizabeths-Mac-Mini`** (mini-1, `arm64-apple-darwin`, OpenMPI 5.0.11), 2026-12-09, after the heat-pair regression fix below:
+Executed in `--release` mode on **`Elizabeths-Mac-Mini-2`** (mini-2, `arm64-apple-darwin`, OpenMPI 5.0.11), 2026-12-09, after the stiff-limit deposition change below (log: `examples/parity_ltne_deposition_stiff_limit/logs/f3_mpi_ltne/`):
 
 | Gate & Metric | Measured (`Trilinear` / `B2`, serial & 1/2/4 ranks) | Pass band | Status |
 |---|---|---|---|
-| **Gate 1:** Steady slab `T_g` / `T_s` L2 vs. `steady_ltne_slab_analytic` | `0.381% / 0.190%` (`B1`), `0.381% / 0.186%` (`B2`) | `≤ 2.0%` | **PASS** |
+| **Gate 1:** Steady slab `T_g` / `T_s` L2 vs. `steady_ltne_slab_analytic` | `0.381% / 0.190%` (`B1`), `0.384% / 0.187%` (`B2`) | `≤ 2.0%` | **PASS** |
 | **Gate 1:** Global steady flux balance `\|q_cond_in - q_adv\| / \|q_adv_ex\|` | `0.030%` (`B1` and `B2`) | `≤ 2.0%` | **PASS** |
-| **Gate 1:** 1/2/4-rank invariance vs. serial (`T_g`, `T_s`, `q_cond`, `Q_int`) | `T_g ≤ 7.39e-15`, `T_s ≤ 2.84e-15`, `q_cond = 0`, `Q_int = 0` | `≤ 1e-11` | **PASS** |
-| **Gate 1:** Interphase heat-pair symmetry & `y`-uniformity | pair `2.21e-16 – 4.37e-16`; `y`-spread `6.14e-14 – 8.70e-14` | pair `≤ 1e-13`; `y` `≤ 1e-11` | **PASS** |
-| **Gate 2:** Schumann snapshot `Θ_g` / `Θ_s` L2 (`z ∈ {1, 2}`) vs. exact | `0.329% / 0.307%` (`B1`), `0.335% / 0.276%` (`B2`) | `≤ 2.0%` | **PASS** |
-| **Gate 2:** Schumann breakthrough `Θ_g` / `Θ_s` L2 (`z_out ≥ 0.25`) vs. exact | `1.445% / 1.011%` (`B1`), `1.395% / 0.597%` (`B2`) | `≤ 2.0%` | **PASS** |
-| **Gate 2:** 1/2/4-rank invariance vs. serial (snapshots & breakthrough) | `snap ≤ 1.02e-12`, `bt ≤ 3.50e-13` (`B1` & `B2`, all ranks) | `≤ 1e-11` | **PASS** |
-| **Gate 2:** Interphase heat-pair symmetry & `y`-uniformity | pair `2.22e-16 – 4.39e-16`; `y`-spread `4.59e-14 – 1.71e-13` | pair `≤ 1e-13`; `y` `≤ 1e-11` | **PASS** |
+| **Gate 1:** 1/2/4-rank invariance vs. serial (`T_g`, `T_s`, `q_cond`, `Q_int`) | `T_g ≤ 4.55e-15`, `T_s ≤ 2.27e-15`, `q_cond = 0`, `Q_int = 0` | `≤ 1e-11` | **PASS** |
+| **Gate 1:** Interphase heat-pair symmetry & `y`-uniformity | pair `2.21e-16 – 4.05e-16`; `y`-spread `6.31e-14 – 1.27e-13` | pair `≤ 1e-13`; `y` `≤ 1e-11` | **PASS** |
+| **Gate 2:** Schumann snapshot `Θ_g` / `Θ_s` L2 (`z ∈ {1, 2}`) vs. exact | `0.329% / 0.307%` (`B1`), `0.321% / 0.252%` (`B2`) | `≤ 2.0%` | **PASS** |
+| **Gate 2:** Schumann breakthrough `Θ_g` / `Θ_s` L2 (`z_out ≥ 0.25`) vs. exact | `1.445% / 1.011%` (`B1`), `1.427% / 0.634%` (`B2`) | `≤ 2.0%` | **PASS** |
+| **Gate 2:** 1/2/4-rank invariance vs. serial (snapshots & breakthrough) | `snap ≤ 5.10e-13`, `bt ≤ 3.90e-13` (`B1` & `B2`, all ranks) | `≤ 1e-11` | **PASS** |
+| **Gate 2:** Interphase heat-pair symmetry & `y`-uniformity | pair `2.22e-16 – 4.42e-16`; `y`-spread `7.20e-14 – 1.71e-13` | pair `≤ 1e-13`; `y` `≤ 1e-11` | **PASS** |
 
-Wall times on **`Elizabeths-Mac-Mini`** (mini-1, `arm64-apple-darwin`; the
+Wall times on **`Elizabeths-Mac-Mini-2`** (mini-2, `arm64-apple-darwin`; the
 Mac was shared with other fleet jobs, so these are not clean timings):
-- Gate 1 (40,000 steps): `68.2 s → 45.5 s → 51.5 s` (`Trilinear`, 1→2→4 ranks), `68.0 s → 66.6 s → 53.0 s` (`B2`, 1→2→4 ranks).
-- Gate 2 (7,374 steps): `10.9 s → 7.8 s → 6.6 s` (`Trilinear`, 1→2→4 ranks), `7.1 s → 9.1 s → 8.5 s` (`B2`, 1→2→4 ranks).
+- Gate 1 (40,000 steps): `36.2 s` serial, `42.1 s → 45.7 s → 53.8 s` (`Trilinear`, 1→2→4 ranks); `48.8 s` serial, `58.4 s → 51.6 s → 59.4 s` (`B2`, 1→2→4 ranks).
+- Gate 2 (7,374 steps): `6.7 s` serial, `8.3 s → 7.7 s → 8.9 s` (`Trilinear`, 1→2→4 ranks); `8.0 s` serial, `9.4 s → 8.6 s → 9.8 s` (`B2`, 1→2→4 ranks).
+
+### Stiff-limit deposition change (2026-12-09)
+
+The gas-side deposition went back to the adjoint form `-w_{p,c} Q̇_p / V_c`,
+with a per-cell sliver-guard cap (see `crates/peri_cfd/src/heat.rs` and
+`examples/parity_ltne_deposition_stiff_limit/`). The cell-local form of
+`4b5df1f` conducted heat between stencil planes. Every band is unchanged and
+every gate passes. Every `Trilinear` number is identical to the previous run.
+The `B2` values move, as expected, because `B2` stencils span three cells:
+
+| `B2` metric | cell-local (previous run, mini-1) | this change (mini-2) |
+|---|---|---|
+| Gate 1 `T_g` / `T_s` L2 | `0.381% / 0.186%` | `0.384% / 0.187%` |
+| Gate 2 snapshot `Θ_g` / `Θ_s` L2 | `0.335% / 0.276%` | `0.321% / 0.252%` |
+| Gate 2 breakthrough `Θ_g` / `Θ_s` L2 | `1.395% / 0.597%` | `1.427% / 0.634%` |
+
+The breakthrough `T_s` value `0.634%` is the pre-`4b5df1f` figure recorded in
+the section below. The heat pair stays at `≤ 4.42e-16` against `1e-13`. This
+shows that the change keeps the `ΔT_g` accumulation fix: `Q̇_p` is still
+`h V_p ΔT_g`, and the deposition redistributes exactly `Σ_c w g = |ΔT_g|`.
 
 ### Heat-pair regression (2026-12-09) and its fix
 
