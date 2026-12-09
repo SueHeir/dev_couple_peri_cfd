@@ -1,0 +1,18 @@
+host=Elizabeths-Mac-Mini arch=arm64-Darwin
+BUILD [1m[92m    Finished[0m `release` profile [optimized] target(s) in 1.34s
+ALLOC np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s;
+SEAM_OPS_REUSE np=1: peri_cfd-side allocs after warm-up = 0 (seam 5 steps x 2 layouts, halo 5 calls x strides 3/10/4)
+HEAT_SHARPEN_ALLOC np=1: peri_cfd-side allocs after warm-up = 0 (sync_points+sync_thermal+heat exchange, 5 calls x DISABLED/IMPERMEABLE_DEFAULT/CONJUGATE_IMPERMEABLE); surface-only deep-interior points = 210
+DRAG_SHARPEN_ALLOC np=1: peri_cfd-side allocs after warm-up = 0 (sync_points+sync_permeability+sharpened drag, 5 calls x phi_th 0/0.5 x Explicit/PointImplicit/CellExactPointImplicit); sharpened-vs-unsharpened explicit drag rel diff = 3.896e-2
+RESYNC_ALLOC np=1: peri_cfd-side allocs after warm-up = 0 (static: 5 not-stale checks; moving: 8 re-syncs over a 4-phase cycle); routed-count changes summed over ranks = 0
+ALLOC np=2 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s;
+SEAM_OPS_REUSE np=2: peri_cfd-side allocs after warm-up = 0 (seam 5 steps x 2 layouts, halo 5 calls x strides 3/10/4)
+HEAT_SHARPEN_ALLOC np=2: peri_cfd-side allocs after warm-up = 0 (sync_points+sync_thermal+heat exchange, 5 calls x DISABLED/IMPERMEABLE_DEFAULT/CONJUGATE_IMPERMEABLE); surface-only deep-interior points = 210
+DRAG_SHARPEN_ALLOC np=2: peri_cfd-side allocs after warm-up = 0 (sync_points+sync_permeability+sharpened drag, 5 calls x phi_th 0/0.5 x Explicit/PointImplicit/CellExactPointImplicit); sharpened-vs-unsharpened explicit drag rel diff = 3.896e-2
+RESYNC_ALLOC np=2: peri_cfd-side allocs after warm-up = 0 (static: 5 not-stale checks; moving: 8 re-syncs over a 4-phase cycle); routed-count changes summed over ranks = 10
+ALLOC np=4 rc=0    4 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s;
+SEAM_OPS_REUSE np=4: peri_cfd-side allocs after warm-up = 0 (seam 5 steps x 2 layouts, halo 5 calls x strides 3/10/4)
+HEAT_SHARPEN_ALLOC np=4: peri_cfd-side allocs after warm-up = 0 (sync_points+sync_thermal+heat exchange, 5 calls x DISABLED/IMPERMEABLE_DEFAULT/CONJUGATE_IMPERMEABLE); surface-only deep-interior points = 210
+DRAG_SHARPEN_ALLOC np=4: peri_cfd-side allocs after warm-up = 0 (sync_points+sync_permeability+sharpened drag, 5 calls x phi_th 0/0.5 x Explicit/PointImplicit/CellExactPointImplicit); sharpened-vs-unsharpened explicit drag rel diff = 3.896e-2
+RESYNC_ALLOC np=4: peri_cfd-side allocs after warm-up = 0 (static: 5 not-stale checks; moving: 8 re-syncs over a 4-phase cycle); routed-count changes summed over ranks = 24
+DONE

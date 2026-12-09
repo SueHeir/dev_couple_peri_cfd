@@ -25,7 +25,7 @@
 
 use cfd_eos::{Eos, IdealGas};
 use cfd_state::{CfdState, PrimVar};
-use field_core::{FvMesh, UniformMesh, UniformMeshConfig};
+use field_core::{FvMesh, StructuredMesh, UniformMesh, UniformMeshConfig};
 use grass_app::prelude::*;
 use grass_mpi::SingleProcessComm;
 use peri_cfd::prelude::*;

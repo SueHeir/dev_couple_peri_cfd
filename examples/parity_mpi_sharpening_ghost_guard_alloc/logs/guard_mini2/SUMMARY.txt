@@ -1,0 +1,13 @@
+host=Elizabeths-Mac-Mini-2 arch=arm64-Darwin
+GUARD_DEBUG rc=0 test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+GUARD_RELEASE rc=0 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test build_check_rejects_zero_ghost_layers_only_for_surface_only_exchange ... ok
+test function_guard_accepts_undecomposed_zero_ghost_mesh ... ok
+test function_guard_debug_asserts_on_decomposed_zero_ghost_subdomain - should panic ... ok
+test multirate_builder_panics_on_zero_ghost_layers_with_surface_only_exchange - should panic ... ok
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test build_check_rejects_zero_ghost_layers_only_for_surface_only_exchange ... ok
+test function_guard_accepts_undecomposed_zero_ghost_mesh ... ok
+test multirate_builder_panics_on_zero_ghost_layers_with_surface_only_exchange - should panic ... ok
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+DONE

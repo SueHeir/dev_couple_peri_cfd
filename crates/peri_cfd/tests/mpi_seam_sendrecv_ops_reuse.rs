@@ -1239,11 +1239,15 @@ fn mpi_seam_and_porous_halo_sendrecv_ops_allocation_free_after_warmup() {
     );
     let resync_changes = run_resync_loop(comm, &counted, &sub_mesh, &cfg_mesh, &local_rr);
     let resync_changes_g = comm.all_reduce_sum_f64(resync_changes as f64);
-    assert!(
-        resync_changes_g >= 1.0,
-        "np={size}: prescribed motion never changed a routed set; the re-sync check is not \
-         exercised"
-    );
+    // With one rank every point is routed to it, so the routed set cannot
+    // change; the per-call "re-synced" assertion still runs there.
+    if size > 1 {
+        assert!(
+            resync_changes_g >= 1.0,
+            "np={size}: prescribed motion never changed a routed set; the re-sync check is \
+             not exercised"
+        );
+    }
     assert!(
         heat_deep_g >= 1.0,
         "np={size}: surface-only heat fixture has no deep-interior solid point"
