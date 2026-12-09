@@ -525,6 +525,36 @@ pub fn weiss_smith_preconditioned_flux_normal(
     nhat: [f64; 3],
     cfg: &WeissSmithPrecondConfig,
 ) -> ConsVar {
+    weiss_smith_preconditioned_flux_normal_with_beta(u_l, u_r, eos, nhat, cfg, 0.0)
+}
+
+/// [`weiss_smith_preconditioned_flux_normal`] with an additional face floor
+/// `beta_sq_floor` on the Weiss–Smith parameter used for the full
+/// preconditioned wave speeds.
+///
+/// The pseudo-time operator applies `P⁻¹(β_c²)` with the *cell* parameter
+/// `β_c²` from [`precond_cfl_system`], which includes the Darcy-Peclet /
+/// viscous cutoff and the Weiss–Smith Eq. (17) neighbor pressure-jump cutoff.
+/// The full-form mass-flux dissipation `Δp / (2 ρ β_f c)` contributes
+/// `β_c² c / β_f` to the pressure-mode eigenvalue of a cell, which is bounded by
+/// the cell's preconditioned wave speed `β_c c` only if `β_f >= β_c`. Passing
+/// `beta_sq_floor = max(β²_owner, β²_other)` (the cell columns, halo-exchanged)
+/// therefore makes the face flux consistent with `P⁻¹` and the local
+/// pseudo-time step for any cutoff `min_mach`; a face `β_f` built from the
+/// face-local Mach number alone can be orders of magnitude below a porous
+/// cell's Darcy `β_c` and diverges at small cutoffs. The floor is symmetric in
+/// `L ↔ R`, so conservation and MPI invariance are unaffected. Ignored (and
+/// the function reduces to [`weiss_smith_pstar_only_flux_normal`]) when
+/// `cfg.preconditioned_flux_wave_speeds` is `false`.
+#[inline]
+pub fn weiss_smith_preconditioned_flux_normal_with_beta(
+    u_l: &ConsVar,
+    u_r: &ConsVar,
+    eos: &dyn Eos,
+    nhat: [f64; 3],
+    cfg: &WeissSmithPrecondConfig,
+    beta_sq_floor: f64,
+) -> ConsVar {
     if !cfg.preconditioned_flux_wave_speeds {
         return weiss_smith_pstar_only_flux_normal(u_l, u_r, eos, nhat, cfg);
     }
@@ -556,6 +586,7 @@ pub fn weiss_smith_preconditioned_flux_normal(
     let beta_sq = weiss_smith_beta_sq(q2_l, c_l, cfg)
         .max(weiss_smith_beta_sq(q2_r, c_r, cfg))
         .max(dp_beta_sq)
+        .max(if beta_sq_floor.is_finite() { beta_sq_floor } else { 1.0 })
         .min(1.0);
     let un_l = ul[0] * nhat[0] + ul[1] * nhat[1] + ul[2] * nhat[2];
     let un_r = ur[0] * nhat[0] + ur[1] * nhat[1] + ur[2] * nhat[2];
@@ -801,6 +832,10 @@ pub struct QuasiSteadySoaBuffers {
     /// Scratch copy of `local_dt_scale` (owned + halo-exchanged ghosts) used by
     /// the optional `max_local_dt_neighbor_ratio` Jacobi bound.
     pub lts_scale_scratch: Vec<f64>,
+    /// Per-cell `β²` used for the pseudo-time step when the full
+    /// preconditioned-wave-speed flux is active: the max over the cell's
+    /// interior faces of `max(β²_owner, β²_other)`.
+    pub cell_beta_sq_dt: Vec<f64>,
     pub inv_hx: Vec<f64>,
     pub inv_hy: Vec<f64>,
     pub inv_hz: Vec<f64>,
@@ -968,6 +1003,7 @@ impl QuasiSteadySoaBuffers {
             self.cell_beta_sq.resize(n_cells, 1.0);
             self.local_dt_scale.resize(n_cells, 1.0);
             self.lts_scale_scratch.resize(n_cells, 1.0);
+            self.cell_beta_sq_dt.resize(n_cells, 1.0);
             self.inv_hx.resize(n_cells, 0.0);
             self.inv_hy.resize(n_cells, 0.0);
             self.inv_hz.resize(n_cells, 0.0);
@@ -1470,6 +1506,7 @@ pub fn precond_cfl_system<M: FvMesh>(
 
     #[allow(unused_mut)]
     let mut dt_min = f64::INFINITY;
+    let full_flux = ws.preconditioned_flux_wave_speeds;
 
     for c in 0..n_total {
         if !mesh.is_local_cell(c) {
@@ -1540,6 +1577,10 @@ pub fn precond_cfl_system<M: FvMesh>(
             weiss_smith_beta_sq(q2, c_snd, &ws)
         };
         bufs.cell_beta_sq[c] = beta_sq;
+        if full_flux {
+            // Deferred: the pseudo-time step needs the neighbor face β (below).
+            continue;
+        }
 
         let lam_x = weiss_smith_max_wave_speed(ux, c_snd, beta_sq);
         let lam_y = weiss_smith_max_wave_speed(uy, c_snd, beta_sq);
@@ -1551,6 +1592,77 @@ pub fn precond_cfl_system<M: FvMesh>(
             dt_min = dt_min.min(dt_c);
         } else {
             bufs.local_dt_scale[c] = 0.0;
+        }
+    }
+
+    if full_flux {
+        // Full preconditioned-wave-speed flux: the face flux uses
+        // `β_f² = max(β²_owner, β²_other, ...)` (see
+        // `weiss_smith_preconditioned_flux_normal_with_beta`), so (i) the cell
+        // `β²` column is halo-exchanged across periodic / MPI cuts for the flux
+        // system, and (ii) each cell's pseudo-time step is taken at
+        // `β_dt² = max over interior faces of β_f²`, which bounds the
+        // `ρ β_f c Δu` momentum dissipation of every face by the cell's
+        // preconditioned CFL. One Jacobi pass over the halo-exchanged column:
+        // independent of face order and MPI decomposition.
+        let b = &mut *bufs;
+        exchange_cell_scalar_halo(
+            &*mesh,
+            &mut b.cell_beta_sq,
+            #[cfg(feature = "mpi-routing")]
+            comm.as_deref(),
+            #[cfg(feature = "mpi-routing")]
+            &mut b.dps_halo_send,
+            #[cfg(feature = "mpi-routing")]
+            &mut b.dps_halo_recv,
+        );
+        if b.cell_beta_sq_dt.len() < n_total {
+            b.cell_beta_sq_dt.resize(n_total, 1.0);
+        }
+        b.cell_beta_sq_dt[..n_total].copy_from_slice(&b.cell_beta_sq[..n_total]);
+        {
+            let beta = &b.cell_beta_sq;
+            let beta_dt = &mut b.cell_beta_sq_dt;
+            mesh.for_each_face(&mut |f| {
+                if f.patch.is_some() {
+                    return;
+                }
+                let bf = beta[f.owner].max(beta[f.other]);
+                if mesh.is_local_cell(f.owner) && bf > beta_dt[f.owner] {
+                    beta_dt[f.owner] = bf;
+                }
+                if mesh.is_local_cell(f.other) && bf > beta_dt[f.other] {
+                    beta_dt[f.other] = bf;
+                }
+            });
+        }
+        for c in 0..n_total {
+            if !mesh.is_local_cell(c) {
+                continue;
+            }
+            let eps = por.eps.get(c).copied().unwrap_or(1.0).max(1e-12);
+            let u_intr = state.u[c] * (1.0 / eps);
+            if u_intr.rho <= 0.0 || !u_intr.rho.is_finite() {
+                b.local_dt_scale[c] = 1.0;
+                continue;
+            }
+            let inv_rho = 1.0 / u_intr.rho;
+            let ux = u_intr.rho_u * inv_rho;
+            let uy = u_intr.rho_v * inv_rho;
+            let uz = u_intr.rho_w * inv_rho;
+            let c_snd = eos.sound_speed(&u_intr).max(1e-12);
+            let beta_sq = b.cell_beta_sq_dt[c];
+            let lam_x = weiss_smith_max_wave_speed(ux, c_snd, beta_sq);
+            let lam_y = weiss_smith_max_wave_speed(uy, c_snd, beta_sq);
+            let lam_z = weiss_smith_max_wave_speed(uz, c_snd, beta_sq);
+            let lam_c = lam_x * b.inv_hx[c] + lam_y * b.inv_hy[c] + lam_z * b.inv_hz[c];
+            if lam_c > 0.0 && lam_c.is_finite() {
+                let dt_c = cfl / lam_c;
+                b.local_dt_scale[c] = dt_c;
+                dt_min = dt_min.min(dt_c);
+            } else {
+                b.local_dt_scale[c] = 0.0;
+            }
         }
     }
 
