@@ -42,22 +42,48 @@ OpenMPI runs at `1`, `2`, and `4` ranks (`1×1×1`, `2×1×1`, `2×2×1`) for bo
 
 ## Results & Pass Band
 
-Executed in `--release` mode on **`Elizabeths-Mac-Mini-2`** (`arm64-apple-darwin`, OpenMPI 5.0.11):
+Executed in `--release` mode on **`Elizabeths-Mac-Mini`** (mini-1, `arm64-apple-darwin`, OpenMPI 5.0.11), 2026-12-09, after the heat-pair regression fix below:
 
 | Gate & Metric | Measured (`Trilinear` / `B2`, serial & 1/2/4 ranks) | Pass band | Status |
 |---|---|---|---|
-| **Gate 1:** Steady slab `T_g` / `T_s` L2 vs. `steady_ltne_slab_analytic` | `0.381% / 0.185%` (`B1`), `0.383% / 0.182%` (`B2`) | `≤ 2.0%` | **PASS** |
+| **Gate 1:** Steady slab `T_g` / `T_s` L2 vs. `steady_ltne_slab_analytic` | `0.381% / 0.190%` (`B1`), `0.381% / 0.186%` (`B2`) | `≤ 2.0%` | **PASS** |
 | **Gate 1:** Global steady flux balance `\|q_cond_in - q_adv\| / \|q_adv_ex\|` | `0.030%` (`B1` and `B2`) | `≤ 2.0%` | **PASS** |
-| **Gate 1:** 1/2/4-rank invariance vs. serial (`T_g`, `T_s`, `q_cond`, `Q_int`) | `T_g ≤ 4.60e-14`, `T_s ≤ 2.64e-13`, `q_cond ≤ 1.45e-12`, `Q_int ≤ 5.08e-12` | `≤ 1e-11` | **PASS** |
-| **Gate 1:** Interphase heat-pair symmetry & `y`-uniformity | pair `2.20e-16 – 3.38e-16`; `y`-spread `6.54e-14 – 7.59e-13` | pair `≤ 1e-13`; `y` `≤ 1e-11` | **PASS** |
-| **Gate 2:** Schumann snapshot `Θ_g` / `Θ_s` L2 (`z ∈ {1, 2}`) vs. exact | `0.329% / 0.307%` (`B1`), `0.321% / 0.252%` (`B2`) | `≤ 2.0%` | **PASS** |
-| **Gate 2:** Schumann breakthrough `Θ_g` / `Θ_s` L2 (`z_out ≥ 0.25`) vs. exact | `1.445% / 1.011%` (`B1`), `1.427% / 0.634%` (`B2`) | `≤ 2.0%` | **PASS** |
-| **Gate 2:** 1/2/4-rank invariance vs. serial (snapshots & breakthrough) | `snap ≤ 5.43e-12`, `bt ≤ 1.25e-12` (`B1` & `B2`, all ranks) | `≤ 1e-11` | **PASS** |
-| **Gate 2:** Interphase heat-pair symmetry & `y`-uniformity | pair `2.20e-16 – 4.42e-16`; `y`-spread `7.67e-14 – 1.97e-13` | pair `≤ 1e-13`; `y` `≤ 1e-11` | **PASS** |
+| **Gate 1:** 1/2/4-rank invariance vs. serial (`T_g`, `T_s`, `q_cond`, `Q_int`) | `T_g ≤ 7.39e-15`, `T_s ≤ 2.84e-15`, `q_cond = 0`, `Q_int = 0` | `≤ 1e-11` | **PASS** |
+| **Gate 1:** Interphase heat-pair symmetry & `y`-uniformity | pair `2.21e-16 – 4.37e-16`; `y`-spread `6.14e-14 – 8.70e-14` | pair `≤ 1e-13`; `y` `≤ 1e-11` | **PASS** |
+| **Gate 2:** Schumann snapshot `Θ_g` / `Θ_s` L2 (`z ∈ {1, 2}`) vs. exact | `0.329% / 0.307%` (`B1`), `0.335% / 0.276%` (`B2`) | `≤ 2.0%` | **PASS** |
+| **Gate 2:** Schumann breakthrough `Θ_g` / `Θ_s` L2 (`z_out ≥ 0.25`) vs. exact | `1.445% / 1.011%` (`B1`), `1.395% / 0.597%` (`B2`) | `≤ 2.0%` | **PASS** |
+| **Gate 2:** 1/2/4-rank invariance vs. serial (snapshots & breakthrough) | `snap ≤ 1.02e-12`, `bt ≤ 3.50e-13` (`B1` & `B2`, all ranks) | `≤ 1e-11` | **PASS** |
+| **Gate 2:** Interphase heat-pair symmetry & `y`-uniformity | pair `2.22e-16 – 4.39e-16`; `y`-spread `4.59e-14 – 1.71e-13` | pair `≤ 1e-13`; `y` `≤ 1e-11` | **PASS** |
 
-Wall times on **`Elizabeths-Mac-Mini-2`** (`arm64-apple-darwin`):
-- Gate 1 (40,000 steps): `26.0 s → 19.4 s → 16.6 s` (`Trilinear`, 1→2→4 ranks), `29.0 s → 21.0 s → 18.1 s` (`B2`, 1→2→4 ranks).
-- Gate 2 (7,374 steps): `4.3 s → 3.2 s → 2.7 s` (`Trilinear`, 1→2→4 ranks), `4.8 s → 3.6 s → 3.0 s` (`B2`, 1→2→4 ranks).
+Wall times on **`Elizabeths-Mac-Mini`** (mini-1, `arm64-apple-darwin`; the
+Mac was shared with other fleet jobs, so these are not clean timings):
+- Gate 1 (40,000 steps): `68.2 s → 45.5 s → 51.5 s` (`Trilinear`, 1→2→4 ranks), `68.0 s → 66.6 s → 53.0 s` (`B2`, 1→2→4 ranks).
+- Gate 2 (7,374 steps): `10.9 s → 7.8 s → 6.6 s` (`Trilinear`, 1→2→4 ranks), `7.1 s → 9.1 s → 8.5 s` (`B2`, 1→2→4 ranks).
+
+### Heat-pair regression (2026-12-09) and its fix
+
+Commit `4b5df1f` (cell-local `ΔT` LTNE deposition) made Gate 2's heat-pair
+check fail with `pair = 2.647e-1` (serial `Trilinear`) and up to `1.148`
+under MPI. Bisect on mini-2: `8690a09` (parent) gives `2.22e-16`, `4b5df1f`
+gives `2.647e-1`, and `main` at `9436e3f` (after PR #76) still gave `2.647e-1`.
+The deposition built each cell's sink from the exact difference
+`T_{g,c} - T_{s,p}`, but the PD side still used
+`Q̇_p = h V_p (fl(Σ_c w T_{g,c}) - T_{s,p})`. The two agree only to the
+absolute rounding of the interpolated `T_g` (`~eps · 300 K`), which is not
+round-off *relative to `Q̇`* when `|T_g - T_s| << T`. In Schumann, the solid ahead
+of the front sits at equilibrium and `ΔT = 2 K`, so this happens all the time.
+The fix (`crates/peri_cfd/src/heat.rs`, `seam.rs`) adds
+`ΔT_g = Σ_c w_{p,c} (T_{g,c} - T_{s,p})` to the accumulation and uses
+`Q̇_p = h V_p ΔT_g`. In the MPI path, `T_{s,p}` is now routed to CFD ranks
+before the gather. Both sides now share identical per-cell rounding. The
+`1e-13` band was **not** changed. It was derived correctly: the identity
+`Σ_c V_c S_{E,c} = -Σ_p Q̇_p` is exact in exact arithmetic for this
+deposition, so a round-off band is the right gate. The regression test is
+`heat::tests::cell_local_deposition_conserves_near_equilibrium`. It gives `5.1e-5`
+without the fix and passes `< 1e-13` with it. The B2 Schumann L2 values moved
+slightly between the old README run and this one (e.g. breakthrough
+`T_s` `0.634% → 0.597%`). That shift comes from the deposition change in `4b5df1f`
+itself (the bisect shows the same B2 values at `4b5df1f`), not from this fix.
 
 ## Run & regenerate plots
 
