@@ -270,8 +270,17 @@ impl Default for QuasiSteadyConfig {
 /// reservoir that can fill or drain (for example one cell inside the inlet
 /// and one cell inside the outlet). A reservoir outside the control volume can
 /// fill slowly while the fluxes through the control volume already agree.
-/// Fluxes are the cell-centred physical fluxes `ε ρ u_n` of
-/// [`measure_open_channel_cv_fluxes_local`], all-reduced over ranks.
+///
+/// When the CFD App carries [`RiemannFluxResource`] and [`IntrinsicLimiter`]
+/// (registered by [`crate::euler_porous::VolumeAveragedMusclPlugin`]) the
+/// fluxes are the solver's own MUSCL + Riemann face fluxes at faces
+/// `i_up - 1/2` and `i_dn - 1/2`, so the mismatch equals the rate of change of
+/// the control-volume mass and vanishes at the discrete steady state. Use
+/// `i_up >= 2` and `i_dn <= n - 2` so the face stencils stay inside the
+/// domain. Otherwise the cell-centred physical fluxes `ε ρ u_n` on planes
+/// `i_up` and `i_dn` are used; these differ from the face fluxes by the
+/// discretisation error, so a steady state can show a small residual mismatch.
+/// Fluxes are all-reduced over ranks.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ThroughFlowCriterion {
     /// Control volume whose upstream/downstream planes are sampled.
@@ -282,6 +291,12 @@ pub struct ThroughFlowCriterion {
     /// Upper bound on the change of the fluxes between two consecutive
     /// convergence checks, `(|ΔF_up| + |ΔF_dn|) / max(|F_up|, |F_dn|)`.
     pub flux_steadiness_tol: f64,
+    /// Absolute floor (kg/s) on the flux scale `max(|F_up|, |F_dn|)` used by
+    /// both relative measures. `0.0` (default) means purely relative; set it
+    /// to a small fraction of the expected through-flow when a state with no
+    /// flow at all must be accepted, otherwise round-off fluxes of a gas at
+    /// rest make the relative mismatch `O(1)`.
+    pub flux_floor: f64,
 }
 
 impl ThroughFlowCriterion {
@@ -292,6 +307,7 @@ impl ThroughFlowCriterion {
             spec,
             mass_imbalance_tol: 1.0e-3,
             flux_steadiness_tol: 1.0e-4,
+            flux_floor: 0.0,
         }
     }
 }
@@ -312,7 +328,8 @@ impl ThroughFlowCriterion {
 ///   steady between checks ([`ThroughFlowCriterion`]).
 /// - `dp_change_tol`: the global intrinsic pressure spread
 ///   `Δp = p_max - p_min` changes by at most
-///   `dp_change_tol · max(Δp, 1e-12 · p_max)` between consecutive checks.
+///   `dp_change_tol · max(Δp, 1e-9 · p_max)` between consecutive checks (the
+///   floor keeps round-off in a gas at rest from failing the check).
 /// - `first_step_min_rel_dp`: on the first macro step advanced with these
 ///   buffers, convergence is refused while `Δp / p_max` is below this value.
 ///
@@ -338,6 +355,8 @@ pub struct QuasiSteadyPhysicalConvergence {
 impl QuasiSteadyPhysicalConvergence {
     /// All three checks for a through-flow problem: [`ThroughFlowCriterion::new`]
     /// on `spec`, `dp_change_tol = 1e-4` and `first_step_min_rel_dp = 1e-6`.
+    /// For an `n`-cell axis, `OpenChannelCvSpec::new(axis, 2, n - 2)` encloses
+    /// everything but the two cells next to each boundary.
     pub fn through_flow(spec: OpenChannelCvSpec) -> Self {
         Self {
             through_flow: Some(ThroughFlowCriterion::new(spec)),
@@ -3581,6 +3600,7 @@ fn advance_host<H: CfdAdvanceHost>(
                             .mass_flux_up
                             .abs()
                             .max(sample.mass_flux_dn.abs())
+                            .max(tf.flux_floor)
                             .max(1.0e-30);
                         mass_flux_rel_imbalance =
                             (sample.mass_flux_dn - sample.mass_flux_up).abs() / scale;
@@ -3601,7 +3621,7 @@ fn advance_host<H: CfdAdvanceHost>(
                     if let Some(tol) = phys.dp_change_tol {
                         match prev_sample {
                             Some(prev) => {
-                                let floor = sample.dp.abs().max(1.0e-12 * sample.p_max.abs());
+                                let floor = sample.dp.abs().max(1.0e-9 * sample.p_max.abs());
                                 let change = (sample.dp - prev.dp).abs();
                                 ok &= change.is_finite() && change <= tol * floor;
                             }
@@ -3799,9 +3819,26 @@ fn measure_physical_sample<H: CfdAdvanceHost>(
                     let (p_min, p_max) = local_pressure_extrema(mesh, &state, &por, &*eos.0);
                     let (f_up, f_dn) = match (spec, grid) {
                         (Some(spec), Some(grid)) => {
-                            let f = measure_open_channel_cv_fluxes_local(
-                                mesh, &state, &por, &*eos.0, grid, spec,
-                            );
+                            let muscl = host.with_res::<RiemannFluxResource, Option<_>>(|fl| {
+                                host.with_res::<IntrinsicLimiter, _>(|lim| {
+                                    measure_open_channel_cv_fluxes_muscl_local(
+                                        mesh,
+                                        &state,
+                                        &por,
+                                        &*eos.0,
+                                        fl.0.as_ref(),
+                                        *lim,
+                                        grid,
+                                        spec,
+                                    )
+                                })
+                            });
+                            let f = match muscl.flatten() {
+                                Some(f) => f,
+                                None => measure_open_channel_cv_fluxes_local(
+                                    mesh, &state, &por, &*eos.0, grid, spec,
+                                ),
+                            };
                             (f.mass_flux_up, f.mass_flux_dn)
                         }
                         _ => (0.0, 0.0),

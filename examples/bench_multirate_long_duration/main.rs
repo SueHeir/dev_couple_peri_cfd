@@ -258,7 +258,29 @@ fn build_porous_channel_cfd_app(
             Hllc,
             IntrinsicLimiter::VanAlbada,
         ));
+    // `QS_PHYSICAL=1` audits the quasi-steady solves (the initial gas
+    // relaxation) with the opt-in physical convergence criterion; `DualTime`
+    // exchanges ignore it.
+    if std::env::var("QS_PHYSICAL").as_deref() == Ok("1") {
+        cfd.add_resource(QuasiSteadyPhysicalConvergence::through_flow(
+            OpenChannelCvSpec::x_span(2, mesh_cfg.nx - 2),
+        ));
+    }
     cfd
+}
+
+fn audit_init_relax(tag: &str, rep: &QuasiSteadyReport) {
+    eprintln!(
+        "AUDIT,multirate_init_relax,{tag},physical={},converged={},substeps={},residual_met_at={:?},refusals={},imbalance={:.3e},dp_rel={:.3e},headroom_exceeded={}",
+        u8::from(std::env::var("QS_PHYSICAL").as_deref() == Ok("1")),
+        rep.converged,
+        rep.substeps,
+        rep.residual_criterion_met_at,
+        rep.physical_refusals,
+        rep.mass_flux_rel_imbalance,
+        rep.pressure_spread_rel,
+        rep.headroom_exceeded,
+    );
 }
 
 fn build_cfd_app(fixed_dt: Option<f64>) -> App {
@@ -759,6 +781,7 @@ fn run_deforming_thermo_mechanical_sweep(
 
     let mut parent = couple_peri_cfd_multirate(peri, cfd, spec, Some(make_perm()), qs_cfg);
     let init_rep = relax_initial_gas_equilibrium(&mut parent, &qs_cfg);
+    audit_init_relax(&format!("gate6:{case_label}"), &init_rep);
     assert!(
         init_rep.converged && !init_rep.diverged,
         "deforming case {case_label} initial gas relaxation failed: {:?}",
@@ -1187,6 +1210,7 @@ thermo = 1000000
     };
     let mut parent = couple_peri_cfd_multirate(peri, cfd, spec, Some(make_perm()), qs_cfg);
     let init_rep = relax_initial_gas_equilibrium(&mut parent, &qs_cfg);
+    audit_init_relax("gate7", &init_rep);
     assert!(init_rep.converged && !init_rep.diverged);
 
     let global_grid = GlobalUniformGrid::from_mesh_config(&mesh_cfg);
