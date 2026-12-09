@@ -411,3 +411,39 @@ with more than one rank. The sum reduction now shares the same core and the same
 recycled op list. It still runs `0.0 + x` in ascending rank order, and
 `mpi_buffers_routing_tests` and the sph gates above give the same results as
 before.
+
+## Diagnostic Export — Per-Point Porous-Interface Face Heat Flux (`peri_cfd::interface_flux`)
+
+`InterfaceFaceFluxPlugin` publishes `InterfaceFaceFlux`, a read-only SoA resource. For each interface face
+(`(φ_lo >= φ_th) != (φ_hi >= φ_th)`, `φ_th = 0.5`), it re-evaluates the conductive, viscous-work and
+first-order convective energy rate into the solid-side cell with the operators' own face formulas
+(`volume_averaged_viscous_face_flux` / `face_viscous_factor`, impermeable `F_ρE = 0` sealing). It then
+attributes that rate to PD points with the seam's deposition share `V_p w_{p,c} / Σ_q V_q w_{q,c}`.
+Evaluated once per step (`PreFlux`, `RkStage::First`); MPI partials are folded to the owning rank with
+`MpiCouplingBuffers::reverse_reduce_f64`.
+
+| Test | Evidence tier | Measured result | Pass band | Status |
+|---|---|---|---|---|
+| `crates/peri_cfd/tests/interface_face_flux_tests.rs` — Gate 1 (impermeable fraction-defined Couette of `bench_f6_fraction_interface_heatflux`, `remedy_subcell`, `Ny = 16`, 1000 RK3 steps, `Elizabeths-Mac-Mini-2`) | Conservation identity + independent operator check (`Σ_{φ_c≥0.5} V_c RHS_E` from `assemble_volume_averaged_viscous_pr`, less the YLo wall-face term) | `Σ_p Q_cond` vs `Σ_f Q_cond`: `0.0` (`NearestCell`), `0.0` (`Trilinear`), `1.95e-16` (`QuadraticBSpline`); work `≤ 1.2e-23`; convective exactly `0` on both sides (sealed); unattributed `0`; face `(cond + work)` vs operator: `0.0` rel for all three kernels (`Q_cond ≈ 1166 W` over 3 faces) | `≤ 1e-13` (identity), `≤ 1e-12` (operator) | **PASS** |
+| same file — permeable interface (`φ = 0.6`, unsealed, blowing `v = -5 m/s`) | Conservation identity on all three columns | face `[893.53, 7340.56, 4.12] W` vs point sum, rel `≤ 1.3e-16` | `≤ 1e-13` | **PASS** |
+| same file — allocation-free | Column buffer address + length stable over 50 warm steps; 1 evaluation per RK3 step | unchanged; `evaluations = steps` | exact | **PASS** |
+| `crates/peri_cfd/tests/mpi_interface_face_flux.rs` — Gate 2 (`--features mpi-routing`, `mpirun -np 1/2/4`, `16×12` mesh, curved disk interface crossing the X and Y cuts, round-robin point ownership, 3 kernels × {`SUBCELL` + sealed, `FaceEps` unsealed}, `Elizabeths-Mac-Mini-2`) | Decomposition invariance vs. a serial oracle on an identical imposed state | `np = 1`: bit-identical (`0` differing values of 651). `np = 2`: max per-point diff `≤ 6.62e-16` of `max_p |Q|`, totals `≤ 1.83e-15`. `np = 4`: `≤ 4.97e-16`, totals `≤ 1.50e-15`. `NearestCell` is bit-identical at every `np`. Face counts equal (`32`) | `≤ 1e-13`; `np = 1` bit-identical | **PASS** |
+
+**Honest read.**
+- Gate 2 is decomposition invariance to round-off, not bit-identity. With `Trilinear`/`QuadraticBSpline`,
+  up to 538 of 651 values differ in the last bits at 2 and 4 ranks. That comes from per-rank `D_c`
+  summation order and the rank-ordered reverse fold. `NearestCell` (one cell per point) is bit-identical.
+- Gate 2 evaluates the export on an imposed state. It does not run a coupled multi-step MPI simulation,
+  so it isolates the export from the existing round-off drift of the solver state across decompositions.
+- Gate 1's identity is close to true by construction (`Σ_p s_{p,c} = 1`). The independent part of
+  Gate 1 is the operator check: the faces the export finds and their values reproduce the energy the
+  viscous operator moves into the solid region.
+- The convective column is the first-order face flux of `volume_averaged_flux_system`. With
+  `VolumeAveragedMusclPlugin` it is not the MUSCL-reconstructed flux the solver actually applies. On
+  sealed impermeable faces it is exactly `0` in both schemes.
+- The value is the first-RK-stage (`t^n`) flux, not the RK3-weighted step average.
+- The allocation check covers the exported columns in serial. The MPI path re-syncs routed points on
+  every evaluation (`sync_points`, allocation-free once sized per its docs), and the rsmpi backend
+  allocates internally.
+- Physical-boundary faces are excluded using `PorosityConfig::wrap.periodic` as the periodicity flag. A
+  mesh whose halo periodicity disagrees with the deposition wrap would misclassify domain-edge faces.

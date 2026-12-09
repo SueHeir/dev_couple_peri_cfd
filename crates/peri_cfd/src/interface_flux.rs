@@ -683,6 +683,7 @@ pub fn interface_face_flux_config_system(
 
 /// `PreFlux` system evaluating [`InterfaceFaceFlux`] once per step
 /// (`RkStage::First`, armed by [`interface_face_flux_config_system`]).
+#[cfg_attr(feature = "mpi-routing", allow(clippy::too_many_arguments))]
 pub fn interface_face_flux_system(
     mesh: Res<UniformMesh>,
     reg: Res<FieldRegistry>,
@@ -704,10 +705,12 @@ pub fn interface_face_flux_system(
     let state = reg.expect::<CfdState>("CfdState not registered");
     let por = reg.expect::<PorosityField>("PorosityField not registered");
     #[cfg(feature = "mpi-routing")]
-    let mpi_global = mpi_bufs.as_deref().and_then(|b| b.global_grid.clone());
+    let global = mpi_bufs
+        .as_deref()
+        .and_then(|b| b.global_grid.clone())
+        .unwrap_or_else(|| GlobalUniformGrid::from_serial_mesh(&mesh));
     #[cfg(not(feature = "mpi-routing"))]
-    let mpi_global: Option<GlobalUniformGrid> = None;
-    let global = mpi_global.unwrap_or_else(|| GlobalUniformGrid::from_serial_mesh(&mesh));
+    let global = GlobalUniformGrid::from_serial_mesh(&mesh);
     let inp = InterfaceFluxInputs {
         mesh: &mesh,
         global: &global,
