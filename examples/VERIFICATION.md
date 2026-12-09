@@ -447,3 +447,65 @@ Evaluated once per step (`PreFlux`, `RkStage::First`); MPI partials are folded t
   allocates internally.
 - Physical-boundary faces are excluded using `PorosityConfig::wrap.periodic` as the periodicity flag. A
   mesh whose halo periodicity disagrees with the deposition wrap would misclassify domain-edge faces.
+
+## Regression Record — Weiss–Smith + LTNE `dt_diff` Step-1 Compaction Pseudo-Time Plateau (`p_out = 3000 Pa`)
+
+`weiss_smith_flux_and_ltne_dt_diff_tests::intermediate_low_pressure_ltne_compaction_step1_no_overshoot`
+and the 1/2/4-rank `f3_mpi_weiss_smith_flux_and_ltne_dt_diff` were reported red on `main` (Linux and
+macOS, field `5c26fda` / `f289139`): no convergence at `p_out = 3000 Pa` after the 12000-substep cap.
+This entry records why, what fixed it, and the evidence that the convergence criterion is right. No code,
+tolerance or substep budget was changed for it.
+
+**Cause.** `4b5df1f` made LTNE energy deposition cell-local (`S_{E,c} = -h_{v,c} (T_{g,c} - T_s)`).
+After that change, temperature-error modes produce cell-sharp energy residuals. The point-implicit LTNE
+inverse still applied the Darcy pressure-smoother gain `β_dps² = η β_eff² / (1 + σ_diff)` (`~10–12` in the
+slab). That gain only holds for residuals that are smooth over the smoother's tridiagonal stencil, so the
+inverse over-corrected the cell-local energy/density mode on every RK stage. The result was an undamped
+pseudo-time limit cycle. `7a4396c` (merged as `9436e3f`) caps that coupling at `β_eff² = 1`, the exact
+cell-local LTNE Jacobian.
+
+| Check (`cargo test`, `mini-2` unless noted) | Measured result | Status |
+|---|---|---|
+| `main` @ `874377f`, `cargo test --workspace` (debug) | `242` passed, `0` failed (`mini-2`); `242` passed, `0` failed (Linux x86_64, `elizabeth-hpc` qsub) | **PASS** |
+| `main`, serial `weiss_smith_flux_and_ltne_dt_diff_tests` | 4/4 ok (`mini-1` debug, `mini-2` release and debug) | **PASS** |
+| `main`, `f3_mpi_weiss_smith_flux_and_ltne_dt_diff` `mpirun -np 1/2/4` (debug, as in CI) | ok at every `np` on `mini-2` and on `mini-1` | **PASS** |
+| `main` + `git revert 7a4396c` only, serial | `p_out = 3000`: not converged at 12000, `final_residual_l2 = 1.959e-4`, `residual_ratio = 2.265e-3` (the reported failure, reproduced exactly) | FAIL (expected) |
+| `main` + `git revert 7a4396c` only, MPI `np = 1` | not converged at 12000, `residual_ratio = 1.745e-3` (reported range `1.7e-3–2.3e-3`) | FAIL (expected) |
+
+**Plateau diagnosis (scratch probes, not committed; release build, `mini-2`).** The `p_out = 3000 Pa`
+case was run with Anderson acceleration on (`anderson_depth = 8`) and off (`0`):
+
+| Build | AA | `p_out = 1000` | `p_out = 3000` | `p_out = 10000` |
+|---|---|---|---|---|
+| pre-fix (revert `7a4396c`) | off | stalls: res `3.59e-4`, `‖ΔU‖/step 8.6e-5` | stalls: res `1.35e-4`, `‖ΔU‖/step 5.3e-5` | converges, 740 substeps |
+| pre-fix | on | converges, 8580 | stalls: res `1.96e-4`, `‖ΔU‖/step 1.5e-4` | stalls: res `3.08e-5`, ratio `1.19e-3` |
+| `main` | off | converges, 1160 (ratio `8.5e-6`) | converges, 1240 (ratio `5.8e-5`) | converges, 840 (ratio `2.4e-4`) |
+| `main` | on | converges, 2000 (ratio `4.4e-5`) | converges, 2500 (ratio `8.2e-5`) | converges, 1500 (ratio `5.2e-4`) |
+
+- **Anderson acceleration is not the cause.** Before the fix the plateau appears with AA off as well,
+  at a per-step state change of `~5e-5`. That matches the followup's "stalls at ~4e-5 without Anderson"
+  in magnitude. After the fix, AA off converges in all three cases, at about half the substeps of AA on.
+- **Location.** Before the fix, the states at substeps 11980 and 12000 differ most in the pure-gas cells
+  beside the slab:
+  - Upstream (`x = 1.25–6.25 mm`, `ε = 1`), the gas runs backwards at `u = -0.3` to `-1.45 m/s`: heated
+    gas pushing against the inflow, which is the upstream near-zero-velocity stagnation region.
+  - Velocity changes by `|Δu|` up to `1.1 m/s` (`x = 6.25 mm`) and `2.6–3.0 m/s` (`x = 33.75 mm`) over
+    those 20 substeps, and changes sign in the downstream edge cells.
+  - Slab pressure moves by `2–19 Pa`.
+
+  This is a limit cycle in the cells that the cell-sharp LTNE over-correction drives, not slow
+  convergence.
+- **The criterion is right.** On `main` the `p_out = 3000` case passes `rel_residual_tol = 2.5e-4` at
+  2500 of 12000 substeps (4.8× budget headroom), with ratio `8.2e-5`. Raising the substep cap would not
+  have helped before the fix, because the residual was cycling at `~1e-4` rather than decaying. So the
+  budget and tolerance stay as they are.
+
+**CI.** The 1/2/4-rank `f3_mpi_weiss_smith_flux_and_ltne_dt_diff` step was already added to
+`.github/workflows/ci.yml` by `c5064b2`. It is unchanged here.
+
+**Honest read.**
+- `main` + revert `7a4396c` is a counterfactual build used to reproduce the report. Fields `5c26fda` and
+  `f289139` were not bisected separately; `Cargo.lock` resolves `field_core` to `f289139`.
+- The location numbers come from one decomposition (serial) and one 20-substep window.
+- With the fix, Anderson acceleration slows this case down (2500 vs 1240 substeps). The test keeps
+  `anderson_depth = 8`, so AA stays exercised.
