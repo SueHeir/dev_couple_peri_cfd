@@ -564,9 +564,8 @@ fn neighbor_bounded_lts_scales_respect_ratio() {
             }
         });
         let mut s_max = 1.0_f64;
-        for c in 0..mesh.n_cells_total() {
+        for (c, &s) in bufs.local_dt_scale.iter().enumerate().take(mesh.n_cells_total()) {
             if mesh.is_local_cell(c) {
-                let s = bufs.local_dt_scale[c];
                 assert!(
                     (1.0..=max_ratio + 1e-12).contains(&s),
                     "scale {s} outside [1, {max_ratio}]"

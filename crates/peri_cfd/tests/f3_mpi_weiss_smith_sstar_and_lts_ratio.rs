@@ -377,7 +377,7 @@ fn mpi_invariance_full_weiss_smith_flux_and_neighbor_bounded_lts() {
         let g_max_scale = -comm.all_reduce_min_f64(-max_scale);
         if rank == 0 {
             eprintln!(
-                "[{label}] np={size} max_u_rel={g_max_u:.3e} max_lts_scale_rel={g_max_lts:.3e}"
+                "[{label}] np={size} max_u_rel={g_max_u:.3e} max_lts_scale_rel={g_max_lts:.3e} max_lts_scale={g_max_scale:.3}"
             );
         }
         assert!(
@@ -386,6 +386,10 @@ fn mpi_invariance_full_weiss_smith_flux_and_neighbor_bounded_lts() {
             rep_mpi.substeps,
             rep_ser.substeps
         );
+        if label == "fixed_400_lts_active_parity" {
+            // The neighbor bound must actually be exercised in this case.
+            assert!(g_max_scale > 2.0, "LTS inactive: max scale {g_max_scale}");
+        }
         if !require_converged {
             assert!(
                 g_max_lts <= 1e-10,
