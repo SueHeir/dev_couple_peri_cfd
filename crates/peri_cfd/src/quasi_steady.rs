@@ -191,9 +191,14 @@ pub struct WeissSmithPrecondConfig {
     ///
     /// Opt-in: the full form is validated with a moderate cutoff
     /// (`min_mach = 0.5`) on low-Mach `SubsonicInflow` porous channels at
-    /// `p_out = 1000..10000 Pa`. With a very small cutoff (`min_mach = 1e-3`)
-    /// its `Δp / (ρ β c)` mass-flux dissipation is not stable under the
-    /// current pseudo-time step and must not be enabled.
+    /// `p_out = 334..10000 Pa`. Inside `VolumeAveragedMusclPlugin` the face
+    /// `β²` is floored by the halo-exchanged cell `β²` used in `P⁻¹`, each
+    /// cell's pseudo-time step is taken at its neighbor face `β²`, and
+    /// physical boundary faces keep the `p_star`-only form; this removes the
+    /// `inf` blow-up at small cutoffs, but at `min_mach <= 0.2` the full form
+    /// can still settle into a non-physical odd-even state (density collapse
+    /// at `min_mach = 1e-3`, `p_out = 1000..3000 Pa`), so do not enable it
+    /// with small cutoffs.
     pub preconditioned_flux_wave_speeds: bool,
     /// Optional MPI-invariant cell-to-cell bound on the local pseudo-time
     /// scale `Δτ_c / Δτ_global` when `local_time_stepping` is `true`: after the

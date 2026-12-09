@@ -594,15 +594,18 @@ fn subsonic_inflow_porous_channel_p334_remains_stable() {
     }
 }
 
-/// Regression for the small-cutoff instability of the full preconditioned
-/// flux. With a face-local β only, `min_mach = 1e-3` diverged to `inf`
-/// within ~20 substeps at `p_out = 1000 Pa`; flooring the face β by the
-/// halo-exchanged cell β (Darcy-Peclet / Eq. (17)) and taking each cell's
-/// pseudo-time step at its neighbor face β keeps the flux consistent with
-/// `P⁻¹(β_c²)`. Covers the 334 Pa low-pressure case and the 1000..10000 Pa
-/// ladder, LTS ratios 4 and 64: no divergence, positive pressure/density.
+/// KNOWN DEFECT (recorded, not fixed): the full preconditioned flux at a small
+/// cutoff (`min_mach = 1e-3`). Flooring the face β by the halo-exchanged cell
+/// β removed the `inf` blow-up seen with a face-local β (the divergence
+/// tripwire no longer fires and pressure stays within 1% of `p_out`), but on
+/// the Macs (2026-12-09) the intrinsic density still collapses to ~1e-6
+/// kg/m³ (T ~ 1e6 K) at `p_out = 1000` and `3000 Pa` within 20 000 substeps,
+/// with an odd-even energy-residual mode in the porous slab and a spurious
+/// outlet jet. A no-divergence check alone would hide this, so this test
+/// asserts physical density and is `#[ignore]`d until the defect is fixed.
 #[test]
-fn full_ws_flux_small_cutoff_stays_stable_p334_to_p10000() {
+#[ignore = "known defect: full WS flux at min_mach=1e-3 collapses density at 1000-3000 Pa; see doc comment"]
+fn full_ws_flux_small_cutoff_stays_physical_p334_to_p10000() {
     for &p_out in &[334.0, 1000.0, 3000.0, 10_000.0] {
         for (mr, nb) in [(4.0, 0.0), (64.0, 2.0)] {
             let ws = WeissSmithPrecondConfig {
@@ -617,9 +620,10 @@ fn full_ws_flux_small_cutoff_stays_stable_p334_to_p10000() {
             );
             assert!(!r.diverged, "p_out={p_out} lts={mr}: diverged: {r:?}");
             assert!(r.final_residual_l2.is_finite(), "{r:?}");
+            let rho_out = p_out / (R_GAS * 300.0);
             assert!(
-                r.min_pressure > 0.5 * p_out && r.min_density > 0.0,
-                "p_out={p_out} lts={mr}: {r:?}"
+                r.min_pressure > 0.5 * p_out && r.min_density > 0.5 * rho_out,
+                "p_out={p_out} lts={mr}: non-physical state {r:?}"
             );
         }
     }
