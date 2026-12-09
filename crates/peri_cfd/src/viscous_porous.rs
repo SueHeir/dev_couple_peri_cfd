@@ -300,6 +300,10 @@ pub struct ViscousPorousSoaBuffers {
     halo_send_buf: Vec<f64>,
     #[cfg(feature = "mpi-routing")]
     halo_recv_buf: Vec<f64>,
+    /// Recycled per-link `SendRecvOp` list for the MPI halo exchanges (only
+    /// its capacity persists, so the batch allocates nothing once warmed).
+    #[cfg(feature = "mpi-routing")]
+    halo_ops: crate::mpi_util::SendRecvOpsStore,
 }
 
 impl ViscousPorousSoaBuffers {
@@ -409,7 +413,7 @@ impl ViscousPorousSoaBuffers {
                     }
                 }
                 {
-                    let mut ops = Vec::with_capacity(plan.links.len());
+                    let mut ops: Vec<SendRecvOp<'_>> = self.halo_ops.take();
                     let mut send_rest = self.halo_send_buf.as_slice();
                     let mut recv_rest = self.halo_recv_buf.as_mut_slice();
                     for link in &plan.links {
@@ -427,6 +431,7 @@ impl ViscousPorousSoaBuffers {
                         });
                     }
                     comm.sendrecv_batch_f64_into(&mut ops);
+                    self.halo_ops.restore(ops);
                 }
                 let mut rcursor = 0usize;
                 for link in &plan.links {
@@ -484,7 +489,7 @@ impl ViscousPorousSoaBuffers {
                     }
                 }
                 {
-                    let mut ops = Vec::with_capacity(plan.links.len());
+                    let mut ops: Vec<SendRecvOp<'_>> = self.halo_ops.take();
                     let mut send_rest = self.halo_send_buf.as_slice();
                     let mut recv_rest = self.halo_recv_buf.as_mut_slice();
                     for link in &plan.links {
@@ -502,6 +507,7 @@ impl ViscousPorousSoaBuffers {
                         });
                     }
                     comm.sendrecv_batch_f64_into(&mut ops);
+                    self.halo_ops.restore(ops);
                 }
                 let mut rcursor = 0usize;
                 for link in &plan.links {

@@ -13,7 +13,7 @@
 use field_core::Vec3;
 
 #[cfg(feature = "mpi-routing")]
-use grass_mpi::{get_mpi_world, CommBackend, MpiCommBackend};
+use grass_mpi::{get_mpi_world, CommBackend, MpiCommBackend, SendRecvOp};
 
 /// Communicator handle for serial and MPI-routed `peri_cfd` drivers.
 ///
@@ -194,6 +194,86 @@ pub(crate) fn mpi_test_guard() -> std::sync::MutexGuard<'static, ()> {
     MPI_TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Reusable, lifetime-erased storage for a batch of `grass_mpi::SendRecvOp`s.
+///
+/// Every sparse peer exchange in this crate (seam forward exchange and reverse
+/// reductions, porous-solver halo exchanges) builds a short per-peer op list
+/// that borrows step-local send/receive slices, so the list cannot simply live
+/// in a struct field with a concrete lifetime. This store keeps only the list's
+/// heap capacity between calls: [`Self::take`] hands out an empty `Vec` with
+/// any caller lifetime, and [`Self::restore`] clears it and stashes the buffer
+/// again. After the first call has sized it, building the op list performs no
+/// heap allocation.
+///
+/// Lifetime erasure is done without `unsafe`: the vector is cleared, and the
+/// standard library's in-place `collect` reuses the existing buffer because
+/// source and target element types differ only by lifetime (same size and
+/// alignment), so the `map` closure never runs.
+///
+/// The store is always empty between calls; cloning yields an empty store
+/// (capacity is a cache, not state).
+///
+/// ```ignore
+/// let mut ops: Vec<SendRecvOp<'_>> = store.take();
+/// for link in links { ops.push(SendRecvOp { /* borrowed slices */ }); }
+/// comm.sendrecv_batch_f64_into(&mut ops);
+/// store.restore(ops);
+/// ```
+///
+/// Only the op list is recycled; the communicator backend may still allocate
+/// inside `sendrecv_batch_f64_into` (the rsmpi request collection does).
+#[cfg(feature = "mpi-routing")]
+#[derive(Default)]
+pub struct SendRecvOpsStore(Vec<SendRecvOp<'static>>);
+
+#[cfg(feature = "mpi-routing")]
+impl SendRecvOpsStore {
+    /// Take the (empty) op list, retaining its capacity, re-borrowed at the
+    /// caller's lifetime.
+    #[inline]
+    pub fn take<'a>(&mut self) -> Vec<SendRecvOp<'a>> {
+        recycle_send_recv_ops(std::mem::take(&mut self.0))
+    }
+
+    /// Clear `ops` and keep its heap buffer for the next [`Self::take`].
+    #[inline]
+    pub fn restore(&mut self, ops: Vec<SendRecvOp<'_>>) {
+        self.0 = recycle_send_recv_ops(ops);
+    }
+
+    /// Retained op-list capacity (diagnostics and tests).
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+}
+
+#[cfg(feature = "mpi-routing")]
+impl Clone for SendRecvOpsStore {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+#[cfg(feature = "mpi-routing")]
+impl std::fmt::Debug for SendRecvOpsStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SendRecvOpsStore")
+            .field("capacity", &self.0.capacity())
+            .finish()
+    }
+}
+
+/// Recycle the heap allocation of a `SendRecvOp` vector across borrow
+/// lifetimes (clears it first; see [`SendRecvOpsStore`]).
+#[cfg(feature = "mpi-routing")]
+fn recycle_send_recv_ops<'a, 'b>(mut ops: Vec<SendRecvOp<'a>>) -> Vec<SendRecvOp<'b>> {
+    ops.clear();
+    ops.into_iter()
+        .map(|_| -> SendRecvOp<'b> { unreachable!("ops vector was cleared") })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,5 +327,45 @@ mod tests {
         assert_eq!(c1.all_reduce_vec3([1.0, -2.0, 3.0]), [1.0, -2.0, 3.0]);
         c1.barrier();
         c1.finalize();
+    }
+
+    #[cfg(feature = "mpi-routing")]
+    #[test]
+    fn send_recv_ops_store_retains_capacity_across_lifetimes() {
+        let mut store = SendRecvOpsStore::default();
+        let ptr_after_first;
+        {
+            let send = vec![1.0_f64; 4];
+            let mut recv = vec![0.0_f64; 4];
+            let mut ops = store.take();
+            ops.reserve(8);
+            ops.push(SendRecvOp {
+                dest: 1,
+                send_buf: &send,
+                source: 1,
+                recv_buf: &mut recv,
+            });
+            ptr_after_first = ops.as_ptr() as usize;
+            store.restore(ops);
+        }
+        let cap = store.capacity();
+        assert!(cap >= 8, "capacity must be retained, got {cap}");
+        // A second borrow scope gets the very same heap buffer back.
+        let send = vec![2.0_f64; 2];
+        let mut recv = vec![0.0_f64; 2];
+        let mut ops = store.take();
+        assert!(ops.is_empty());
+        assert_eq!(ops.capacity(), cap);
+        assert_eq!(ops.as_ptr() as usize, ptr_after_first);
+        ops.push(SendRecvOp {
+            dest: -1,
+            send_buf: &send,
+            source: -1,
+            recv_buf: &mut recv,
+        });
+        store.restore(ops);
+        assert_eq!(store.capacity(), cap);
+        // Clones start empty.
+        assert_eq!(store.clone().capacity(), 0);
     }
 }
