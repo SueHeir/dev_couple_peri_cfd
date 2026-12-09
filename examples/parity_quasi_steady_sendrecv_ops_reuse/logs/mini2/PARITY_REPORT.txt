@@ -1,0 +1,46 @@
+IDENT bench_qs_default.out (89 lines)
+IDENT bench_qs_mpi-routing.out (89 lines)
+QS_DIGEST np=1 rank=0 case=aa8 step=0 IDENT branch=('c08ca7ba9c5e63fb', 'substeps=400 converged=false diverged=false') main=('c08ca7ba9c5e63fb', 'substeps=400 converged=false diverged=false')
+QS_DIGEST np=1 rank=0 case=aa8 step=1 IDENT branch=('9d62528e871b7b77', 'substeps=400 converged=false diverged=false') main=('9d62528e871b7b77', 'substeps=400 converged=false diverged=false')
+QS_DIGEST np=1 rank=0 case=no_aa step=0 IDENT branch=('e4cda1fd5487871a', 'substeps=400 converged=false diverged=false') main=('e4cda1fd5487871a', 'substeps=400 converged=false diverged=false')
+QS_DIGEST np=1 rank=0 case=no_aa step=1 IDENT branch=('90826f7219fa98d7', 'substeps=400 converged=false diverged=false') main=('90826f7219fa98d7', 'substeps=400 converged=false diverged=false')
+QS_DIGEST np=2 rank=0 case=aa8 step=0 IDENT branch=('3801bebc7438a9e1', 'substeps=400 converged=false diverged=false') main=('3801bebc7438a9e1', 'substeps=400 converged=false diverged=false')
+QS_DIGEST np=2 rank=0 case=aa8 step=1 IDENT branch=('759e49b0cea647ed', 'substeps=400 converged=false diverged=false') main=('759e49b0cea647ed', 'substeps=400 converged=false diverged=false')
+QS_DIGEST np=2 rank=0 case=no_aa step=0 IDENT branch=('4490bd1362bc05c8', 'substeps=400 converged=false diverged=false') main=('4490bd1362bc05c8', 'substeps=400 converged=false diverged=false')
+QS_DIGEST np=2 rank=0 case=no_aa step=1 IDENT branch=('5dfdc535bf7b3bce', 'substeps=400 converged=false diverged=false') main=('5dfdc535bf7b3bce', 'substeps=400 converged=false diverged=false')
+QS_DIGEST np=2 rank=1 case=aa8 step=0 IDENT branch=('2368afef3263416c', 'substeps=400 converged=false diverged=false') main=('2368afef3263416c', 'substeps=400 converged=false diverged=false')
+QS_DIGEST np=2 rank=1 case=aa8 step=1 IDENT branch=('5ce3fa9a1c1c6bce', 'substeps=400 converged=false diverged=false') main=('5ce3fa9a1c1c6bce', 'substeps=400 converged=false diverged=false')
+QS_DIGEST np=2 rank=1 case=no_aa step=0 IDENT branch=('5b47ca80b9e5a8c3', 'substeps=400 converged=false diverged=false') main=('5b47ca80b9e5a8c3', 'substeps=400 converged=false diverged=false')
+QS_DIGEST np=2 rank=1 case=no_aa step=1 IDENT branch=('83412ccc0b957939', 'substeps=400 converged=false diverged=false') main=('83412ccc0b957939', 'substeps=400 converged=false diverged=false')
+QS_DIGEST np=4 rank=0 case=aa8 step=0 IDENT branch=('7169f1d95016df79', 'substeps=400 converged=false diverged=false') main=('7169f1d95016df79', 'substeps=400 converged=false diverged=false')
+QS_DIGEST np=4 rank=0 case=aa8 step=1 IDENT branch=('9826fdcfb6965135', 'substeps=400 converged=false diverged=false') main=('9826fdcfb6965135', 'substeps=400 converged=false diverged=false')
+QS_DIGEST np=4 rank=0 case=no_aa step=0 IDENT branch=('27b80e35e8d5d0d4', 'substeps=400 converged=false diverged=false') main=('27b80e35e8d5d0d4', 'substeps=400 converged=false diverged=false')
+QS_DIGEST np=4 rank=0 case=no_aa step=1 IDENT branch=('3b29ae8ce04c5b9d', 'substeps=400 converged=false diverged=false') main=('3b29ae8ce04c5b9d', 'substeps=400 converged=false diverged=false')
+QS_DIGEST np=4 rank=1 case=aa8 step=0 IDENT branch=('0d9f09209c46cd3e', 'substeps=400 converged=false diverged=false') main=('0d9f09209c46cd3e', 'substeps=400 converged=false diverged=false')
+QS_DIGEST np=4 rank=1 case=aa8 step=1 IDENT branch=('5b37cd0e3e71ddd1', 'substeps=400 converged=false diverged=false') main=('5b37cd0e3e71ddd1', 'substeps=400 converged=false diverged=false')
+QS_DIGEST np=4 rank=1 case=no_aa step=0 IDENT branch=('cfcbadedcdf96693', 'substeps=400 converged=false diverged=false') main=('cfcbadedcdf96693', 'substeps=400 converged=false diverged=false')
+QS_DIGEST np=4 rank=1 case=no_aa step=1 IDENT branch=('1de5a3af91309220', 'substeps=400 converged=false diverged=false') main=('1de5a3af91309220', 'substeps=400 converged=false diverged=false')
+QS_DIGEST np=4 rank=2 case=aa8 step=0 IDENT branch=('951c91d9b503a221', 'substeps=400 converged=false diverged=false') main=('951c91d9b503a221', 'substeps=400 converged=false diverged=false')
+QS_DIGEST np=4 rank=2 case=aa8 step=1 IDENT branch=('a2a951ea97874195', 'substeps=400 converged=false diverged=false') main=('a2a951ea97874195', 'substeps=400 converged=false diverged=false')
+QS_DIGEST np=4 rank=2 case=no_aa step=0 IDENT branch=('dc56de165dc3bacf', 'substeps=400 converged=false diverged=false') main=('dc56de165dc3bacf', 'substeps=400 converged=false diverged=false')
+QS_DIGEST np=4 rank=2 case=no_aa step=1 IDENT branch=('9c33013d1e942a60', 'substeps=400 converged=false diverged=false') main=('9c33013d1e942a60', 'substeps=400 converged=false diverged=false')
+QS_DIGEST np=4 rank=3 case=aa8 step=0 IDENT branch=('5a78c84efe89677c', 'substeps=400 converged=false diverged=false') main=('5a78c84efe89677c', 'substeps=400 converged=false diverged=false')
+QS_DIGEST np=4 rank=3 case=aa8 step=1 IDENT branch=('dafde48af6fd1667', 'substeps=400 converged=false diverged=false') main=('dafde48af6fd1667', 'substeps=400 converged=false diverged=false')
+QS_DIGEST np=4 rank=3 case=no_aa step=0 IDENT branch=('748d324ef7a54764', 'substeps=400 converged=false diverged=false') main=('748d324ef7a54764', 'substeps=400 converged=false diverged=false')
+QS_DIGEST np=4 rank=3 case=no_aa step=1 IDENT branch=('a3eeee2f6126a8ef', 'substeps=400 converged=false diverged=false') main=('a3eeee2f6126a8ef', 'substeps=400 converged=false diverged=false')
+QS_DIGEST identical 28/28
+MPITEST f2_mpi_darcy_diff_precond_and_cell_drag np=1 branch_rc=0 main_rc=0
+MPITEST f2_mpi_darcy_diff_precond_and_cell_drag np=2 branch_rc=0 main_rc=0
+MPITEST f2_mpi_darcy_diff_precond_and_cell_drag np=4 branch_rc=0 main_rc=0
+MPITEST f2_mpi_quasi_steady_advance np=1 branch_rc=0 main_rc=0
+MPITEST f2_mpi_quasi_steady_advance np=2 branch_rc=0 main_rc=0
+MPITEST f2_mpi_quasi_steady_advance np=4 branch_rc=0 main_rc=0
+MPITEST f3_mpi_weiss_smith_flux_and_ltne_dt_diff np=1 branch_rc=0 main_rc=0
+MPITEST f3_mpi_weiss_smith_flux_and_ltne_dt_diff np=2 branch_rc=0 main_rc=0
+MPITEST f3_mpi_weiss_smith_flux_and_ltne_dt_diff np=4 branch_rc=0 main_rc=0
+MPITEST mpi_seam_sendrecv_ops_reuse np=1 branch_rc=0 main_rc=0
+MPITEST mpi_seam_sendrecv_ops_reuse np=2 branch_rc=0 main_rc=0
+MPITEST mpi_seam_sendrecv_ops_reuse np=4 branch_rc=0 main_rc=0
+MPITEST qs_mpi_digest np=1 branch_rc=0 main_rc=0
+MPITEST qs_mpi_digest np=2 branch_rc=0 main_rc=0
+MPITEST qs_mpi_digest np=4 branch_rc=0 main_rc=0

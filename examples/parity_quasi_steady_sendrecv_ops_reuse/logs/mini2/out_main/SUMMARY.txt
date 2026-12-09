@@ -1,0 +1,63 @@
+label=main host=Elizabeths-Mac-Mini-2 arch=arm64-Darwin src=_baseline_main rev=9695587
+BENCH bench_f2_quasi_steady_advance features=default rc=0 lines=      89
+BENCH bench_f2_quasi_steady_advance features=mpi-routing rc=0 lines=      89
+TEST_BUILD rc=0 nbins=       5
+MPITEST f3_mpi_weiss_smith_flux_and_ltne_dt_diff np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.56s;
+MPITEST f3_mpi_weiss_smith_flux_and_ltne_dt_diff np=2 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s;   1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.21s;
+MPITEST f3_mpi_weiss_smith_flux_and_ltne_dt_diff np=4 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.46s;   2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.47s;
+MPITEST f2_mpi_quasi_steady_advance np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.03s;
+MPITEST f2_mpi_quasi_steady_advance np=2 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.12s;
+MPITEST f2_mpi_quasi_steady_advance np=4 rc=0    4 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.98s;
+MPITEST f2_mpi_darcy_diff_precond_and_cell_drag np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s;
+MPITEST f2_mpi_darcy_diff_precond_and_cell_drag np=2 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s;
+MPITEST f2_mpi_darcy_diff_precond_and_cell_drag np=4 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s;   3 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s;
+MPITEST qs_mpi_digest np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s;
+QS_DIGEST np=1 rank=0 case=aa8 step=0 cells=24 substeps=400 converged=false diverged=false digest=c08ca7ba9c5e63fb
+QS_DIGEST np=1 rank=0 case=aa8 step=1 cells=24 substeps=400 converged=false diverged=false digest=9d62528e871b7b77
+QS_DIGEST np=1 rank=0 case=no_aa step=0 cells=24 substeps=400 converged=false diverged=false digest=e4cda1fd5487871a
+QS_DIGEST np=1 rank=0 case=no_aa step=1 cells=24 substeps=400 converged=false diverged=false digest=90826f7219fa98d7
+MPITEST qs_mpi_digest np=2 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s;
+QS_DIGEST np=2 rank=0 case=aa8 step=0 cells=12 substeps=400 converged=false diverged=false digest=3801bebc7438a9e1
+QS_DIGEST np=2 rank=0 case=aa8 step=1 cells=12 substeps=400 converged=false diverged=false digest=759e49b0cea647ed
+QS_DIGEST np=2 rank=0 case=no_aa step=0 cells=12 substeps=400 converged=false diverged=false digest=4490bd1362bc05c8
+QS_DIGEST np=2 rank=0 case=no_aa step=1 cells=12 substeps=400 converged=false diverged=false digest=5dfdc535bf7b3bce
+QS_DIGEST np=2 rank=1 case=aa8 step=0 cells=12 substeps=400 converged=false diverged=false digest=2368afef3263416c
+QS_DIGEST np=2 rank=1 case=aa8 step=1 cells=12 substeps=400 converged=false diverged=false digest=5ce3fa9a1c1c6bce
+QS_DIGEST np=2 rank=1 case=no_aa step=0 cells=12 substeps=400 converged=false diverged=false digest=5b47ca80b9e5a8c3
+QS_DIGEST np=2 rank=1 case=no_aa step=1 cells=12 substeps=400 converged=false diverged=false digest=83412ccc0b957939
+MPITEST qs_mpi_digest np=4 rc=0    4 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s;
+QS_DIGEST np=4 rank=0 case=aa8 step=0 cells=6 substeps=400 converged=false diverged=false digest=7169f1d95016df79
+QS_DIGEST np=4 rank=0 case=aa8 step=1 cells=6 substeps=400 converged=false diverged=false digest=9826fdcfb6965135
+QS_DIGEST np=4 rank=0 case=no_aa step=0 cells=6 substeps=400 converged=false diverged=false digest=27b80e35e8d5d0d4
+QS_DIGEST np=4 rank=0 case=no_aa step=1 cells=6 substeps=400 converged=false diverged=false digest=3b29ae8ce04c5b9d
+QS_DIGEST np=4 rank=1 case=aa8 step=0 cells=6 substeps=400 converged=false diverged=false digest=0d9f09209c46cd3e
+QS_DIGEST np=4 rank=1 case=aa8 step=1 cells=6 substeps=400 converged=false diverged=false digest=5b37cd0e3e71ddd1
+QS_DIGEST np=4 rank=1 case=no_aa step=0 cells=6 substeps=400 converged=false diverged=false digest=cfcbadedcdf96693
+QS_DIGEST np=4 rank=1 case=no_aa step=1 cells=6 substeps=400 converged=false diverged=false digest=1de5a3af91309220
+QS_DIGEST np=4 rank=2 case=aa8 step=0 cells=6 substeps=400 converged=false diverged=false digest=951c91d9b503a221
+QS_DIGEST np=4 rank=2 case=aa8 step=1 cells=6 substeps=400 converged=false diverged=false digest=a2a951ea97874195
+QS_DIGEST np=4 rank=2 case=no_aa step=0 cells=6 substeps=400 converged=false diverged=false digest=dc56de165dc3bacf
+QS_DIGEST np=4 rank=2 case=no_aa step=1 cells=6 substeps=400 converged=false diverged=false digest=9c33013d1e942a60
+QS_DIGEST np=4 rank=3 case=aa8 step=0 cells=6 substeps=400 converged=false diverged=false digest=5a78c84efe89677c
+QS_DIGEST np=4 rank=3 case=aa8 step=1 cells=6 substeps=400 converged=false diverged=false digest=dafde48af6fd1667
+QS_DIGEST np=4 rank=3 case=no_aa step=0 cells=6 substeps=400 converged=false diverged=false digest=748d324ef7a54764
+QS_DIGEST np=4 rank=3 case=no_aa step=1 cells=6 substeps=400 converged=false diverged=false digest=a3eeee2f6126a8ef
+MPITEST mpi_seam_sendrecv_ops_reuse np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s;
+GRASS_FINDING np=1: MpiCommBackend allocs in one seam step (sync+forward+3 reverse), summed over ranks = 0
+HALO np=1 rank0 stride=10 links=0: old fresh-Vec pattern allocs/5 calls = 0; recycled = 0; backend allocs per batch = 0
+HALO np=1 rank0 stride=3 links=0: old fresh-Vec pattern allocs/5 calls = 0; recycled = 0; backend allocs per batch = 0
+HALO np=1 rank0 stride=4 links=0: old fresh-Vec pattern allocs/5 calls = 0; recycled = 0; backend allocs per batch = 0
+SEAM_OPS_REUSE np=1: peri_cfd-side allocs after warm-up = 0 (seam 5 steps x 2 layouts, halo 5 calls x strides 3/10/4)
+MPITEST mpi_seam_sendrecv_ops_reuse np=2 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s;
+GRASS_FINDING np=2: MpiCommBackend allocs in one seam step (sync+forward+3 reverse), summed over ranks = 60
+HALO np=2 rank0 stride=10 links=1: old fresh-Vec pattern allocs/5 calls = 5; recycled = 0; backend allocs per batch = 5
+HALO np=2 rank0 stride=3 links=1: old fresh-Vec pattern allocs/5 calls = 5; recycled = 0; backend allocs per batch = 5
+HALO np=2 rank0 stride=4 links=1: old fresh-Vec pattern allocs/5 calls = 5; recycled = 0; backend allocs per batch = 5
+SEAM_OPS_REUSE np=2: peri_cfd-side allocs after warm-up = 0 (seam 5 steps x 2 layouts, halo 5 calls x strides 3/10/4)
+MPITEST mpi_seam_sendrecv_ops_reuse np=4 rc=0    4 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s;
+GRASS_FINDING np=4: MpiCommBackend allocs in one seam step (sync+forward+3 reverse), summed over ranks = 120
+HALO np=4 rank0 stride=10 links=2: old fresh-Vec pattern allocs/5 calls = 5; recycled = 0; backend allocs per batch = 5
+HALO np=4 rank0 stride=3 links=2: old fresh-Vec pattern allocs/5 calls = 5; recycled = 0; backend allocs per batch = 5
+HALO np=4 rank0 stride=4 links=2: old fresh-Vec pattern allocs/5 calls = 5; recycled = 0; backend allocs per batch = 5
+SEAM_OPS_REUSE np=4: peri_cfd-side allocs after warm-up = 0 (seam 5 steps x 2 layouts, halo 5 calls x strides 3/10/4)
+DONE

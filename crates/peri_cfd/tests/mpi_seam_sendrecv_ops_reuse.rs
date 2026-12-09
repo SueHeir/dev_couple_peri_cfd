@@ -26,6 +26,17 @@
 //! 3. **Sensitivity control**: the previous `Vec::with_capacity` pattern
 //!    allocates at least once per call when the rank has halo links, so a
 //!    zero count above is not a blind counter.
+//! 4. **Quasi-steady halo batches** (`peri_cfd::quasi_steady`): the production
+//!    helper [`peri_cfd::mpi_util::halo_sendrecv_batch`] that both
+//!    `QuasiSteadySoaBuffers` exchanges now call (Peclet-cutoff pressure halo,
+//!    stride 1; Darcy pressure-smoother conductance halo, stride 3) makes zero
+//!    allocations after warm-up, and ghost cells receive the analytic value.
+//! 5. **Quasi-steady wiring**: a live `advance_subapp_quasi_steady` run with
+//!    the Peclet cutoff and the partitioned pressure smoother switched on
+//!    leaves the production `QuasiSteadySoaBuffers::halo_ops` store holding
+//!    capacity for at least one op per halo link on every rank that has links,
+//!    and that capacity is unchanged by further pseudo-time steps (the batches
+//!    really go through the recycled store, and it does not regrow).
 //!
 //! Run with:
 //! `mpirun --oversubscribe -np 4 <test-bin> --nocapture`
@@ -33,9 +44,21 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use field_core::{FvMesh, UniformMesh, UniformMeshConfig};
+use std::any::TypeId;
+
+use cfd_boundary::{BoundaryRegistry, PressureOutlet, SlipWall, StructuredBoundaryPlugin};
+use cfd_eos::{Eos, IdealGas};
+use cfd_riemann::Hllc;
+use cfd_solver::{CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin};
+use cfd_state::{CfdState, PrimVar};
+use field_core::{
+    BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, MeshScheduleSet, UniformMesh,
+    UniformMeshConfig, Vec3,
+};
+use grass_app::prelude::*;
 use grass_mpi::{get_mpi_world, CommBackend, MpiCommBackend, SendRecvOp};
-use peri_cfd::mpi_util::SendRecvOpsStore;
+use grass_multi::{MultiAppExt, SubApps};
+use peri_cfd::mpi_util::{halo_sendrecv_batch, SendRecvOpsStore};
 use peri_cfd::prelude::*;
 
 // ── Counting allocator ───────────────────────────────────────────────────────
@@ -492,6 +515,277 @@ fn run_halo(
     (n_old, n_backend, plan.links.len())
 }
 
+// ── 4. Quasi-steady halo batches (production helper) ─────────────────────────
+
+/// Zero-allocation check of the production [`halo_sendrecv_batch`] at the two
+/// strides `peri_cfd::quasi_steady` uses. Returns the link count.
+fn run_quasi_steady_halo(
+    comm: &MpiCommBackend,
+    counted: &StaticUncounted,
+    mesh: &UniformMesh,
+    stride: usize,
+) -> usize {
+    let rank = comm.rank();
+    let size = comm.size();
+    let plan = mesh.halo_plan();
+    let total_send: usize = plan.links.iter().map(|l| l.send_cells.len()).sum();
+    let total_recv: usize = plan.links.iter().map(|l| l.recv_cells.len()).sum();
+    let mut send = vec![0.0; total_send * stride];
+    let mut recv = vec![0.0; total_recv * stride];
+    let mut cursor = 0;
+    for link in &plan.links {
+        for &c in &link.send_cells {
+            let x = mesh.cell_centroid(c);
+            for m in 0..stride {
+                send[cursor + m] = cell_value(x, m);
+            }
+            cursor += stride;
+        }
+    }
+
+    let mut store = SendRecvOpsStore::default();
+    halo_sendrecv_batch(counted, &plan.links, &mut store, stride, &send, &mut recv); // warm-up
+    comm.barrier();
+    let n_alloc = count_allocs(|| {
+        for _ in 0..5 {
+            halo_sendrecv_batch(counted, &plan.links, &mut store, stride, &send, &mut recv);
+        }
+    });
+    assert_eq!(
+        n_alloc, 0,
+        "rank {rank}/{size} stride {stride}: quasi-steady halo_sendrecv_batch allocated \
+         {n_alloc} times in 5 warm calls"
+    );
+    assert!(store.capacity() >= plan.links.len());
+
+    let mut rcursor = 0;
+    for link in &plan.links {
+        for &c in &link.recv_cells {
+            let x = mesh.cell_centroid(c);
+            for m in 0..stride {
+                let want = cell_value(x, m);
+                let got = recv[rcursor + m];
+                assert!(
+                    (got - want).abs() <= 1e-14 * want.abs().max(1.0),
+                    "rank {rank}/{size} qs stride {stride} ghost {c} m={m}: got {got}, want {want}"
+                );
+            }
+            rcursor += stride;
+        }
+    }
+    plan.links.len()
+}
+
+// ── 5. Quasi-steady wiring: live advance through the production systems ──────
+
+fn build_quasi_steady_app(cfg_mesh: UniformMeshConfig, pts: Vec<PeriPoint>, k: f64) -> App {
+    let (p_in, p_out, t0, mu) = (400.0, 334.0, 300.0, 1.85e-5);
+    let lx = cfg_mesh.bounds_hi[0] - cfg_mesh.bounds_lo[0];
+    let (x0, x1) = (0.25 * lx, 0.75 * lx);
+    let g_init = (p_in * p_in - p_out * p_out) * k / (2.0 * R_GAS * t0 * (x1 - x0) * mu);
+    let laws = vec![
+        PermeabilityLaw::Constant {
+            permeability: k,
+            forchheimer: 0.0,
+        };
+        pts.len()
+    ];
+
+    let mut bcs = BoundaryRegistry::default();
+    bcs.set(BoundarySide::XLo, PressureInlet { p: p_in, t: t0 });
+    bcs.set(BoundarySide::XHi, PressureOutlet { p: p_out });
+    for side in [
+        BoundarySide::YLo,
+        BoundarySide::YHi,
+        BoundarySide::ZLo,
+        BoundarySide::ZHi,
+    ] {
+        bcs.set(side, SlipWall);
+    }
+    let init_gas = move |x: Vec3| {
+        let s = ((x[0] - x0) / (x1 - x0)).clamp(0.0, 1.0);
+        let p_x = p_in + s * (p_out - p_in);
+        let rho_x = p_x / (R_GAS * t0);
+        IdealGas::air().prim_to_cons(&PrimVar::new(rho_x, g_init / rho_x, 0.0, 0.0, p_x, t0))
+    };
+
+    let mut cfd = App::new();
+    cfd.add_plugins(FieldDefaultPlugins { mesh: cfg_mesh })
+        .add_plugins(CfdStatePlugin::new(init_gas))
+        .add_plugins(IdealGasPlugin)
+        .add_plugins(PorosityPlugin::pure_gas())
+        .add_plugins(StructuredBoundaryPlugin::<UniformMesh>::new(bcs))
+        .add_plugins(IntegratorPlugin::rk3())
+        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+            cfl: 0.4,
+            fixed_dt: None,
+            viscous: false,
+        }))
+        .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
+        .add_plugins(DarcyForchheimerPlugin::per_point(
+            DragConfig {
+                viscosity: mu,
+                integration: DragIntegration::Explicit,
+                ..Default::default()
+            },
+            laws,
+        ))
+        .add_plugins(QuasiSteadyAdvancePlugin::<UniformMesh>::new())
+        .add_plugins(PointImplicitDragPrecondPlugin::<UniformMesh>::from_deposited());
+    cfd.add_resource(PorosityConfig {
+        kernel: DepositionKernel::QuadraticBSpline,
+        wrap: BoundaryWrap::NONE,
+        eps_min: 1e-6,
+    });
+    cfd.add_resource(PeriPointSet { points: pts });
+    cfd.add_resource(InterpolatedGasField::default());
+    cfd.add_resource(DepositionStats::default());
+    cfd.add_resource(PorosityRateTracker::default());
+    cfd.add_update_system(deposit_points_system, MeshScheduleSet::PreHalo);
+
+    let mut parent = App::new();
+    parent.add_subapp("cfd", cfd);
+    parent
+}
+
+fn configure_quasi_steady_grid(parent: &mut App, cfg_mesh: &UniformMeshConfig, comm: &dyn CommBackend) {
+    let subs_cell = parent.resource_cell(TypeId::of::<SubApps>()).unwrap();
+    let mut subs_b = subs_cell.borrow_mut();
+    let subs = subs_b.downcast_mut::<SubApps>().unwrap();
+    subs.prepare("cfd");
+    let part = subs.find("cfd").unwrap();
+    let global = GlobalUniformGrid::from_mesh_config(cfg_mesh);
+    let mesh_c = part.resource_cell(TypeId::of::<UniformMesh>()).unwrap();
+    let reg_c = part.resource_cell(TypeId::of::<FieldRegistry>()).unwrap();
+    let pts_c = part.resource_cell(TypeId::of::<PeriPointSet>()).unwrap();
+    let cfg_c = part.resource_cell(TypeId::of::<PorosityConfig>()).unwrap();
+    let bufs_c = part
+        .resource_cell(TypeId::of::<MpiCouplingBuffers>())
+        .unwrap();
+    let mesh = mesh_c.borrow();
+    let mesh = mesh.downcast_ref::<UniformMesh>().unwrap();
+    let reg = reg_c.borrow();
+    let reg = reg.downcast_ref::<FieldRegistry>().unwrap();
+    let pts = pts_c.borrow();
+    let pts = pts.downcast_ref::<PeriPointSet>().unwrap();
+    let pcfg = *cfg_c.borrow().downcast_ref::<PorosityConfig>().unwrap();
+    let mut por = reg.expect_mut::<PorosityField>("PorosityField");
+    let mut state = reg.expect_mut::<CfdState>("CfdState");
+    let mut bufs_b = bufs_c.borrow_mut();
+    let bufs = bufs_b.downcast_mut::<MpiCouplingBuffers>().unwrap();
+    bufs.set_global_grid(global.clone());
+    bufs.configure_subdomain(mesh, &global, pcfg);
+    bufs.sync_points(comm, &pts.points);
+    deposit_solid_fraction_global(mesh, &global, bufs.global_points(), &mut por, pcfg);
+    for c in 0..mesh.n_cells_total() {
+        state.u[c] = state.u[c] * por.eps[c];
+    }
+}
+
+/// Production `QuasiSteadySoaBuffers::halo_ops` capacity and the rank's halo
+/// link count.
+fn quasi_steady_store_state(parent: &App) -> (usize, usize) {
+    let subs_cell = parent.resource_cell(TypeId::of::<SubApps>()).unwrap();
+    let subs_b = subs_cell.borrow();
+    let subs = subs_b.downcast_ref::<SubApps>().unwrap();
+    let part = subs.find("cfd").unwrap();
+    let bufs_c = part
+        .resource_cell(TypeId::of::<QuasiSteadySoaBuffers>())
+        .unwrap();
+    let bufs_b = bufs_c.borrow();
+    let bufs = bufs_b.downcast_ref::<QuasiSteadySoaBuffers>().unwrap();
+    let mesh_c = part.resource_cell(TypeId::of::<UniformMesh>()).unwrap();
+    let mesh_b = mesh_c.borrow();
+    let mesh = mesh_b.downcast_ref::<UniformMesh>().unwrap();
+    (bufs.halo_ops.capacity(), mesh.halo_plan().links.len())
+}
+
+/// Returns `(links, store capacity)` on this rank after a live quasi-steady run.
+fn run_quasi_steady_wiring(comm: &MpiCommBackend) -> (usize, usize) {
+    let rank = comm.rank();
+    let size = comm.size();
+    let (nx, lx, ly, lz, phi, k) = (24usize, 0.048, 0.005, 0.005, 0.15, 5.0e-10);
+    let dx = lx / nx as f64;
+    let cfg_mesh = UniformMeshConfig {
+        nx,
+        ny: 1,
+        nz: 1,
+        ng: 1,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [lx, ly, lz],
+        ..Default::default()
+    };
+    let all_pts: Vec<PeriPoint> = (0..nx)
+        .map(|i| (i as f64 + 0.5) * dx)
+        .filter(|&xc| xc >= 0.25 * lx && xc <= 0.75 * lx)
+        .enumerate()
+        .map(|(id, xc)| PeriPoint {
+            id: id as u64,
+            pos: [xc, 0.5 * ly, 0.5 * lz],
+            vel: [0.0; 3],
+            volume: phi * dx * ly * lz,
+        })
+        .collect();
+    let local_pts: Vec<PeriPoint> = all_pts
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i % size as usize == rank as usize)
+        .map(|(_, &p)| p)
+        .collect();
+
+    let cfg = QuasiSteadyConfig {
+        mode: PorousFlowAdvanceMode::QuasiSteady,
+        preconditioning: LowMachPrecond::WeissSmith(WeissSmithPrecondConfig {
+            min_mach: 1e-3,
+            cfl_pseudo: Some(0.8),
+            local_time_stepping: true,
+            max_local_dt_ratio: 4.0,
+            anderson_depth: 0,
+            darcy_peclet_cutoff: true,
+            darcy_pressure_smoother_cfl: 50.0,
+            ..Default::default()
+        }),
+        max_substeps: 20,
+        min_substeps: 20,
+        check_interval: 20,
+        consecutive_checks: 2,
+        rel_residual_tol: 1e-12,
+        abs_residual_tol: 1e-14,
+        state_change_tol: 1e-14,
+        ..Default::default()
+    };
+
+    let mut parent = build_quasi_steady_app(cfg_mesh.clone(), local_pts, k);
+    configure_quasi_steady_grid(&mut parent, &cfg_mesh, comm);
+    let advance = |parent: &mut App| {
+        let subs_cell = parent.resource_cell(TypeId::of::<SubApps>()).unwrap();
+        let mut subs_b = subs_cell.borrow_mut();
+        let subs = subs_b.downcast_mut::<SubApps>().unwrap();
+        advance_subapp_quasi_steady(subs, "cfd", 1.0, &cfg)
+    };
+    let rep1 = advance(&mut parent);
+    assert!(!rep1.diverged, "rank {rank}/{size} quasi-steady wiring run diverged: {rep1:?}");
+    let (cap1, links) = quasi_steady_store_state(&parent);
+    let rep2 = advance(&mut parent);
+    assert!(!rep2.diverged, "rank {rank}/{size} quasi-steady wiring run diverged: {rep2:?}");
+    let (cap2, _) = quasi_steady_store_state(&parent);
+
+    if links > 0 {
+        assert!(
+            cap1 >= links,
+            "rank {rank}/{size}: QuasiSteadySoaBuffers::halo_ops capacity {cap1} < {links} \
+             links, so the quasi-steady halo batches did not go through the recycled store"
+        );
+    } else {
+        assert_eq!(cap1, 0, "rank {rank}/{size}: no links, store should be untouched");
+    }
+    assert_eq!(
+        cap1, cap2,
+        "rank {rank}/{size}: QuasiSteadySoaBuffers::halo_ops regrew across a second advance"
+    );
+    (links, cap2)
+}
+
 #[test]
 fn mpi_seam_and_porous_halo_sendrecv_ops_allocation_free_after_warmup() {
     let comm: &'static MpiCommBackend = Box::leak(Box::new(MpiCommBackend::new(get_mpi_world())));
@@ -531,6 +825,19 @@ fn mpi_seam_and_porous_halo_sendrecv_ops_allocation_free_after_warmup() {
         halo_report.push((stride, run_halo(comm, &counted, &sub_mesh, stride)));
     }
 
+    let mut qs_links = 0usize;
+    for stride in [1usize, 3] {
+        qs_links = run_quasi_steady_halo(comm, &counted, &sub_mesh, stride);
+    }
+    let (wire_links, wire_cap) = run_quasi_steady_wiring(comm);
+    let ranks_with_links = comm.all_reduce_sum_f64(if wire_links > 0 { 1.0 } else { 0.0 });
+    if size > 1 {
+        assert!(
+            ranks_with_links >= 1.0,
+            "np={size}: no rank had a halo link in the quasi-steady wiring run"
+        );
+    }
+
     let backend_seam_g = comm.all_reduce_sum_f64(backend_seam as f64);
     if rank == 0 {
         println!(
@@ -540,6 +847,12 @@ fn mpi_seam_and_porous_halo_sendrecv_ops_allocation_free_after_warmup() {
         println!(
             "GRASS_FINDING np={size}: MpiCommBackend allocs in one seam step \
              (sync+forward+3 reverse), summed over ranks = {backend_seam_g}"
+        );
+        println!(
+            "QUASI_STEADY_OPS_REUSE np={size}: peri_cfd-side allocs after warm-up = 0 \
+             (halo_sendrecv_batch 5 calls x strides 1/3, rank0 links={qs_links}); \
+             live advance rank0 links={wire_links} halo_ops capacity={wire_cap} \
+             (stable over a second advance); ranks with links={ranks_with_links}"
         );
         for (stride, (n_old, n_backend, n_links)) in &halo_report {
             println!(

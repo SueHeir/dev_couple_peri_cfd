@@ -731,6 +731,11 @@ pub struct QuasiSteadySoaBuffers {
     pub dps_halo_send: Vec<f64>,
     #[cfg(feature = "mpi-routing")]
     pub dps_halo_recv: Vec<f64>,
+    /// Recycled `SendRecvOp` list for the two cell-halo batches above
+    /// (Peclet-cutoff pressure halo and smoother conductance halo), so the
+    /// op list is not reallocated on every pseudo-time stage.
+    #[cfg(feature = "mpi-routing")]
+    pub halo_ops: crate::mpi_util::SendRecvOpsStore,
     #[cfg(feature = "mpi-routing")]
     pub dps_line_y: Vec<f64>,
     #[cfg(feature = "mpi-routing")]
@@ -1293,24 +1298,14 @@ pub fn precond_cfl_system<M: FvMesh>(
                 }
                 {
                     let bufs_split = &mut *bufs;
-                    let mut ops = Vec::with_capacity(plan.links.len());
-                    let mut send_rest = bufs_split.dps_halo_send.as_slice();
-                    let mut recv_rest = bufs_split.dps_halo_recv.as_mut_slice();
-                    for link in &plan.links {
-                        let s_len = link.send_cells.len();
-                        let r_len = link.recv_cells.len();
-                        let (s_seg, s_tail) = send_rest.split_at(s_len);
-                        let (r_seg, r_tail) = recv_rest.split_at_mut(r_len);
-                        send_rest = s_tail;
-                        recv_rest = r_tail;
-                        ops.push(SendRecvOp {
-                            dest: if s_len > 0 { link.rank } else { -1 },
-                            send_buf: s_seg,
-                            source: if r_len > 0 { link.rank } else { -1 },
-                            recv_buf: r_seg,
-                        });
-                    }
-                    comm_res.0.sendrecv_batch_f64_into(&mut ops);
+                    crate::mpi_util::halo_sendrecv_batch(
+                        &*comm_res.0,
+                        &plan.links,
+                        &mut bufs_split.halo_ops,
+                        1,
+                        &bufs_split.dps_halo_send,
+                        &mut bufs_split.dps_halo_recv,
+                    );
                 }
                 let mut rcursor = 0usize;
                 for link in &plan.links {
@@ -1989,26 +1984,14 @@ pub fn darcy_pressure_smoother_pre_update_system<M: StructuredMesh>(
                     cursor += STRIDE;
                 }
             }
-            {
-                let mut ops = Vec::with_capacity(plan.links.len());
-                let mut send_rest = bufs.dps_halo_send.as_slice();
-                let mut recv_rest = bufs.dps_halo_recv.as_mut_slice();
-                for link in &plan.links {
-                    let s_len = link.send_cells.len() * STRIDE;
-                    let r_len = link.recv_cells.len() * STRIDE;
-                    let (s_seg, s_tail) = send_rest.split_at(s_len);
-                    let (r_seg, r_tail) = recv_rest.split_at_mut(r_len);
-                    send_rest = s_tail;
-                    recv_rest = r_tail;
-                    ops.push(SendRecvOp {
-                        dest: if s_len > 0 { link.rank } else { -1 },
-                        send_buf: s_seg,
-                        source: if r_len > 0 { link.rank } else { -1 },
-                        recv_buf: r_seg,
-                    });
-                }
-                comm_res.0.sendrecv_batch_f64_into(&mut ops);
-            }
+            crate::mpi_util::halo_sendrecv_batch(
+                &*comm_res.0,
+                &plan.links,
+                &mut bufs.halo_ops,
+                STRIDE,
+                &bufs.dps_halo_send,
+                &mut bufs.dps_halo_recv,
+            );
             let mut rcursor = 0usize;
             for link in &plan.links {
                 for &c in &link.recv_cells {
