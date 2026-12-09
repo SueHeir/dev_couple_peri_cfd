@@ -281,11 +281,12 @@ pub struct WeissSmithPrecondConfig {
     /// Measured stability (1-D channel, `M_cut = 1e-3`, 2026-12-09): stable
     /// for `ω ∈ [0.05, 1]` at `p_out = 10 kPa` and `ω = 0.5` at 3 kPa; not
     /// yet stable at `p_out <= 1000 Pa` (use
-    /// [`Self::plenum_half_cell_step`] there). Use it together with
-    /// [`Self::darcy_beta_gas_carry`]: without the carry the 10 kPa channel
-    /// gets 0/4 macro steps with the path step, at a final residual near
-    /// `2e-3` after 180 000 substeps, worse than the `4e-6` plateau with no
-    /// correction (measured on the Macs, 2026-12-09).
+    /// [`Self::plenum_half_cell_step`] there). Without
+    /// [`Self::darcy_beta_gas_carry`] the path step alone takes the 10 kPa
+    /// channel from 0/4 (no correction) to 4/4 at `ω = 0.05`,
+    /// `plenum_correction_interval >= 20`. Per-stage steps or `ω >= 0.2`
+    /// oscillate there, so [`Self::assert_plenum_correction_stable`] rejects
+    /// them (measured on the Macs, 2026-12-09).
     pub plenum_pressure_correction: f64,
     /// Cadence of the plenum correction (only read when
     /// `plenum_pressure_correction > 0`).
@@ -302,6 +303,49 @@ pub struct WeissSmithPrecondConfig {
     /// `G`, instead of the path profile and path conductance. Kept so the
     /// two can be compared with the same command.
     pub plenum_half_cell_step: bool,
+}
+
+/// Largest plenum relaxation `ω` accepted without
+/// [`WeissSmithPrecondConfig::darcy_beta_gas_carry`] (see
+/// [`WeissSmithPrecondConfig::assert_plenum_correction_stable`]).
+pub const PLENUM_NO_CARRY_MAX_OMEGA: f64 = 0.05;
+/// Smallest plenum correction window `K` accepted without
+/// [`WeissSmithPrecondConfig::darcy_beta_gas_carry`].
+pub const PLENUM_NO_CARRY_MIN_INTERVAL: usize = 20;
+
+impl WeissSmithPrecondConfig {
+    /// Reject a plenum correction configuration that is measured to be
+    /// unstable: `plenum_pressure_correction > 0` without
+    /// `darcy_beta_gas_carry` needs `ω <= PLENUM_NO_CARRY_MAX_OMEGA` (0.05)
+    /// and a windowed step `plenum_correction_interval >=
+    /// PLENUM_NO_CARRY_MIN_INTERVAL` (20).
+    ///
+    /// Why: without the carry the plenum gas keeps `β² ≈ M_cut²`, so its
+    /// pseudo-acoustic speed `β c` is of the order of the flow speed and the
+    /// plenum sloshes on a pseudo-timescale comparable to the whole substep
+    /// budget. A per-stage step (`K = 0`) or a large `ω` feeds that sloshing
+    /// back through the instantaneous `Ṁ_w` and the plenum pressure
+    /// oscillates by several kPa (measured on the 10 kPa channel, 2026-12-09:
+    /// 0/4 for `ω ∈ {0.2, 0.5}` at `K ∈ {0, 20, 200, 1000}` and for
+    /// `ω = 0.05, K = 0`; 4/4 for `ω = 0.05, K ∈ {20, 200, 1000}`).
+    ///
+    /// # Panics
+    /// If the plenum correction is enabled outside that envelope.
+    pub fn assert_plenum_correction_stable(&self) {
+        let omega = self.plenum_pressure_correction;
+        if omega > 0.0 && self.darcy_peclet_cutoff && !self.darcy_beta_gas_carry {
+            assert!(
+                omega <= PLENUM_NO_CARRY_MAX_OMEGA
+                    && self.plenum_correction_interval >= PLENUM_NO_CARRY_MIN_INTERVAL,
+                "WeissSmithPrecondConfig: plenum_pressure_correction = {omega} with \
+                 plenum_correction_interval = {} and darcy_beta_gas_carry = false is \
+                 unstable; without the carry use omega <= {PLENUM_NO_CARRY_MAX_OMEGA} and \
+                 plenum_correction_interval >= {PLENUM_NO_CARRY_MIN_INTERVAL}, or enable \
+                 darcy_beta_gas_carry",
+                self.plenum_correction_interval
+            );
+        }
+    }
 }
 
 impl Default for WeissSmithPrecondConfig {
@@ -4524,6 +4568,9 @@ fn advance_host<H: CfdAdvanceHost>(
         cfg.max_substeps > 0,
         "QuasiSteadyConfig::max_substeps must be >= 1"
     );
+    if let LowMachPrecond::WeissSmith(ws) = cfg.preconditioning {
+        ws.assert_plenum_correction_stable();
+    }
 
     let has_bufs = host.with_res::<QuasiSteadySoaBuffers, bool>(|_| true).unwrap_or(false);
     if matches!(cfg.mode, PorousFlowAdvanceMode::DualTime { .. }) {

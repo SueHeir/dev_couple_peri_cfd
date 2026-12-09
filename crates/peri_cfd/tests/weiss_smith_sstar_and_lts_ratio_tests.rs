@@ -659,7 +659,9 @@ fn run_plenum_case_with(
     let n = summarize("plenum", p_out, &reps);
     let bufs = app.get_resource_ref::<QuasiSteadySoaBuffers>().unwrap();
     assert!(bufs.plenum_n_cells > 0 && bufs.plenum_conductance > 0.0, "plenum inactive");
-    assert!(bufs.last_carried_beta_sq > 0.0, "Darcy beta not carried");
+    if ws.darcy_beta_gas_carry {
+        assert!(bufs.last_carried_beta_sq > 0.0, "Darcy beta not carried");
+    }
     drop(bufs);
     if check_darcy_balance {
         assert_plenum_filled(&app, &spec);
@@ -747,6 +749,93 @@ fn small_cutoff_plenum_p10000_path_step_fills_plenum_half_cell_step_does_not() {
         "half-cell step unexpectedly at balance after {n_sub} substeps: ratio {r_half:.3}, mismatch {m_half:.3e}"
     );
     assert!(p_path > p_half, "path plenum {p_path:.3} not above half-cell plenum {p_half:.3}");
+}
+
+/// Path step without the carried Darcy β² (`darcy_beta_gas_carry = false`,
+/// so the plenum gas keeps `β² ≈ M_cut²`), at the setting accepted by
+/// `WeissSmithPrecondConfig::assert_plenum_correction_stable` without the
+/// carry: `ω = 0.05`, window `K = 20`.
+fn plenum_ws_path_no_carry() -> WeissSmithPrecondConfig {
+    WeissSmithPrecondConfig {
+        darcy_beta_gas_carry: false,
+        plenum_pressure_correction: 0.05,
+        plenum_correction_interval: 20,
+        ..plenum_ws()
+    }
+}
+
+/// The 10 kPa rung with the series path conductance as the *only* change
+/// against the 0/4 baseline: no carried Darcy β² (see
+/// [`small_cutoff_plenum_p10000_without_carry_needs_path_conductance`] for
+/// the same configuration without the correction and with the half-cell
+/// denominator). Every macro step meets `abs_residual_tol = 1e-7` within
+/// 180 000 substeps, the plenum is at the Darcy balance after every macro
+/// step (the unchanged `[0.85, 1.25]` ratio band and 5 % mass-flux band of
+/// [`assert_plenum_filled`]), and the path conductance agrees with the
+/// measured `ṁ / (p_up - p_out)` within `[0.8, 1.25]`. Measured on the Macs
+/// (2026-12-09): 4/4, substeps `[92 610, 1 390, 2 470, 2 180]`, ratio 1.016,
+/// mismatch 0.46-0.58 %, `G_path / G_meas = 0.93`.
+#[test]
+fn small_cutoff_plenum_p10000_path_step_without_carry_4_of_4_at_darcy_balance() {
+    let p_out = 10_000.0;
+    let (n, bal, app) = run_plenum_case_with(p_out, plenum_ws_path_no_carry(), true);
+    let spec = ladder_spec(p_out, true);
+    let (_, _, p_up, _, m_dn) = measure_plenum_balance(&app, &spec);
+    let g_meas = m_dn * LY * LZ / (p_up - p_out);
+    let bufs = app.get_resource_ref::<QuasiSteadySoaBuffers>().unwrap();
+    let g = bufs.plenum_conductance;
+    eprintln!(
+        "[path-nocarry] converged={n}/4 balance={bal:?} G_path={g:.4e} G_half={:.4e} G_meas={g_meas:.4e} carried_b2={:e}",
+        bufs.plenum_half_cell_conductance, bufs.last_carried_beta_sq
+    );
+    assert_eq!(bufs.last_carried_beta_sq, 0.0, "Darcy beta carried");
+    assert_eq!(n, 4, "p_out=10000 path step without carry converged {n}/4");
+    for (step, &(ratio, m_rel)) in bal.iter().enumerate() {
+        assert!(
+            (0.85..=1.25).contains(&ratio) && m_rel < 0.05,
+            "step {step}: darcy ratio {ratio:.3}, mass-flux mismatch {m_rel:.3e}"
+        );
+    }
+    assert!((0.8..=1.25).contains(&(g / g_meas)), "G_path / G_meas = {:.3}", g / g_meas);
+}
+
+/// Controls for [`small_cutoff_plenum_p10000_path_step_without_carry_4_of_4_at_darcy_balance`]
+/// (same command, carry off): with no plenum correction, and with the same
+/// `ω = 0.05`, `K = 20` step but the earlier half-cell denominator
+/// (`plenum_half_cell_step = true`), the 10 kPa rung does not converge 4/4.
+/// So the 4/4 there is due to the path conductance, not to the carry, the
+/// window or the step profile alone. Measured on the Macs (2026-12-09): see
+/// `examples/VERIFICATION.md`.
+#[test]
+fn small_cutoff_plenum_p10000_without_carry_needs_path_conductance() {
+    let spec = ladder_spec(10_000.0, true);
+    let none = WeissSmithPrecondConfig {
+        plenum_pressure_correction: 0.0,
+        ..plenum_ws_path_no_carry()
+    };
+    let n_none = summarize("none-nocarry", 10_000.0, &run_ladder_case(&spec, &qs_cfg(none, 180_000, 1e-7)));
+    let half = WeissSmithPrecondConfig {
+        plenum_half_cell_step: true,
+        ..plenum_ws_path_no_carry()
+    };
+    let n_half = summarize("half-nocarry", 10_000.0, &run_ladder_case(&spec, &qs_cfg(half, 180_000, 1e-7)));
+    assert!(n_none < 4, "no correction unexpectedly converged {n_none}/4");
+    assert!(n_half < 4, "half-cell step unexpectedly converged {n_half}/4");
+}
+
+/// Without the carried Darcy β² a per-stage (`K = 0`) or large-`ω` plenum
+/// step oscillates (measured 0/4, plenum pressure swinging by several kPa),
+/// so the configuration is rejected before any substep is taken.
+#[test]
+#[should_panic(expected = "darcy_beta_gas_carry = false is unstable")]
+fn plenum_correction_without_carry_outside_stable_envelope_is_rejected() {
+    let ws = WeissSmithPrecondConfig {
+        plenum_pressure_correction: 0.5,
+        plenum_correction_interval: 0,
+        ..plenum_ws_path_no_carry()
+    };
+    let mut app = build_channel(&ladder_spec(10_000.0, true));
+    let _ = advance_porous_flow_quasi_steady(&mut app, 0.25, &qs_cfg(ws, 10, 1e-7));
 }
 
 /// Exploration (reported only): the 4-macro-step plenum case at
@@ -1026,6 +1115,8 @@ fn ladder_explore() {
                 min_mach: m_cut,
                 darcy_beta_gas_carry: std::env::var("LADDER_CARRY").is_ok_and(|v| v == "1"),
                 plenum_pressure_correction: std::env::var("LADDER_PLENUM").ok().map_or(0.0, |v| v.parse().unwrap()),
+                plenum_correction_interval: std::env::var("LADDER_PLENUM_K").map_or(0, |v| v.parse().unwrap()),
+                plenum_half_cell_step: std::env::var("LADDER_HALF").is_ok_and(|v| v == "1"),
                 ..ladder_ws(full, mr, nb, 15.0, cfl)
             };
             let t0 = std::time::Instant::now();

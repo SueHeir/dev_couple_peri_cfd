@@ -9,7 +9,8 @@
 //!    scales).
 //!
 //! 3. The plenum pressure correction (series Darcy path conductance and
-//!    Galerkin path-profile step, the default), per stage and windowed.
+//!    Galerkin path-profile step, the default), per stage and windowed, with
+//!    and without the carried Darcy β².
 //!
 //! The case is a low-Mach `SubsonicInflow` porous channel at `p_out = 3000 Pa`
 //! decomposed along x, so rank cuts cross both the porous slab and its
@@ -321,6 +322,19 @@ fn mpi_invariance_full_weiss_smith_flux_and_neighbor_bounded_lts() {
         plenum_correction_interval: 20,
         ..ws_plenum
     };
+    // Case 8: the path step without the carried Darcy β² (pure-gas β² stays
+    // at the cutoff), at the windowed setting accepted without the carry
+    // (`ω = 0.05`, `K = 20`; see `assert_plenum_correction_stable`).
+    let ws_path_nocarry = WeissSmithPrecondConfig {
+        darcy_beta_gas_carry: false,
+        plenum_pressure_correction: 0.05,
+        plenum_correction_interval: 20,
+        ..ws_plenum
+    };
+    let qs_parity_path_nocarry = QuasiSteadyConfig {
+        preconditioning: LowMachPrecond::WeissSmith(ws_path_nocarry),
+        ..qs_parity
+    };
     let ws_half_conv = WeissSmithPrecondConfig {
         plenum_half_cell_step: true,
         ..ws_plenum
@@ -336,6 +350,7 @@ fn mpi_invariance_full_weiss_smith_flux_and_neighbor_bounded_lts() {
 
     for (label, qs_cfg, require_converged, tol) in [
         ("fixed_400_plenum_path_k20_parity", &qs_parity_path, false, 1e-10),
+        ("fixed_400_plenum_path_nocarry_k20_parity", &qs_parity_path_nocarry, false, 1e-10),
         ("converged_plenum_half_cell_ablation_abs_1e-7", &qs_conv_half, true, 1e-5),
         ("fixed_400_exact_parity", &qs_parity, false, 1e-10),
         ("fixed_400_lts_active_parity", &qs_parity_lts, false, 1e-10),
@@ -468,7 +483,11 @@ fn mpi_invariance_full_weiss_smith_flux_and_neighbor_bounded_lts() {
                         <= tol * bufs_s.plenum_conductance,
                 "plenum conductance differs"
             );
-            assert!(bufs_s.last_carried_beta_sq > 0.0, "Darcy beta not carried");
+            if label.contains("nocarry") {
+                assert_eq!(bufs_s.last_carried_beta_sq, 0.0, "Darcy beta carried");
+            } else {
+                assert!(bufs_s.last_carried_beta_sq > 0.0, "Darcy beta not carried");
+            }
         }
         if label.contains("plenum") && !label.contains("half_cell") {
             // The series path conductance (not the half-cell value) must be
