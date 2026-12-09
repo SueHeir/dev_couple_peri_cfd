@@ -21,24 +21,44 @@
 //!
 //! with `T_{g,p} = Σ_c w_{p,c} T_{g,c}` interpolated using the exact adjoint
 //! stencil weights `w_{p,c}` (`Σ_c w_{p,c} = 1`) from [`crate::deposit`].
-//! The equal-and-opposite volumetric source deposited onto CFD cell `c` uses
-//! each cell's local gas-to-solid temperature difference `(T_{g,c} - T_{s,p})`:
+//! The equal-and-opposite volumetric source deposited onto CFD cell `c` is
+//! the cross-cell (adjoint) deposition, limited per cell by a sliver guard:
 //!
 //! ```text
-//!   S_{E,c} = -(1 / V_c) Σ_p w_{p,c} (h_sf · a_s)_p V_p (T_{g,c} - T_{s,p})  [W/m³]
+//!   S_{E,c} = -(1 / V_c) Σ_p w_{p,c} H_p s_p g_{p,c}                     [W/m³]
+//!   H_p = (h_sf · a_s)_p V_p,   D_p = T_{g,p} - T_{s,p},   s_p = sign(D_p)
+//!   κ_{p,c} = max(s_p (T_{g,c} - T_{s,p}), θ T_{g,c})        (θ = 1/4)
+//!   g_{p,c} = min(|D_p|, κ_{p,c}) + μ_p (κ_{p,c} - |D_p|)⁺
+//!   μ_p     = Σ_c w_{p,c} (|D_p| - κ_{p,c})⁺ / Σ_c w_{p,c} (κ_{p,c} - |D_p|)⁺
 //! ```
 //!
-//! Because `Σ_c w_{p,c} = 1` identically, `Σ_c w_{p,c} (T_{g,c} - T_{s,p}) =
-//! T_{g,p} - T_{s,p}`, so `Σ_c V_c S_{E,c} = -Σ_p Q̇_{gs,p}` is still conserved
-//! to floating-point round-off on closed/periodic domains (for both Forward
-//! Euler and Shu–Osher TVD-RK3 when `S_{E,c}` is held constant across the three
-//! RK3 stages of a coupling step), while bounding every cell's local sink by
-//! `T_{g,c} - T_{s,p}` and matching the cell-local point-implicit Jacobian
-//! `∂S_{E,c}/∂T_{g,c} = -h_{v,c}` exactly. Consequently, a wide stencil
-//! spanning a hot shock cell and a cold low-pressure expansion-fan sliver cell
-//! (`T_{g,c} << T_{g,p}`) never imposes an unphysical cross-cell cooling sink
-//! on the cold cell; excess heat extraction naturally falls on the hotter
-//! stencil cells.
+//! Wherever no cell is capped (`|D_p| ≤ κ_{p,c}` for every stencil cell, which
+//! includes every smooth or near-equilibrium state) this is exactly the
+//! adjoint deposition `S_{E,c} = -(1/V_c) Σ_p w_{p,c} Q̇_{gs,p}`. That form
+//! carries no heat between stencil cells through a point: in the stiff limit
+//! (`H_p → ∞`) the gas relaxes to `T_{g,p} = T_{s,p}` and every exchange
+//! vanishes, so a multi-cell (Trilinear / QuadraticBSpline) stencil adds no
+//! spurious plane-to-plane conductance. The purely cell-local form
+//! `-(1/V_c) Σ_p w_{p,c} H_p (T_{g,c} - T_{s,p})` used between commits
+//! `4b5df1f` and this one couples points and cells pairwise with conductance
+//! `w_{p,c} H_p`, which in the stiff limit conducts heat plane-to-plane at
+//! `~ w_{p,c} w_{q,c} H` (tens of W/K for fine fibres); see
+//! `tests/ltne_deposition_plane_conductance_tests.rs`.
+//!
+//! The cap `κ_{p,c}` is the sliver positivity guard: one point's exchange
+//! never moves a cell, in the point-implicit stiff limit, by more than
+//! `max(|T_{g,c} - T_{s,p}|, θ T_{g,c})` toward and past `T_{s,p}`, so a cold
+//! low-pressure sliver cell in a stencil whose other cells are hot shock cells
+//! (`T_{g,c} << T_{g,p}`) is never cooled below `min(T_{s,p}, (1-θ) T_{g,c})`.
+//! The excess `Σ_c w (|D_p| - κ)⁺` is redistributed onto the cells with
+//! headroom (`μ_p ∈ [0, 1]`, and `Σ_c w κ ≥ |D_p|` always holds because
+//! `κ_{p,c} ≥ s_p (T_{g,c} - T_{s,p})`), so `Σ_c w_{p,c} g_{p,c} = |D_p|` and
+//! `Σ_c V_c S_{E,c} = -Σ_p Q̇_{gs,p}` is conserved to floating-point round-off
+//! on closed/periodic domains (for both Forward Euler and Shu–Osher TVD-RK3
+//! when `S_{E,c}` is held constant across the three RK3 stages of a coupling
+//! step). Every capped or receiving cell exchanges with the same sign as
+//! `Q̇_{gs,p}`, so the guard itself never routes heat through the point
+//! either. The deposited point-implicit coefficient `h_{v,c}` is unchanged.
 
 use std::any::TypeId;
 use std::marker::PhantomData;
@@ -433,9 +453,9 @@ impl InterphaseHeatTransfer {
 /// sliver cells).
 #[derive(Clone, Debug, Default)]
 pub struct CfdEnergySourceField {
-    /// Volumetric gas energy source
-    /// `S_{E,c} = -(1/V_c) Σ_p w_{p,c} (h_sf · a_s)_p V_p (T_{g,c} - T_{s,p})`
-    /// [W/m³].
+    /// Volumetric gas energy source `S_{E,c} = -(1/V_c) Σ_p w_{p,c} Q̇_{gs,p}`
+    /// (adjoint deposition) with the per-cell sliver-guard cap described in
+    /// the module docs [W/m³].
     pub s_e: Vec<f64>,
     /// Cell-consistent deposited volumetric heat-transfer coefficient
     /// `h_{v,c} = (1/V_c) Σ_p w_{p,c} (h_sf · a_s)_p V_p` [W/(m³_bulk·K)],
@@ -447,6 +467,54 @@ pub struct CfdEnergySourceField {
 }
 
 // ─── Conservative interphase heat exchange kernel ────────────────────────────
+
+/// Sliver-guard cap fraction `θ` of the LTNE energy deposition: one point's
+/// exchange may move a stencil cell by at most `max(|T_{g,c} - T_{s,p}|, θ T_{g,c})`
+/// in the point-implicit stiff limit (see the module docs).
+pub const LTNE_DEPOSITION_CAP_FRACTION: f64 = 0.25;
+
+/// Per-unit-weight cap `κ_{p,c} = max(s_p (T_{g,c} - T_{s,p}), θ T_{g,c})` of
+/// the sliver-guarded LTNE deposition, with `s_p = sign(D_p)`.
+#[inline]
+pub(crate) fn ltne_deposition_cap(sign: f64, t_c: f64, t_s: f64) -> f64 {
+    (sign * (t_c - t_s)).max(LTNE_DEPOSITION_CAP_FRACTION * t_c)
+}
+
+/// Water-filling excess and headroom terms `(w (|D| - κ)⁺, w (κ - |D|)⁺)` of
+/// one stencil cell.
+#[inline]
+pub(crate) fn ltne_deposition_fill_terms(w: f64, abs_d: f64, kappa: f64) -> (f64, f64) {
+    (w * (abs_d - kappa).max(0.0), w * (kappa - abs_d).max(0.0))
+}
+
+/// Redistribution factor `μ_p = excess / headroom ∈ [0, 1]` (zero when no
+/// stencil cell is capped, so the deposition is exactly adjoint).
+#[inline]
+pub(crate) fn ltne_deposition_mu(excess: f64, headroom: f64) -> f64 {
+    if excess > 0.0 && headroom > 0.0 {
+        (excess / headroom).min(1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Signed per-unit-weight deposited temperature difference
+/// `s_p g_{p,c} = s_p (min(|D_p|, κ) + μ_p (κ - |D_p|)⁺)`; the cell's share of
+/// `Q̇_{gs,p}` is `H_p w_{p,c} s_p g_{p,c}`. Returns exactly `D_p` when the
+/// cell is not capped and `μ_p = 0`.
+#[inline]
+pub(crate) fn ltne_deposition_share(d: f64, kappa: f64, mu: f64) -> f64 {
+    let abs_d = d.abs();
+    if abs_d <= kappa && mu == 0.0 {
+        return d;
+    }
+    let g = abs_d.min(kappa) + mu * (kappa - abs_d).max(0.0);
+    if d < 0.0 {
+        -g
+    } else {
+        g
+    }
+}
 
 /// Neumaier compensated accumulation step.
 #[inline]
@@ -465,9 +533,10 @@ fn neumaier_add(sum: &mut f64, comp: &mut f64, term: f64) {
 ///
 /// Uses the exact adjoint stencil weights `w_{p,c}` (`Σ_c w_{p,c} = 1`) from
 /// [`GlobalUniformGrid::axis_stencil`] to interpolate the intrinsic gas state
-/// to each PD point and deposit the equal-and-opposite cell-local energy source
-/// `S_{E,c} = -(1/V_c) Σ_p w_{p,c} (h_sf · a_s)_p V_p (T_{g,c} - T_{s,p})` onto
-/// CFD cells (conserving `Σ_c V_c S_{E,c} = -Σ_p Q̇_{gs,p}` to round-off while
+/// to each PD point and deposit the equal-and-opposite energy source
+/// `S_{E,c} = -(1/V_c) Σ_p w_{p,c} Q̇_{gs,p}` onto CFD cells, with the per-cell
+/// sliver-guard cap and conservative redistribution described in the module
+/// docs (conserving `Σ_c V_c S_{E,c} = -Σ_p Q̇_{gs,p}` to round-off while
 /// preventing cross-cell cooling overshoot on cold low-pressure sliver cells).
 #[allow(clippy::too_many_arguments)]
 pub fn compute_interphase_heat_exchange(
@@ -792,7 +861,7 @@ pub fn compute_interphase_heat_exchange_global_with_config(
 
         // Pass 1: interpolate intrinsic gas state (rho, vel, T, eps, and optional c_p) at point p
         // and cache each stencil cell's local gas temperature T_{g,c} on the stack
-        // (allocation-free) for positivity-preserving cell-local energy deposition in Pass 2.
+        // (allocation-free) for the sliver-guard cap of the energy deposition in Pass 2.
         let need_cp = corr.needs_state_properties();
         let mut rho_g = 0.0;
         let mut vel_g = [0.0; 3];
@@ -845,19 +914,33 @@ pub fn compute_interphase_heat_exchange_global_with_config(
         out_heat.t_gas[k] = t_g;
         neumaier_add(&mut q_sum, &mut q_comp, q_w);
 
-        // Pass 2: deposit cell-local volumetric source
-        //   S_{E,c} -= (hv_w * (T_{g,c} - T_{s,p})) * w_{p,c} / V_c
-        // and cell-consistent volumetric h_v = hv_w * w_{p,c} / V_c onto CFD
-        // cells using the exact same stencil weights. Because Σ_c w_{p,c} = 1,
-        // Σ_c w_{p,c} hv_w (T_{g,c} - T_{s,p}) == hv_w (T_{g,p} - T_{s,p}) == Q_p
-        // identically, while bounding every cell's local sink by T_{g,c} - T_{s,p}
-        // and matching ∂S_{E,c}/∂T_{g,c} = -h_{v,c} for point-implicit LTNE.
+        // Pass 2: deposit the adjoint source -H_p w_{p,c} D_p / V_c, capped per
+        // cell by the sliver guard κ_{p,c} with the excess redistributed onto
+        // the cells with headroom (module docs), and the cell-consistent
+        // volumetric h_v = hv_w * w_{p,c} / V_c, using the exact same stencil
+        // weights. Uncapped stencils deposit exactly w_{p,c} Q_p, which keeps
+        // a multi-cell stencil from conducting heat between cells via p.
+        let sign = if dt_g < 0.0 { -1.0 } else { 1.0 };
+        let abs_d = dt_g.abs();
+        let mut excess = 0.0f64;
+        let mut headroom = 0.0f64;
+        for (s_idx, &(_, w)) in stencil_cells[..n_stencil].iter().enumerate() {
+            if w == 0.0 {
+                continue;
+            }
+            let kappa = ltne_deposition_cap(sign, stencil_t[s_idx], t_s);
+            let (e, h) = ltne_deposition_fill_terms(w, abs_d, kappa);
+            excess += e;
+            headroom += h;
+        }
+        let mu = ltne_deposition_mu(excess, headroom);
         for (s_idx, &(c, w)) in stencil_cells[..n_stencil].iter().enumerate() {
             if w == 0.0 {
                 continue;
             }
             let inv_vc = 1.0 / mesh.cell_volume(c);
-            let q_cell_w = hv_w * (stencil_t[s_idx] - t_s);
+            let kappa = ltne_deposition_cap(sign, stencil_t[s_idx], t_s);
+            let q_cell_w = hv_w * ltne_deposition_share(dt_g, kappa, mu);
             out_cfd_source.s_e[c] -= q_cell_w * w * inv_vc;
             out_cfd_source.h_v[c] += hv_w * w * inv_vc;
         }
