@@ -773,14 +773,21 @@ fn anisotropic_point_implicit_and_cell_exact_conservation_and_axis_decoupling() 
         &mut forces_pi,
     );
     let mut max_ss_res = 0.0f64;
+    let mut max_ss_scale = 1.0f64;
     for (c, &rhs_cell) in state_ss.rhs.iter().enumerate().take(mesh.n_cells_total()) {
         if mesh.is_local_cell(c) {
             max_ss_res = max_ss_res.max(max_cons_diff(rhs_cell, ConsVar::ZERO));
+            max_ss_scale = max_ss_scale.max(max_cons_diff(state_exp.rhs[c], ConsVar::ZERO));
         }
     }
+    // Scale-normalized machine-precision check: `state_exp.rhs` has magnitude
+    // ~2.1e4 N/m³ (1 ULP = 3.64e-12), so 2–3 ULPs of pure IEEE-754 rounding
+    // between Explicit and coupled PointImplicit (cbrt / FMA / division order)
+    // is ~1.1e-11 absolute (~5.2e-16 relative).
     assert!(
-        max_ss_res < 1e-11,
-        "coupled PointImplicit failed to preserve anisotropic steady-state fixed point: max_res={max_ss_res:.3e}"
+        max_ss_res <= 1e-13 * max_ss_scale,
+        "coupled PointImplicit failed to preserve anisotropic steady-state fixed point: max_res={max_ss_res:.3e}, scale={max_ss_scale:.3e}, rel={:.3e}",
+        max_ss_res / max_ss_scale
     );
 
     // 4. Anisotropic drag preconditioner preserves rho residual and w_T^T rhs identically.
