@@ -4830,6 +4830,10 @@ impl Plugin for DarcyForchheimerPlugin {
                 app.add_resource(crate::seam::MpiCouplingBuffers::default());
             }
             app.add_update_system(
+                crate::seam::sync_unsynced_points_mpi_system,
+                MeshScheduleSet::PreFlux,
+            );
+            app.add_update_system(
                 crate::seam::darcy_forchheimer_source_mpi_system,
                 MeshScheduleSet::PostFlux,
             );

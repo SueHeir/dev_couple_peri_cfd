@@ -713,7 +713,7 @@ mod mpi_routing {
     use grass_scheduler::{Res, ResMut};
 
     use crate::deposit::{
-        deposit_solid_fraction_global, DepositionStats, GlobalUniformGrid, PeriPoint,
+        deposit_solid_fraction_global, DepositionStats, GlobalUniformGrid, PeriPoint, PeriPointSet,
         PorosityConfig, PorosityField,
     };
     use crate::drag::{
@@ -4107,6 +4107,40 @@ mod mpi_routing {
         }
     }
 
+    /// `PreFlux` system (`feature = "mpi-routing"`): if nothing has synced
+    /// [`MpiCouplingBuffers`] yet, route [`PeriPointSet`] into it so that
+    /// [`darcy_forchheimer_source_mpi_system`] sees the same points as the
+    /// serial `darcy_forchheimer_source_system`, which reads `PeriPointSet`
+    /// directly.
+    ///
+    /// In the coupled seam, `deposit_points_system` (`PreHalo`) has already
+    /// synced the buffers, so this is a no-op there. It matters for CFD
+    /// sub-Apps that prescribe or hand-seed porosity and register
+    /// `DarcyForchheimerPlugin` without a deposit system: before this system
+    /// existed, the routed drag silently acted on zero points under
+    /// `mpi-routing`. It syncs once; later point motion must still be routed
+    /// by a deposit system or the driver, as in every other routed path.
+    pub fn sync_unsynced_points_mpi_system(
+        mesh: Res<UniformMesh>,
+        points: Option<Res<PeriPointSet>>,
+        porosity_cfg: Res<PorosityConfig>,
+        comm: Res<CommResource>,
+        mut mpi_bufs: ResMut<MpiCouplingBuffers>,
+    ) {
+        if mpi_bufs.points_synced {
+            return;
+        }
+        let Some(points) = points.as_deref() else {
+            return;
+        };
+        let global = mpi_bufs
+            .global_grid
+            .clone()
+            .unwrap_or_else(|| GlobalUniformGrid::from_serial_mesh(&mesh));
+        mpi_bufs.configure_subdomain(&mesh, &global, *porosity_cfg);
+        mpi_bufs.sync_points(comm.0.as_ref(), &points.points);
+    }
+
     /// `PostFlux` system (`feature = "mpi-routing"`): MPI-routed
     /// Darcy–Forchheimer drag + `-V_p ∇p` interphase momentum exchange with
     /// stage-weighted force accumulation into [`InterphaseForceField`].
@@ -4590,7 +4624,7 @@ pub use mpi_routing::{
     compute_interphase_heat_exchange_mpi, darcy_forchheimer_source_mpi_system,
     deposit_point_mass_energy_rates_mpi, deposit_point_mass_energy_sources_mpi,
     deposit_solid_fraction_mpi, interpolate_gas_to_points_mpi_into, sync_mpi_thermal_system,
-    MpiCouplingBuffers,
+    sync_unsynced_points_mpi_system, MpiCouplingBuffers,
 };
 
 #[cfg(all(test, feature = "mpi-routing"))]
