@@ -1,0 +1,8 @@
+
+running 1 test
+[peri_cfd::quasi_steady] WARNING: macro step 0 converged in 1110 of max_substeps = 2000 pseudo-steps (more than half); convergence headroom is shrinking
+[peri_cfd::quasi_steady] WARNING: macro step 0 converged in 1110 of max_substeps = 2000 pseudo-steps (more than half); convergence headroom is shrinking
+test mpi_point_implicit_ltne_weiss_smith_and_dual_time ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.59s
+

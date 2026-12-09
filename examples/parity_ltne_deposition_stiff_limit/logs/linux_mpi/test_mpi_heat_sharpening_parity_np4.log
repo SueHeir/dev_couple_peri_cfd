@@ -1,0 +1,60 @@
+
+running 1 test
+
+running 1 test
+
+running 1 test
+
+running 1 test
+[elizabeth-hpc][[48879,1],2][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[48879,1],2][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[48879,1],1][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[48879,1],1][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[48879,1],0][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[48879,1],0][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[48879,1],3][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[48879,1],1][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[48879,1],0][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[48879,1],2][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[48879,1],1][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[48879,1],0][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[48879,1],1][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[48879,1],0][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] [elizabeth-hpc][[48879,1],2][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[48879,1],1][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[48879,1],0][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[48879,1],2][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[48879,1],2][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[48879,1],3][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[48879,1],3][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[48879,1],3][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[48879,1],3][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[48879,1],3][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+HEAT_SHARPEN np=4 NearestCell/disabled: per-point max rel=0.000e0, per-cell max rel=2.121e-17
+HEAT_SHARPEN np=4 NearestCell/impermeable: per-point max rel=0.000e0, per-cell max rel=2.121e-17
+HEAT_SHARPEN np=4 NearestCell/conjugate: deep-interior points=61, interface solid points exchanging=9, per-point max rel=0.000e0, per-cell max rel=0.000e0
+HEAT_SHARPEN np=4 Trilinear/disabled: per-point max rel=3.951e-16, per-cell max rel=2.007e-16
+HEAT_SHARPEN np=4 Trilinear/impermeable: per-point max rel=3.951e-16, per-cell max rel=1.930e-16
+HEAT_SHARPEN np=4 Trilinear/conjugate: deep-interior points=72, interface solid points exchanging=9, per-point max rel=3.951e-16, per-cell max rel=2.007e-16
+HEAT_SHARPEN np=4 QuadraticBSpline/disabled: per-point max rel=8.173e-16, per-cell max rel=4.668e-16
+HEAT_SHARPEN np=4 QuadraticBSpline/impermeable: per-point max rel=8.266e-16, per-cell max rel=4.567e-16
+HEAT_SHARPEN np=4 QuadraticBSpline/conjugate: deep-interior points=77, interface solid points exchanging=9, per-point max rel=4.350e-16, per-cell max rel=4.668e-16
+HEAT_SHARPEN_SYSTEM np=4 disabled: state max_rel=0.000e0, total Q rel=0.000e0, per-point Q rel=1.015e-15, sharpened-vs-plain serial=0.000e0
+HEAT_SHARPEN_SYSTEM np=4 impermeable: state max_rel=3.331e-16, total Q rel=0.000e0, per-point Q rel=1.268e-15, sharpened-vs-plain serial=3.891e-2
+HEAT_SHARPEN_SYSTEM np=4 conjugate: state max_rel=0.000e0, total Q rel=1.729e-16, per-point Q rel=1.124e-15, sharpened-vs-plain serial=1.312e-2
+test mpi_heat_sharpening_parity_suite ... test mpi_heat_sharpening_parity_suite ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered outok
+; finished in 0.10s
+test result: ok
+
+. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+test mpi_heat_sharpening_parity_suite ... ok
+
+test mpi_heat_sharpening_parity_suite ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+

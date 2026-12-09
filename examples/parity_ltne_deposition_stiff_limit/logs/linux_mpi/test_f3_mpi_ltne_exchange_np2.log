@@ -1,0 +1,60 @@
+
+running 1 test
+
+running 1 test
+[elizabeth-hpc][[52702,1],0][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[52702,1],0][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[52702,1],1][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[52702,1],1][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+Comm: processors 2 1 1
+Domain: 0 0.12 0 0.08 0 0.01
+Domain: boundary p p f
+Neighbor: skin_fraction=1.1 bin_size=0.023114999999999997 rebuild=every 1 + check newton=on distance_kernel=Scalar
+Run: 10000 steps
+Run: 10000 steps
+PeriLattice: placed 96 peridynamic points
+Neighbor: ghost_cutoff=0.0482 (pair_cutoff=0.0442 + buffer=0.0040)
+WARNING: subdomain smaller than bin_size in at least one dimension, clamping to 1 bin
+Neighbor: bins 10x11x21 (with ghost layers), 113 forward stencil cells
+PeriThermal: 1152 family entries; dim=Two surface_correction=true fixed_layers=0 radial_fixed_layers=0
+Comm: processors 2 1 1
+Domain: 0 0.08499999999999999 0 0.04 0 0.005
+Domain: boundary f p f
+Neighbor: skin_fraction=1.1 bin_size=0.011557499999999998 rebuild=every 1 + check newton=on distance_kernel=Scalar
+Run: 10000 steps
+Run: 10000 steps
+PeriLattice: placed 128 peridynamic points
+Neighbor: ghost_cutoff=0.0241 (pair_cutoff=0.0221 + buffer=0.0020)
+WARNING: subdomain smaller than bin_size in at least one dimension, clamping to 1 bin
+Neighbor: bins 11x11x21 (with ghost layers), 117 forward stencil cells
+PeriThermal: 1456 family entries; dim=Two surface_correction=true fixed_layers=1 radial_fixed_layers=0
+Comm: processors 2 1 1
+Domain: 0 0.12 0 0.08 0 0.01
+Domain: boundary p p f
+Neighbor: skin_fraction=1.1 bin_size=0.023114999999999997 rebuild=every 1 + check newton=on distance_kernel=Scalar
+Run: 10000 steps
+Run: 10000 steps
+PeriLattice: placed 96 peridynamic points
+Neighbor: ghost_cutoff=0.0482 (pair_cutoff=0.0442 + buffer=0.0040)
+WARNING: subdomain smaller than bin_size in at least one dimension, clamping to 1 bin
+Neighbor: bins 10x11x21 (with ghost layers), 113 forward stencil cells
+PeriThermal: 1152 family entries; dim=Two surface_correction=true fixed_layers=0 radial_fixed_layers=0
+Comm: processors 2 1 1
+Domain: 0 0.08499999999999999 0 0.04 0 0.005
+Domain: boundary f p f
+Neighbor: skin_fraction=1.1 bin_size=0.011557499999999998 rebuild=every 1 + check newton=on distance_kernel=Scalar
+Run: 10000 steps
+Run: 10000 steps
+PeriLattice: placed 128 peridynamic points
+Neighbor: ghost_cutoff=0.0241 (pair_cutoff=0.0221 + buffer=0.0020)
+WARNING: subdomain smaller than bin_size in at least one dimension, clamping to 1 bin
+Neighbor: bins 11x11x21 (with ghost layers), 117 forward stencil cells
+PeriThermal: 1456 family entries; dim=Two surface_correction=true fixed_layers=1 radial_fixed_layers=0
+test mpi_ltne_energy_conservation_and_decomposition_invariance ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+
+test mpi_ltne_energy_conservation_and_decomposition_invariance ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+

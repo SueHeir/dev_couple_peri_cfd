@@ -1,0 +1,26 @@
+
+running 1 test
+
+running 1 test
+[elizabeth-hpc][[46755,1],0][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[46755,1],1][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[46755,1],0][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[46755,1],1][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[peri_cfd::quasi_steady] WARNING: macro step 0 converged in 1300 of max_substeps = 2000 pseudo-steps (more than half); convergence headroom is shrinking
+[peri_cfd::quasi_steady] WARNING: macro step 0 converged in 1300 of max_substeps = 2000 pseudo-steps (more than half); convergence headroom is shrinking
+[peri_cfd::quasi_steady] WARNING: macro step 0 converged in 1300 of max_substeps = 2000 pseudo-steps (more than half); convergence headroom is shrinking
+QS_REPORT,quasi_steady_ws,np=2,step=1,substeps=1300,residual_met_at=Some(1300),refusals=0,imbalance=NaN,dp_rel=NaN,serial_substeps=1300,serial_refusals=0,serial_imbalance=NaN
+QS_REPORT,quasi_steady_ws_aa,np=2,step=1,substeps=900,residual_met_at=Some(900),refusals=0,imbalance=NaN,dp_rel=NaN,serial_substeps=900,serial_refusals=0,serial_imbalance=NaN
+[peri_cfd::quasi_steady] WARNING: macro step 0 converged in 1260 of max_substeps = 2000 pseudo-steps (more than half); convergence headroom is shrinking
+[peri_cfd::quasi_steady] WARNING: macro step 0 converged in 1260 of max_substeps = 2000 pseudo-steps (more than half); convergence headroom is shrinking
+[peri_cfd::quasi_steady] WARNING: macro step 0 converged in 1260 of max_substeps = 2000 pseudo-steps (more than half); convergence headroom is shrinking
+QS_REPORT,dual_time_bdf2_ws,np=2,step=1,substeps=1260,residual_met_at=Some(1260),refusals=0,imbalance=NaN,dp_rel=NaN,serial_substeps=1260,serial_refusals=0,serial_imbalance=NaN
+QS_REPORT,dual_time_bdf2_ws,np=2,step=2,substeps=720,residual_met_at=Some(720),refusals=0,imbalance=NaN,dp_rel=NaN,serial_substeps=720,serial_refusals=0,serial_imbalance=NaN
+test mpi_advance_subapp_quasi_steady_identical_exit_and_state ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.29s
+
+test mpi_advance_subapp_quasi_steady_identical_exit_and_state ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.29s
+
