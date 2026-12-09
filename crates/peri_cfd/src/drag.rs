@@ -765,7 +765,7 @@ impl PrincipalRotation {
     }
 
     /// Construct a [`PrincipalRotation`] from a rotation `axis` and angle
-    /// `angle_rad` [rad] via Rodrigues' rotation formula.
+    /// `angle_rad` \[rad\] via Rodrigues' rotation formula.
     pub fn try_from_axis_angle(axis: Vec3, angle_rad: f64) -> Result<Self, PrincipalRotationError> {
         if !axis.iter().all(|v| v.is_finite()) || !angle_rad.is_finite() {
             return Err(PrincipalRotationError::NonFinite);
@@ -795,7 +795,7 @@ impl PrincipalRotation {
     }
 
     /// Construct a [`PrincipalRotation`] from a rotation `axis` and angle
-    /// `angle_rad` [rad], panicking on invalid input.
+    /// `angle_rad` \[rad\], panicking on invalid input.
     pub fn from_axis_angle(axis: Vec3, angle_rad: f64) -> Self {
         Self::try_from_axis_angle(axis, angle_rad).expect("invalid PrincipalRotation axis/angle")
     }
@@ -844,7 +844,7 @@ impl PrincipalRotation {
         Self::try_from_quaternion(q).expect("invalid PrincipalRotation quaternion")
     }
 
-    /// Rotation about the global x-axis by `angle_rad` [rad].
+    /// Rotation about the global x-axis by `angle_rad` \[rad\].
     #[inline]
     pub fn from_rot_x(angle_rad: f64) -> Self {
         assert!(angle_rad.is_finite(), "angle_rad must be finite");
@@ -854,7 +854,7 @@ impl PrincipalRotation {
         }
     }
 
-    /// Rotation about the global y-axis by `angle_rad` [rad].
+    /// Rotation about the global y-axis by `angle_rad` \[rad\].
     #[inline]
     pub fn from_rot_y(angle_rad: f64) -> Self {
         assert!(angle_rad.is_finite(), "angle_rad must be finite");
@@ -864,7 +864,7 @@ impl PrincipalRotation {
         }
     }
 
-    /// Rotation about the global z-axis by `angle_rad` [rad].
+    /// Rotation about the global z-axis by `angle_rad` \[rad\].
     #[inline]
     pub fn from_rot_z(angle_rad: f64) -> Self {
         assert!(angle_rad.is_finite(), "angle_rad must be finite");
@@ -1178,13 +1178,13 @@ impl AnisotropicPermeability {
 ///   API Drilling and Production Practice (1941), pp. 200–213.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct KlinkenbergSlip {
-    /// Klinkenberg slip pressure factor `b >= 0` [Pa].
+    /// Klinkenberg slip pressure factor `b >= 0` \[Pa\].
     pub b_klinkenberg: f64,
     /// Lower solid-fraction ramp bound `φ_lo ∈ [0, 1]` where `w(φ) = 0`.
     pub phi_ramp_lo: f64,
     /// Upper solid-fraction ramp bound `φ_hi ∈ [φ_lo, 1]` where `w(φ) = 1`.
     pub phi_ramp_hi: f64,
-    /// Strictly positive pressure floor `p_floor > 0` [Pa] preventing singular
+    /// Strictly positive pressure floor `p_floor > 0` \[Pa\] preventing singular
     /// `1 / p` blow-up during low-pressure expansion transients.
     pub p_floor: f64,
     /// Upper cap on the slip multiplier `f_slip >= 1` (`f64::INFINITY` for
@@ -1246,7 +1246,7 @@ impl KlinkenbergSlip {
         }
     }
 
-    /// Override the positive pressure floor `p_floor > 0` [Pa].
+    /// Override the positive pressure floor `p_floor > 0` \[Pa\].
     #[inline]
     pub fn with_pressure_floor(mut self, p_floor: f64) -> Self {
         assert!(
@@ -1697,7 +1697,7 @@ impl PermeabilityLaw {
     }
 
     /// Evaluate principal-axis `([1/K_app,0, 1/K_app,1, 1/K_app,2], [β_{F,0}, β_{F,1}, β_{F,2}])`
-    /// at local gas void fraction `ε` and static gas pressure `pressure` [Pa].
+    /// at local gas void fraction `ε` and static gas pressure `pressure` \[Pa\].
     ///
     /// For non-Klinkenberg laws, reduces identically to [`Self::inv_k_and_beta_f_tensor`].
     #[inline]
@@ -1719,7 +1719,7 @@ impl PermeabilityLaw {
     }
 
     /// Evaluate scalar `(1 / K_app, β_F)` at local gas void fraction `ε` and
-    /// static gas pressure `pressure` [Pa].
+    /// static gas pressure `pressure` \[Pa\].
     ///
     /// For non-Klinkenberg laws, reduces identically to [`Self::inv_k_and_beta_f`].
     #[inline]
@@ -1912,7 +1912,7 @@ impl PermeabilityLaw {
     }
 
     /// Interphase momentum-exchange coefficient `β_DF` [kg/(m³·s)] at local
-    /// static gas pressure `pressure` [Pa] such that `f_d = β_DF (u_g - u_s)`.
+    /// static gas pressure `pressure` \[Pa\] such that `f_d = β_DF (u_g - u_s)`.
     ///
     /// Reduces identically to [`Self::beta_df`] for non-Klinkenberg laws.
     #[inline]
@@ -1971,7 +1971,7 @@ impl PermeabilityLaw {
     }
 
     /// Principal-axis secant interphase momentum-exchange coefficients
-    /// `[β_0, β_1, β_2]` [kg/(m³·s)] at local static gas pressure `pressure` [Pa].
+    /// `[β_0, β_1, β_2]` [kg/(m³·s)] at local static gas pressure `pressure` \[Pa\].
     #[inline]
     pub fn beta_df_tensor_at_pressure(
         &self,
@@ -1990,7 +1990,7 @@ impl PermeabilityLaw {
 
     /// Global 3×3 symmetric secant drag tensor
     /// `B_sec(u_rel) = R diag(β_0, β_1, β_2) R^T` [kg/(m³·s)] at local static
-    /// gas pressure `pressure` [Pa] in compact symmetric order
+    /// gas pressure `pressure` \[Pa\] in compact symmetric order
     /// `[xx, yy, zz, xy, xz, yz]`.
     #[inline]
     pub fn beta_df_tensor_global_at_pressure(
@@ -2019,7 +2019,7 @@ impl PermeabilityLaw {
 
     /// Global 3×3 symmetric tangent drag conductance tensor
     /// `B_tan(u_rel) = R diag(β_{D,d} + 2 s b_d) R^T` [kg/(m³·s)] at local
-    /// static gas pressure `pressure` [Pa] in compact symmetric order
+    /// static gas pressure `pressure` \[Pa\] in compact symmetric order
     /// `[xx, yy, zz, xy, xz, yz]`.
     #[inline]
     pub fn beta_df_tangent_tensor_global_at_pressure(
@@ -2086,7 +2086,7 @@ impl PermeabilityLaw {
     }
 
     /// Bulk interphase drag force density `f_d` [N/m³] at local static gas
-    /// pressure `pressure` [Pa] for global relative velocity `u_rel = u_g - u_s`.
+    /// pressure `pressure` \[Pa\] for global relative velocity `u_rel = u_g - u_s`.
     #[inline]
     pub fn drag_force_density_at_pressure(
         &self,

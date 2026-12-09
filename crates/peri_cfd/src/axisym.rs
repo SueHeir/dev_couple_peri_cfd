@@ -713,9 +713,9 @@ pub struct AxisymPorousSoaBuffers {
     /// Reusable SoA scratch column for allocation-free neighbor-ratio LTS
     /// smoothing ([`smooth_axisym_lts_scales`]).
     pub lts_scale_scratch: Vec<f64>,
-    /// Global minimum local pseudo-timestep `Δτ_min` [s] from the latest step.
+    /// Global minimum local pseudo-timestep `Δτ_min` \[s\] from the latest step.
     pub lts_dt_min: f64,
-    /// Global maximum local pseudo-timestep `Δτ_max` [s] from the latest step.
+    /// Global maximum local pseudo-timestep `Δτ_max` \[s\] from the latest step.
     pub lts_dt_max: f64,
     /// Maximum local-to-global multiplier applied in the latest step.
     pub lts_max_ratio: f64,

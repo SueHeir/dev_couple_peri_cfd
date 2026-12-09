@@ -51,9 +51,9 @@
 //! Under `--features mpi-routing`, each rank evaluates the faces whose
 //! solid-side cell it owns (so each interface face is counted exactly once),
 //! computes `D_c` on its owned cells from the routed points of
-//! [`crate::seam::MpiCouplingBuffers`] (all points whose stencil overlaps the
+//! `crate::seam::MpiCouplingBuffers` (all points whose stencil overlaps the
 //! rank), forms per-routed-point partials, and folds them back to the owning
-//! PD rank with [`crate::seam::MpiCouplingBuffers::reverse_reduce_f64`] in
+//! PD rank with `crate::seam::MpiCouplingBuffers::reverse_reduce_f64` in
 //! deterministic CFD-rank order. Per-point results are therefore
 //! decomposition-invariant to round-off.
 //!

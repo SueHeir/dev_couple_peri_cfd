@@ -37,6 +37,17 @@ Numerical verification + analytical ODE/MMS + negative controls.
 | Adiabatic compaction ODE (`ε: 0.85 → 0.45`, TVD-RK3) | RK3 order `3.006`; finest `p / T / (p/ρ^γ)` err `4.267e-9`; neg. control `p` err `2.246e-1` (22.5%, isothermal) | order `≥ 2.80`; finest `≤ 1e-6`; neg. control `≥ 0.20` | **PASS** |
 | Transient porous Euler MMS (`ε(x, t)`, `N = 16..128`) | L2 orders `ε ρ = 2.892`, `ε ρ u = 1.996`, `ε ρ E = 1.866`; neg. control `N = 64` `ε ρ E` err `2.676e-3` vs `1.192e-5` (224× worse) | all orders `≥ 1.85`; neg. control `≥ 50×` worse | **PASS** |
 
+**Round-off variation in the deform volume error.** The B2 deforming-solid max
+relative volume error is a sum of ~1e-16 terms, so its last bits are not
+reproducible between runs and hosts. The table above (and the committed
+`results.csv`) shows `5.163e-16` from an earlier run on `mini-2`. `mini-1`
+reported `3.442e-16`. On 2026-12-09, `sweep.py` (which rebuilds and runs the
+bench) gave `3.442e-16` on **both** `mini-1` and `mini-2`. So the value is not
+fixed per host: it varies at round-off level (≈1.7e-16 steps, i.e. one or two
+ulp-scale terms), and builds on the same host have produced both values. Both
+are more than 190× below the `1e-13` band. No other row changed between these
+runs.
+
 ## Plots
 
 ![B2 aliasing suppression and interpolation convergence](plots/b2_aliasing_and_interp.png)
@@ -56,6 +67,12 @@ output from stdin. stdin is never read implicitly. If any required row group is
 missing (empty input, wrong file, truncated run), the script prints which groups
 are missing and `GATE STATUS: FAIL (incomplete input; nothing was gated)`, then
 exits 2. It never crashes and never passes silently.
+
+matplotlib is optional. The gate verdict is computed before any plotting. If
+matplotlib cannot be imported (as with the system python on the Mac minis),
+the summary prints `Plots : SKIPPED (...)` and the PASS/FAIL verdict is
+unchanged. To regenerate the PNGs, use a python that has it, for example
+`uv run --with matplotlib python3 examples/bench_f1_b2_compaction_gate/sweep.py ...`.
 
 ## Honest read
 
