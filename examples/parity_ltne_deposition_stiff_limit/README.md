@@ -25,7 +25,8 @@ and a conservative water-filling redistribution:
 
 ```text
 D_p = Σ_c w_{p,c} (T_{g,c} - T_{s,p}),   s_p = sign(D_p),   H_p = h_solid V_p
-κ_{p,c} = max(s_p (T_{g,c} - T_{s,p}), θ T_{g,c}),   θ = 1/4
+κ_{p,c} = max(T_{g,c} - T_{s,p}, θ T_{g,c})  if D_p > 0 (gas cooled),  θ = 1/4
+κ_{p,c} = ∞                                 if D_p ≤ 0 (gas heated)
 μ_p = Σ_c w (|D_p| - κ)⁺ / Σ_c w (κ - |D_p|)⁺   ∈ [0, 1]
 g_{p,c} = min(|D_p|, κ_{p,c}) + μ_p (κ_{p,c} - |D_p|)⁺
 S_{E,c} = -(1/V_c) Σ_p w_{p,c} H_p s_p g_{p,c}
@@ -34,7 +35,7 @@ S_{E,c} = -(1/V_c) Σ_p w_{p,c} H_p s_p g_{p,c}
 - If no stencil cell is capped, `g = |D_p|` and the deposition is exactly
   `-w_{p,c} Q̇_p / V_c`. Every smooth or near-equilibrium state falls in this
   case.
-- `Σ_c w κ ≥ |D_p|` always holds, because `κ ≥ s_p (T_{g,c} - T_{s,p})`. So the
+- `Σ_c w κ ≥ D_p` always holds, because `κ ≥ T_{g,c} - T_{s,p}`. So the
   excess always fits, `Σ_c w g = |D_p|`, and the heat pair
   `Σ_c V_c S_{E,c} = -Σ_p Q̇_p` stays at round-off.
 - Every cell exchanges with the sign of `Q̇_p`. The guard never sends heat
@@ -42,6 +43,14 @@ S_{E,c} = -(1/V_c) Σ_p w_{p,c} H_p s_p g_{p,c}
 - In the point-implicit stiff limit, one point never moves a cell by more than
   `max(|T_{g,c} - T_{s,p}|, θ T_{g,c})` toward and past `T_{s,p}`. So a cold
   sliver cell is never cooled below `min(T_{s,p}, (1-θ) T_{g,c}) > 0`.
+- The cap acts only when the point cools the gas. Heating cannot drive a
+  cell negative. A first version also capped heating, at
+  `max(T_{s,p} - T_{g,c}, θ T_{g,c})`. On the stiff heated slab of
+  `weiss_smith_flux_and_ltne_dt_diff_tests::intermediate_low_pressure_ltne_compaction_step1_no_overshoot`
+  (`T_s = 450 K`, gas `300 K`), cells near the slab sit at the cap at steady
+  state. The switching stalled the pseudo-time solve at the 12000-substep
+  limit, with the state change at `2.2e-6` against a tolerance of `1e-6`. So
+  heating is the pure adjoint form.
 - `h_{v,c}` is unchanged.
 - MPI uses one extra sparse reverse reduction (`[excess, headroom]`, stride 2)
   and one extra forward exchange (`μ_p`). The closure routed to CFD ranks

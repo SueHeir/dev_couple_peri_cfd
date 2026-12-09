@@ -5043,10 +5043,11 @@ mod mpi_routing {
                 continue;
             }
             let d = bufs.heat_routed_hv_d[idx * HEAT_CLOSURE_STRIDE + 1];
-            if d == 0.0 {
+            // The sliver-guard cap only applies while the point cools the gas.
+            if d <= 0.0 {
                 continue;
             }
-            let sign = if d < 0.0 { -1.0 } else { 1.0 };
+            let sign = 1.0;
             let abs_d = d.abs();
             let t_s = bufs.heat_routed_ts[idx];
             let p = bufs.global_points[idx];
@@ -5133,7 +5134,7 @@ mod mpi_routing {
             let cb = idx * HEAT_CLOSURE_STRIDE;
             let hv_w = bufs.heat_routed_hv_d[cb];
             let d = bufs.heat_routed_hv_d[cb + 1];
-            let sign = if d < 0.0 { -1.0 } else { 1.0 };
+            let sign = if d > 0.0 { 1.0 } else { -1.0 };
             let mu = bufs.heat_routed_mu[idx];
             let t_s = bufs.heat_routed_ts[idx];
 

@@ -27,7 +27,8 @@
 //! ```text
 //!   S_{E,c} = -(1 / V_c) Σ_p w_{p,c} H_p s_p g_{p,c}                     [W/m³]
 //!   H_p = (h_sf · a_s)_p V_p,   D_p = T_{g,p} - T_{s,p},   s_p = sign(D_p)
-//!   κ_{p,c} = max(s_p (T_{g,c} - T_{s,p}), θ T_{g,c})        (θ = 1/4)
+//!   κ_{p,c} = max(T_{g,c} - T_{s,p}, θ T_{g,c})  if D_p > 0  (θ = 1/4)
+//!   κ_{p,c} = ∞                                 if D_p ≤ 0  (heating)
 //!   g_{p,c} = min(|D_p|, κ_{p,c}) + μ_p (κ_{p,c} - |D_p|)⁺
 //!   μ_p     = Σ_c w_{p,c} (|D_p| - κ_{p,c})⁺ / Σ_c w_{p,c} (κ_{p,c} - |D_p|)⁺
 //! ```
@@ -45,14 +46,17 @@
 //! `~ w_{p,c} w_{q,c} H` (tens of W/K for fine fibres); see
 //! `tests/ltne_deposition_plane_conductance_tests.rs`.
 //!
-//! The cap `κ_{p,c}` is the sliver positivity guard: one point's exchange
+//! The cap `κ_{p,c}` is the sliver positivity guard. It only acts while the
+//! point cools the gas (`D_p > 0`): heating cannot drive a cell negative, and
+//! a cap on heating switches on and off at the steady state of stiff heated
+//! slabs, which stalls the quasi-steady pseudo-time solve. One point's exchange
 //! never moves a cell, in the point-implicit stiff limit, by more than
 //! `max(|T_{g,c} - T_{s,p}|, θ T_{g,c})` toward and past `T_{s,p}`, so a cold
 //! low-pressure sliver cell in a stencil whose other cells are hot shock cells
 //! (`T_{g,c} << T_{g,p}`) is never cooled below `min(T_{s,p}, (1-θ) T_{g,c})`.
 //! The excess `Σ_c w (|D_p| - κ)⁺` is redistributed onto the cells with
-//! headroom (`μ_p ∈ [0, 1]`, and `Σ_c w κ ≥ |D_p|` always holds because
-//! `κ_{p,c} ≥ s_p (T_{g,c} - T_{s,p})`), so `Σ_c w_{p,c} g_{p,c} = |D_p|` and
+//! headroom (`μ_p ∈ [0, 1]`, and `Σ_c w κ ≥ D_p` always holds because
+//! `κ_{p,c} ≥ T_{g,c} - T_{s,p}`), so `Σ_c w_{p,c} g_{p,c} = |D_p|` and
 //! `Σ_c V_c S_{E,c} = -Σ_p Q̇_{gs,p}` is conserved to floating-point round-off
 //! on closed/periodic domains (for both Forward Euler and Shu–Osher TVD-RK3
 //! when `S_{E,c}` is held constant across the three RK3 stages of a coupling
@@ -473,11 +477,17 @@ pub struct CfdEnergySourceField {
 /// in the point-implicit stiff limit (see the module docs).
 pub const LTNE_DEPOSITION_CAP_FRACTION: f64 = 0.25;
 
-/// Per-unit-weight cap `κ_{p,c} = max(s_p (T_{g,c} - T_{s,p}), θ T_{g,c})` of
-/// the sliver-guarded LTNE deposition, with `s_p = sign(D_p)`.
+/// Per-unit-weight cap `κ_{p,c} = max(T_{g,c} - T_{s,p}, θ T_{g,c})` of the
+/// sliver-guarded LTNE deposition when the point cools the gas (`D_p > 0`,
+/// `sign = +1`). Heating (`D_p ≤ 0`) cannot drive a cell negative and is left
+/// as the pure adjoint deposition (`κ = ∞`).
 #[inline]
 pub(crate) fn ltne_deposition_cap(sign: f64, t_c: f64, t_s: f64) -> f64 {
-    (sign * (t_c - t_s)).max(LTNE_DEPOSITION_CAP_FRACTION * t_c)
+    if sign > 0.0 {
+        (t_c - t_s).max(LTNE_DEPOSITION_CAP_FRACTION * t_c)
+    } else {
+        f64::INFINITY
+    }
 }
 
 /// Water-filling excess and headroom terms `(w (|D| - κ)⁺, w (κ - |D|)⁺)` of
@@ -920,12 +930,13 @@ pub fn compute_interphase_heat_exchange_global_with_config(
         // volumetric h_v = hv_w * w_{p,c} / V_c, using the exact same stencil
         // weights. Uncapped stencils deposit exactly w_{p,c} Q_p, which keeps
         // a multi-cell stencil from conducting heat between cells via p.
-        let sign = if dt_g < 0.0 { -1.0 } else { 1.0 };
+        // The cap only applies while the point cools the gas (D_p > 0).
+        let sign = if dt_g > 0.0 { 1.0 } else { -1.0 };
         let abs_d = dt_g.abs();
         let mut excess = 0.0f64;
         let mut headroom = 0.0f64;
         for (s_idx, &(_, w)) in stencil_cells[..n_stencil].iter().enumerate() {
-            if w == 0.0 {
+            if w == 0.0 || sign < 0.0 {
                 continue;
             }
             let kappa = ltne_deposition_cap(sign, stencil_t[s_idx], t_s);
