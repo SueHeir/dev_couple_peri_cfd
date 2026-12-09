@@ -576,7 +576,7 @@ pub fn weiss_smith_preconditioned_flux_normal(
     let dl = rho_l * (s_l - un_l);
     let dr = rho_r * (s_r - un_r);
     let denom = dl - dr;
-    if !(denom < -1e-30) {
+    if denom.is_nan() || denom >= -1e-30 {
         return weiss_smith_pstar_only_flux_normal(u_l, u_r, eos, nhat, cfg);
     }
     let s_star = (p_r - p_l + dl * un_l - dr * un_r) / denom;
