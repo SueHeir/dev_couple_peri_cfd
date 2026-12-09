@@ -1046,7 +1046,8 @@ mod mpi_routing {
 
     /// Stride (number of `f64`s) for flat SoA reduction of LTNE heat gather state:
     /// `[rho_g, u_g, v_g, w_g, t_g, eps_g]`.
-    const HEAT_GATHER_STRIDE: usize = 6;
+    const HEAT_GATHER_STRIDE: usize = 7;
+    const HEAT_CLOSURE_STRIDE: usize = 2;
 
     /// Neumaier compensated accumulation step.
     #[inline]
@@ -4058,12 +4059,15 @@ mod mpi_routing {
         let n_total = mesh.n_cells_total();
         out_cfd_source.s_e.resize(n_total, 0.0);
         out_cfd_source.s_e.fill(0.0);
+        out_cfd_source.h_v.resize(n_total, 0.0);
+        out_cfd_source.h_v.fill(0.0);
 
         let local_dims = mesh.dims();
         let ng = mesh.n_ghost();
         let offset = global.local_offset(mesh);
+        let need_cp = corr.needs_state_properties();
 
-        // Pass 1: local weighted stencil gather of (rho_g, vel_g[3], t_g, eps_g)
+        // Pass 1: local weighted stencil gather of (rho_g, vel_g[3], t_g, eps_g, cp_g)
         // over routed points only.
         bufs.partial_soa.resize(n_routed * HEAT_GATHER_STRIDE, 0.0);
         bufs.partial_soa.fill(0.0);
@@ -4101,6 +4105,9 @@ mod mpi_routing {
                         acc[3] += w * prim.w;
                         acc[4] += w * prim.t;
                         acc[5] += w * eps;
+                        if need_cp {
+                            acc[6] += w * eos.cp_state(&u_intr);
+                        }
                     }
                 }
             }
@@ -4125,7 +4132,8 @@ mod mpi_routing {
         out_heat.h_solid.reserve(bufs.local_count);
         out_heat.t_gas.reserve(bufs.local_count);
 
-        bufs.owned_closure_flat.resize(bufs.local_count, 0.0);
+        bufs.owned_closure_flat
+            .resize(bufs.local_count * HEAT_CLOSURE_STRIDE, 0.0);
 
         let mut q_sum = 0.0f64;
         let mut q_comp = 0.0f64;
@@ -4137,31 +4145,37 @@ mod mpi_routing {
             let vel_g = [s[1], s[2], s[3]];
             let t_g = s[4];
             let eps_g = s[5];
+            let cp_g = s[6];
 
             let du = vel_g[0] - p.vel[0];
             let dv = vel_g[1] - p.vel[1];
             let dw = vel_g[2] - p.vel[2];
             let rel_speed = (du * du + dv * dv + dw * dw).sqrt();
 
-            let h_solid = corr.h_per_solid_vol(rho_g, rel_speed, eps_g);
+            let h_solid = corr.h_per_solid_vol_state(rho_g, rel_speed, eps_g, t_g, cp_g);
             let q_dot_solid = h_solid * (t_g - bufs.global_solid_temps[k]);
             let q_w = q_dot_solid * p.volume;
+            let hv_w = h_solid * p.volume;
 
             neumaier_add(&mut q_sum, &mut q_comp, q_w);
             out_heat.q_dot_solid.push(q_dot_solid);
             out_heat.q_watts.push(q_w);
             out_heat.h_solid.push(h_solid);
             out_heat.t_gas.push(t_g);
-            bufs.owned_closure_flat[k] = q_w;
+            let cb = k * HEAT_CLOSURE_STRIDE;
+            bufs.owned_closure_flat[cb] = q_w;
+            bufs.owned_closure_flat[cb + 1] = hv_w;
         }
 
-        // Pass 4: sparse forward exchange of `q_w` to overlapping CFD ranks.
-        bufs.forward_exchange_closure_internal(comm, 1);
+        // Pass 4: sparse forward exchange of `(q_w, hv_w)` to overlapping CFD ranks.
+        bufs.forward_exchange_closure_internal(comm, HEAT_CLOSURE_STRIDE);
 
-        // Pass 5: scatter `-q_w * w / V_c` onto owned CFD cells.
+        // Pass 5: scatter `-q_w * w / V_c` and `+hv_w * w / V_c` onto owned CFD cells.
         for idx in 0..n_routed {
             let p = bufs.global_points[idx];
-            let q_w = bufs.routed_closure_flat[idx];
+            let cb = idx * HEAT_CLOSURE_STRIDE;
+            let q_w = bufs.routed_closure_flat[cb];
+            let hv_w = bufs.routed_closure_flat[cb + 1];
 
             let sx = global.axis_stencil(0, p.pos[0], cfg.wrap.periodic[0], cfg.kernel);
             let sy = global.axis_stencil(1, p.pos[1], cfg.wrap.periodic[1], cfg.kernel);
@@ -4185,7 +4199,9 @@ mod mpi_routing {
                         let lk = gk - offset[2];
                         let w = wxy * wz;
                         let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
-                        out_cfd_source.s_e[c] -= q_w * w / mesh.cell_volume(c);
+                        let inv_vc = 1.0 / mesh.cell_volume(c);
+                        out_cfd_source.s_e[c] -= q_w * w * inv_vc;
+                        out_cfd_source.h_v[c] += hv_w * w * inv_vc;
                     }
                 }
             }
