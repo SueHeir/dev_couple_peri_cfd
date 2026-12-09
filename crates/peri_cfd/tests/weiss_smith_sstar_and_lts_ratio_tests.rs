@@ -540,6 +540,113 @@ fn subsonic_inflow_porous_channel_intermediate_pressure_ladder_converges_4_of_4(
     assert!(failures.is_empty(), "ladder cases not 4/4 converged: {failures:?}");
 }
 
+/// Small-cutoff (`M_cut = 1e-3`) configuration with the plenum-filling fixes:
+/// default `p_star`-only flux, LTS ratio 4, the Darcy-Peclet β² carried into
+/// pure gas and the global plenum pressure correction (`ω = 0.5`).
+fn plenum_ws() -> WeissSmithPrecondConfig {
+    WeissSmithPrecondConfig {
+        min_mach: 1e-3,
+        darcy_beta_gas_carry: true,
+        plenum_pressure_correction: 0.5,
+        ..ladder_ws(false, 4.0, 0.0, 15.0, 0.35)
+    }
+}
+
+/// Upstream-plenum pressure rise of the 1-D channel against the isothermal
+/// compressible Darcy estimate `p_up² = p_out² + 2 μ ṁ R T L / k` over the
+/// nominal slab length `L = lx / 2`. The deposited slab edges are smeared by
+/// the B-spline kernel, so the band is loose (`[0.85, 1.25]`); its purpose is
+/// to prove the plenum actually filled (before the fix it stayed within
+/// 0.4 Pa of `p_out` after 180 000 substeps at 10 kPa).
+fn assert_plenum_filled(app: &App, spec: &ChannelSpec) -> f64 {
+    let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+    let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
+    let st = reg.expect::<CfdState>("CfdState");
+    let por = reg.expect::<PorosityField>("PorosityField");
+    let eos = IdealGas::air();
+    let mut best = (f64::INFINITY, 0.0);
+    for c in 0..mesh.n_cells_total() {
+        if mesh.is_local_cell(c) {
+            let x = mesh.cell_centroid(c)[0];
+            if x < best.0 {
+                best = (x, eos.pressure(&(st.u[c] * (1.0 / por.eps[c]))));
+            }
+        }
+    }
+    let rho_in = spec.p_out / (R_GAS * spec.t0);
+    let m_dot = rho_in * spec.u_in;
+    let l_slab = 0.5 * spec.lx;
+    let p_up = (spec.p_out * spec.p_out + 2.0 * MU * m_dot * R_GAS * spec.t0 * l_slab / spec.k_perm).sqrt();
+    let ratio = (best.1 - spec.p_out) / (p_up - spec.p_out);
+    eprintln!(
+        "[plenum] p_out={} p_plenum={:.3} estimate={:.3} rise ratio={ratio:.3}",
+        spec.p_out, best.1, p_up
+    );
+    assert!(
+        (0.85..=1.25).contains(&ratio),
+        "p_out={}: plenum rise {:.3} Pa vs Darcy estimate {:.3} Pa (ratio {ratio:.3})",
+        spec.p_out,
+        best.1 - spec.p_out,
+        p_up - spec.p_out
+    );
+    ratio
+}
+
+fn run_plenum_case(p_out: f64) -> usize {
+    // `ws_flux = true`: the Weiss–Smith (p_star-only) HLLC-LM flux, as in the
+    // reproduction (`ladder_history_explore`).
+    let spec = ladder_spec(p_out, true);
+    let cfg = qs_cfg(plenum_ws(), 180_000, 1e-7);
+    let mut app = build_channel(&spec);
+    let x0 = 0.25 * spec.lx;
+    let x1 = 0.75 * spec.lx;
+    let mut reps = Vec::new();
+    for step in 0..4 {
+        if step > 0 {
+            let phi = spec.phi0 + 0.01 * step as f64;
+            let pts = make_slab_points(spec.nx, spec.lx, LY, LZ, x0, x1, phi);
+            redeposit_and_preserve_intrinsic(&mut app, PeriPointSet { points: pts }, None);
+        }
+        let rep = advance_porous_flow_quasi_steady(&mut app, 0.25, &cfg);
+        assert!(!rep.diverged, "p_out={p_out} step {step} diverged: {rep:?}");
+        assert!(
+            rep.min_pressure > 0.5 * p_out && rep.min_density > 0.0 && rep.final_residual_l2.is_finite(),
+            "p_out={p_out} step {step}: {rep:?}"
+        );
+        reps.push(rep);
+    }
+    let n = summarize("plenum", p_out, &reps);
+    let bufs = app.get_resource_ref::<QuasiSteadySoaBuffers>().unwrap();
+    assert!(bufs.plenum_n_cells > 0 && bufs.plenum_conductance > 0.0, "plenum inactive");
+    assert!(bufs.last_carried_beta_sq > 0.0, "Darcy beta not carried");
+    drop(bufs);
+    assert_plenum_filled(&app, &spec);
+    n
+}
+
+/// The small-cutoff ladder that was 0/4 at every pressure (pure-gas plenum
+/// filling in pseudo-time `∝ 1/β_gas²`) converges every macro step at
+/// `p_out = 1000, 3000, 10000 Pa` under `abs_residual_tol = 1e-7` within
+/// 180 000 substeps, and the plenum reaches the Darcy pressure rise.
+#[test]
+fn small_cutoff_plenum_filling_ladder_converges_4_of_4() {
+    let mut failures = Vec::new();
+    for &p_out in &P_LADDER {
+        let n = run_plenum_case(p_out);
+        if n != 4 {
+            failures.push((p_out, n));
+        }
+    }
+    assert!(failures.is_empty(), "plenum ladder cases not 4/4 converged: {failures:?}");
+}
+
+/// Low-pressure regression of the same configuration at `p_out = 334 Pa`.
+#[test]
+fn small_cutoff_plenum_filling_p334_converges_4_of_4() {
+    let n = run_plenum_case(334.0);
+    assert_eq!(n, 4, "p_out=334 plenum case converged {n}/4");
+}
+
 /// Ablation (reported only): the earlier p_star-only HLLC-LM with
 /// `max_local_dt_ratio = 4`, each change alone, and both together.
 #[test]
