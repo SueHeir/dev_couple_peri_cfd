@@ -1,9 +1,0 @@
-=== bench_f1_b2_compaction_gate summary ===
-B2 deform max vol err : 3.442e-16 (clamped=0)
-B2 decomp max vol err : 2.003e-16, max |dphi|=0.000e+00
-B2 adjoint err        : 1.066e-15
-B2 interp L2 orders   : p=1.999, u=1.999, grad_p=1.998
-Aliasing RMS max      : trilinear=5.192e-02, B2=9.878e-03 (5.3x reduction)
-Compaction ODE (RK3)  : order=3.006, finest p/T/s err=4.267e-09/4.267e-09/4.267e-09, neg_ctrl p_err=2.246e-01
-Transient MMS orders  : rho=2.892, rhou=1.996, rhoE=1.866, neg_ctrl=2.676e-03 vs pos=1.192e-05
-GATE STATUS: PASS

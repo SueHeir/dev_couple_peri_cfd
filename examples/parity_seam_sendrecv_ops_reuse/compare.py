@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Compare main vs branch outputs produced by run.sh/resume.sh/b2.sh on one host.
+"""Compare main vs branch outputs produced by run.sh on one host.
 
-usage: compare.py <host_dir>  (holds out_main, out_branch[, out_branch_resume], out_b2_main, out_b2_branch)
+usage: compare.py <host_dir>  (holds out_main and out_branch)
 Prints, per results CSV, IDENT or the (row kind, column) pairs that differ, and
 per MPI test binary/np the rc on each tree.
 """
@@ -10,13 +10,13 @@ import glob, os, re, sys
 d = sys.argv[1]
 def res(tree):
     out = {}
-    for sub in (tree, tree + "_resume"):
+    for sub in (tree,):
         for f in glob.glob(os.path.join(d, sub, "results_*.csv")):
             out[os.path.basename(f)] = f
     return out
 def mpi(tree):
     out = {}
-    for sub in (tree, tree + "_resume"):
+    for sub in (tree,):
         p = os.path.join(d, sub, "SUMMARY.txt")
         if os.path.exists(p):
             for m in re.finditer(r"^MPITEST (\S+) np=(\d) rc=(\d+)", open(p).read(), re.M):
@@ -38,10 +38,3 @@ for name in sorted(set(B) | set(M)):
 mb, mm = mpi("out_branch"), mpi("out_main")
 for k in sorted(set(mb) | set(mm)):
     print(f"MPITEST {k[0]} np={k[1]} branch_rc={mb.get(k, '-')} main_rc={mm.get(k, '-')}")
-for t in ("b2_branch", "b2_main"):
-    p = os.path.join(d, f"out_{t}", "b2_raw.txt")
-    if os.path.exists(p):
-        print(f"B2RAW {t} lines={len(open(p).read().splitlines())}")
-pa, pb = (os.path.join(d, f"out_b2_{t}", "b2_raw.txt") for t in ("branch", "main"))
-if os.path.exists(pa) and os.path.exists(pb):
-    print("B2RAW", "IDENT" if open(pa).read() == open(pb).read() else "DIFF")
