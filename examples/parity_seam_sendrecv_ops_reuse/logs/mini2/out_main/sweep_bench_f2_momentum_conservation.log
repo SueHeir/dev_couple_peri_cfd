@@ -1,0 +1,8 @@
+NOZZLE_PGRAD  nearest     rel_err=9.108e-17
+NOZZLE_PGRAD  trilinear   rel_err=2.147e-16
+SUMMARY       euler_nearest_varying     pair_err=0.000e+00  tot_err=1.472e-15
+SUMMARY       euler_trilinear_varying   pair_err=2.935e-15  tot_err=1.464e-15
+SUMMARY       rk3_trilinear_varying     pair_err=2.390e-15  tot_err=1.258e-15
+SUMMARY       rk3_trilinear_kc          pair_err=2.479e-15  tot_err=1.281e-15
+SUMMARY       rk3_trilinear_ergun       pair_err=2.091e-15  tot_err=1.464e-15
+STATUS: PASS

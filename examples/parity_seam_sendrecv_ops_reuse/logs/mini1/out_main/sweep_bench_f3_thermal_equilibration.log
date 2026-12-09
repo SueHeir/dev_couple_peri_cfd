@@ -1,0 +1,6 @@
+Host: Elizabeths-Mac-Mini (arm64)
+Min temporal convergence order: 1.0069 (gate >= 0.95)
+Max finest-dt relative error:   2.7967e-04 (gate <= 5.0e-03)
+Max equilibration energy err:   2.0068e-14 (gate <= 1.0e-13)
+Max active-cond energy err:     5.5788e-15 (gate <= 1.0e-13)
+STATUS: PASS

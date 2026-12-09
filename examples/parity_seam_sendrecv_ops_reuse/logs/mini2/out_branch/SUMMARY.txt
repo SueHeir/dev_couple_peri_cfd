@@ -1,0 +1,28 @@
+label=branch host=Elizabeths-Mac-Mini-2 arch=arm64-Darwin commit_src=.
+git_rev=09387c9cc6635e7db80d36479fd1eff558eb64dd
+SWEEP bench_f1_b2_compaction_gate rc=1 secs=0
+    [bench_f1_b2_compaction_gate] ValueError: max() iterable argument is empty
+SWEEP bench_f1_freestream_preservation rc=0 secs=5
+    [bench_f1_freestream_preservation] STATUS: PASS
+SWEEP bench_f1_porous_euler_mms rc=0 secs=2
+    [bench_f1_porous_euler_mms] STATUS: PASS
+SWEEP bench_f1_volume_conservation rc=0 secs=43
+    [bench_f1_volume_conservation] STATUS: PASS
+SWEEP bench_f2_darcy_forchheimer_sweep rc=0 secs=196
+    [bench_f2_darcy_forchheimer_sweep] STATUS: PASS
+SWEEP bench_f2_momentum_conservation rc=0 secs=2
+    [bench_f2_momentum_conservation] STATUS: PASS
+SWEEP bench_f2_mpi_coupling rc=0 secs=10
+    [bench_f2_mpi_coupling] STATUS: PASS
+SWEEP bench_f2_quasi_steady_advance rc=0 secs=88
+    [bench_f2_quasi_steady_advance] PASS: all quasi-steady & dual-time advance gates satisfied.
+SWEEP bench_f2_static_pressure_load rc=0 secs=7
+    [bench_f2_static_pressure_load] STATUS: PASS
+SWEEP bench_f2_stiff_drag rc=0 secs=8
+    [bench_f2_stiff_drag] STATUS: PASS
+SWEEP bench_f3_mpi_ltne rc=1 secs=352
+    [bench_f3_mpi_ltne] FAIL:
+SWEEP bench_f3_schumann rc=0 secs=208
+    [bench_f3_schumann] STATUS: PASS
+SWEEP bench_f3_thermal_equilibration rc=0 secs=2
+    [bench_f3_thermal_equilibration] STATUS: PASS

@@ -1,0 +1,7 @@
+Host: Elizabeths-Mac-Mini (arm64)
+Deform max rel vol err: 3.442e-16 (gate <= 1e-13)
+Decomp max rel vol err: 8.236e-15, max phi diff: 0.000e+00
+Adjoint max rel err:    5.330e-16 (gate <= 1e-13)
+Trilinear orders: p=2.015, u=2.011, grad_p=2.006
+Nearest orders:   p=1.024, u=1.022, grad_p=1.020
+STATUS: PASS

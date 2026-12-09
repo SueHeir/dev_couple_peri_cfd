@@ -1,0 +1,7 @@
+Host: Elizabeths-Mac-Mini (arm64)
+Grid/horizon order (low_ntu): T_g=1.379 (gate >= 0.85), T_s=2.081 (gate >= 1.8)
+Finest (N=128): T_g L2=3.6737e-04, T_s L2=8.2909e-05 (gate <= 8.0e-03)
+  low_ntu  N=64 NTU=1.81 Re_p=1094: T_g L2=1.006e-03, T_s L2=3.409e-04, flux_err=8.802e-05
+  mid_ntu  N=64 NTU=3.52 Re_p=684: T_g L2=1.231e-03, T_s L2=2.670e-04, flux_err=1.213e-04
+  high_ntu N=64 NTU=7.30 Re_p=412: T_g L2=1.145e-03, T_s L2=2.382e-04, flux_err=1.522e-04
+STATUS: PASS

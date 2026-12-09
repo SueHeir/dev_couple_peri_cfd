@@ -1,0 +1,7 @@
+Traceback (most recent call last):
+  File "/Users/suehr/compute/work/dev_couple_peri_cfd-fleet-cfd-pcfd-seam-sendrecv-ops-reuse/examples/bench_f1_b2_compaction_gate/sweep.py", line 210, in <module>
+    main()
+  File "/Users/suehr/compute/work/dev_couple_peri_cfd-fleet-cfd-pcfd-seam-sendrecv-ops-reuse/examples/bench_f1_b2_compaction_gate/sweep.py", line 75, in main
+    max_deform_err = max(r[3] for r in b2_deform)
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+ValueError: max() iterable argument is empty

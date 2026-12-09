@@ -524,8 +524,8 @@ to `mpi_util` and shared). Message contents, order and peers are unchanged.
 | Test | Evidence tier | Measured result | Pass band | Status |
 |---|---|---|---|---|
 | `crates/peri_cfd/tests/mpi_seam_sendrecv_ops_reuse.rs` (`--features mpi-routing`, `mpirun -np 1/2/4`) | Counting global allocator (backend excluded by a delegating `CommBackend`); exact analytic payload oracles | Seam step loop (`sync_points` + `forward_exchange_closure` + `reverse_reduce_f64` ×2 + `reverse_reduce_min_f64`), 5 warm steps × 2 point layouts: **`0`** allocations per rank; every routed value equals the owner's analytic payload by `to_bits()`, reverse sum = value × copy count, min = value. Halo batch built exactly as the porous solvers now build it, strides 3/10/4 on a real decomposed `UniformMesh` plan: **`0`** allocations in 5 warm calls; every ghost across a rank cut equals the analytic value at its centroid (`≤ 1e-14` rel). Control: the previous fresh-`Vec` pattern counts `5` allocations in 5 calls on ranks with links, so the counter is live | `0` allocations after warm-up; exact payloads | **PASS** |
-| MPI parity, branch vs `main` (`03f391f`) on the same host (`elizabeth-hpc`, `x86_64-linux`, OpenMPI, `--release`) | Bit-for-bit stdout comparison of the F2/F3 MPI gate binaries | `bench_f2_mpi_coupling` and `bench_f3_mpi_ltne`, serial build and `mpirun -np 1/2/4`: all `182` / `314` output lines identical between `main` and this branch (excluding only the wall-clock column and the order in which non-root ranks print their `Run:` banner) | Byte-identical physics output | **PASS** |
-| MPI suite on the Macs (`Elizabeths-Mac-Mini`, `aarch64-apple-darwin`, OpenMPI 5, `--release`) | Every `--features mpi-routing` integration test binary under `mpirun -np 1/2/4`; F2 MPI gate sweep | `25` of `26` MPI test binaries pass at all three rank counts, including this test and `mpi_euler_porous_impermeable`, `mpi_viscous_porous`, `mpi_buffers_routing_tests`, `mpi_reverse_reduce_min_tests`, `f1_mpi_*`, `f2_mpi_*`; `bench_f2_mpi_coupling/sweep.py` **PASS** (all invariance columns `0.000e+00`). The one failure, `f3_mpi_weiss_smith_flux_and_ltne_dt_diff` (step-1 compaction quasi-steady solve does not converge in `12000` substeps), fails identically on `main` (`03f391f`) and is not caused by this change | No new failures | **PASS** |
+| F1/F2/F3 gates + MPI tests, branch (`09387c9`) vs `main` (`9436e3f`) on the **same Mac**, both Macs (`Elizabeths-Mac-Mini` and `Elizabeths-Mac-Mini-2`, `aarch64-apple-darwin`, OpenMPI 5.0.11, `--release`) | Same-host A/B: every `examples/bench_f{1,2,3}_*/sweep.py` (including the `mpirun -np 1/2/4` sweeps `bench_f2_mpi_coupling` and `bench_f3_mpi_ltne`) and every `--features mpi-routing` integration test binary under `mpirun -np 1/2/4`; every regenerated `results.csv` compared byte for byte | On each Mac, every gate gives the same verdict on `main` and the branch: `bench_f1_b2_compaction_gate`, `bench_f1_freestream_preservation`, `bench_f1_porous_euler_mms`, `bench_f1_volume_conservation`, `bench_f2_darcy_forchheimer_sweep`, `bench_f2_momentum_conservation`, `bench_f2_mpi_coupling`, `bench_f2_quasi_steady_advance`, `bench_f2_static_pressure_load`, `bench_f2_stiff_drag`, `bench_f3_schumann`, `bench_f3_thermal_equilibration` and `bench_f3_throughflow_slab` **PASS** on both trees; `bench_f3_mpi_ltne` **FAILS on both trees** (pre-existing, see below). Of the `13` regenerated `results.csv` files, `11` are byte-identical; in the other `2` (`bench_f3_mpi_ltne`, `bench_f3_schumann`), the only differing column is `wall_s`. The `59`-line `bench_f1_b2_compaction_gate` raw output is byte-identical. MPI test binaries: `main` `25`/`25` and branch `26`/`26` (the `25` plus `mpi_seam_sendrecv_ops_reuse`) pass at `np = 1, 2, 4` on both Macs (`75`/`75` and `78`/`78` runs, `rc = 0`). Logs: `examples/parity_seam_sendrecv_ops_reuse/` | Identical gate verdicts and byte-identical physics output vs `main` on the same host | **PASS** |
+| Earlier check, before the rebase onto `9436e3f`: branch vs `main` (`03f391f`) on `elizabeth-hpc` (`x86_64-linux`, OpenMPI, `--release`) | Bit-for-bit stdout comparison of the F2/F3 MPI gate binaries | `bench_f2_mpi_coupling` and `bench_f3_mpi_ltne`, serial build and `mpirun -np 1/2/4`: all `182` / `314` output lines identical (excluding only the wall-clock column and the order in which non-root ranks print their `Run:` banner) | Byte-identical physics output | **PASS** |
 
 **Honest read:** the zero count covers `peri_cfd`'s own code. The porous-solver halo
 paths are private methods reached only through scheduler systems, so the test
@@ -540,9 +540,27 @@ rsmpi `multiple_scope` request collection plus a `completed` `Vec`), measured at
 `5` heap allocations per halo batch on `elizabeth-hpc` (OpenMPI, debug build), so
 an MPI step is not yet allocation-free end to end. Fixing it needs a
 caller-owned request buffer API in `grass_mpi`.
-Pre-existing gate failures seen while checking this change, identical on `main`
-(`03f391f`) and this branch, so not caused by it: `bench_f3_mpi_ltne` Gate 2
-(Schumann) fails its `pair_err` band (serial trilinear `2.647e-01`, MPI b2 up to
-`1.148e+00`) on both `elizabeth-hpc` and `Elizabeths-Mac-Mini`, and
-`weiss_smith_flux_and_ltne_dt_diff_tests` / `f3_mpi_weiss_smith_flux_and_ltne_dt_diff`
-fail to converge the step-1 compaction solve.
+**Pre-existing failure, not caused by this change:** `bench_f3_mpi_ltne` Gate 2
+(Schumann) fails its `pair_err <= 1e-13` heat-pair band on **both** `main`
+(`9436e3f`) and this branch, on **each** Mac, with identical values (serial trilinear
+`2.647e-01`; `mpi1/2/4` b2 `1.148e+00`, `9.333e-01`, `7.937e-02`; serial b2
+`4.395e-12`). Gate 1 and every Gate 2 invariance column pass. It has not been
+re-checked on `main` on Linux since the rebase. The `weiss_smith` compaction
+non-convergence reported before the rebase is gone: `f3_mpi_weiss_smith_flux_and_ltne_dt_diff`
+passes at `np = 1, 2, 4` on both Macs on both trees after `main`'s `7a4396c`.
+
+**How the Mac evidence was made, and where it is weak:** `examples/parity_seam_sendrecv_ops_reuse/run.sh`
+ran in one `mac-run` job per Mac, so `main` (an exported copy of `9436e3f`) and the
+branch shared a host. mini-1 ran the branch first, mini-2 ran `main` first. An
+external interrupt stopped mini-2's branch run inside `bench_f3_throughflow_slab`.
+`resume.sh` reran that sweep and all MPI test binaries on mini-2; the earlier
+mini-2 branch sweeps are kept as they were. `bench_f1_b2_compaction_gate/sweep.py`
+reads stdin whenever stdin is not a TTY, so it crashes on `mac-run`'s `/dev/null`
+stdin (`max() iterable argument is empty`) on both trees. `b2.sh` reruns it with
+the example's output passed as a file, and then it gives `GATE STATUS: PASS` on
+both trees on both Macs. This is the "crash" seen in the rejected attempt. Its
+committed `results.csv` is never regenerated by that path, so the byte comparison
+for that bench is the raw example output. Python came from `uv` (numpy 2.5.5,
+matplotlib 3.11.2); the Macs' system `python3` has neither. Each MPI test is
+counted as passed only when `mpirun` exits `rc = 0` and the log has `test result: ok`
+and no `FAILED`.

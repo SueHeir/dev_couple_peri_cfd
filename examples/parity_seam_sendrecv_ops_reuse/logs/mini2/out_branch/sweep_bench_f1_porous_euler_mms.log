@@ -1,0 +1,4 @@
+Host: Elizabeths-Mac-Mini-2 (arm64)
+order1 L1 orders: rho=0.968, rhou=0.968, rhoe=0.968 | L2 orders: rho=0.968, rhou=0.968, rhoe=0.968
+muscl2 L1 orders: rho=2.365, rhou=1.944, rhoe=2.170 | L2 orders: rho=2.364, rhou=1.943, rhoe=2.171
+STATUS: PASS
