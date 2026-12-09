@@ -551,3 +551,33 @@ concurrently inside one `mac-run` job per Mac, so they shared host and load; onl
 expected to match `elizabeth-hpc` bit for bit. Python came from `uv` (numpy,
 matplotlib); the Macs' system `python3` has neither. The regenerated
 `results.csv` files are not committed, only `PARITY_REPORT.txt`.
+
+## Routing Primitive — Allocation-Free Quasi-Steady Halo Batches (`mpi_util::halo_sendrecv_batch`)
+
+Completes the `SendRecvOpsStore` change above for `quasi_steady.rs`. Its two
+`MPI` cell-halo exchanges, the Peclet-cutoff pressure halo in
+`precond_cfl_system` (stride 1) and the Darcy pressure-smoother conductance halo
+in `darcy_pressure_smoother_pre_update_system` (stride 3), built a fresh
+`Vec<SendRecvOp>` on every pseudo-time stage. Both now call one shared helper,
+`mpi_util::halo_sendrecv_batch`, which builds the op list on a
+`SendRecvOpsStore` held in `QuasiSteadySoaBuffers::halo_ops`. Message contents,
+order, peers and buffers are unchanged. The remaining batches in
+`quasi_steady.rs` are fixed-size stack arrays and did not allocate.
+
+| Test | Evidence tier | Measured result | Pass band | Status |
+|---|---|---|---|---|
+| `crates/peri_cfd/tests/mpi_seam_sendrecv_ops_reuse.rs`, quasi-steady part (`--features mpi-routing`, `mpirun -np 1/2/4`) | Counting global allocator (backend excluded by a delegating `CommBackend`); analytic ghost-value oracle; live-run wiring check | The production `halo_sendrecv_batch` at strides 1 and 3 on a real decomposed `UniformMesh` plan: **`0`** allocations in 5 warm calls per stride at `np = 1, 2, 4`; every ghost across a rank cut equals the analytic value at its centroid (`≤ 1e-14` rel). A live `advance_subapp_quasi_steady` run (Peclet cutoff + partitioned smoother on, 24-cell channel) leaves `QuasiSteadySoaBuffers::halo_ops` with capacity `≥` its link count on every rank with links (asserted per rank; rank 0 prints `4`) (`2`/`2` ranks at `np = 2`, `4`/`4` at `np = 4`) and the capacity is unchanged by a second advance. The existing fresh-`Vec` control in the same binary counts `5` allocations in 5 calls on ranks with links, so the counter is live | `0` allocations after warm-up; store used and not regrowing | **PASS** |
+| Branch (`348db4e`) vs `main` (`9695587`) on the **same Mac** (`Elizabeths-Mac-Mini-2`, `aarch64-apple-darwin`, OpenMPI 5.0.11, `--release`) | Same-host A/B, byte comparison | `bench_f2_quasi_steady_advance` stdout byte-identical to `main` in both the default build and the `--features mpi-routing` build (89 lines each); gate verdict `PASS` from `sweep.py --from-csv` on the branch output. Parity probe `qs_mpi_digest` (Peclet cutoff + smoother, with and without Anderson acceleration, 2 macro steps, `mpirun -np 1/2/4`): `28`/`28` per-rank conserved-state digests bitwise identical. `f2_mpi_quasi_steady_advance`, `f2_mpi_darcy_diff_precond_and_cell_drag`, `f3_mpi_weiss_smith_flux_and_ltne_dt_diff`, `mpi_seam_sendrecv_ops_reuse` and the probe: `rc = 0` at `np = 1, 2, 4` on both trees. Logs: `examples/parity_quasi_steady_sendrecv_ops_reuse/` | Byte-identical bench output and bitwise-identical MPI state vs `main` on the same host | **PASS** |
+
+**Honest read:** the two quasi-steady systems are scheduler systems, so the zero
+count is measured on the helper they both call, `halo_sendrecv_batch`, not on a
+whole system invocation; the wiring check shows the live systems really use the
+recycled store. The checked-in bench builds without `mpi-routing`, and with it a
+single process has no halo links, so the byte-identical bench output cannot see
+this change by construction. The MPI digest probe is the comparison that does
+exercise both exchanges. It does not run to convergence (400 pseudo-steps cap);
+it checks bitwise identity, not accuracy. Parity was run on one Mac only, same
+host, not across hosts. The `grass` substrate finding recorded in the section
+above still holds: `MpiCommBackend::sendrecv_batch_f64_into` allocates `5` times
+per batch per rank with links, so a quasi-steady MPI stage is still not
+allocation-free end to end. That code is in `grass` and is not changed here.

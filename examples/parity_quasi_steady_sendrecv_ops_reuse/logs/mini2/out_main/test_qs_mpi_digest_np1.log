@@ -1,0 +1,10 @@
+
+running 1 test
+QS_DIGEST np=1 rank=0 case=no_aa step=0 cells=24 substeps=400 converged=false diverged=false digest=e4cda1fd5487871a
+QS_DIGEST np=1 rank=0 case=no_aa step=1 cells=24 substeps=400 converged=false diverged=false digest=90826f7219fa98d7
+QS_DIGEST np=1 rank=0 case=aa8 step=0 cells=24 substeps=400 converged=false diverged=false digest=c08ca7ba9c5e63fb
+QS_DIGEST np=1 rank=0 case=aa8 step=1 cells=24 substeps=400 converged=false diverged=false digest=9d62528e871b7b77
+test quasi_steady_mpi_state_digest ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
