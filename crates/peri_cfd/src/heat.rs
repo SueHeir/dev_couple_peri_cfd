@@ -799,6 +799,14 @@ pub fn compute_interphase_heat_exchange_global_with_config(
         let mut t_g = 0.0;
         let mut eps_g = 0.0;
         let mut cp_g = 0.0;
+        // Stencil-weighted gas-to-solid difference accumulated from exact
+        // per-cell differences: dT_g = Σ_c w_{p,c} (T_{g,c} - T_{s,p}). Equal to
+        // t_g - t_s mathematically, but it carries the same per-cell rounding as
+        // the Pass 2 deposition, so Σ_c V_c S_{E,c} = -Σ_p Q̇_p holds to round-off
+        // relative to Q̇ even when |T_g - T_s| << T (fl(t_g) - t_s would leave an
+        // absolute eps·T error per point that the deposition does not share).
+        let t_s = solid_temps[k];
+        let mut dt_g = 0.0;
         let mut stencil_t = [0.0f64; 27];
 
         for (s_idx, &(c, w)) in stencil_cells[..n_stencil].iter().enumerate() {
@@ -814,6 +822,7 @@ pub fn compute_interphase_heat_exchange_global_with_config(
             vel_g[1] += w * prim.v;
             vel_g[2] += w * prim.w;
             t_g += w * prim.t;
+            dt_g += w * (prim.t - t_s);
             eps_g += w * eps;
             if need_cp {
                 cp_g += w * eos.cp_state(&u_intr);
@@ -825,9 +834,8 @@ pub fn compute_interphase_heat_exchange_global_with_config(
         let dw = vel_g[2] - p.vel[2];
         let rel_speed = (du * du + dv * dv + dw * dw).sqrt();
 
-        let t_s = solid_temps[k];
         let h_solid = corr.h_per_solid_vol_state(rho_g, rel_speed, eps_g, t_g, cp_g);
-        let q_dot_solid = h_solid * (t_g - t_s);
+        let q_dot_solid = h_solid * dt_g;
         let q_w = q_dot_solid * p.volume;
         let hv_w = h_solid * p.volume;
 
@@ -3108,6 +3116,118 @@ thermo = 100
             let cons = (out_heat.total_q_watts + out_src.total_s_e_watts).abs()
                 / out_heat.total_q_watts.abs();
             assert!(cons < 1e-14, "{kernel:?}: interphase conservation violated: {cons:.3e}");
+        }
+    }
+
+    /// Regression for the F3 Schumann heat-pair failure introduced with the
+    /// cell-local `(T_{g,c} - T_{s,p})` deposition: near thermal equilibrium
+    /// (`|T_g - T_s| ~ 1e-10 K` on a `T ~ 300 K` background) the PD-side
+    /// `Q̇_p` must be built from the same per-cell differences that are
+    /// deposited, or the absolute `eps·T` rounding of the interpolated `T_g`
+    /// dominates `Σ_p Q̇_p` and the round-off pair balance fails.
+    #[test]
+    fn cell_local_deposition_conserves_near_equilibrium() {
+        use super::{
+            compute_interphase_heat_exchange_global_with_config, CfdEnergySourceField,
+            HeatTransferCorrelation,
+        };
+        use crate::deposit::{
+            BoundaryWrap, DepositionKernel, GlobalUniformGrid, PeriPoint, PorosityConfig,
+            PorosityField,
+        };
+        use crate::viscous_porous::InterfaceSharpeningConfig;
+        use cfd_eos::{Eos, IdealGas};
+        use cfd_state::{CfdState, ConsVar, PrimVar};
+        use field_core::{FvMesh, StructuredMesh, UniformMesh, UniformMeshConfig};
+
+        let gas = IdealGas::air();
+        let (nx, ny) = (8usize, 4usize);
+        let mesh = UniformMesh::from_config(&UniformMeshConfig {
+            nx,
+            ny,
+            nz: 1,
+            bounds_lo: [0.0, 0.0, 0.0],
+            bounds_hi: [0.08, 0.04, 0.01],
+            ng: 2,
+            ..Default::default()
+        });
+        let global = GlobalUniformGrid::from_serial_mesh(&mesh);
+        let n_tot = mesh.n_cells_total();
+        let ng = mesh.n_ghost();
+        let eps = 0.86;
+        let t0 = 300.0;
+
+        let mut por = PorosityField::default();
+        por.reset_pure_gas(n_tot);
+        let mut state = CfdState {
+            u: vec![ConsVar::ZERO; n_tot],
+            rhs: vec![ConsVar::ZERO; n_tot],
+            u0: vec![ConsVar::ZERO; n_tot],
+        };
+        for j in 0..ny {
+            for i in 0..nx {
+                let c = mesh.idx_raw(i + ng, j + ng, ng);
+                por.eps[c] = eps;
+                por.phi[c] = 1.0 - eps;
+                let t_g = t0 + 1.0e-10 * (i as f64 + 0.37 * j as f64);
+                let rho = 101_325.0 / (gas.r_gas * t_g);
+                state.u[c] =
+                    gas.prim_to_cons(&PrimVar::new(rho, 3.0, 0.0, 0.0, 101_325.0, t_g)) * eps;
+            }
+        }
+
+        // Off-centre points so every stencil has non-trivial weights.
+        let mut pts = Vec::new();
+        let mut solid_temps = Vec::new();
+        for j in 0..ny {
+            for i in 0..nx {
+                pts.push(PeriPoint {
+                    id: pts.len() as u64,
+                    pos: [0.01 * (i as f64 + 0.31), 0.01 * (j as f64 + 0.73), 0.005],
+                    vel: [0.0; 3],
+                    volume: 0.14 * 1e-6,
+                });
+                solid_temps.push(t0 + 0.7e-10 * i as f64);
+            }
+        }
+        let point_indices: Vec<usize> = (0..pts.len()).collect();
+        let corr = HeatTransferCorrelation::ConstantSurface {
+            h_sf: 1.0e3,
+            a_s: 1.0e3,
+        };
+
+        for kernel in [DepositionKernel::Trilinear, DepositionKernel::QuadraticBSpline] {
+            let cfg = PorosityConfig {
+                kernel,
+                wrap: BoundaryWrap {
+                    periodic: [false, true, true],
+                },
+                eps_min: 1e-6,
+            };
+            let mut out_heat = InterphaseHeatTransfer::default();
+            let mut out_src = CfdEnergySourceField::default();
+            compute_interphase_heat_exchange_global_with_config(
+                &mesh,
+                &global,
+                &state,
+                &por,
+                &gas,
+                &pts,
+                &solid_temps,
+                &point_indices,
+                cfg,
+                &corr,
+                InterfaceSharpeningConfig::default(),
+                &mut out_heat,
+                &mut out_src,
+            );
+            assert!(out_heat.total_q_watts.abs() > 0.0);
+            let pair = (out_heat.total_q_watts + out_src.total_s_e_watts).abs()
+                / out_heat.total_q_watts.abs();
+            assert!(
+                pair < 1e-13,
+                "{kernel:?}: near-equilibrium heat-pair error {pair:.3e} >= 1e-13"
+            );
         }
     }
 }
