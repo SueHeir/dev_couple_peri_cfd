@@ -286,12 +286,35 @@ fn mpi_invariance_full_weiss_smith_flux_and_neighbor_bounded_lts() {
         state_change_tol: 1e-6,
         ..qs_parity
     };
+    // Cases 5 and 6: small cutoff (M_cut = 1e-3), p_star-only flux, LTS
+    // ratio 4, with the carried Darcy-Peclet β² in pure gas and the global
+    // plenum pressure correction. The plenum flood fill crosses rank cuts and
+    // `Ṁ`, `G` and the carried β² are all-reduced, so rank counts must agree.
+    let ws_plenum = WeissSmithPrecondConfig {
+        min_mach: 1e-3,
+        max_local_dt_ratio: 4.0,
+        max_local_dt_neighbor_ratio: 0.0,
+        preconditioned_flux_wave_speeds: false,
+        darcy_beta_gas_carry: true,
+        plenum_pressure_correction: 0.5,
+        ..ws
+    };
+    let qs_parity_plenum = QuasiSteadyConfig {
+        preconditioning: LowMachPrecond::WeissSmith(ws_plenum),
+        ..qs_parity
+    };
+    let qs_conv_plenum = QuasiSteadyConfig {
+        preconditioning: LowMachPrecond::WeissSmith(ws_plenum),
+        ..qs_conv
+    };
 
     for (label, qs_cfg, require_converged, tol) in [
         ("fixed_400_exact_parity", &qs_parity, false, 1e-10),
         ("fixed_400_lts_active_parity", &qs_parity_lts, false, 1e-10),
         ("fixed_400_full_flux_mcut_1e-3_parity", &qs_parity_full_small, false, 1e-10),
         ("converged_abs_1e-7", &qs_conv, true, 1e-5),
+        ("fixed_400_plenum_mcut_1e-3_parity", &qs_parity_plenum, false, 1e-10),
+        ("converged_plenum_mcut_1e-3_abs_1e-7", &qs_conv_plenum, true, 1e-5),
     ] {
         let mut app_mpi = build_app(
             cfg_mesh.clone(),
@@ -399,6 +422,27 @@ fn mpi_invariance_full_weiss_smith_flux_and_neighbor_bounded_lts() {
             rep_mpi.substeps,
             rep_ser.substeps
         );
+        if label.contains("plenum") {
+            // The plenum must be labelled identically and the correction active.
+            eprintln!(
+                "[{label}] rank={rank} np={size} plenum_n mpi={} ser={} G mpi={:.6e} ser={:.6e} carried_b2 mpi={:.6e} ser={:.6e}",
+                bufs_m.plenum_n_cells,
+                bufs_s.plenum_n_cells,
+                bufs_m.plenum_conductance,
+                bufs_s.plenum_conductance,
+                bufs_m.last_carried_beta_sq,
+                bufs_s.last_carried_beta_sq
+            );
+            assert!(bufs_s.plenum_n_cells > 0, "plenum not labelled: {}", bufs_s.plenum_n_cells);
+            assert_eq!(bufs_m.plenum_n_cells, bufs_s.plenum_n_cells, "plenum label differs");
+            assert!(
+                bufs_s.plenum_conductance > 0.0
+                    && (bufs_m.plenum_conductance - bufs_s.plenum_conductance).abs()
+                        <= tol * bufs_s.plenum_conductance,
+                "plenum conductance differs"
+            );
+            assert!(bufs_s.last_carried_beta_sq > 0.0, "Darcy beta not carried");
+        }
         if label == "fixed_400_lts_active_parity" {
             // The neighbor bound must actually be exercised in this case.
             assert!(g_max_scale > 2.0, "LTS inactive: max scale {g_max_scale}");
