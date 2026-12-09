@@ -1,0 +1,30 @@
+running 1 test
+running 1 test
+[elizabeth-hpc][[35993,1],0][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[35993,1],1][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[35993,1],0][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[elizabeth-hpc][[35993,1],1][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+test mpi_drag_sharpening_and_resync_parity_suite ... FAILED
+failures:
+---- mpi_drag_sharpening_and_resync_parity_suite stdout ----
+thread 'mpi_drag_sharpening_and_resync_parity_suite' (769751) panicked at crates/peri_cfd/tests/mpi_drag_sharpening_and_resync_parity.rs:614:9:
+rank 1/2 (moving_explicit_unsharpened): dt_rel=2.203e-6
+test mpi_drag_sharpening_and_resync_parity_suite ... FAILED
+failures:
+---- mpi_drag_sharpening_and_resync_parity_suite stdout ----
+thread 'mpi_drag_sharpening_and_resync_parity_suite' (769750) panicked at crates/peri_cfd/tests/mpi_drag_sharpening_and_resync_parity.rs:614:9:
+rank 0/2 (moving_explicit_unsharpened): dt_rel=2.203e-6
+failures:
+    mpi_drag_sharpening_and_resync_parity_suite
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+failures:
+    mpi_drag_sharpening_and_resync_parity_suite
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+--------------------------------------------------------------------------
+Sorry!  You were supposed to get help about:
+    prun:non-zero-exit
+But I couldn't open the help file:
+    /usr/lib/x86_64-linux-gnu/pmix2/share/pmix/help-prun.txt: No such file or directory
+    /usr/lib/x86_64-linux-gnu/prrte3/share/prte/help-prun.txt: No such file or directory.
+Sorry!
+--------------------------------------------------------------------------

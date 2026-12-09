@@ -638,3 +638,78 @@ test. The first-step `Δp` guard is a heuristic: a through-flow problem whose
 true `Δp/p` is below `1e-6` would need a smaller threshold. The criterion
 covers axis-aligned through-flow only (one `OpenChannelCvSpec`). Multi-inlet
 geometries would need several control volumes.
+
+## MPI Drag Parity — Interface Sharpening and Moved-Point Re-Sync (`darcy_forchheimer_source_mpi_system`)
+
+Two cases where the MPI-routed Darcy–Forchheimer drag did not match the serial
+drag:
+
+1. **Interface sharpening.** `darcy_forchheimer_source_mpi_system` ignored
+   `InterfaceSharpeningConfig::phi_threshold`. The serial
+   `darcy_forchheimer_source_system` honours it: a point whose stencil touches a
+   solid-dominated cell (`1 - ε_c >= φ_th`) keeps only those cells, with
+   weights `w / W_s,p`. Sharpening now also works under MPI
+   (`assemble_darcy_forchheimer_exchange_mpi_sharpened_with_dt`). `W_s,p` is
+   reduced across ranks by one sparse reverse reduction plus one forward
+   exchange, both stride 1. `PointImplicit` is promoted to the cell-exact path,
+   as in serial. With `φ_th = 0` the code path is unchanged and sends no extra
+   messages. The drag system already has grass's limit of 10 system
+   parameters, so a PreFlux `record_drag_sharpening_mpi_system` copies
+   `φ_th` into `MpiCouplingBuffers`. Every builder that registers the MPI drag
+   system registers it too.
+2. **Moved points.** `sync_unsynced_points_mpi_system` routed `PeriPointSet`
+   only once. With moving points and no deposit system, the MPI drag therefore
+   used the first step's positions and velocities. It now re-syncs whenever
+   `PeriPointSet` differs, on any rank, from the owned points of the last sync.
+   The comparison is exact, and the ranks agree via one scalar all-reduce,
+   because `sync_points` is collective. It also takes the global grid from
+   `UniformMeshConfig`. Before, it called `from_serial_mesh` on the decomposed
+   mesh, which returns only that rank's box, so this path was also wrong on
+   more than one rank.
+
+New loops reuse flat `Vec<f64>` columns (`partial_soa`, `owned_closure_flat`,
+`drag_sharpen_inv_ws`) with no per-point maps or atomics. They are
+allocation-free after warm-up by construction. A counting allocator did not
+measure this; see the honest read below.
+
+| Test | Evidence tier | Measured result | Pass band | Status |
+|---|---|---|---|---|
+| `crates/peri_cfd/tests/mpi_drag_sharpening_and_resync_parity.rs`, function level (`--features mpi-routing`, `mpirun -np 1/2/4`) | Serial oracle `assemble_darcy_forchheimer_exchange_global_sharpened_with_scratch` with `φ_th = 0.5`. Oblique solid (`φ ≈ 0.7`) / porous-gas (`φ ≈ 0.08`) interface that crosses both the X and the Y rank cuts. `117` points with heterogeneous per-point laws (Kozeny–Carman, constant, Ergun) | For every `DragIntegration` (`Explicit`, `PointImplicit`, `CellExactPointImplicit`) and kernel (`NearestCell`, `Trilinear`, `QuadraticBSpline`), at `np = 1, 2, 4`: total drag, per-point drag and `-V∇p`, and cell-by-cell `rhs` match serial within the band; momentum pair `< 1e-13`. **Negative control:** the unsharpened MPI drag (behaviour before the fix) differs from the sharpened serial oracle by `> 1e-3` relative at some point, for every non-`NearestCell` case. A second call reuses `out_forces` capacity and gives identical totals | `< 1e-12` relative vs serial; pair `< 1e-13`; control `> 1e-3` | **PASS** |
+| Same file, system level | Serial oracle: the serial `darcy_forchheimer_source_system`, registered by hand, which reads `PeriPointSet` on every stage. MPI: `CommPlugin` + `DarcyForchheimerPlugin`, prescribed porosity, **no deposit system**. A driver moves all `117` points every step (`±1.6 Δx`, `±0.9 Δy`, crossing rank cuts) and changes their velocities. `8` RK3 steps | Cases: explicit unsharpened, explicit sharpened, cell-exact sharpened. At `np = 1, 2, 4`: `dt`, conserved state cell by cell, total and per-point drag all match serial. The routed buffers hold the current step's points on every rank after every step. **Control:** the same serial run with points frozen at step 0 differs from the moving run by `> 1e-8`, so stale points would be caught | state `<= 1e-11`, `dt <= 1e-12`, total drag `<= 1e-11`, per-point `<= 1e-10` relative | **PASS** |
+| Red check (`examples/parity_mpi_drag_sharpening_and_resync/redcheck.sh`, `elizabeth-hpc`, `x86_64-linux`, OpenMPI, `--release`) | Each fix reverted in turn in a scratch copy | Fix: `rc = 0` at `np = 1, 2, 4`. MPI system forced to `φ_th = 0`: fails at `np = 1, 2, 4` (`moving_explicit_sharpened: dt_rel = 6.949e-7`). Re-sync reverted to sync-once, with the test's freshness assertion disabled: fails at `np = 1, 2, 4` (`moving_explicit_unsharpened: dt_rel = 2.2e-6`) | Each revert must fail | **PASS** |
+| F1/F2/F3 gates + MPI tests: branch (`493962d`) vs `main` (`da187fe`) on the **same Mac**. Group A (all F1/F2 sweeps + every `mpi` test binary at `np = 1/2/4`) on `Elizabeths-Mac-Mini`. Group B (all F3 sweeps) on `Elizabeths-Mac-Mini-2`. Both `aarch64-apple-darwin`, OpenMPI 5.0.11, `--release` | Same-host A/B, both trees run concurrently in one `mac-run` job per Mac. Every regenerated `results.csv` compared byte for byte | All `14` gate sweeps **PASS** on both trees, with identical verdict lines. `12`/`14` `results.csv` files are byte-identical. In the other `2` (`bench_f3_mpi_ltne`, `bench_f3_schumann`), the only differing cells are the `wall_s` columns (16 and 7 cells), and the files are identical once those are dropped. MPI test binaries: `main` `27`/`27`, branch `28`/`28` (the `27` plus the new test), all `rc = 0` at `np = 1, 2, 4` (`81`/`81` and `84`/`84` runs, no `FAILED` or `panicked`). Logs: `examples/parity_mpi_drag_sharpening_and_resync/` | Identical gate verdicts and byte-identical physics output vs `main` on the same host | **PASS** |
+
+**Honest read:** no F1/F2/F3 bench registers `InterfaceSharpeningConfig`
+(checked by grep), so the drag sharpening threshold stays `0` in all of them.
+The coupled benches with drag also register a deposit system (by grep, not
+audited case by case). Their byte-identical output shows that the change does
+not perturb them. It does not show that the benches exercise either fix; the
+new test is the evidence for the fixes themselves.
+On more than one rank, the re-sync check adds one scalar all-reduce per PreFlux
+stage to apps that register `DarcyForchheimerPlugin` under `mpi-routing`. Only
+`wall_s` can show that cost.
+
+MPI and serial sharpened weights are equal to round-off, not bitwise. `W_s,p`
+is summed per rank and then across ranks in rank order, not in serial stencil
+order. With sharpening on, every RK stage also pays two extra stride-1 sparse
+exchanges.
+
+Allocation-freedom of the new loops is by construction: amortised `resize` and
+`clear`/`extend` on persistent columns. It was not measured with the counting
+allocator from `mpi_seam_sendrecv_ops_reuse`. A re-sync (`sync_points`) grows
+buffers only when a rank's routed-point count exceeds its previous maximum, as
+before.
+
+The Mac A/B ran on the pre-rebase commit `493962d`. The branch was then
+rebased onto `main` `34315c8`, which brings in two upstream changes, each with
+its own verification record: `6265fef` recycles the quasi-steady halo op lists,
+and an opt-in physical convergence criterion for the quasi-steady driver.
+After the rebase, `493962d` corresponds to `c1734f8`. The rebased tree was
+re-checked on `elizabeth-hpc` only: `cargo check` with and without
+`mpi-routing`, plus the new test, `f2_mpi_quasi_steady_advance` and
+`f2_mpi_coupled_exchange` at `np = 1/2/4`, all passing. The Mac A/B was not
+repeated after the rebase.
+
+The MPI LTNE heat exchange (`compute_heat_exchange_mpi_system`) still ignores
+`InterfaceSharpeningConfig`, while the serial heat system honours it. That is
+recorded as a follow-up, not fixed here.

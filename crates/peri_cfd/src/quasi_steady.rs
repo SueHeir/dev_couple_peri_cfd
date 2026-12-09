@@ -4232,7 +4232,13 @@ pub fn couple_peri_cfd_momentum_quasi_steady(
     cfd.add_plugins(QuasiSteadyAdvancePlugin::<UniformMesh>::new());
     cfd.add_update_system(deposit_points_system, MeshScheduleSet::PreHalo);
     #[cfg(feature = "mpi-routing")]
-    cfd.add_update_system(darcy_forchheimer_source_mpi_system, MeshScheduleSet::PostFlux);
+    {
+        cfd.add_update_system(
+            crate::seam::record_drag_sharpening_mpi_system,
+            MeshScheduleSet::PreFlux,
+        );
+        cfd.add_update_system(darcy_forchheimer_source_mpi_system, MeshScheduleSet::PostFlux);
+    }
     #[cfg(not(feature = "mpi-routing"))]
     cfd.add_update_system(darcy_forchheimer_source_system, MeshScheduleSet::PostFlux);
     cfd.add_update_system(interpolate_gas_system, MeshScheduleSet::Output);

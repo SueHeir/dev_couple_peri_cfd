@@ -1,0 +1,15 @@
+## variant=fixed bin=/home/suehr/scratch/fleet-tmp/cfd-pcfd-mpi-drag-sharpening-and-resync-parity/redcheck/target/release/deps/mpi_drag_sharpening_and_resync_parity-1306a412bef35b6f
+    Finished `release` profile [optimized] target(s) in 31.40s
+variant=fixed np=1 rc=0 :: 
+variant=fixed np=2 rc=0 :: 
+variant=fixed np=4 rc=0 :: 
+## variant=red1_no_sharpening bin=/home/suehr/scratch/fleet-tmp/cfd-pcfd-mpi-drag-sharpening-and-resync-parity/redcheck/target/release/deps/mpi_drag_sharpening_and_resync_parity-1306a412bef35b6f
+    Finished `release` profile [optimized] target(s) in 8.46s
+variant=red1_no_sharpening np=1 rc=101 :: rank 0/1 (moving_explicit_sharpened): dt_rel=6.949e-7
+variant=red1_no_sharpening np=2 rc=101 :: 
+variant=red1_no_sharpening np=4 rc=101 :: 
+## variant=red2_sync_once bin=/home/suehr/scratch/fleet-tmp/cfd-pcfd-mpi-drag-sharpening-and-resync-parity/redcheck/target/release/deps/mpi_drag_sharpening_and_resync_parity-1306a412bef35b6f
+    Finished `release` profile [optimized] target(s) in 8.18s
+variant=red2_sync_once np=1 rc=101 :: rank 0/1 (moving_explicit_unsharpened): dt_rel=2.203e-6
+variant=red2_sync_once np=2 rc=101 :: 
+variant=red2_sync_once np=4 rc=101 :: 

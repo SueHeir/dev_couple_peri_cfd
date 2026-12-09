@@ -1,0 +1,5 @@
+Host: Elizabeths-Mac-Mini (arm64)
+Positive cases max drho=1.850e-16, max du=9.041e-14, max dp=2.872e-16
+Negative controls min dp=3.350e-01 (must be >= 0.01)
+Quasi-1D M=2 nozzle max errors: mdot=1.351e-03, h0=6.011e-04, s=2.146e-05
+STATUS: PASS

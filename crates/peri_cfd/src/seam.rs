@@ -641,7 +641,10 @@ pub fn couple_peri_cfd_momentum(
     }
     cfd.add_update_system(deposit_points_system, MeshScheduleSet::PreHalo);
     #[cfg(feature = "mpi-routing")]
-    cfd.add_update_system(darcy_forchheimer_source_mpi_system, MeshScheduleSet::PostFlux);
+    {
+        cfd.add_update_system(record_drag_sharpening_mpi_system, MeshScheduleSet::PreFlux);
+        cfd.add_update_system(darcy_forchheimer_source_mpi_system, MeshScheduleSet::PostFlux);
+    }
     #[cfg(not(feature = "mpi-routing"))]
     cfd.add_update_system(darcy_forchheimer_source_system, MeshScheduleSet::PostFlux);
     cfd.add_update_system(interpolate_gas_system, MeshScheduleSet::Output);
@@ -731,6 +734,7 @@ mod mpi_routing {
     };
     use crate::interp::{cell_pressure_gradient, GasStateAtPoint};
     use crate::point_source::{deposit_point_mass_energy_rates_global, PointMassEnergySourceField};
+    use crate::viscous_porous::InterfaceSharpeningConfig;
 
     /// Stride (number of `f64`s) for flat SoA packing of [`PeriPoint`]:
     /// `[id, pos_x, pos_y, pos_z, vel_x, vel_y, vel_z, volume]`.
@@ -1433,6 +1437,15 @@ mod mpi_routing {
         heat_cell_temp: Vec<f64>,
         heat_routed_ts: Vec<f64>,
         pi_scratch: DragScratchBuffers,
+        /// `InterfaceSharpeningConfig::phi_threshold` recorded for the routed
+        /// Darcy–Forchheimer drag by [`record_drag_sharpening_mpi_system`]
+        /// (`0.0` = sharpening disabled, the default).
+        pub(crate) drag_phi_threshold: f64,
+        /// Per routed point, the reciprocal of the globally reduced
+        /// solid-dominated stencil weight `1 / W_s,p` used by sharpened drag
+        /// stencils, or `0.0` when the point's stencil touches no
+        /// solid-dominated cell (serial semantics: keep the raw stencil).
+        drag_sharpen_inv_ws: Vec<f64>,
     }
 
     impl MpiCouplingBuffers {
@@ -2545,6 +2558,22 @@ mod mpi_routing {
 
     // ─── 3. Darcy–Forchheimer drag + -V grad(p) forces (MPI-routed) ──────────
 
+    /// Sharpened drag stencil weight, operation for operation the serial
+    /// `assemble_darcy_forchheimer_exchange_inner` renormalisation: with
+    /// `inv_ws == 0` (no solid-dominated cell in the point's global stencil)
+    /// the raw weight is kept; otherwise solid-dominated cells get
+    /// `w * (1 / W_s,p)` and all other cells `0`.
+    #[inline]
+    fn sharpened_drag_weight(w: f64, inv_ws: f64, eps_c: f64, phi_threshold: f64) -> f64 {
+        if inv_ws == 0.0 {
+            w
+        } else if 1.0 - eps_c >= phi_threshold {
+            w * inv_ws
+        } else {
+            0.0
+        }
+    }
+
     /// Sparse neighborhood-routed Darcy–Forchheimer drag + `-V_p ∇p` interphase
     /// momentum exchange on a decomposed [`UniformMesh`].
     ///
@@ -2577,16 +2606,117 @@ mod mpi_routing {
         bufs: &mut MpiCouplingBuffers,
         out_forces: &mut Vec<PointForce>,
     ) -> DragExchangeTotals {
+        assemble_darcy_forchheimer_exchange_mpi_sharpened_with_dt(
+            mesh,
+            global,
+            state,
+            porosity,
+            eos,
+            permeability,
+            porosity_cfg,
+            drag_cfg,
+            dt,
+            0.0,
+            comm,
+            bufs,
+            out_forces,
+        )
+    }
+
+    /// [`assemble_darcy_forchheimer_exchange_mpi_with_dt`] with optional
+    /// conservative impermeable-interface stencil sharpening
+    /// (`phi_threshold > 0.0`), the MPI counterpart of the serial
+    /// `assemble_darcy_forchheimer_exchange_global_sharpened_with_scratch`.
+    ///
+    /// When sharpening is enabled, a point whose stencil touches at least one
+    /// solid-dominated cell (`1 - eps_c >= phi_threshold`) anywhere in the
+    /// global mesh keeps only those cells, with weights renormalised by the
+    /// global solid stencil weight `W_s,p = Σ_{c solid} w_{p,c}`. Because the
+    /// stencil may straddle rank cuts, `W_s,p` is assembled by one extra sparse
+    /// reverse reduction (partial `W_s` to the owning PD rank) and one forward
+    /// exchange (`1 / W_s,p`, or `0` for "keep the raw stencil", back to the
+    /// overlapping CFD ranks) before the gather. As in serial,
+    /// `DragIntegration::PointImplicit` is promoted to the cell-exact path
+    /// whenever sharpening is enabled. With `phi_threshold == 0.0` the routine
+    /// is the unsharpened one, operation for operation, with no extra
+    /// communication.
+    #[allow(clippy::too_many_arguments)]
+    pub fn assemble_darcy_forchheimer_exchange_mpi_sharpened_with_dt(
+        mesh: &UniformMesh,
+        global: &GlobalUniformGrid,
+        state: &mut CfdState,
+        porosity: &PorosityField,
+        eos: &dyn Eos,
+        permeability: &PointPermeability,
+        porosity_cfg: PorosityConfig,
+        drag_cfg: DragConfig,
+        dt: f64,
+        phi_threshold: f64,
+        comm: &dyn CommBackend,
+        bufs: &mut MpiCouplingBuffers,
+        out_forces: &mut Vec<PointForce>,
+    ) -> DragExchangeTotals {
         bufs.ensure_routing_matches(mesh, global, porosity_cfg, comm);
 
         let local_dims = mesh.dims();
         let ng = mesh.n_ghost();
         let offset = global.local_offset(mesh);
-        let use_cell_exact =
-            dt > 0.0 && drag_cfg.integration == DragIntegration::CellExactPointImplicit;
-        let use_point_implicit =
-            dt > 0.0 && drag_cfg.integration == DragIntegration::PointImplicit;
+        let sharpen = phi_threshold > 0.0;
+        // Mirrors the serial dispatch: a sharpened `PointImplicit` stencil is
+        // evaluated on the cell-exact path.
+        let use_cell_exact = dt > 0.0
+            && (drag_cfg.integration == DragIntegration::CellExactPointImplicit
+                || (drag_cfg.integration == DragIntegration::PointImplicit && sharpen));
+        let use_point_implicit = dt > 0.0
+            && drag_cfg.integration == DragIntegration::PointImplicit
+            && !use_cell_exact;
         let n_routed = bufs.global_points.len();
+
+        // Pass 0 (sharpening only): global solid stencil weight per point.
+        if sharpen {
+            bufs.partial_soa.resize(n_routed, 0.0);
+            bufs.partial_soa.fill(0.0);
+            for (idx, p) in bufs.global_points.iter().enumerate() {
+                let sx = global.axis_stencil(0, p.pos[0], porosity_cfg.wrap.periodic[0], porosity_cfg.kernel);
+                let sy = global.axis_stencil(1, p.pos[1], porosity_cfg.wrap.periodic[1], porosity_cfg.kernel);
+                let sz = global.axis_stencil(2, p.pos[2], porosity_cfg.wrap.periodic[2], porosity_cfg.kernel);
+                let mut ws = 0.0f64;
+                for &(gi, wx) in sx.as_slice() {
+                    if gi < offset[0] || gi >= offset[0] + local_dims[0] {
+                        continue;
+                    }
+                    let li = gi - offset[0];
+                    for &(gj, wy) in sy.as_slice() {
+                        if gj < offset[1] || gj >= offset[1] + local_dims[1] {
+                            continue;
+                        }
+                        let lj = gj - offset[1];
+                        let wxy = wx * wy;
+                        for &(gk, wz) in sz.as_slice() {
+                            if gk < offset[2] || gk >= offset[2] + local_dims[2] {
+                                continue;
+                            }
+                            let lk = gk - offset[2];
+                            let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
+                            if 1.0 - porosity.eps[c] >= phi_threshold {
+                                ws += wxy * wz;
+                            }
+                        }
+                    }
+                }
+                bufs.partial_soa[idx] = ws;
+            }
+            bufs.reverse_reduce_f64_internal(comm, 1);
+            bufs.owned_closure_flat.resize(bufs.local_count, 0.0);
+            for k in 0..bufs.local_count {
+                let ws = bufs.owned_reduced_soa[k];
+                bufs.owned_closure_flat[k] = if ws > 1.0e-14 { 1.0 / ws } else { 0.0 };
+            }
+            bufs.forward_exchange_closure_internal(comm, 1);
+            bufs.drag_sharpen_inv_ws.clear();
+            bufs.drag_sharpen_inv_ws
+                .extend_from_slice(&bufs.routed_closure_flat[..n_routed]);
+        }
 
         // Pass 1: local weighted stencil gather over routed points only.
         bufs.partial_soa.resize(n_routed * DRAG_GATHER_STRIDE, 0.0);
@@ -2616,6 +2746,19 @@ mod mpi_routing {
                         let lk = gk - offset[2];
                         let w = wxy * wz;
                         let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
+                        let w = if sharpen {
+                            sharpened_drag_weight(
+                                w,
+                                bufs.drag_sharpen_inv_ws[idx],
+                                porosity.eps[c],
+                                phi_threshold,
+                            )
+                        } else {
+                            w
+                        };
+                        if sharpen && w == 0.0 {
+                            continue;
+                        }
                         let ec = porosity.eps[c];
                         let u_intr = state.u[c] * (1.0 / ec);
                         let prim = eos.cons_to_prim(&u_intr);
@@ -2752,6 +2895,19 @@ mod mpi_routing {
                                 continue;
                             }
                             let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
+                            let w = if sharpen {
+                                sharpened_drag_weight(
+                                    w,
+                                    bufs.drag_sharpen_inv_ws[idx],
+                                    porosity.eps[c],
+                                    phi_threshold,
+                                )
+                            } else {
+                                w
+                            };
+                            if w <= 0.0 {
+                                continue;
+                            }
                             let ec = porosity.eps[c];
                             let rho_c = (state.u[c].rho / ec).max(1e-30);
                             let (_m_pred_c, u_pred_c) =
@@ -2834,6 +2990,19 @@ mod mpi_routing {
                                 continue;
                             }
                             let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
+                            let w = if sharpen {
+                                sharpened_drag_weight(
+                                    w,
+                                    bufs.drag_sharpen_inv_ws[idx],
+                                    porosity.eps[c],
+                                    phi_threshold,
+                                )
+                            } else {
+                                w
+                            };
+                            if w <= 0.0 {
+                                continue;
+                            }
                             let inv_vc = 1.0 / mesh.cell_volume(c);
                             let ec = porosity.eps[c];
                             let rho_c = (state.u[c].rho / ec).max(1e-30);
@@ -3130,6 +3299,19 @@ mod mpi_routing {
                         let lk = gk - offset[2];
                         let w = wxy * wz;
                         let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
+                        let w = if sharpen {
+                            sharpened_drag_weight(
+                                w,
+                                bufs.drag_sharpen_inv_ws[idx],
+                                porosity.eps[c],
+                                phi_threshold,
+                            )
+                        } else {
+                            w
+                        };
+                        if sharpen && w <= 0.0 {
+                            continue;
+                        }
                         let inv_vc = 1.0 / mesh.cell_volume(c);
                         let w_inv_v = w * inv_vc;
                         bufs.gamma_cell_scratch[c] += w_inv_v * vb_tan[0];
@@ -4080,38 +4262,81 @@ mod mpi_routing {
         }
     }
 
-    /// `PreFlux` system (`feature = "mpi-routing"`): if nothing has synced
-    /// [`MpiCouplingBuffers`] yet, route [`PeriPointSet`] into it so that
-    /// [`darcy_forchheimer_source_mpi_system`] sees the same points as the
+    /// `PreFlux` system (`feature = "mpi-routing"`): keep the routed points in
+    /// [`MpiCouplingBuffers`] equal to [`PeriPointSet`], so that
+    /// [`darcy_forchheimer_source_mpi_system`] acts on the same points as the
     /// serial `darcy_forchheimer_source_system`, which reads `PeriPointSet`
-    /// directly.
+    /// directly on every stage.
     ///
-    /// In the coupled seam, `deposit_points_system` (`PreHalo`) has already
-    /// synced the buffers, so this is a no-op there. It matters for CFD
-    /// sub-Apps that prescribe or hand-seed porosity and register
-    /// `DarcyForchheimerPlugin` without a deposit system: before this system
-    /// existed, the routed drag silently acted on zero points under
-    /// `mpi-routing`. It syncs once; later point motion must still be routed
-    /// by a deposit system or the driver, as in every other routed path.
+    /// The buffers are (re)synced when they have never been synced, or when
+    /// `PeriPointSet` differs on any rank from the owned points of the last
+    /// sync (exact `PeriPoint` comparison: id, position, velocity, volume).
+    /// Whether to sync is agreed collectively (one scalar all-reduce when
+    /// `comm.size() > 1`) because `sync_points` is a collective call.
+    ///
+    /// The global grid is taken from `UniformMeshConfig` when registered
+    /// (as `deposit_points_system` does), else from a grid already recorded in
+    /// the buffers, else from the (then undecomposed) mesh. Previously it was
+    /// built from the rank-local mesh whenever the buffers had no grid yet,
+    /// which on a decomposed mesh is this rank's subdomain only.
+    ///
+    /// In the coupled seam `deposit_points_system` (`PreHalo`) has already
+    /// synced the same `PeriPointSet`, so the comparison holds and this system
+    /// changes nothing. It matters for CFD sub-Apps that prescribe porosity
+    /// and register `DarcyForchheimerPlugin` without a deposit system: before
+    /// this system existed the routed drag acted on zero points, and while it
+    /// synced only once, a driver that moved the points (prescribed motion)
+    /// left the MPI drag on the first step's positions and velocities.
     pub fn sync_unsynced_points_mpi_system(
         mesh: Res<UniformMesh>,
+        mesh_cfg: Option<Res<field_core::UniformMeshConfig>>,
         points: Option<Res<PeriPointSet>>,
         porosity_cfg: Res<PorosityConfig>,
         comm: Res<CommResource>,
         mut mpi_bufs: ResMut<MpiCouplingBuffers>,
     ) {
-        if mpi_bufs.points_synced {
-            return;
-        }
         let Some(points) = points.as_deref() else {
             return;
         };
-        let global = mpi_bufs
-            .global_grid
-            .clone()
-            .unwrap_or_else(|| GlobalUniformGrid::from_serial_mesh(&mesh));
+        let local_stale = !mpi_bufs.points_synced
+            || mpi_bufs.local_points.as_slice() != points.points.as_slice();
+        let stale = if comm.size() > 1 {
+            comm.0
+                .all_reduce_sum_f64(if local_stale { 1.0 } else { 0.0 })
+                > 0.0
+        } else {
+            local_stale
+        };
+        if !stale {
+            return;
+        }
+        // Global grid as in `deposit_points_system`: from `UniformMeshConfig`
+        // when registered. `from_serial_mesh` on a decomposed mesh would
+        // describe only this rank's subdomain.
+        let global = match (mesh_cfg.as_deref(), mpi_bufs.global_grid.as_ref()) {
+            (Some(c), _) => GlobalUniformGrid::from_mesh_config(c),
+            (None, Some(g)) => g.clone(),
+            (None, None) => GlobalUniformGrid::from_serial_mesh(&mesh),
+        };
         mpi_bufs.configure_subdomain(&mesh, &global, *porosity_cfg);
         mpi_bufs.sync_points(comm.0.as_ref(), &points.points);
+    }
+
+    /// `PreFlux` system (`feature = "mpi-routing"`): record
+    /// `InterfaceSharpeningConfig::phi_threshold` (or `0.0` when the resource is
+    /// absent, as in serial) for [`darcy_forchheimer_source_mpi_system`].
+    ///
+    /// The serial `darcy_forchheimer_source_system` reads the sharpening
+    /// resource directly; the MPI system cannot, because it already has the
+    /// maximum of 10 system parameters. Every registration of the MPI drag
+    /// system (`DarcyForchheimerPlugin`, `couple_peri_cfd_momentum`,
+    /// `couple_peri_cfd_multirate`, the quasi-steady coupled builder) also
+    /// registers this system.
+    pub fn record_drag_sharpening_mpi_system(
+        sharpening: Option<Res<InterfaceSharpeningConfig>>,
+        mut mpi_bufs: ResMut<MpiCouplingBuffers>,
+    ) {
+        mpi_bufs.drag_phi_threshold = sharpening.map_or(0.0, |s| s.phi_threshold);
     }
 
     /// `PostFlux` system (`feature = "mpi-routing"`): MPI-routed
@@ -4144,7 +4369,8 @@ mod mpi_routing {
         // Temporarily swap out reusable `stage_forces_scratch` to satisfy borrow checker
         // without allocating.
         let mut stage_forces = std::mem::take(&mut mpi_bufs.stage_forces_scratch);
-        let totals = assemble_darcy_forchheimer_exchange_mpi_with_dt(
+        let phi_threshold = mpi_bufs.drag_phi_threshold;
+        let totals = assemble_darcy_forchheimer_exchange_mpi_sharpened_with_dt(
             &mesh,
             &global,
             &mut state,
@@ -4154,6 +4380,7 @@ mod mpi_routing {
             *porosity_cfg,
             *drag_cfg,
             solver.dt,
+            phi_threshold,
             comm.0.as_ref(),
             &mut mpi_bufs,
             &mut stage_forces,
@@ -4593,11 +4820,13 @@ mod mpi_routing {
 
 #[cfg(feature = "mpi-routing")]
 pub use mpi_routing::{
+    assemble_darcy_forchheimer_exchange_mpi_sharpened_with_dt,
     assemble_darcy_forchheimer_exchange_mpi_with_dt, compute_heat_exchange_mpi_system,
     compute_interphase_heat_exchange_mpi, darcy_forchheimer_source_mpi_system,
     deposit_point_mass_energy_rates_mpi, deposit_point_mass_energy_sources_mpi,
-    deposit_solid_fraction_mpi, interpolate_gas_to_points_mpi_into, sync_mpi_thermal_system,
-    sync_unsynced_points_mpi_system, MpiCouplingBuffers,
+    deposit_solid_fraction_mpi, interpolate_gas_to_points_mpi_into,
+    record_drag_sharpening_mpi_system, sync_mpi_thermal_system, sync_unsynced_points_mpi_system,
+    MpiCouplingBuffers,
 };
 
 #[cfg(all(test, feature = "mpi-routing"))]

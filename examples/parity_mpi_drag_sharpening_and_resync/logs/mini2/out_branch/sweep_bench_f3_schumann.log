@@ -1,0 +1,9 @@
+Host: Elizabeths-Mac-Mini-2 (arm64)
+Analytic cross-check max diff (Rust vs Python): 5.773e-15 (gate <= 1.0e-12)
+Grid convergence order (ntu2, N=32..256): T_g=1.195, T_s=1.491 (gate >= 0.85)
+Finest (ntu2 N=256): snap L2 T_g=1.6029e-04, T_s=7.2843e-05 (gate <= 5.0e-03)
+  ntu2        N=128 NTU=2.00: snap L2=(2.716e-04, 2.020e-04), bt L2=(1.954e-03, 1.812e-03), wall=24.25s
+  ntu1        N=128 NTU=1.00: snap L2=(2.216e-04, 1.921e-04), bt L2=(1.351e-03, 1.473e-03), wall=24.16s
+  ntu4        N=128 NTU=4.00: snap L2=(2.595e-04, 2.162e-04), bt L2=(2.341e-03, 2.071e-03), wall=28.14s
+  wakao_ntu2  N=128 NTU=2.00: snap L2=(2.704e-04, 2.032e-04), bt L2=(1.948e-03, 1.818e-03), wall=24.51s
+STATUS: PASS
