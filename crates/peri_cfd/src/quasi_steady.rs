@@ -32,6 +32,21 @@
 //!   dual-time stepping smoothly recovers exact quasi-steady equilibrium; as
 //!   `Δt_solid` is refined, it recovers time-accurate transient trajectories.
 //!
+//! ## Convergence: residual test and opt-in physical criterion
+//!
+//! By default a `QuasiSteady` advance stops when the normalised L2 residual
+//! and per-step state change meet the [`QuasiSteadyConfig`] tolerances. That
+//! test is normalised, so it can be met far from steady state: a slow
+//! reservoir-filling mode has a small per-cell residual while mass is still
+//! accumulating, and a cold first macro step can stop before a pressure
+//! difference has formed. Registering [`QuasiSteadyPhysicalConvergence`] on
+//! the CFD App adds physical checks (steady up/downstream mass-flux balance,
+//! steady pressure spread, and a first-step `Δp ≈ 0` refusal). The report
+//! records where the residual test alone would have stopped
+//! ([`QuasiSteadyReport::residual_criterion_met_at`]) and how often the
+//! physical criterion refused, and flags any step that used more than half of
+//! `max_substeps` ([`QuasiSteadyReport::headroom_exceeded`]).
+//!
 //! ## GPU-aware memory layout
 //!
 //! All scratch and physical-time history buffers live in
