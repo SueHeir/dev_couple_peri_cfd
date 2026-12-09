@@ -1,0 +1,12 @@
+/home/suehr/projects/worktrees/fleet-cfd-pcfd-ltne-cell-local-deposition-stiff-limit/examples/parity_ltne_deposition_stiff_limit/model_plane_conductance.py:65: RuntimeWarning: The iteration is not making good progress, as measured by the 
+ improvement from the last ten iterations.
+  tc = fsolve(residual, t0, args=(ts, wm, scheme), xtol=1e-13)
+trilinear offset 0.3: adjoint  |dQ(k+1)/dTs(k)| =    5.86 W/K, |dQ(k-1)/dTs(k)| =    1.45 W/K
+trilinear offset 0.3: local    |dQ(k+1)/dTs(k)| =   33.51 W/K, |dQ(k-1)/dTs(k)| =   31.53 W/K
+trilinear offset 0.3: guarded  |dQ(k+1)/dTs(k)| =    5.86 W/K, |dQ(k-1)/dTs(k)| =    1.45 W/K
+bspline   offset 0.5: adjoint  |dQ(k+1)/dTs(k)| =    7.76 W/K, |dQ(k-1)/dTs(k)| =    2.40 W/K
+bspline   offset 0.5: local    |dQ(k+1)/dTs(k)| =   38.68 W/K, |dQ(k-1)/dTs(k)| =   36.99 W/K
+bspline   offset 0.5: guarded  |dQ(k+1)/dTs(k)| =    7.76 W/K, |dQ(k-1)/dTs(k)| =    2.40 W/K
+bspline   offset 0.2: adjoint  |dQ(k+1)/dTs(k)| =   12.26 W/K, |dQ(k-1)/dTs(k)| =    5.97 W/K
+bspline   offset 0.2: local    |dQ(k+1)/dTs(k)| =   45.79 W/K, |dQ(k-1)/dTs(k)| =   44.24 W/K
+bspline   offset 0.2: guarded  |dQ(k+1)/dTs(k)| =   12.26 W/K, |dQ(k-1)/dTs(k)| =    5.97 W/K

@@ -30,6 +30,7 @@ use field_core::{
 };
 use grass_app::prelude::*;
 use peri_cfd::prelude::*;
+use peri_cfd::heat::LTNE_DEPOSITION_CAP_FRACTION;
 
 fn state_from_p_t_vel(eos: &dyn Eos, p: f64, t: f64, vel: [f64; 3]) -> (PrimVar, ConsVar) {
     let rho_ideal = p / (eos.r_gas() * t);
@@ -643,8 +644,15 @@ fn cross_cell_sliver_energy_deposition_bounds_cold_cell_sink_and_conserves_q() {
                 "{kernel:?}: expected hot interpolated T_{{g,p}}, got {t_gp:.1} K"
             );
 
-            // 3. Every cell's energy source obeys S_{E,c} = -h_{v,c} * (T_c - T_s)
-            //    exactly (bounded by local T_c - T_s, never cross-cell T_{g,p} - T_s).
+            // 3. Sliver guard and no point conduit: each point (one per y row
+            //    here, so every cell sees exactly one point) extracts heat
+            //    (Q_p > 0), so no stencil cell may be heated (that would route
+            //    heat from the hot cells through the point into the cold one),
+            //    and no cell's per-unit-h_v sink may exceed its guard cap
+            //    κ_c = max(T_c - T_s, θ T_c), i.e. in the point-implicit stiff
+            //    limit no cell is cooled below min(T_s, (1 - θ) T_c).
+            let theta = LTNE_DEPOSITION_CAP_FRACTION;
+            assert!(out_heat.q_watts.iter().all(|&q| q > 0.0));
             for j in 0..2 {
                 for i in 0..8 {
                     let c = mesh.idx_raw(i + ng, j + ng, ng);
@@ -655,35 +663,39 @@ fn cross_cell_sliver_energy_deposition_bounds_cold_cell_sink_and_conserves_q() {
                     }
                     let u_intr = state.u[c] * (1.0 / por.eps[c]);
                     let t_c = eq.cons_to_prim(&u_intr).t;
-                    let expected_se = -hv_c * (t_c - t_solid);
-                    let rel = (out_src.s_e[c] - expected_se).abs() / expected_se.abs().max(1.0);
+                    let kappa = (t_c - t_solid).max(theta * t_c);
+                    let sink_per_hv = -out_src.s_e[c] / hv_c;
                     assert!(
-                        rel < 1.0e-12,
-                        "{kernel:?} (T_cold={t_cold}) cell ({i},{j}): s_e={:.6e} vs local -h_v*(T_c-T_s)={:.6e}",
-                        out_src.s_e[c],
-                        expected_se
+                        sink_per_hv >= 0.0 && sink_per_hv <= kappa * (1.0 + 1.0e-12),
+                        "{kernel:?} (T_cold={t_cold}) cell ({i},{j}): sink/h_v={sink_per_hv:.6e} K outside [0, κ={kappa:.6e}] K"
                     );
                 }
             }
 
-            // 4. Explicitly check the cold sliver cell sign/magnitude.
+            // 4. Explicitly check the cold sliver cell: its sink is a small,
+            //    bounded fraction of the unguarded adjoint sink h_v (T_gp - T_s),
+            //    and it is never cooled below (1 - θ) T_c (T_cold < T_s) or
+            //    min(T_s, (1 - θ) T_c) (T_cold > T_s) in the stiff limit.
             let c_sliver = mesh.idx_raw(4 + ng, ng, ng);
             let se_sliver = out_src.s_e[c_sliver];
             let hv_sliver = out_src.h_v[c_sliver];
             assert!(hv_sliver > 0.0);
-            if t_cold < t_solid {
-                assert!(
-                    se_sliver > 0.0,
-                    "{kernel:?} (T_cold={t_cold} < T_s={t_solid}): cold sliver cell must be heated, got s_e={se_sliver:.3e}"
-                );
+            let unguarded_sink = hv_sliver * (t_gp - t_solid);
+            let local_sink = -se_sliver;
+            assert!(
+                local_sink >= 0.0 && local_sink < 0.05 * unguarded_sink,
+                "{kernel:?} (T_cold={t_cold}): sliver sink {local_sink:.3e} should be << unguarded {unguarded_sink:.3e}"
+            );
+            let t_floor = if t_cold < t_solid {
+                (1.0 - theta) * t_cold
             } else {
-                let unguarded_sink = hv_sliver * (t_gp - t_solid);
-                let local_sink = -se_sliver;
-                assert!(
-                    local_sink > 0.0 && local_sink < 0.05 * unguarded_sink,
-                    "{kernel:?} (T_cold={t_cold}): sliver sink {local_sink:.3e} should be << unguarded {unguarded_sink:.3e}"
-                );
-            }
+                t_solid.min((1.0 - theta) * t_cold)
+            };
+            assert!(
+                t_cold - local_sink / hv_sliver >= t_floor * (1.0 - 1.0e-12),
+                "{kernel:?} (T_cold={t_cold}): stiff-limit sliver temperature {:.3} K below guard floor {t_floor:.3} K",
+                t_cold - local_sink / hv_sliver
+            );
         }
     }
 }

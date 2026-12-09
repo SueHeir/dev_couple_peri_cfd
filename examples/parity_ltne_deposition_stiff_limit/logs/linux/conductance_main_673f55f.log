@@ -1,0 +1,42 @@
+     Running tests/ltne_deposition_plane_conductance_tests.rs (target/release/deps/ltne_deposition_plane_conductance_tests-855bc4c350eb9d46)
+
+running 1 test
+test deposition_has_no_plane_to_plane_conductance_in_the_stiff_limit ... QuadraticBSpline offset 0.5 dT 0.001: G(k->k+1) = 3.750000e1 W/K, G(k->k-1) = 3.750000e1 W/K (H = 200 W/K)
+QuadraticBSpline offset 0.5 dT 1: G(k->k+1) = 3.750000e1 W/K, G(k->k-1) = 3.750000e1 W/K (H = 200 W/K)
+QuadraticBSpline offset 0.5 dT 50: G(k->k+1) = 3.750000e1 W/K, G(k->k-1) = 3.750000e1 W/K (H = 200 W/K)
+QuadraticBSpline offset 0.2 dT 0.001: G(k->k+1) = 4.488000e1 W/K, G(k->k-1) = 4.488000e1 W/K (H = 200 W/K)
+QuadraticBSpline offset 0.2 dT 1: G(k->k+1) = 4.488000e1 W/K, G(k->k-1) = 4.488000e1 W/K (H = 200 W/K)
+QuadraticBSpline offset 0.2 dT 50: G(k->k+1) = 4.488000e1 W/K, G(k->k-1) = 4.488000e1 W/K (H = 200 W/K)
+Trilinear offset 0.8 dT 0.001: G(k->k+1) = 4.200000e1 W/K, G(k->k-1) = 4.200000e1 W/K (H = 200 W/K)
+Trilinear offset 0.8 dT 1: G(k->k+1) = 4.200000e1 W/K, G(k->k-1) = 4.200000e1 W/K (H = 200 W/K)
+Trilinear offset 0.8 dT 50: G(k->k+1) = 4.200000e1 W/K, G(k->k-1) = 4.200000e1 W/K (H = 200 W/K)
+Trilinear offset 0.3 dT 0.001: G(k->k+1) = 3.200000e1 W/K, G(k->k-1) = 3.200000e1 W/K (H = 200 W/K)
+Trilinear offset 0.3 dT 1: G(k->k+1) = 3.200000e1 W/K, G(k->k-1) = 3.200000e1 W/K (H = 200 W/K)
+Trilinear offset 0.3 dT 50: G(k->k+1) = 3.200000e1 W/K, G(k->k-1) = 3.200000e1 W/K (H = 200 W/K)
+
+thread 'deposition_has_no_plane_to_plane_conductance_in_the_stiff_limit' (1091243) panicked at crates/peri_cfd/tests/ltne_deposition_plane_conductance_tests.rs:219:5:
+deposition conducts heat between neighbouring planes (band 1e-6 H = 2.0e-4 W/K):
+QuadraticBSpline offset 0.5 dT 0.001: G = 3.7500e1 / 3.7500e1 W/K
+QuadraticBSpline offset 0.5 dT 1: G = 3.7500e1 / 3.7500e1 W/K
+QuadraticBSpline offset 0.5 dT 50: G = 3.7500e1 / 3.7500e1 W/K
+QuadraticBSpline offset 0.2 dT 0.001: G = 4.4880e1 / 4.4880e1 W/K
+QuadraticBSpline offset 0.2 dT 1: G = 4.4880e1 / 4.4880e1 W/K
+QuadraticBSpline offset 0.2 dT 50: G = 4.4880e1 / 4.4880e1 W/K
+Trilinear offset 0.8 dT 0.001: G = 4.2000e1 / 4.2000e1 W/K
+Trilinear offset 0.8 dT 1: G = 4.2000e1 / 4.2000e1 W/K
+Trilinear offset 0.8 dT 50: G = 4.2000e1 / 4.2000e1 W/K
+Trilinear offset 0.3 dT 0.001: G = 3.2000e1 / 3.2000e1 W/K
+Trilinear offset 0.3 dT 1: G = 3.2000e1 / 3.2000e1 W/K
+Trilinear offset 0.3 dT 50: G = 3.2000e1 / 3.2000e1 W/K
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+FAILED
+
+failures:
+
+failures:
+    deposition_has_no_plane_to_plane_conductance_in_the_stiff_limit
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p peri_cfd --test ltne_deposition_plane_conductance_tests`
+main rc=101

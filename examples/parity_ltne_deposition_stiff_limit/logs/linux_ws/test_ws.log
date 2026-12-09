@@ -1,0 +1,633 @@
+   Compiling peri_cfd v0.1.0 (/home/suehr/projects/worktrees/fleet-cfd-pcfd-ltne-cell-local-deposition-stiff-limit/crates/peri_cfd)
+   Compiling dev_couple_peri_cfd v0.1.0 (/home/suehr/projects/worktrees/fleet-cfd-pcfd-ltne-cell-local-deposition-stiff-limit)
+    Finished `release` profile [optimized] target(s) in 1m 57s
+     Running unittests src/lib.rs (target/release/deps/peri_cfd-f9c496de3943a9e8)
+
+running 22 tests
+test deposit::builder_tests::slab_and_block_builders_preserve_volume_and_bounds ... ok
+test euler_porous::tests::curved_interface_normal_depends_on_both_side_gradients ... ok
+test euler_porous::tests::projected_slip_reflection_eliminates_tangential_staircase_compression ... ok
+test euler_porous::tests::projected_slip_reflection_matches_cartesian_on_planar_wall ... ok
+test euler_porous::tests::projected_slip_reflection_preserves_quiescent_pressure_both_orientations ... ok
+test heat::tests::bessel_i_scaled_all_matches_power_series ... ok
+test heat::tests::bessel_i_scaled_all_zero_normalization_and_recurrence ... ok
+test heat::tests::build_peri_thermal_plugin_subapp_scales_volume_applies_ramp_and_records_back_plane_flux ... ok
+test heat::tests::build_peri_thermal_plugin_subapp_without_optional_ramp_or_back_flux ... ok
+test heat::tests::cell_local_deposition_conserves_near_equilibrium ... ok
+test heat::tests::conjugate_impermeable_surface_only_zeroes_interior_and_conserves ... ok
+test heat::tests::schumann_analytic_limits_duality_continuity_and_pde ... ok
+test mpi_util::tests::non_mpi_new_and_default_match_serial ... ok
+test mpi_util::tests::serial_all_reduce_sum_min_max_identity ... ok
+test mpi_util::tests::serial_all_reduce_vec3_identity ... ok
+test mpi_util::tests::serial_handle_metadata_and_lifecycle ... ok
+test viscous_porous::tests::ghost_ring_eps_gradients_and_solid_adjacent_flags_populated_when_ng_ge_2 ... ok
+test viscous_porous::tests::impermeable_inviscid_reflection_blocks_mass_and_enthalpy_and_preserves_quiescent_state ... ok
+test viscous_porous::tests::sharpened_heat_and_drag_conserve_energy_and_momentum_to_roundoff ... ok
+test viscous_porous::tests::subcell_closure_exact_for_sharp_offset_and_symmetric_diffuse_walls ... ok
+test viscous_porous::tests::sutherland_uniform_porosity_and_conservation ... ok
+test viscous_porous::tests::viscous_operator_telescopes_to_roundoff_for_all_closures ... ok
+
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/anisotropic_principal_rotation_tests.rs (target/release/deps/anisotropic_principal_rotation_tests-ed44f19ca67251ea)
+
+running 8 tests
+test analytical_rotated_frame_darcy_forchheimer_invariance ... ok
+test axis_aligned_parity_90deg_permutation_and_isotropic_invariance ... ok
+test cell_exact_point_implicit_heterogeneous_rotation_single_cell ... ok
+test cell_local_3x3_spd_drag_preconditioner_invariants ... ok
+test coupled_cfd_rotated_frame_darcy_pressure_drop_invariance ... ok
+test coupled_point_implicit_and_cell_exact_3x3_spd_and_zero_allocs ... ok
+test principal_rotation_constructors_validation_and_compact_size ... ok
+test spd_tensor_identities_and_soa_batch ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.27s
+
+     Running tests/anisotropic_tensor_drag_tests.rs (target/release/deps/anisotropic_tensor_drag_tests-58f2075d361ccef3)
+
+running 5 tests
+test analytical_anisotropic_darcy_pressure_drop_all_axes ... ok
+test anisotropic_isotropic_scalar_k_assembly_parity ... ok
+test anisotropic_point_implicit_and_cell_exact_conservation_and_axis_decoupling ... ok
+test anisotropic_soa_batch_and_zero_hot_loop_allocation ... ok
+test anisotropic_tensor_algebra_and_isotropic_scalar_k_parity ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.96s
+
+     Running tests/axisym_lts_steady_state_parity_tests.rs (target/release/deps/axisym_lts_steady_state_parity_tests-b66fd6cb300e5241)
+
+running 2 tests
+test hypersonic_m15_6_stretched_axisym_porous_overlap_lts_steady_state_parity ... ok
+test lts_interface_rings_neighbor_smooth_taper_and_soa_zero_realloc ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.90s
+
+     Running tests/axisym_porous_tests.rs (target/release/deps/axisym_porous_tests-e977bc4c3cf7c246)
+
+running 32 tests
+test axisym_corner_ghost_bcs_fills_physical_corners_and_porosity ... ok
+test axisym_corner_ghost_bcs_periodic_full26_preserves_and_face_only_averages ... ok
+test axisym_corner_ghost_bcs_ylo_symmetry_fallback_without_registry ... ok
+test axisym_porous_plugin_auto_registers_corner_ghost_bcs_in_preflux ... ok
+test freestream_preservation_multistep_rk3_app ... ok
+test freestream_preservation_single_step_all_scalings ... ok
+test geometric_radial_source_cylindrical_continuity_balance_second_order ... ok
+test geometric_radial_source_exact_identity_and_mask ... ok
+test interface_aware_jump_conductance_and_cylindrical_conservation ... ok
+test interface_closure_conservation_freestream_subcell_cfl_and_zero_realloc ... ok
+test interface_closure_halfcell_vs_ibm_stagnation_parity_across_bulk_porosities ... ok
+test interface_closure_impermeable_stagnation_steady_convergence_to_ibm ... ok
+test lts_cfl_ramp_monotone_schedule ... ok
+test lts_clamp_porous_cells_config_and_threshold_unit ... ok
+test lts_clamp_porous_cells_stiff_cell_exact_drag_no_overshoot ... ok
+test lts_clamp_porous_cells_stiff_point_implicit_ltne_no_overshoot ... ok
+test lts_impermeable_limit_porous_interface_steady_state ... ok
+test lts_pure_fluid_solid_mask_impermeable_steady_state ... ok
+test lts_soa_buffers_allocation_free_and_freestream_preservation ... ok
+test lts_stretched_grid_viscous_porous_steady_state_acceleration ... ok
+test ng2_first_ghost_ring_centred_gradients_exact_across_subdomain_cut ... ok
+test porous_viscous_2d_axisym_hoop_and_shear_second_order ... ok
+test porous_viscous_cylindrical_poiseuille_and_fourier_machine_exact ... ok
+test soa_buffers_allocation_free_reuse ... ok
+test tp_viscous_cfl_dt_scaling_and_stretched_mesh ... ok
+test tp_viscous_high_temp_variable_cp_and_sutherland_conduction ... ok
+test tp_viscous_ideal_gas_parity_exact ... ok
+test tp_viscous_isothermal_heat_flux_accuracy_stretched_and_cylindrical_convergence ... ok
+test tp_viscous_isothermal_t_ratio_10_positivity_and_no_underflow ... ok
+test tp_viscous_plugin_end_to_end_rk3_freestream_and_cfl ... ok
+test tp_viscous_solid_mask_pure_fluid_mode ... ok
+test tp_viscous_solid_wall_thermal_variants_and_zero_realloc ... ok
+
+test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.02s
+
+     Running tests/b2_kernel_and_compaction_tests.rs (target/release/deps/b2_kernel_and_compaction_tests-12adc658cc53385f)
+
+running 9 tests
+test b2_adjointness_and_allocation_free_interp ... ok
+test b2_axis_stencil_linear_reproduction_and_c1_continuity ... ok
+test b2_axis_stencil_partition_of_unity_and_bounds ... ok
+test b2_deposition_volume_conservation_and_rank_invariance ... ok
+test b2_eliminates_trilinear_beat_frequency_aliasing ... ok
+test compaction_work_adiabatic_compression_exact_isentropic ... ok
+test compaction_work_rk3_temporal_convergence ... ok
+test compaction_work_transient_mms_order ... ok
+test porosity_update_deps_dt_and_freestream_invariance ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+
+     Running tests/boundary_tests.rs (target/release/deps/boundary_tests-9a3772316a34f265)
+
+running 20 tests
+test characteristic_far_field_branches_and_tangential_advection ... ok
+test characteristic_far_field_preserves_freestream_all_sides_and_regimes ... ok
+test characteristic_far_field_rejects_invalid_gamma - should panic ... ok
+test characteristic_far_field_rejects_nonpositive_p_inf - should panic ... ok
+test characteristic_far_field_transverse_2d_euler_freestream_and_acoustic_transmission ... ok
+test characteristic_inflow_and_outlet_preserve_uniform_flow_total_pressure_in_1d_euler ... ok
+test characteristic_pressure_outlet_absorbs_outgoing_acoustic_pulse ... ok
+test characteristic_pressure_outlet_rejects_invalid_alpha - should panic ... ok
+test characteristic_subsonic_inflow_preserves_uniform_total_pressure_all_sides ... ok
+test characteristic_subsonic_inflow_rejects_nonpositive_p0 - should panic ... ok
+test characteristic_velocity_relaxed_and_outlet_steady_equivalence_and_orientation ... ok
+test volume_averaged_bc_custom_gas_constant ... ok
+test volume_averaged_bc_rejects_eps_above_one - should panic ... ok
+test volume_averaged_bc_rejects_nan_eps - should panic ... ok
+test volume_averaged_bc_rejects_zero_eps - should panic ... ok
+test volume_averaged_bc_wraps_stock_and_porous_bcs ... ok
+test volume_averaged_boundary_plugin_matches_porous_bcs_in_1d_throughflow ... ok
+test volume_averaged_boundary_plugin_preserves_freestream_across_spatially_varying_eps ... ok
+test volume_averaged_boundary_plugin_supersonic_throughflow ... ok
+test volume_averaged_boundary_plugin_tracks_time_varying_eps ... ok
+
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.62s
+
+     Running tests/cv_flux_diagnostic_tests.rs (target/release/deps/cv_flux_diagnostic_tests-cadd7fe9fb2e7ae1)
+
+running 6 tests
+test cv_balance_tracker_exact_conservation_and_imbalance_detection ... ok
+test cv_fluxes_exact_analytic_3d_all_axes_and_porosity ... ok
+test cv_fluxes_muscl_exact_discrete_rhs_telescoping_to_machine_precision ... ok
+test cv_fluxes_muscl_riemann_exact_3d_all_axes_and_limiters ... ok
+test cv_fluxes_steady_porous_slab_mass_and_energy_conservation ... ok
+test cv_spec_from_coords_maps_and_clamps_safely ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.66s
+
+     Running tests/darcy_diff_precond_and_cell_drag_tests.rs (target/release/deps/darcy_diff_precond_and_cell_drag_tests-8039ab663d974837)
+
+running 4 tests
+test deposited_gamma_cell_eliminates_bspline_boundary_overdamping_and_honors_per_point_laws ... ok
+test low_pressure_low_mach_porous_channel_converges_with_darcy_diff_smoother ... ok
+test tridiagonal_thomas_solver_exact_and_fixed_point_preserved ... ok
+test weiss_smith_darcy_viscous_peclet_cutoff_limits ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+     Running tests/f0_solid_and_davies_tests.rs (target/release/deps/f0_solid_and_davies_tests-1e0793c77b61eaea)
+
+running 2 tests
+test davies_fibrous_permeability_formula_and_compaction_monotonicity ... ok
+test state_based_lps_column_compacts_and_balances_clamp_reaction ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 16.46s
+
+     Running tests/f1_mpi_volume_conservation.rs (target/release/deps/f1_mpi_volume_conservation-f3268802ffc2e6b7)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/f1_seam_tests.rs (target/release/deps/f1_seam_tests-c0481bdef204a993)
+
+running 7 tests
+test adjoint_interpolation_exact_constants_linear_and_duality ... ok
+test couple_peri_cfd_momentum_prepares_plugin_backed_subapps_exactly_once ... ok
+test couple_peri_cfd_prepares_plugin_backed_subapps_exactly_once ... ok
+test freestream_preservation_and_negative_control ... ok
+test grass_multi_host_roundtrip_and_moving_solid ... ok
+test volume_conservation_decomposed_ranks_matches_serial ... ok
+test volume_conservation_static_and_deforming ... ok
+
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+
+     Running tests/f2_drag_tests.rs (target/release/deps/f2_drag_tests-c933865c32537e7f)
+
+running 8 tests
+test cell_exact_point_implicit_conservation_stability_and_no_slip_limit ... ok
+test coupled_total_momentum_conserved_to_roundoff_euler_and_rk3 ... ok
+test permeability_law_ergun_and_quadratic_inversion ... ok
+test point_implicit_matches_explicit_rk3_in_non_stiff_regime ... ok
+test point_implicit_quadratic_algebra_limits_and_steady_state ... ok
+test point_implicit_stiff_drag_stability_at_high_phi_and_speed ... ok
+test point_implicit_stiff_slab_steady_pressure_drop ... ok
+test steady_slab_pressure_drop_and_static_load_with_negative_control ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.27s
+
+     Running tests/f2_mpi_anisotropic_principal_rotation.rs (target/release/deps/f2_mpi_anisotropic_principal_rotation-b20c664d7178da4f)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/f2_mpi_anisotropic_tensor_drag.rs (target/release/deps/f2_mpi_anisotropic_tensor_drag-ba9fa638de887003)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/f2_mpi_coupled_exchange.rs (target/release/deps/f2_mpi_coupled_exchange-83e14d448d72d16c)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/f2_mpi_cv_flux_conservation.rs (target/release/deps/f2_mpi_cv_flux_conservation-7e1da546e602a63d)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/f2_mpi_darcy_diff_precond_and_cell_drag.rs (target/release/deps/f2_mpi_darcy_diff_precond_and_cell_drag-9043d640329d6e8f)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/f2_mpi_klinkenberg_shoulder_positivity.rs (target/release/deps/f2_mpi_klinkenberg_shoulder_positivity-a9bc05cabbfbb2cc)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/f2_mpi_quasi_steady_advance.rs (target/release/deps/f2_mpi_quasi_steady_advance-43af170d3859a9e4)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/f2_mpi_tabulated_permeability.rs (target/release/deps/f2_mpi_tabulated_permeability-c9627d6f79d2d241)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/f3_ltne_tests.rs (target/release/deps/f3_ltne_tests-d8ede97f689feb0e)
+
+running 8 tests
+test active_conduction_plus_compressible_flow_conserves_energy_to_roundoff ... ok
+test equilibration_coupled_euler_and_rk3_conserves_energy ... ok
+test interphase_heat_exchange_discrete_conservation ... ok
+test schumann_analytic_satisfies_pde_duality_and_limits ... ok
+test steady_ltne_slab_analytic_satisfies_odes_and_bcs ... ok
+test transient_ltne_schumann_constant_hv_matches_analytic ... ok
+test transient_ltne_schumann_wakao_kaguei_matches_analytic ... ok
+test wakao_kaguei_and_gunn_limits ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.46s
+
+     Running tests/f3_mpi_ltne_exchange.rs (target/release/deps/f3_mpi_ltne_exchange-64f4f4cbb9110417)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/f3_mpi_point_implicit_ltne.rs (target/release/deps/f3_mpi_point_implicit_ltne-fdab3ebf4d8979fe)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/f3_mpi_real_gas_ltne_sliver.rs (target/release/deps/f3_mpi_real_gas_ltne_sliver-9dbe4d618d4c082e)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/f3_mpi_solid_point_implicit_ltne.rs (target/release/deps/f3_mpi_solid_point_implicit_ltne-e6c9234900116e2a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/f3_mpi_weiss_smith_flux_and_ltne_dt_diff.rs (target/release/deps/f3_mpi_weiss_smith_flux_and_ltne_dt_diff-1eaa79b602cfa817)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/interface_face_flux_tests.rs (target/release/deps/interface_face_flux_tests-b6dbb8fab339efa0)
+
+running 5 tests
+test export_is_allocation_free_after_warmup ... ok
+test gate1_impermeable_couette_bspline ... ok
+test gate1_impermeable_couette_nearest ... ok
+test gate1_impermeable_couette_trilinear ... ok
+test permeable_interface_convective_flux_attributed ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.25s
+
+     Running tests/klinkenberg_shoulder_positivity_tests.rs (target/release/deps/klinkenberg_shoulder_positivity_tests-03c43367fb9c7834)
+
+running 5 tests
+test klinkenberg_slip_ramp_smoothness_and_limits ... ok
+test low_pressure_shoulder_positivity_with_100x_klinkenberg_slip_jump ... ok
+test porous_positivity_preserves_freestream_and_steady_fixed_point ... ok
+test porous_positivity_recovers_from_aggressive_stage2_stress ... ok
+test positivity_preserving_increment_scale_exact_bounds ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.66s
+
+     Running tests/ltne_deposition_plane_conductance_tests.rs (target/release/deps/ltne_deposition_plane_conductance_tests-855bc4c350eb9d46)
+
+running 1 test
+test deposition_has_no_plane_to_plane_conductance_in_the_stiff_limit ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/mpi_axisym_porous.rs (target/release/deps/mpi_axisym_porous-720fbeb524cd2a40)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/mpi_buffers_routing_tests.rs (target/release/deps/mpi_buffers_routing_tests-656336d142e12234)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/mpi_cell_exact_drag_and_porous_rank_cut.rs (target/release/deps/mpi_cell_exact_drag_and_porous_rank_cut-6f7c50569d79a6c4)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/mpi_characteristic_farfield.rs (target/release/deps/mpi_characteristic_farfield-48a1fbf628d88a30)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/mpi_drag_sharpening_and_resync_parity.rs (target/release/deps/mpi_drag_sharpening_and_resync_parity-397b431068c53c7a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/mpi_euler_porous_impermeable.rs (target/release/deps/mpi_euler_porous_impermeable-b82f33d7aec9481e)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/mpi_heat_sharpening_parity.rs (target/release/deps/mpi_heat_sharpening_parity-38bdcc27388c8337)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/mpi_interface_face_flux.rs (target/release/deps/mpi_interface_face_flux-3f70b77625ec9630)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/mpi_redeposit.rs (target/release/deps/mpi_redeposit-51796eda2ebd146e)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/mpi_reverse_reduce_min_tests.rs (target/release/deps/mpi_reverse_reduce_min_tests-01a70aaf6a093d0a)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/mpi_seam_sendrecv_ops_reuse.rs (target/release/deps/mpi_seam_sendrecv_ops_reuse-3f8ea6f7901d7303)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/mpi_stretched_mesh_deposit_interp.rs (target/release/deps/mpi_stretched_mesh_deposit_interp-6ec0eab015bbc687)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/mpi_util_tests.rs (target/release/deps/mpi_util_tests-d66a853380b2c179)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/mpi_viscous_porous.rs (target/release/deps/mpi_viscous_porous-81bc41a7e4343fde)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/multirate_mpi_tests.rs (target/release/deps/multirate_mpi_tests-90b1ac7cd27dfe48)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/multirate_tests.rs (target/release/deps/multirate_tests-faf79594b5c56ef4)
+
+running 9 tests
+test adaptive_controller_shrinks_grows_and_clamps ... ok
+test conservation_tracker_closes_exact_synthetic_budget ... ok
+test multirate_coupled_slab_exchanges_fraction_drag_heat_and_mass_sources ... ok
+test porosity_rate_tracker_locks_macro_deps_dt_across_pseudo_substeps ... ok
+test relax_initial_gas_equilibrium_converges_without_advancing_solid_and_seeds_cleanly ... ok
+test seed_cfd_state_panics_on_length_mismatch - should panic ... ok
+test solid_snapshot_measures_temp_phi_and_mdot_changes ... ok
+test thermo_mechanical_2d_deforming_multirate_live_deps_dt ... ok
+test thermo_mechanical_3d_deforming_multirate_live_deps_dt ... ok
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.74s
+
+     Running tests/point_implicit_bspline_invariance_tests.rs (target/release/deps/point_implicit_bspline_invariance_tests-8702a39f1c94c2cd)
+
+running 3 tests
+test point_implicit_overlapping_bspline_and_trilinear_zero_steady_bias_across_dt ... ok
+test point_implicit_overlapping_bspline_steady_channel_is_dt_pseudo_invariant_and_matches_explicit ... ok
+test point_implicit_overlapping_bspline_unconditional_stiff_stability_moving_solid ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+
+     Running tests/point_implicit_drag_precond_tests.rs (target/release/deps/point_implicit_drag_precond_tests-cfd3b2bdfd0a4cb3)
+
+running 5 tests
+test apply_point_implicit_drag_precond_exact_algebraic_properties ... ok
+test dual_time_porous_flow_with_weiss_smith_ltne_and_drag_precond_is_dt_pseudo_independent ... ok
+test point_implicit_drag_pre_update_operates_standalone_without_qs_buffers ... ok
+test point_implicit_drag_precond_unconditional_l_stability_and_lts ... ok
+test steady_porous_flow_with_weiss_smith_ltne_and_drag_precond_is_dt_pseudo_independent ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.89s
+
+     Running tests/point_implicit_ltne_tests.rs (target/release/deps/point_implicit_ltne_tests-0367ae12002b90ca)
+
+running 5 tests
+test compute_heat_exchange_all_stages_updates_on_every_rk_stage ... ok
+test fused_operator_preserves_zero_fixed_point_and_is_l_stable_at_stiff_alpha ... ok
+test fused_sherman_morrison_is_exact_inverse_across_eos_beta_sigma_and_alpha ... ok
+test open_channel_stiff_ltne_throughflow_matches_between_none_and_weiss_smith ... ok
+test stiff_high_hv_ltne_converges_with_none_and_weiss_smith_and_dual_time ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.22s
+
+     Running tests/point_source_tests.rs (target/release/deps/point_source_tests-cee8f0ef1ed19e44)
+
+running 8 tests
+test deposit_rates_rejects_mismatched_edot_len - should panic ... ok
+test deposit_sources_rejects_mismatched_mdot_len - should panic ... ok
+test direct_rate_deposition_supports_independent_mass_and_energy_rates ... ok
+test discrete_conservation_interior_and_boundary_adjacent_non_periodic ... ok
+test discrete_conservation_periodic_wrapping ... ok
+test plugin_rk3_mass_and_energy_conservation_closed_box_boundary_adjacent ... ok
+test plugin_rk3_mass_and_energy_conservation_periodic_domain ... ok
+test repeated_deposition_is_allocation_free_and_clears_stale_values ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/qs_physical_convergence_tests.rs (target/release/deps/qs_physical_convergence_tests-6e85a55911cf3889)
+
+running 3 tests
+test cold_start_residual_only_stops_on_unestablished_flow_physical_criterion_refuses ... ok
+test disabled_criterion_reproduces_legacy_driver_and_headroom_flag ... ok
+test first_step_dp_guard_refuses_cold_flow_free_state_and_is_opt_in ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.51s
+
+     Running tests/quasi_steady_advance_tests.rs (target/release/deps/quasi_steady_advance_tests-9835e33bf0ef1d0b)
+
+running 11 tests
+test couple_peri_cfd_momentum_quasi_steady_prepares_plugin_backed_subapps_exactly_once ... ok
+test couple_peri_cfd_thermal_quasi_steady_prepares_plugin_backed_subapps_exactly_once ... ok
+test direct_porosity_update_preserve_intrinsic_helper_avoids_pressure_shock ... ok
+test dual_time_bdf1_and_bdf2_temporal_convergence_and_stiff_stability ... ok
+test moving_bed_quasi_steady_refresh_preserves_intrinsic_pressure_and_soa_capacity ... ok
+test negative_control_truncated_substeps_reports_unconverged ... ok
+test quasi_steady_df_slab_accuracy_and_warm_start ... ok
+test quasi_steady_fixed_point_mass_source_conservation ... ok
+test soa_buffers_zero_allocation_and_clock_sync ... ok
+test weiss_smith_precond_cuts_cold_start_substeps_with_unchanged_steady_accuracy ... ok
+test weiss_smith_precond_operator_identities_and_well_balanced_flux ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.38s
+
+     Running tests/real_gas_eos_tests.rs (target/release/deps/real_gas_eos_tests-a1400ea688053648)
+
+running 6 tests
+test axisym_porous_freestream_preservation_real_gas ... ok
+test freestream_preservation_thermally_perfect_and_equilibrium_air ... ok
+test high_enthalpy_ltne_equilibration_thermally_perfect_and_equilibrium_air ... ok
+test high_enthalpy_quasi_steady_porous_throughflow_real_gas ... ok
+test porous_viscous_conduction_matches_real_gas_cp_and_unscales_intrinsic_density ... ok
+test weiss_smith_and_point_implicit_ltne_exact_identities_real_gas ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.31s
+
+     Running tests/real_gas_ltne_hardening_tests.rs (target/release/deps/real_gas_ltne_hardening_tests-69bc22307cbf14d9)
+
+running 6 tests
+test cross_cell_shock_to_expansion_sliver_stays_positive_with_equilibrium_air_both_kernels ... ok
+test cross_cell_sliver_energy_deposition_bounds_cold_cell_sink_and_conserves_q ... ok
+test deposited_hv_is_cell_consistent_on_low_phi_sliver_cells_and_conserves_energy ... ok
+test fine_pore_equilibrium_air_deforming_sliver_redeposit_converges_positive_and_finite ... ok
+test tangent_cv_matches_ideal_thermally_perfect_and_is_strictly_below_cp_over_gamma_in_dissociation ... ok
+test wakao_kaguei_real_gas_uses_temperature_and_real_gas_cp_conductivity ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.38s
+
+     Running tests/redeposit_tests.rs (target/release/deps/redeposit_tests-76e23b761c1a904e)
+
+running 6 tests
+test intrinsic_state_preserved_single_and_multi_substep ... ok
+test nonuniform_state_exact_geometric_mass_energy_budget ... ok
+test plugin_config_thermal_volume_and_mismatch_fallback ... ok
+test positivity_under_large_displacement_high_speed_flow ... ok
+test rescale_helper_respects_eps_floor ... ok
+test uniform_state_mass_and_energy_conservation_static_and_ramped ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+
+     Running tests/seam_porosity_rate_tests.rs (target/release/deps/seam_porosity_rate_tests-491a16d6f98cb389)
+
+running 4 tests
+test coupled_deforming_solid_exact_discrete_work_energy_and_mass_conservation ... ok
+test coupled_live_seam_adiabatic_compaction_converges_to_isentropic_law ... ok
+test porosity_rate_tracker_unit_and_allocation_free_soa ... ok
+test seam_deposit_points_populates_live_deps_dt_and_conserves_volume_rate ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/snapshot_tests.rs (target/release/deps/snapshot_tests-1c789fffe056c9b7)
+
+running 4 tests
+test cfd_slice_2d_extract_roundtrip_and_shape_check ... ok
+test f64_slice_roundtrip_and_truncation_error ... ok
+test pd_slice_2d_extract_roundtrip_and_stride_check ... ok
+test snapshot_series_writer_and_reader_end_to_end ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+     Running tests/solid_point_implicit_ltne_tests.rs (target/release/deps/solid_point_implicit_ltne_tests-729e48c91af581e1)
+
+running 4 tests
+test peri_thermal_stable_dt_accounts_for_surface_correction_scaling ... ok
+test solid_point_implicit_ltne_plugin_removes_explicit_stability_limit_and_matches_steady_state ... ok
+test solid_point_implicit_ltne_soa_exact_bdf1_for_arbitrary_stiffness ... ok
+test step_peri_thermal_subcycled_conserves_energy_and_clamps ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+     Running tests/stretched_mesh_deposit_interp_tests.rs (target/release/deps/stretched_mesh_deposit_interp_tests-e0e47a327332b200)
+
+running 5 tests
+test stretched_3d_adjoint_momentum_and_heat_conservation ... ok
+test stretched_3d_freestream_preservation_interp_and_porous_euler ... ok
+test stretched_3d_volume_conservation_and_soa_equivalence ... ok
+test stretched_axis_stencil_linear_reproduction_and_b2_c1_continuity ... ok
+test stretched_axis_stencil_partition_of_unity_bounds_and_distinct_indices ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/tabulated_permeability_tests.rs (target/release/deps/tabulated_permeability_tests-f021c01ece662384)
+
+running 6 tests
+test allocation_free_soa_hot_loops_and_compact_layout ... ok
+test boundary_clamping_below_min_and_above_max ... ok
+test exact_table_recovery_across_all_modes ... ok
+test piecewise_monotonicity_and_plateau_preservation ... ok
+test tabulated_point_implicit_and_coupled_slab_steady_dp ... ok
+test tabulated_validation_rejects_malformed_inputs ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.24s
+
+     Running tests/vanalbada_limiter_tests.rs (target/release/deps/vanalbada_limiter_tests-5b80e4b732e96d06)
+
+running 5 tests
+test limiter_freestream_preservation_across_porosity_jump ... ok
+test limiter_second_order_smooth_flow_accuracy ... ok
+test limiter_symmetry_consistency_and_van_albada_c1_smoothness ... ok
+test limiter_tvd_monotonicity_on_step_contact ... ok
+test limiter_tvd_sweby_bounds_and_ordering ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.61s
+
+     Running tests/viscous_porous_tests.rs (target/release/deps/viscous_porous_tests-4880c5a6f077690e)
+
+running 8 tests
+test discrete_conservation_telescopes_on_periodic_domain ... ok
+test face_viscous_factor_identities ... ok
+test freestream_preservation_multistep_plugin ... ok
+test freestream_preservation_varied_porosity_operator ... ok
+test subcell_closure_viscous_cfl_system_bounds_and_fixed_dt ... ok
+test uniform_porosity_limit_matches_cfd_solver_3d_and_stretched ... ok
+test viscous_cfl_bound_matches_cfd_solver_and_scales_correctly ... ok
+test viscous_plugin_tightens_dt_and_respects_fixed_dt ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+     Running tests/weiss_smith_flux_and_ltne_dt_diff_tests.rs (target/release/deps/weiss_smith_flux_and_ltne_dt_diff_tests-39d5499f77da2951)
+
+running 4 tests
+test intermediate_low_pressure_ltne_compaction_step1_no_overshoot ... ok
+test ltne_sherman_morrison_exact_for_amplified_beta_above_unity ... ok
+test muscl_weiss_smith_flux_low_mach_darcy_accuracy_and_positivity ... ok
+test muscl_weiss_smith_flux_well_balanced_and_opt_in_default ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.19s
+
+   Doc-tests peri_cfd
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

@@ -729,8 +729,9 @@ mod mpi_routing {
         PointPermeability, PrincipalRotation,
     };
     use crate::heat::{
-        CfdEnergySourceField, HeatExchangeConfig, HeatTransferCorrelation, InterphaseHeatTransfer,
-        PeriPointThermal,
+        ltne_deposition_cap, ltne_deposition_fill_terms, ltne_deposition_mu,
+        ltne_deposition_share, CfdEnergySourceField, HeatExchangeConfig, HeatTransferCorrelation,
+        InterphaseHeatTransfer, PeriPointThermal,
     };
     use crate::interp::{cell_pressure_gradient, GasStateAtPoint};
     use crate::point_source::{deposit_point_mass_energy_rates_global, PointMassEnergySourceField};
@@ -1056,8 +1057,11 @@ mod mpi_routing {
     /// gas-to-solid temperature difference accumulated from exact per-cell
     /// differences (see [`compute_interphase_heat_exchange_mpi`]).
     const HEAT_GATHER_STRIDE: usize = 8;
-    /// Stride of the per-point closure routed forward to CFD ranks: `[hv_w]`.
-    const HEAT_CLOSURE_STRIDE: usize = 1;
+    /// Stride of the per-point closure routed forward to CFD ranks:
+    /// `[hv_w, D_p]` with `D_p = dT_g`.
+    const HEAT_CLOSURE_STRIDE: usize = 2;
+    /// Stride of the per-point sliver-guard reduction `[excess, headroom]`.
+    const HEAT_CAP_GATHER_STRIDE: usize = 2;
 
     /// Neumaier compensated accumulation step.
     #[inline]
@@ -1436,6 +1440,8 @@ mod mpi_routing {
         stage_forces_scratch: Vec<PointForce>,
         heat_cell_temp: Vec<f64>,
         heat_routed_ts: Vec<f64>,
+        heat_routed_hv_d: Vec<f64>,
+        heat_routed_mu: Vec<f64>,
         pi_scratch: DragScratchBuffers,
         /// `InterfaceSharpeningConfig::phi_threshold` recorded for the routed
         /// Darcy–Forchheimer drag by [`record_drag_sharpening_mpi_system`]
@@ -4586,11 +4592,12 @@ mod mpi_routing {
     ///
     /// Returns partial stencil gas states `(ρ_g, u_g, T_g, ε_g)` only to owning
     /// PD ranks, evaluates the nonlinear Nusselt correlation once per owned
-    /// point, routes `(h_solid * V_p, T_{s,p})` forward to overlapping CFD
-    /// ranks, and scatters cell-local `-hv_w * (T_{g,c} - T_{s,p}) * w_{p,c} / V_c`
-    /// and `+hv_w * w_{p,c} / V_c` onto owned cells (conserving total `Q̇_{gs,p}`
-    /// across all ranks while bounding each cell's sink by its local
-    /// `T_{g,c} - T_{s,p}`).
+    /// point, routes `(h_solid * V_p, D_p)` forward to overlapping CFD ranks,
+    /// reduces the sliver-guard excess/headroom and routes `μ_p` forward, and
+    /// scatters `-hv_w * s_p g_{p,c} * w_{p,c} / V_c` (exactly
+    /// `-Q̇_{gs,p} w_{p,c} / V_c` when no stencil cell is capped; see
+    /// [`crate::heat`]) and `+hv_w * w_{p,c} / V_c` onto owned cells,
+    /// conserving total `Q̇_{gs,p}` across all ranks.
     ///
     /// No interface sharpening; see
     /// [`compute_interphase_heat_exchange_mpi_with_config`].
@@ -4974,6 +4981,7 @@ mod mpi_routing {
                 out_heat.h_solid.push(0.0);
                 out_heat.t_gas.push(bufs.global_solid_temps[k]);
                 bufs.owned_closure_flat[cb] = 0.0;
+                bufs.owned_closure_flat[cb + 1] = 0.0;
                 continue;
             }
             let p = bufs.local_points[k];
@@ -5004,14 +5012,111 @@ mod mpi_routing {
             out_heat.h_solid.push(h_solid);
             out_heat.t_gas.push(t_g);
             bufs.owned_closure_flat[cb] = hv_w;
+            bufs.owned_closure_flat[cb + 1] = dt_g;
         }
 
-        // Pass 4: sparse forward exchange of `hv_w` to overlapping CFD ranks
-        // (`T_{s,p}` was already routed in Pass 0).
+        // Pass 4: sparse forward exchange of `(hv_w, D_p)` to overlapping CFD
+        // ranks (`T_{s,p}` was already routed in Pass 0).
         bufs.forward_exchange_closure_internal(comm, HEAT_CLOSURE_STRIDE);
+        bufs.heat_routed_hv_d.clear();
+        bufs.heat_routed_hv_d
+            .extend_from_slice(&bufs.routed_closure_flat[..n_routed * HEAT_CLOSURE_STRIDE]);
 
-        // Pass 5: scatter cell-local `-hv_w * (T_{g,c} - T_{s,p}) * w / V_c` and
-        // `+hv_w * w / V_c` onto owned CFD cells.
+        // Pass 4b: partial sliver-guard water-filling terms
+        // `(Σ_c w (|D_p| - κ_{p,c})⁺, Σ_c w (κ_{p,c} - |D_p|)⁺)` over owned
+        // stencil cells, reverse-reduced to the owner, which forms
+        // `μ_p ∈ [0, 1]` and routes it forward again (Pass 4c).
+        bufs.partial_soa
+            .resize(n_routed * HEAT_CAP_GATHER_STRIDE, 0.0);
+        bufs.partial_soa.fill(0.0);
+        for idx in 0..n_routed {
+            let (mode, scale) = if sharpen {
+                let cb = idx * HEAT_SHARPEN_CLOSURE_STRIDE;
+                (
+                    bufs.heat_sharpen_mode_scale[cb],
+                    bufs.heat_sharpen_mode_scale[cb + 1],
+                )
+            } else {
+                (HEAT_MODE_RAW, 0.0)
+            };
+            if mode == HEAT_MODE_SKIP {
+                continue;
+            }
+            let d = bufs.heat_routed_hv_d[idx * HEAT_CLOSURE_STRIDE + 1];
+            // The sliver-guard cap only applies while the point cools the gas.
+            if d <= 0.0 {
+                continue;
+            }
+            let sign = 1.0;
+            let abs_d = d.abs();
+            let t_s = bufs.heat_routed_ts[idx];
+            let p = bufs.global_points[idx];
+            let sx = global.axis_stencil(0, p.pos[0], cfg.wrap.periodic[0], cfg.kernel);
+            let sy = global.axis_stencil(1, p.pos[1], cfg.wrap.periodic[1], cfg.kernel);
+            let sz = global.axis_stencil(2, p.pos[2], cfg.wrap.periodic[2], cfg.kernel);
+            let mut excess = 0.0f64;
+            let mut headroom = 0.0f64;
+            for &(gi, wx) in sx.as_slice() {
+                if gi < offset[0] || gi >= offset[0] + local_dims[0] {
+                    continue;
+                }
+                let li = gi - offset[0];
+                for &(gj, wy) in sy.as_slice() {
+                    if gj < offset[1] || gj >= offset[1] + local_dims[1] {
+                        continue;
+                    }
+                    let lj = gj - offset[1];
+                    let wxy = wx * wy;
+                    for &(gk, wz) in sz.as_slice() {
+                        if gk < offset[2] || gk >= offset[2] + local_dims[2] {
+                            continue;
+                        }
+                        let lk = gk - offset[2];
+                        let w = wxy * wz;
+                        let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
+                        let w = if sharpen {
+                            sharpened_heat_weight(
+                                w,
+                                mode,
+                                scale,
+                                porosity.eps[c],
+                                phi_threshold,
+                                surface_only && bufs.heat_iface_mask[c] != 0,
+                            )
+                        } else {
+                            w
+                        };
+                        if w == 0.0 {
+                            continue;
+                        }
+                        let kappa = ltne_deposition_cap(sign, bufs.heat_cell_temp[c], t_s);
+                        let (e, h) = ltne_deposition_fill_terms(w, abs_d, kappa);
+                        excess += e;
+                        headroom += h;
+                    }
+                }
+            }
+            let b = idx * HEAT_CAP_GATHER_STRIDE;
+            bufs.partial_soa[b] = excess;
+            bufs.partial_soa[b + 1] = headroom;
+        }
+        bufs.reverse_reduce_f64_internal(comm, HEAT_CAP_GATHER_STRIDE);
+
+        // Pass 4c: owner forms μ_p and routes it forward.
+        bufs.owned_closure_flat.resize(bufs.local_count, 0.0);
+        for k in 0..bufs.local_count {
+            let b = k * HEAT_CAP_GATHER_STRIDE;
+            bufs.owned_closure_flat[k] =
+                ltne_deposition_mu(bufs.owned_reduced_soa[b], bufs.owned_reduced_soa[b + 1]);
+        }
+        bufs.forward_exchange_closure_internal(comm, 1);
+        bufs.heat_routed_mu.clear();
+        bufs.heat_routed_mu
+            .extend_from_slice(&bufs.routed_closure_flat[..n_routed]);
+
+        // Pass 5: scatter the sliver-guarded adjoint deposition
+        // `-hv_w * s_p g_{p,c} * w / V_c` and `+hv_w * w / V_c` onto owned CFD
+        // cells.
         for idx in 0..n_routed {
             let (mode, scale) = if sharpen {
                 let cb = idx * HEAT_SHARPEN_CLOSURE_STRIDE;
@@ -5027,7 +5132,10 @@ mod mpi_routing {
             }
             let p = bufs.global_points[idx];
             let cb = idx * HEAT_CLOSURE_STRIDE;
-            let hv_w = bufs.routed_closure_flat[cb];
+            let hv_w = bufs.heat_routed_hv_d[cb];
+            let d = bufs.heat_routed_hv_d[cb + 1];
+            let sign = if d > 0.0 { 1.0 } else { -1.0 };
+            let mu = bufs.heat_routed_mu[idx];
             let t_s = bufs.heat_routed_ts[idx];
 
             let sx = global.axis_stencil(0, p.pos[0], cfg.wrap.periodic[0], cfg.kernel);
@@ -5070,7 +5178,8 @@ mod mpi_routing {
                         };
                         let t_c = bufs.heat_cell_temp[c];
                         let inv_vc = 1.0 / mesh.cell_volume(c);
-                        let q_cell_w = hv_w * (t_c - t_s);
+                        let kappa = ltne_deposition_cap(sign, t_c, t_s);
+                        let q_cell_w = hv_w * ltne_deposition_share(d, kappa, mu);
                         out_cfd_source.s_e[c] -= q_cell_w * w * inv_vc;
                         out_cfd_source.h_v[c] += hv_w * w * inv_vc;
                     }

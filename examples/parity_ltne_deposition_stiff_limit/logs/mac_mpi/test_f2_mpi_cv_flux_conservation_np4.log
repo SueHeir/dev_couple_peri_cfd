@@ -1,0 +1,34 @@
+
+running 1 test
+
+running 1 test
+
+running 1 test
+
+running 1 test
+[peri_cfd::quasi_steady] WARNING: macro step 0 converged in 4780 of max_substeps = 8000 pseudo-steps (more than half); convergence headroom is shrinking
+[peri_cfd::quasi_steady] WARNING: macro step 0 converged in 4780 of max_substeps = 8000 pseudo-steps (more than half); convergence headroom is shrinking
+[peri_cfd::quasi_steady] WARNING: macro step 0 converged in 4780 of max_substeps = 8000 pseudo-steps (more than half); convergence headroom is shrinking
+[peri_cfd::quasi_steady] WARNING: macro step 0 converged in 4780 of max_substeps = 8000 pseudo-steps (more than half); convergence headroom is shrinking
+[peri_cfd::quasi_steady] WARNING: macro step 0 converged in 4780 of max_substeps = 8000 pseudo-steps (more than half); convergence headroom is shrinking
+[peri_cfd::quasi_steady] WARNING: macro step 0 converged in 5020 of max_substeps = 8000 pseudo-steps (more than half); convergence headroom is shrinking
+[peri_cfd::quasi_steady] WARNING: macro step 0 converged in 5020 of max_substeps = 8000 pseudo-steps (more than half); convergence headroom is shrinking
+[peri_cfd::quasi_steady] WARNING: macro step 0 converged in 5020 of max_substeps = 8000 pseudo-steps (more than half); convergence headroom is shrinking
+[peri_cfd::quasi_steady] WARNING: macro step 0 converged in 5020 of max_substeps = 8000 pseudo-steps (more than half); convergence headroom is shrinking
+[peri_cfd::quasi_steady] WARNING: macro step 0 converged in 5020 of max_substeps = 8000 pseudo-steps (more than half); convergence headroom is shrinking
+test mpi_cv_flux_conservation_all_checks ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.47s
+
+test mpi_cv_flux_conservation_all_checks ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.46s
+
+test mpi_cv_flux_conservation_all_checks ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.47s
+
+test mpi_cv_flux_conservation_all_checks ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.45s
+
