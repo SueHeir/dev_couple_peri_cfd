@@ -581,6 +581,7 @@ host, not across hosts. The `grass` substrate finding recorded in the section
 above still holds: `MpiCommBackend::sendrecv_batch_f64_into` allocates `5` times
 per batch per rank with links, so a quasi-steady MPI stage is still not
 allocation-free end to end. That code is in `grass` and is not changed here.
+
 ## Convergence Criterion — Opt-In Physical Steadiness for the Quasi-Steady Driver (`QuasiSteadyPhysicalConvergence`)
 
 **What changed.** By default `QuasiSteady` mode stops when the normalised L2
