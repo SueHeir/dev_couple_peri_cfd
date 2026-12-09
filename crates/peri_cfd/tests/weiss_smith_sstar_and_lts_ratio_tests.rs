@@ -562,6 +562,19 @@ fn plenum_ws() -> WeissSmithPrecondConfig {
 /// inflow drop as the plenum pressure rises. Before the fix the 10 kPa
 /// plenum stayed within 0.4 Pa of `p_out` after 180 000 substeps.
 fn assert_plenum_filled(app: &App, spec: &ChannelSpec) -> f64 {
+    let (ratio, m_rel, p_up, m_up, m_dn) = measure_plenum_balance(app, spec);
+    assert!(m_dn > 0.0 && m_rel < 0.05, "p_out={}: mass flux not steady: up {m_up:e} dn {m_dn:e}", spec.p_out);
+    assert!(
+        (0.85..=1.25).contains(&ratio),
+        "p_out={}: plenum p {p_up:.3} not at Darcy balance for m_dot {m_dn:e} (ratio {ratio:.3})",
+        spec.p_out
+    );
+    ratio
+}
+
+/// Measure `(darcy ratio, |m_up - m_dn| / m_dn, p_up, m_up, m_dn)` of the
+/// channel without asserting (see [`assert_plenum_filled`]).
+fn measure_plenum_balance(app: &App, spec: &ChannelSpec) -> (f64, f64, f64, f64, f64) {
     let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
     let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
     let st = reg.expect::<CfdState>("CfdState");
@@ -594,20 +607,27 @@ fn assert_plenum_filled(app: &App, spec: &ChannelSpec) -> f64 {
         spec.p_out,
         spec.p_out / (R_GAS * spec.t0) * spec.u_in
     );
-    assert!(m_dn > 0.0 && m_rel < 0.05, "p_out={}: mass flux not steady: up {m_up:e} dn {m_dn:e}", spec.p_out);
-    assert!(
-        (0.85..=1.25).contains(&ratio),
-        "p_out={}: plenum p {p_up:.3} not at Darcy balance for m_dot {m_dn:e} (ratio {ratio:.3})",
-        spec.p_out
-    );
-    ratio
+    (ratio, m_rel, p_up, m_up, m_dn)
 }
 
 fn run_plenum_case(p_out: f64, check_darcy_balance: bool) -> usize {
+    run_plenum_case_with(p_out, plenum_ws(), check_darcy_balance).0
+}
+
+/// Run the 4-macro-step plenum case; returns the number of converged macro
+/// steps and the `(darcy ratio, mass-flux mismatch)` measured after each
+/// macro step (reported, asserted only at the end when
+/// `check_darcy_balance`).
+fn run_plenum_case_with(
+    p_out: f64,
+    ws: WeissSmithPrecondConfig,
+    check_darcy_balance: bool,
+) -> (usize, Vec<(f64, f64)>, App) {
     // `ws_flux = true`: the Weiss–Smith (p_star-only) HLLC-LM flux, as in the
     // reproduction (`ladder_history_explore`).
     let spec = ladder_spec(p_out, true);
-    let cfg = qs_cfg(plenum_ws(), 180_000, 1e-7);
+    let cfg = qs_cfg(ws, 180_000, 1e-7);
+    let mut balance = Vec::new();
     let mut app = build_channel(&spec);
     let x0 = 0.25 * spec.lx;
     let x1 = 0.75 * spec.lx;
@@ -624,6 +644,16 @@ fn run_plenum_case(p_out: f64, check_darcy_balance: bool) -> usize {
             rep.min_pressure > 0.5 * p_out && rep.min_density > 0.0 && rep.final_residual_l2.is_finite(),
             "p_out={p_out} step {step}: {rep:?}"
         );
+        {
+            let bufs = app.get_resource_ref::<QuasiSteadySoaBuffers>().unwrap();
+            eprintln!(
+                "[plenum-step] p_out={p_out} step={step} conv={} substeps={} res={:.3e} G={:.4e} n={} dp_last={:.3e}",
+                rep.converged, rep.substeps, rep.final_residual_l2, bufs.plenum_conductance,
+                bufs.plenum_n_cells, bufs.last_plenum_dp
+            );
+        }
+        let (ratio, m_rel, _, _, _) = measure_plenum_balance(&app, &spec);
+        balance.push((ratio, m_rel));
         reps.push(rep);
     }
     let n = summarize("plenum", p_out, &reps);
@@ -634,7 +664,73 @@ fn run_plenum_case(p_out: f64, check_darcy_balance: bool) -> usize {
     if check_darcy_balance {
         assert_plenum_filled(&app, &spec);
     }
-    n
+    (n, balance, app)
+}
+
+/// The 10 kPa rung of the small-cutoff ladder with the plenum correction's
+/// series Darcy *path* conductance (`plenum_correction_interval = 1000`,
+/// `ω = 0.2`): every macro step meets `abs_residual_tol = 1e-7` within
+/// 180 000 substeps, the plenum is at the Darcy balance (the unchanged
+/// `[0.85, 1.25]` band of [`assert_plenum_filled`]) after every macro step,
+/// and the path conductance used as the Newton denominator agrees with the
+/// measured `ṁ / (p_up - p_out)` within `[0.8, 1.25]` (measured on the Macs
+/// 2026-12-09: 0.93), whereas the earlier half-cell conductance over-states
+/// it by more than `100×` (measured `344×`).
+#[test]
+fn small_cutoff_plenum_p10000_path_conductance_4_of_4_at_darcy_balance() {
+    let p_out = 10_000.0;
+    let ws = WeissSmithPrecondConfig {
+        plenum_pressure_correction: 0.2,
+        plenum_correction_interval: 1000,
+        ..plenum_ws()
+    };
+    let (n, bal, app) = run_plenum_case_with(p_out, ws, true);
+    let spec = ladder_spec(p_out, true);
+    let (_, _, p_up, _, m_dn) = measure_plenum_balance(&app, &spec);
+    let g_meas = m_dn * LY * LZ / (p_up - p_out);
+    let bufs = app.get_resource_ref::<QuasiSteadySoaBuffers>().unwrap();
+    let g = bufs.plenum_conductance;
+    let g_half = bufs.plenum_half_cell_conductance;
+    eprintln!(
+        "[path] p_out={p_out} converged={n}/4 balance={bal:?} G_path={g:.4e} G_half={g_half:.4e} G_meas={g_meas:.4e} cg_iters={} cg_rel={:.2e}",
+        bufs.plenum_path_cg_iters, bufs.plenum_path_cg_rel_res
+    );
+    assert_eq!(n, 4, "p_out=10000 path-conductance plenum case converged {n}/4");
+    for (step, &(ratio, m_rel)) in bal.iter().enumerate() {
+        assert!(
+            (0.85..=1.25).contains(&ratio) && m_rel < 0.05,
+            "step {step}: darcy ratio {ratio:.3}, mass-flux mismatch {m_rel:.3e}"
+        );
+    }
+    assert!(bufs.plenum_path_cg_rel_res <= 1e-9, "path CG not converged: {}", bufs.plenum_path_cg_rel_res);
+    assert!((0.8..=1.25).contains(&(g / g_meas)), "G_path / G_meas = {:.3}", g / g_meas);
+    assert!(g_half > 100.0 * g, "half-cell G {g_half:e} not >> path G {g:e}");
+}
+
+/// Exploration (reported only): the 4-macro-step plenum case at
+/// `LADDER_P` (default 10000) with `LADDER_PLENUM` (default 0.5) and the
+/// Darcy balance printed after every macro step.
+#[test]
+#[ignore = "exploration; run with --ignored --nocapture and LADDER_* env vars"]
+fn plenum_rung_explore() {
+    let p_out: f64 = std::env::var("LADDER_P").map_or(10_000.0, |v| v.parse().unwrap());
+    let ws = WeissSmithPrecondConfig {
+        plenum_pressure_correction: std::env::var("LADDER_PLENUM").map_or(0.5, |v| v.parse().unwrap()),
+        darcy_beta_gas_carry: std::env::var("LADDER_CARRY").map_or(true, |v| v == "1"),
+        plenum_correction_interval: std::env::var("LADDER_PLENUM_K").map_or(0, |v| v.parse().unwrap()),
+        ..plenum_ws()
+    };
+    let t0 = std::time::Instant::now();
+    let (n, bal, app) = run_plenum_case_with(p_out, ws, false);
+    let spec = ladder_spec(p_out, true);
+    let (_, _, p_up, _, m_dn) = measure_plenum_balance(&app, &spec);
+    let g_meas = m_dn * LY * LZ / (p_up - spec.p_out);
+    let bufs = app.get_resource_ref::<QuasiSteadySoaBuffers>().unwrap();
+    eprintln!(
+        "[rung] p_out={p_out} converged={n}/4 balance={bal:?} G={:.4e} G_half={:.4e} G_meas=mdot/dp={g_meas:.4e} cg_iters={} cg_rel={:.2e} wall={:.1}s",
+        bufs.plenum_conductance, bufs.plenum_half_cell_conductance, bufs.plenum_path_cg_iters,
+        bufs.plenum_path_cg_rel_res, t0.elapsed().as_secs_f64()
+    );
 }
 
 /// The small-cutoff ladder that was 0/4 at every pressure (pure-gas plenum
@@ -887,6 +983,7 @@ fn ladder_history_explore() {
         darcy_peclet_cutoff: std::env::var("LADDER_PECLET").map_or(ws.darcy_peclet_cutoff, |v| v == "1"),
         darcy_beta_gas_carry: std::env::var("LADDER_CARRY").is_ok_and(|v| v == "1"),
         plenum_pressure_correction: std::env::var("LADDER_PLENUM").ok().map_or(0.0, |v| v.parse().unwrap()),
+        plenum_correction_interval: std::env::var("LADDER_PLENUM_K").map_or(0, |v| v.parse().unwrap()),
         ..ws
     };
     let nchunk: usize = std::env::var("LADDER_NCHUNK").map_or(18, |v| v.parse().unwrap());
