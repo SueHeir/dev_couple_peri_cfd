@@ -324,6 +324,37 @@ pub struct AxisymLtsConfig {
     /// clamped to `lts_scale[c] = 1.0` when [`Self::clamp_porous_cells`] is
     /// `true`. Defaults to `0.0` (every `φ > 0` cell is clamped).
     pub porous_phi_threshold: f64,
+    /// Number of pure-fluid cell rings (`0..=mesh.n_ghost()`) immediately
+    /// bordering porous cells (`φ > porous_phi_threshold`) also clamped to
+    /// `lts_scale[c] = 1.0` when [`Self::clamp_porous_cells`] is `true`.
+    ///
+    /// Eliminates the discontinuous `lts_scale` cliff right at the porous-fluid
+    /// interface on stretched hypersonic meshes while preserving zero-allocation
+    /// SoA loops and exact 1/2/4-rank MPI invariance (reads owned + ghost
+    /// [`PorosityField`] directly with zero extra MPI communication).
+    /// Defaults to `0` (opt-in; zero behavior change for existing callers).
+    pub porous_interface_rings: usize,
+    /// Optional maximum allowed cell-to-cell `lts_scale` jump ratio `r > 1.0`
+    /// across orthogonal `(x, r)` neighbors (e.g., `Some(1.25)` or `Some(1.5)`).
+    ///
+    /// Applied once on `RkStage::First` after porous/interface clamping using
+    /// the 1st ghost ring (when `ng >= 2`) and reusable SoA scratch buffer
+    /// [`AxisymPorousSoaBuffers::lts_scale_scratch`] with zero heap allocations,
+    /// zero `f64` atomics, and exact 1/2/4-rank MPI invariance.
+    /// Defaults to `None` (opt-in; zero behavior change for existing callers).
+    pub max_neighbor_ratio: Option<f64>,
+    /// Zero-based RK step at which to begin linearly tapering the effective
+    /// `max_dt_ratio` down to `1.0` (uniform global `dt`) when
+    /// [`Self::lts_taper_steps`] `> 0`. Defaults to `0`.
+    pub lts_taper_start_step: usize,
+    /// Number of RK steps over which to linearly taper the effective
+    /// `max_dt_ratio` from [`Self::max_dt_ratio`] down to `1.0` starting at
+    /// [`Self::lts_taper_start_step`]. Defaults to `0` (taper disabled).
+    ///
+    /// Allows fast LTS shock-layer establishment followed by a smooth transition
+    /// to uniform global `dt` (`s_c = 1.0`) for exact steady-state polishing on
+    /// stiff porous-overlap hypersonic meshes.
+    pub lts_taper_steps: usize,
 }
 
 impl Default for AxisymLtsConfig {
@@ -339,6 +370,10 @@ impl Default for AxisymLtsConfig {
             interface_closure: None,
             clamp_porous_cells: false,
             porous_phi_threshold: 0.0,
+            porous_interface_rings: 0,
+            max_neighbor_ratio: None,
+            lts_taper_start_step: 0,
+            lts_taper_steps: 0,
         }
     }
 }
@@ -429,6 +464,58 @@ impl AxisymLtsConfig {
         self.clamp_porous_cells = true;
         self.porous_phi_threshold = threshold.max(0.0);
         self
+    }
+
+    /// Set the number of pure-fluid cell rings bordering porous cells also
+    /// clamped to `lts_scale[c] = 1.0` when [`Self::clamp_porous_cells`] is
+    /// `true`.
+    pub fn with_porous_interface_rings(mut self, rings: usize) -> Self {
+        self.porous_interface_rings = rings;
+        self
+    }
+
+    /// Enable porous-cell clamping together with `rings` pure-fluid interface
+    /// buffer rings clamped to `lts_scale[c] = 1.0`.
+    pub fn with_clamp_porous_interface(mut self, rings: usize) -> Self {
+        self.clamp_porous_cells = true;
+        self.porous_interface_rings = rings;
+        self
+    }
+
+    /// Set the maximum allowed cell-to-cell `lts_scale` jump ratio `ratio > 1.0`
+    /// across orthogonal `(x, r)` neighbors (values `<= 1.0` or non-finite
+    /// disable neighbor smoothing).
+    pub fn with_max_neighbor_ratio(mut self, ratio: f64) -> Self {
+        self.max_neighbor_ratio = if ratio > 1.0 && ratio.is_finite() {
+            Some(ratio)
+        } else {
+            None
+        };
+        self
+    }
+
+    /// Configure a linear taper of the effective `max_dt_ratio` from
+    /// [`Self::max_dt_ratio`] down to `1.0` over `taper_steps` RK steps
+    /// starting at `start_step`.
+    pub fn with_lts_taper(mut self, start_step: usize, taper_steps: usize) -> Self {
+        self.lts_taper_start_step = start_step;
+        self.lts_taper_steps = taper_steps;
+        self
+    }
+
+    /// Effective `max_dt_ratio >= 1.0` for the given zero-based RK step after
+    /// applying any configured [`Self::lts_taper_steps`].
+    #[inline]
+    pub fn effective_max_dt_ratio(&self, step: usize) -> f64 {
+        let cap = self.max_dt_ratio.max(1.0);
+        if self.lts_taper_steps == 0 || step <= self.lts_taper_start_step {
+            cap
+        } else if step >= self.lts_taper_start_step.saturating_add(self.lts_taper_steps) {
+            1.0
+        } else {
+            let frac = (step - self.lts_taper_start_step) as f64 / self.lts_taper_steps as f64;
+            (cap + (1.0 - cap) * frac).max(1.0)
+        }
     }
 
     /// Linear CFL ramp multiplier in `(0, 1]` for the given zero-based RK step.
@@ -623,6 +710,9 @@ pub struct AxisymPorousSoaBuffers {
     /// `s_c = clamp(Δτ_c / Δτ_min, 1.0, max_dt_ratio)` populated by
     /// [`axisym_lts_cfl_system`] (resized once, zero per-step allocations).
     pub lts_scale: Vec<f64>,
+    /// Reusable SoA scratch column for allocation-free neighbor-ratio LTS
+    /// smoothing ([`smooth_axisym_lts_scales`]).
+    pub lts_scale_scratch: Vec<f64>,
     /// Global minimum local pseudo-timestep `Δτ_min` [s] from the latest step.
     pub lts_dt_min: f64,
     /// Global maximum local pseudo-timestep `Δτ_max` [s] from the latest step.
@@ -635,6 +725,14 @@ pub struct AxisymPorousSoaBuffers {
     /// Unscaled discrete PDE residual L∞ norm recorded on `RkStage::First`
     /// before LTS scaling.
     pub lts_rhs_linf: f64,
+    /// Unscaled discrete PDE residual L2 norm over owned porous cells
+    /// (`φ > porous_phi_threshold`) recorded on `RkStage::First` before LTS
+    /// scaling.
+    pub lts_porous_rhs_l2: f64,
+    /// Unscaled discrete PDE residual L∞ norm over owned porous cells
+    /// (`φ > porous_phi_threshold`) recorded on `RkStage::First` before LTS
+    /// scaling.
+    pub lts_porous_rhs_linf: f64,
     /// Number of RK steps completed by [`axisym_lts_cfl_system`].
     pub lts_step_count: usize,
 }
@@ -668,9 +766,13 @@ impl AxisymPorousSoaBuffers {
             self.grad_eps_r.resize(n_tot, 0.0);
             self.adj_solid.resize(n_tot, 0);
             self.lts_scale.resize(n_tot, 1.0);
+            self.lts_scale_scratch.resize(n_tot, 1.0);
         } else {
             if self.lts_scale.len() != n_tot {
                 self.lts_scale.resize(n_tot, 1.0);
+            }
+            if self.lts_scale_scratch.len() != n_tot {
+                self.lts_scale_scratch.resize(n_tot, 1.0);
             }
             if self.grad_eps_x.len() != n_tot {
                 self.grad_eps_x.resize(n_tot, 0.0);
@@ -744,6 +846,12 @@ impl AxisymPorousSoaBuffers {
                 .max(1e-30);
             self.width_x[ng - 1] = w_lo;
             self.width_x[ng + ni] = w_hi;
+            if ng >= 2 {
+                self.width_x[ng - 2] =
+                    (2.0 * (self.coord_x[ng - 1] - self.coord_x[ng - 2]) - w_lo).max(1e-30);
+                self.width_x[ng + ni + 1] =
+                    (2.0 * (self.coord_x[ng + ni + 1] - self.coord_x[ng + ni]) - w_hi).max(1e-30);
+            }
         }
         if ng >= 1 && nj >= 1 {
             let w_lo = (2.0 * (self.coord_y[ng] - self.coord_y[ng - 1]) - self.width_y[ng])
@@ -753,6 +861,12 @@ impl AxisymPorousSoaBuffers {
                 .max(1e-30);
             self.width_y[ng - 1] = w_lo;
             self.width_y[ng + nj] = w_hi;
+            if ng >= 2 {
+                self.width_y[ng - 2] =
+                    (2.0 * (self.coord_y[ng - 1] - self.coord_y[ng - 2]) - w_lo).max(1e-30);
+                self.width_y[ng + nj + 1] =
+                    (2.0 * (self.coord_y[ng + nj + 1] - self.coord_y[ng + nj]) - w_hi).max(1e-30);
+            }
         }
     }
 
@@ -2204,8 +2318,8 @@ pub fn compute_axisym_lts_local_dt_with_closure<M: StructuredMesh>(
 
     bufs.ensure_size(n_tot, nx_tot, ny_tot);
     bufs.lts_scale[..n_tot].fill(0.0);
+    bufs.populate_axis_coords(mesh);
     if let (Some(ic), Some(p)) = (interface_closure, por) {
-        bufs.populate_axis_coords(mesh);
         bufs.populate_interface_geometry(mesh, p, ic);
     }
 
@@ -2218,6 +2332,11 @@ pub fn compute_axisym_lts_local_dt_with_closure<M: StructuredMesh>(
         }
     };
 
+    // Populate local dt on owned cells AND the 1st ghost ring (when ng >= 2)
+    // so allocation-free neighbor-ratio LTS smoothing is bit-exact across MPI
+    // subdomain cuts without extra halo communication. Global (dt_min, dt_max)
+    // reductions still range strictly over owned cells.
+    let gpad = usize::from(ng >= 2);
     let mut dt_min = f64::MAX;
     let mut dt_max = 0.0_f64;
 
@@ -2228,13 +2347,16 @@ pub fn compute_axisym_lts_local_dt_with_closure<M: StructuredMesh>(
         } else {
             0.0
         };
-        for j in 0..nj {
-            let jr = j + ng;
-            let dy_j = mesh.spacing(1, j);
+        for jr in (ng - gpad)..(ng + nj + gpad) {
+            let j_owned = jr >= ng && jr < ng + nj;
+            let dy_j = bufs.width_y[jr].max(1e-30);
             let inv_dy = 1.0 / dy_j;
             let inv_dy2 = inv_dy * inv_dy;
-            for i in 0..ni {
-                let ir = i + ng;
+            let r_m = bufs.coord_y[jr];
+            let r_lo = (r_m - 0.5 * dy_j).max(0.0);
+            let r_hi = r_m + 0.5 * dy_j;
+            for ir in (ng - gpad)..(ng + ni + gpad) {
+                let is_owned = j_owned && ir >= ng && ir < ng + ni;
                 let c = mesh.idx_raw(ir, jr, kr);
                 if mask.is_some_and(|m| m.solid[c]) {
                     continue;
@@ -2247,7 +2369,7 @@ pub fn compute_axisym_lts_local_dt_with_closure<M: StructuredMesh>(
 
                 let prm = eos.cons_to_prim(&u_intr);
                 let a = eos.sound_speed(&u_intr).max(0.0);
-                let dx_i = mesh.spacing(0, i);
+                let dx_i = bufs.width_x[ir].max(1e-30);
                 let inv_dx = 1.0 / dx_i;
                 let inv_dx2 = inv_dx * inv_dx;
 
@@ -2287,10 +2409,6 @@ pub fn compute_axisym_lts_local_dt_with_closure<M: StructuredMesh>(
                 let gamma = eos.gamma_state(&u_intr);
                 let nu_eff =
                     (mu / prm.rho.max(RHO_FLOOR_CFL)) * (gamma / pr.0).max(4.0 / 3.0);
-
-                let r_m = mesh.cell_centroid(c)[1];
-                let r_lo = (r_m - 0.5 * dy_j).max(0.0);
-                let r_hi = r_m + 0.5 * dy_j;
 
                 let (g_x, g_r) = if let (Some(ic), Some(_)) = (interface_closure, por) {
                     if ng >= 1 {
@@ -2424,11 +2542,13 @@ pub fn compute_axisym_lts_local_dt_with_closure<M: StructuredMesh>(
                 if total_rate > 1e-30 && total_rate.is_finite() {
                     let dt_c = 1.0 / total_rate;
                     bufs.lts_scale[c] = dt_c;
-                    if dt_c < dt_min {
-                        dt_min = dt_c;
-                    }
-                    if dt_c > dt_max {
-                        dt_max = dt_c;
+                    if is_owned {
+                        if dt_c < dt_min {
+                            dt_min = dt_c;
+                        }
+                        if dt_c > dt_max {
+                            dt_max = dt_c;
+                        }
                     }
                 }
             }
@@ -2487,17 +2607,25 @@ pub fn finalize_axisym_lts_scales<M: StructuredMesh>(
 
     let inv_dt_min = 1.0 / dt_min;
     let cap = max_dt_ratio.max(1.0);
-    let mut max_ratio = 1.0_f64;
 
     for s in &mut bufs.lts_scale[..n_tot] {
         if *s > 0.0 && s.is_finite() {
-            let ratio = (*s * inv_dt_min).clamp(1.0, cap);
-            *s = ratio;
-            if ratio > max_ratio {
-                max_ratio = ratio;
-            }
+            *s = (*s * inv_dt_min).clamp(1.0, cap);
         } else {
             *s = 1.0;
+        }
+    }
+
+    let [ni, nj, nk] = mesh.dims();
+    let mut max_ratio = 1.0_f64;
+    for k in 0..nk {
+        for j in 0..nj {
+            for i in 0..ni {
+                let r = bufs.lts_scale[mesh.idx(i, j, k)];
+                if r > max_ratio {
+                    max_ratio = r;
+                }
+            }
         }
     }
 
@@ -2655,11 +2783,12 @@ pub fn axisym_lts_cfl_system<M: StructuredMesh>(
         solver.dt = dt_min;
     }
 
+    let eff_max_ratio = lts_cfg.effective_max_dt_ratio(bufs.lts_step_count);
     #[allow(unused_mut)]
     let mut max_ratio = finalize_axisym_lts_scales(
         &*mesh,
         dt_min,
-        lts_cfg.max_dt_ratio,
+        eff_max_ratio,
         lts_cfg.enabled,
         &mut bufs,
     );
@@ -2694,14 +2823,183 @@ pub fn clamp_axisym_lts_porous_scales<M: StructuredMesh>(
     phi_threshold: f64,
     bufs: &mut AxisymPorousSoaBuffers,
 ) -> f64 {
+    clamp_axisym_lts_porous_interface_scales(mesh, por, mask, phi_threshold, 0, false, bufs)
+}
+
+/// Pure-reference porous + interface-ring LTS clamping: clamps
+/// `bufs.lts_scale[c] = 1.0` on every non-solid cell with `φ > phi_threshold`
+/// and every pure-fluid cell within `interface_rings` Chebyshev cell rings
+/// (capped to the available ghost depth) of a cell with `φ > phi_threshold`.
+///
+/// When `include_first_ghost_ring` is `true` and `mesh.n_ghost() >= 2`, also
+/// clamps the 1st ghost ring of `bufs.lts_scale` so a subsequent call to
+/// [`smooth_axisym_lts_scales`] is bit-exact across MPI subdomain cuts without
+/// extra halo communication.
+///
+/// Allocation-free and atomic-free. Returns the post-clamp maximum multiplier
+/// across all non-solid owned cells (at least `1.0`).
+#[allow(clippy::too_many_arguments)]
+pub fn clamp_axisym_lts_porous_interface_scales<M: StructuredMesh>(
+    mesh: &M,
+    por: &PorosityField,
+    mask: Option<&SolidMask>,
+    phi_threshold: f64,
+    interface_rings: usize,
+    include_first_ghost_ring: bool,
+    bufs: &mut AxisymPorousSoaBuffers,
+) -> f64 {
     let n_tot = mesh.n_cells_total();
     if bufs.lts_scale.len() < n_tot {
         return 1.0;
     }
     let thresh = phi_threshold.max(0.0);
     let [ni, nj, nk] = mesh.dims();
+    let ng = mesh.n_ghost();
+    let gpad = usize::from(include_first_ghost_ring && ng >= 2);
+    let r_eff = interface_rings.min(ng.saturating_sub(gpad));
     let scale = bufs.lts_scale.as_mut_slice();
     let mut max_ratio = 1.0_f64;
+
+    let cell_is_porous = |c: usize| -> bool {
+        let phi_field = por.phi.get(c).copied().unwrap_or(0.0);
+        let phi_eps = por.eps.get(c).map_or(0.0, |&e| 1.0 - e);
+        phi_field.max(phi_eps) > thresh
+    };
+
+    for k in 0..nk {
+        let kr = k + ng;
+        for jr in (ng - gpad)..(ng + nj + gpad) {
+            let j_owned = jr >= ng && jr < ng + nj;
+            for ir in (ng - gpad)..(ng + ni + gpad) {
+                let is_owned = j_owned && ir >= ng && ir < ng + ni;
+                let c = mesh.idx_raw(ir, jr, kr);
+                if mask.is_some_and(|m| m.solid[c]) {
+                    continue;
+                }
+                let mut should_clamp = cell_is_porous(c);
+                if !should_clamp && r_eff > 0 {
+                    'ring: for dj in -(r_eff as isize)..=(r_eff as isize) {
+                        let jn = (jr as isize + dj) as usize;
+                        for di in -(r_eff as isize)..=(r_eff as isize) {
+                            if di == 0 && dj == 0 {
+                                continue;
+                            }
+                            let inb = (ir as isize + di) as usize;
+                            if cell_is_porous(mesh.idx_raw(inb, jn, kr)) {
+                                should_clamp = true;
+                                break 'ring;
+                            }
+                        }
+                    }
+                }
+                if should_clamp {
+                    scale[c] = 1.0;
+                } else if is_owned && scale[c] > max_ratio {
+                    max_ratio = scale[c];
+                }
+            }
+        }
+    }
+
+    max_ratio
+}
+
+/// Pure-reference allocation-free neighbor-ratio LTS smoother: bounds each
+/// owned non-solid cell's `lts_scale[c]` by `max_neighbor_ratio * min_nb`,
+/// where `min_nb` is the minimum `lts_scale` across its 4 orthogonal `(x, r)`
+/// non-solid neighbors (reading the 1st ghost ring when `mesh.n_ghost() >= 2`
+/// for exact 1/2/4-rank MPI invariance with zero extra communication).
+///
+/// Uses [`AxisymPorousSoaBuffers::lts_scale_scratch`] with zero heap
+/// allocations and zero `f64` atomics. Returns the post-smoothing maximum
+/// multiplier across all non-solid owned cells (at least `1.0`).
+pub fn smooth_axisym_lts_scales<M: StructuredMesh>(
+    mesh: &M,
+    mask: Option<&SolidMask>,
+    max_neighbor_ratio: f64,
+    bufs: &mut AxisymPorousSoaBuffers,
+) -> f64 {
+    let n_tot = mesh.n_cells_total();
+    if bufs.lts_scale.len() < n_tot || !(max_neighbor_ratio > 1.0 && max_neighbor_ratio.is_finite())
+    {
+        return 1.0;
+    }
+    if bufs.lts_scale_scratch.len() != n_tot {
+        bufs.lts_scale_scratch.resize(n_tot, 1.0);
+    }
+    bufs.lts_scale_scratch[..n_tot].copy_from_slice(&bufs.lts_scale[..n_tot]);
+
+    let [ni, nj, nk] = mesh.dims();
+    let ng = mesh.n_ghost();
+    let use_ghost = ng >= 2;
+    let prev = bufs.lts_scale_scratch.as_slice();
+    let scale = bufs.lts_scale.as_mut_slice();
+    let mut max_ratio = 1.0_f64;
+
+    for k in 0..nk {
+        let kr = k + ng;
+        for j in 0..nj {
+            let jr = j + ng;
+            for i in 0..ni {
+                let ir = i + ng;
+                let c = mesh.idx_raw(ir, jr, kr);
+                if mask.is_some_and(|m| m.solid[c]) {
+                    continue;
+                }
+                let mut cap = prev[c];
+                if use_ghost || i > 0 {
+                    let cnb = mesh.idx_raw(ir - 1, jr, kr);
+                    if !mask.is_some_and(|m| m.solid[cnb]) {
+                        cap = cap.min(max_neighbor_ratio * prev[cnb]);
+                    }
+                }
+                if use_ghost || i + 1 < ni {
+                    let cnb = mesh.idx_raw(ir + 1, jr, kr);
+                    if !mask.is_some_and(|m| m.solid[cnb]) {
+                        cap = cap.min(max_neighbor_ratio * prev[cnb]);
+                    }
+                }
+                if use_ghost || j > 0 {
+                    let cnb = mesh.idx_raw(ir, jr - 1, kr);
+                    if !mask.is_some_and(|m| m.solid[cnb]) {
+                        cap = cap.min(max_neighbor_ratio * prev[cnb]);
+                    }
+                }
+                if use_ghost || j + 1 < nj {
+                    let cnb = mesh.idx_raw(ir, jr + 1, kr);
+                    if !mask.is_some_and(|m| m.solid[cnb]) {
+                        cap = cap.min(max_neighbor_ratio * prev[cnb]);
+                    }
+                }
+                let s = cap.max(1.0);
+                scale[c] = s;
+                if s > max_ratio {
+                    max_ratio = s;
+                }
+            }
+        }
+    }
+
+    max_ratio
+}
+
+/// Compute local unscaled discrete PDE residual statistics `(sum_sq, max_abs, n_porous)`
+/// restricted to non-solid owned porous cells (`φ > phi_threshold`) before LTS
+/// scaling is applied.
+///
+/// Allocation-free and atomic-free.
+pub fn compute_axisym_porous_rhs_norms<M: StructuredMesh>(
+    mesh: &M,
+    state: &CfdState,
+    por: &PorosityField,
+    mask: Option<&SolidMask>,
+    phi_threshold: f64,
+) -> (f64, f64, usize) {
+    let thresh = phi_threshold.max(0.0);
+    let [ni, nj, nk] = mesh.dims();
+    let mut sum_sq = 0.0_f64;
+    let mut max_abs = 0.0_f64;
+    let mut n_porous = 0usize;
 
     for k in 0..nk {
         for j in 0..nj {
@@ -2712,30 +3010,51 @@ pub fn clamp_axisym_lts_porous_scales<M: StructuredMesh>(
                 }
                 let phi_field = por.phi.get(c).copied().unwrap_or(0.0);
                 let phi_eps = por.eps.get(c).map_or(0.0, |&e| 1.0 - e);
-                let phi = phi_field.max(phi_eps);
-                if phi > thresh {
-                    scale[c] = 1.0;
-                } else if scale[c] > max_ratio {
-                    max_ratio = scale[c];
+                if phi_field.max(phi_eps) <= thresh {
+                    continue;
                 }
+                let r = state.rhs[c];
+                sum_sq += r.rho * r.rho
+                    + r.rho_u * r.rho_u
+                    + r.rho_v * r.rho_v
+                    + r.rho_w * r.rho_w
+                    + r.rho_e * r.rho_e;
+                let m = r
+                    .rho
+                    .abs()
+                    .max(r.rho_u.abs())
+                    .max(r.rho_v.abs())
+                    .max(r.rho_w.abs())
+                    .max(r.rho_e.abs());
+                if m > max_abs {
+                    max_abs = m;
+                }
+                n_porous += 1;
             }
         }
     }
 
-    max_ratio
+    (sum_sq, max_abs, n_porous)
 }
 
 /// `MeshScheduleSet::PreUpdate` system (registered strictly before
-/// [`AXISYM_LTS_PRE_UPDATE_LABEL`]): when [`AxisymLtsConfig::enabled`] and
-/// [`AxisymLtsConfig::clamp_porous_cells`] are both `true`, clamps
-/// `AxisymPorousSoaBuffers::lts_scale[c] = 1.0` on every owned porous cell
-/// (`φ_c > porous_phi_threshold`) so stiff point-implicit interphase operators
-/// (such as [`crate::drag::DragIntegration::CellExactPointImplicit`] and
-/// [`crate::heat::PointImplicitLtnePlugin`]) never overshoot, while pure-fluid
-/// cells still march at full local CFL.
-///
-/// On `RkStage::First`, updates `AxisymPorousSoaBuffers::lts_max_ratio` to the
-/// global post-clamp maximum (with MPI reduction under `feature = "mpi-routing"`).
+/// [`AXISYM_LTS_PRE_UPDATE_LABEL`]): when [`AxisymLtsConfig::enabled`] is
+/// `true`:
+/// - If [`AxisymLtsConfig::clamp_porous_cells`] is `true`, clamps
+///   `AxisymPorousSoaBuffers::lts_scale[c] = 1.0` on every owned porous cell
+///   (`φ_c > porous_phi_threshold`) plus [`AxisymLtsConfig::porous_interface_rings`]
+///   pure-fluid buffer rings so stiff point-implicit interphase operators
+///   (such as [`crate::drag::DragIntegration::PointImplicit`],
+///   [`crate::drag::DragIntegration::CellExactPointImplicit`], and
+///   [`crate::heat::PointImplicitLtnePlugin`]) never overshoot and the
+///   porous-fluid interface has no discontinuous LTS cliff.
+/// - On `RkStage::First`, if [`AxisymLtsConfig::max_neighbor_ratio`] is
+///   `Some(r)` (`r > 1`), applies [`smooth_axisym_lts_scales`] to bound
+///   cell-to-cell `lts_scale` jumps across orthogonal neighbors while keeping
+///   `lts_scale` frozen across RK stages 1–3.
+/// - On `RkStage::First`, updates `AxisymPorousSoaBuffers::lts_max_ratio` to
+///   the global post-clamp/post-smooth maximum (with MPI reduction under
+///   `feature = "mpi-routing"`).
 #[allow(clippy::too_many_arguments)]
 pub fn axisym_lts_clamp_porous_system<M: StructuredMesh>(
     mesh: Res<M>,
@@ -2745,36 +3064,56 @@ pub fn axisym_lts_clamp_porous_system<M: StructuredMesh>(
     mut bufs: ResMut<AxisymPorousSoaBuffers>,
     #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
 ) {
-    if !lts_cfg.enabled || !lts_cfg.clamp_porous_cells {
+    if !lts_cfg.enabled {
         return;
     }
-    let Some(por) = reg.get::<PorosityField>() else {
+    let has_smooth = lts_cfg
+        .max_neighbor_ratio
+        .is_some_and(|r| r > 1.0 && r.is_finite());
+    if !lts_cfg.clamp_porous_cells && !has_smooth {
         return;
-    };
-    let mask = reg.get::<SolidMask>();
+    }
 
+    let mask = reg.get::<SolidMask>();
+    let mut updated_max = false;
     #[allow(unused_mut)]
-    let mut max_ratio = clamp_axisym_lts_porous_scales(
-        &*mesh,
-        &por,
-        mask.as_deref(),
-        lts_cfg.porous_phi_threshold,
-        &mut bufs,
-    );
+    let mut max_ratio = bufs.lts_max_ratio;
+
+    if lts_cfg.clamp_porous_cells {
+        if let Some(por) = reg.get::<PorosityField>() {
+            max_ratio = clamp_axisym_lts_porous_interface_scales(
+                &*mesh,
+                &por,
+                mask.as_deref(),
+                lts_cfg.porous_phi_threshold,
+                lts_cfg.porous_interface_rings,
+                has_smooth,
+                &mut bufs,
+            );
+            updated_max = true;
+        }
+    }
 
     if solver.rk_stage == RkStage::First {
-        #[cfg(feature = "mpi-routing")]
-        if let Some(comm_res) = comm.as_deref() {
-            if comm_res.size() > 1 {
-                max_ratio = -comm_res.0.all_reduce_min_f64(-max_ratio);
-            }
+        if let Some(r) = lts_cfg.max_neighbor_ratio.filter(|&r| r > 1.0 && r.is_finite()) {
+            max_ratio = smooth_axisym_lts_scales(&*mesh, mask.as_deref(), r, &mut bufs);
+            updated_max = true;
         }
-        bufs.lts_max_ratio = max_ratio;
+        if updated_max {
+            #[cfg(feature = "mpi-routing")]
+            if let Some(comm_res) = comm.as_deref() {
+                if comm_res.size() > 1 {
+                    max_ratio = -comm_res.0.all_reduce_min_f64(-max_ratio);
+                }
+            }
+            bufs.lts_max_ratio = max_ratio;
+        }
     }
 }
 
 /// `MeshScheduleSet::PreUpdate` system: records unscaled discrete PDE residual
-/// norms (`lts_rhs_l2`, `lts_rhs_linf`) on `RkStage::First` and, when
+/// norms (`lts_rhs_l2`, `lts_rhs_linf`, and porous-region `lts_porous_rhs_l2`,
+/// `lts_porous_rhs_linf`) on `RkStage::First` and, when
 /// [`AxisymLtsConfig::enabled`] is `true`, scales `CfdState.rhs[c]` by the
 /// frozen cell-local multiplier `bufs.lts_scale[c]` on every RK stage.
 #[allow(clippy::too_many_arguments)]
@@ -2806,6 +3145,36 @@ pub fn axisym_lts_pre_update_system<M: StructuredMesh>(
         let denom = (5 * n_active.max(1)) as f64;
         bufs.lts_rhs_l2 = (sum_sq / denom).sqrt();
         bufs.lts_rhs_linf = max_abs;
+
+        if let Some(por) = reg.get::<PorosityField>() {
+            #[allow(unused_mut)]
+            let (mut p_sum_sq, mut p_max_abs, mut n_por) = compute_axisym_porous_rhs_norms(
+                &*mesh,
+                &state,
+                &por,
+                mask.as_deref(),
+                lts_cfg.porous_phi_threshold,
+            );
+            #[cfg(feature = "mpi-routing")]
+            if let Some(comm_res) = comm.as_deref() {
+                if comm_res.size() > 1 {
+                    p_sum_sq = comm_res.0.all_reduce_sum_f64(p_sum_sq);
+                    p_max_abs = -comm_res.0.all_reduce_min_f64(-p_max_abs);
+                    n_por = comm_res.0.all_reduce_sum_f64(n_por as f64).round() as usize;
+                }
+            }
+            if n_por > 0 {
+                let p_denom = (5 * n_por) as f64;
+                bufs.lts_porous_rhs_l2 = (p_sum_sq / p_denom).sqrt();
+                bufs.lts_porous_rhs_linf = p_max_abs;
+            } else {
+                bufs.lts_porous_rhs_l2 = 0.0;
+                bufs.lts_porous_rhs_linf = 0.0;
+            }
+        } else {
+            bufs.lts_porous_rhs_l2 = 0.0;
+            bufs.lts_porous_rhs_linf = 0.0;
+        }
     }
 
     if lts_cfg.enabled {
