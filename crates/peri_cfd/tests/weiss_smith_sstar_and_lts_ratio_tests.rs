@@ -769,6 +769,15 @@ fn small_cutoff_plenum_filling_p334_converges_4_of_4() {
 /// conductance by orders of magnitude and each Newton step is tiny
 /// (`δp ~ 1e-3 Pa`); the residual drops below the tolerance before the
 /// slow filling mode has decayed. A residual tolerance alone hides this.
+///
+/// Follow-up measured 2026-12-09 (Macs): the series path conductance
+/// (`plenum_correction_interval > 0`) fixes the denominator (it matches
+/// `ṁ / Δp` to 7 % at 10 kPa, the half-cell value is `344×` too large),
+/// but the full-strength step is unstable and the stable windowed step
+/// (`K = 1000`, `ω = 0.2`) leaves the 10 kPa state where the half-cell step
+/// left it (Darcy ratio 0.973 vs 0.976, mass-flux mismatch 4.2 % vs 4.3 %);
+/// see [`small_cutoff_plenum_p10000_path_conductance_4_of_4_at_darcy_balance`].
+/// 334-3000 Pa with the path conductance is not yet measured.
 #[test]
 #[ignore = "known defect: residual-converged state is not at Darcy balance at p_out <= 1000 Pa; see doc comment"]
 fn small_cutoff_plenum_reaches_darcy_balance() {
