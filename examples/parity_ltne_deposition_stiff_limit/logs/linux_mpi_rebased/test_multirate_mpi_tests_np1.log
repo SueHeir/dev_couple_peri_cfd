@@ -1,0 +1,17 @@
+
+running 1 test
+Comm: processors 1 1 1
+Domain: 0.045 0.205 0 0.08 0 0.01
+Domain: boundary f p f
+Neighbor: skin_fraction=1.1 bin_size=0.023114999999999997 rebuild=every 1 + check newton=on distance_kernel=Scalar
+Run: 1000000 steps
+PeriLattice: placed 96 peridynamic points
+Neighbor: ghost_cutoff=0.0482 (pair_cutoff=0.0442 + buffer=0.0040)
+WARNING: subdomain smaller than bin_size in at least one dimension, clamping to 1 bin
+Neighbor: bins 7x5x21 (with ghost layers), 49 forward stencil cells
+PeriThermal: 1072 family entries; dim=Two surface_correction=true fixed_layers=0 radial_fixed_layers=0
+np=1 exch=29 cfd_sub=10340 (ser=10280) max_dt_diff=0.000e0 max_ts_diff=4.770e-6 max_tg_diff=1.215e-5 dp_rel_diff=4.115e-8 y_spread=8.530e-7 (ser=1.020e-6) mass_err=1.097e-6 solid_e_err=9.624e-17 coupled_e_err=4.453e-7 cum_m=6.345203e-5 (ser=6.345203e-5)
+test multirate_adaptive_2d_slab_matches_serial_oracle_across_mpi_ranks ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 28.86s
+

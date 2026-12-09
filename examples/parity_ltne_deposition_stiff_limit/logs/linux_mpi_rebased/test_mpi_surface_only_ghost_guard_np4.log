@@ -1,0 +1,48 @@
+
+running 3 tests
+test build_check_rejects_zero_ghost_layers_only_for_surface_only_exchange ... ok
+test function_guard_accepts_undecomposed_zero_ghost_mesh ... ok
+test multirate_builder_panics_on_zero_ghost_layers_with_surface_only_exchange - should panic ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 3 tests
+test function_guard_accepts_undecomposed_zero_ghost_mesh ... ok
+test build_check_rejects_zero_ghost_layers_only_for_surface_only_exchange ... ok
+test multirate_builder_panics_on_zero_ghost_layers_with_surface_only_exchange - should panic ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 3 tests
+test build_check_rejects_zero_ghost_layers_only_for_surface_only_exchange ... ok
+test function_guard_accepts_undecomposed_zero_ghost_mesh ... ok
+test multirate_builder_panics_on_zero_ghost_layers_with_surface_only_exchange - should panic ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+thread 'multirate_builder_panics_on_zero_ghost_layers_with_surface_only_exchange' (1187370) panicked at crates/peri_cfd/src/multirate.rs:1019:13:
+couple_peri_cfd_multirate: surface-only MPI heat exchange needs at least 1 ghost layer to read face neighbours across rank cuts, but the CFD mesh has n_ghost = 0 (set UniformMeshConfig::ng >= 1, or disable InterfaceSharpeningConfig::surface_only_heat_exchange)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'multirate_builder_panics_on_zero_ghost_layers_with_surface_only_exchange' (1187374) panicked at crates/peri_cfd/src/multirate.rs:1019:13:
+couple_peri_cfd_multirate: surface-only MPI heat exchange needs at least 1 ghost layer to read face neighbours across rank cuts, but the CFD mesh has n_ghost = 0 (set UniformMeshConfig::ng >= 1, or disable InterfaceSharpeningConfig::surface_only_heat_exchange)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'multirate_builder_panics_on_zero_ghost_layers_with_surface_only_exchange' (1187378) panicked at crates/peri_cfd/src/multirate.rs:1019:13:
+
+couple_peri_cfd_multirate: surface-only MPI heat exchange needs at least 1 ghost layer to read face neighbours across rank cuts, but the CFD mesh has n_ghost = 0 (set UniformMeshConfig::ng >= 1, or disable InterfaceSharpeningConfig::surface_only_heat_exchange)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+running 3 tests
+
+thread 'multirate_builder_panics_on_zero_ghost_layers_with_surface_only_exchange' (1187381) panicked at crates/peri_cfd/src/multirate.rs:1019:13:
+couple_peri_cfd_multirate: surface-only MPI heat exchange needs at least 1 ghost layer to read face neighbours across rank cuts, but the CFD mesh has n_ghost = 0 (set UniformMeshConfig::ng >= 1, or disable InterfaceSharpeningConfig::surface_only_heat_exchange)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test build_check_rejects_zero_ghost_layers_only_for_surface_only_exchange ... ok
+test function_guard_accepts_undecomposed_zero_ghost_mesh ... ok
+test multirate_builder_panics_on_zero_ghost_layers_with_surface_only_exchange - should panic ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
