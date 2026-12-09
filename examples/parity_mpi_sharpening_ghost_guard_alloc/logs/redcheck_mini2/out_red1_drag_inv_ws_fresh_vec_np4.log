@@ -1,0 +1,75 @@
+
+running 1 test
+
+running 1 test
+
+running 1 test
+
+running 1 test
+
+thread 'mpi_seam_and_porous_halo_sendrecv_ops_allocation_free_after_warmup' (20761109) panicked at crates/peri_cfd/tests/mpi_seam_sendrecv_ops_reuse.rs:653:13:
+assertion `left == right` failed: [drag/impermeable/Explicit] rank 0/4: sharpened MPI drag allocated 5 times in 5 warm steps
+  left: 5
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'mpi_seam_and_porous_halo_sendrecv_ops_allocation_free_after_warmup' (20761110) panicked at crates/peri_cfd/tests/mpi_seam_sendrecv_ops_reuse.rs:653:13:
+assertion `left == right` failed: [drag/impermeable/Explicit] rank 1/4: sharpened MPI drag allocated 5 times in 5 warm steps
+  left: 5
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'mpi_seam_and_porous_halo_sendrecv_ops_allocation_free_after_warmup' (20761113) panicked at crates/peri_cfd/tests/mpi_seam_sendrecv_ops_reuse.rs:653:13:
+assertion `left == right` failed: [drag/impermeable/Explicit] rank 3/4: sharpened MPI drag allocated 5 times in 5 warm steps
+  left: 5
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+thread 'mpi_seam_and_porous_halo_sendrecv_ops_allocation_free_after_warmup' (20761115) panicked at crates/peri_cfd/tests/mpi_seam_sendrecv_ops_reuse.rs:653:13:
+assertion `left == right` failed: [drag/impermeable/Explicit] rank 2/4: sharpened MPI drag allocated 5 times in 5 warm steps
+  left: 5
+ right: 0
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test mpi_seam_and_porous_halo_sendrecv_ops_allocation_free_after_warmup ... FAILED
+test mpi_seam_and_porous_halo_sendrecv_ops_allocation_free_after_warmup ... FAILED
+
+failures:
+
+failures:
+
+failures:
+    mpi_seam_and_porous_halo_sendrecv_ops_allocation_free_after_warmup
+
+test mpi_seam_and_porous_halo_sendrecv_ops_allocation_free_after_warmup ... FAILED
+
+failures:
+    mpi_seam_and_porous_halo_sendrecv_ops_allocation_free_after_warmup
+
+
+failures:
+
+failures:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+    mpi_seam_and_porous_halo_sendrecv_ops_allocation_free_after_warmup
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+
+test mpi_seam_and_porous_halo_sendrecv_ops_allocation_free_after_warmup ... FAILED
+
+failures:
+
+failures:
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+    mpi_seam_and_porous_halo_sendrecv_ops_allocation_free_after_warmup
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+--------------------------------------------------------------------------
+prterun detected that one or more processes exited with non-zero status,
+thus causing the job to be terminated. The first process to do so was:
+
+   Process name: [prterun-Elizabeths-Mac-Mini-2-30475@1,3]
+   Exit code:    101
+--------------------------------------------------------------------------

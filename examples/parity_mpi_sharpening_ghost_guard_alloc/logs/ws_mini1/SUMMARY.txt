@@ -1,0 +1,8 @@
+host=Elizabeths-Mac-Mini arch=arm64-Darwin
+TEST_WORKSPACE rc=0
+  passed=245 failed=0 ignored=0
+CLIPPY_WORKSPACE rc=0
+CLIPPY_PERI_CFD_MPI_ROUTING rc=0
+RUSTDOC_WORKSPACE rc=0
+RUSTDOC_PERI_CFD_MPI_ROUTING rc=0
+DONE

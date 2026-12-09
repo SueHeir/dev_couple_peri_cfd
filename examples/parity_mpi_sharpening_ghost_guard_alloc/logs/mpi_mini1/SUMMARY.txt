@@ -1,0 +1,138 @@
+host=Elizabeths-Mac-Mini arch=arm64-Darwin
+MPI_TEST_BUILD rc=0 nbins=      30
+MPITEST mpi_redeposit np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s;
+MPITEST mpi_redeposit np=2 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s;   1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s;
+MPITEST mpi_redeposit np=4 rc=0    3 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s;   1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s;
+MPITEST mpi_drag_sharpening_and_resync_parity np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s;
+MPITEST mpi_drag_sharpening_and_resync_parity np=2 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s;
+MPITEST mpi_drag_sharpening_and_resync_parity np=4 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s;   3 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s;
+MPITEST mpi_heat_sharpening_parity np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s;
+MPITEST mpi_heat_sharpening_parity np=2 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s;
+MPITEST mpi_heat_sharpening_parity np=4 rc=0    4 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s;
+MPITEST f3_mpi_solid_point_implicit_ltne np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s;
+MPITEST f3_mpi_solid_point_implicit_ltne np=2 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s;
+MPITEST f3_mpi_solid_point_implicit_ltne np=4 rc=0    3 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s;   1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s;
+MPITEST mpi_cell_exact_drag_and_porous_rank_cut np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s;
+MPITEST mpi_cell_exact_drag_and_porous_rank_cut np=2 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s;   1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s;
+MPITEST mpi_cell_exact_drag_and_porous_rank_cut np=4 rc=0    4 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s;
+MPITEST mpi_axisym_porous np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.79s;
+MPITEST mpi_axisym_porous np=2 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.25s;
+MPITEST mpi_axisym_porous np=4 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.39s;   3 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.40s;
+MPITEST f3_mpi_point_implicit_ltne np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.85s;
+MPITEST f3_mpi_point_implicit_ltne np=2 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s;   1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.21s;
+MPITEST f3_mpi_point_implicit_ltne np=4 rc=0    3 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.40s;   1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.41s;
+MPITEST f1_mpi_volume_conservation np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s;
+MPITEST f1_mpi_volume_conservation np=2 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s;   1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s;
+MPITEST f1_mpi_volume_conservation np=4 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s;   2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s;
+MPITEST f2_mpi_cv_flux_conservation np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.21s;
+MPITEST f2_mpi_cv_flux_conservation np=2 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.73s;
+MPITEST f2_mpi_cv_flux_conservation np=4 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.94s;   2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.95s;
+MPITEST f2_mpi_anisotropic_tensor_drag np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s;
+MPITEST f2_mpi_anisotropic_tensor_drag np=2 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s;
+MPITEST f2_mpi_anisotropic_tensor_drag np=4 rc=0    3 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s;   1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s;
+MPITEST f2_mpi_quasi_steady_advance np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.05s;
+MPITEST f2_mpi_quasi_steady_advance np=2 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.28s;
+MPITEST f2_mpi_quasi_steady_advance np=4 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.33s;   3 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.34s;
+MPITEST mpi_util_tests np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s;
+MPITEST mpi_util_tests np=2 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s;   1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s;
+MPITEST mpi_util_tests np=4 rc=0    4 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s;
+MPITEST multirate_mpi_tests np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.46s;
+MPITEST multirate_mpi_tests np=2 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.25s;
+MPITEST multirate_mpi_tests np=4 rc=0    4 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.33s;
+MPITEST mpi_stretched_mesh_deposit_interp np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s;
+MPITEST mpi_stretched_mesh_deposit_interp np=2 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s;
+MPITEST mpi_stretched_mesh_deposit_interp np=4 rc=0    4 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s;
+MPITEST mpi_reverse_reduce_min_tests np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s;
+MPITEST mpi_reverse_reduce_min_tests np=2 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s;
+MPITEST mpi_reverse_reduce_min_tests np=4 rc=0    3 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s;   1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s;
+MPITEST mpi_interface_face_flux np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s;
+MPITEST mpi_interface_face_flux np=2 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s;
+MPITEST mpi_interface_face_flux np=4 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s;   2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s;
+MPITEST mpi_buffers_routing_tests np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s;
+MPITEST mpi_buffers_routing_tests np=2 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s;
+MPITEST mpi_buffers_routing_tests np=4 rc=0    4 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s;
+MPITEST mpi_euler_porous_impermeable np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s;
+MPITEST mpi_euler_porous_impermeable np=2 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s;
+MPITEST mpi_euler_porous_impermeable np=4 rc=0    3 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s;   1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s;
+MPITEST mpi_characteristic_farfield np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s;
+MPITEST mpi_characteristic_farfield np=2 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s;
+MPITEST mpi_characteristic_farfield np=4 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s;   2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s;
+MPITEST f3_mpi_ltne_exchange np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s;
+MPITEST f3_mpi_ltne_exchange np=2 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s;
+MPITEST f3_mpi_ltne_exchange np=4 rc=0    3 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s;   1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s;
+MPITEST f2_mpi_darcy_diff_precond_and_cell_drag np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s;
+MPITEST f2_mpi_darcy_diff_precond_and_cell_drag np=2 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s;
+MPITEST f2_mpi_darcy_diff_precond_and_cell_drag np=4 rc=0    4 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s;
+MPITEST f2_mpi_coupled_exchange np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s;
+MPITEST f2_mpi_coupled_exchange np=2 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s;
+MPITEST f2_mpi_coupled_exchange np=4 rc=0    4 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s;
+MPITEST f3_mpi_weiss_smith_flux_and_ltne_dt_diff np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.42s;
+MPITEST f3_mpi_weiss_smith_flux_and_ltne_dt_diff np=2 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.03s;   1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.04s;
+MPITEST f3_mpi_weiss_smith_flux_and_ltne_dt_diff np=4 rc=0    4 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.11s;
+MPITEST f3_mpi_real_gas_ltne_sliver np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.82s;
+MPITEST f3_mpi_real_gas_ltne_sliver np=2 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.43s;
+MPITEST f3_mpi_real_gas_ltne_sliver np=4 rc=0    4 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.62s;
+MPITEST f2_mpi_tabulated_permeability np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s;
+MPITEST f2_mpi_tabulated_permeability np=2 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s;
+MPITEST f2_mpi_tabulated_permeability np=4 rc=0    4 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s;
+MPITEST f2_mpi_anisotropic_principal_rotation np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s;
+MPITEST f2_mpi_anisotropic_principal_rotation np=2 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s;
+MPITEST f2_mpi_anisotropic_principal_rotation np=4 rc=0    4 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s;
+MPITEST f2_mpi_klinkenberg_shoulder_positivity np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s;
+MPITEST f2_mpi_klinkenberg_shoulder_positivity np=2 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s;
+MPITEST f2_mpi_klinkenberg_shoulder_positivity np=4 rc=0    4 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s;
+MPITEST mpi_seam_sendrecv_ops_reuse np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s;
+MPITEST mpi_seam_sendrecv_ops_reuse np=2 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s;
+MPITEST mpi_seam_sendrecv_ops_reuse np=4 rc=0    4 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s;
+MPITEST mpi_surface_only_ghost_guard np=1 rc=0    1 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s;
+MPITEST mpi_surface_only_ghost_guard np=2 rc=0    2 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s;
+MPITEST mpi_surface_only_ghost_guard np=4 rc=0    4 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s;
+MPITEST mpi_viscous_porous np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s;
+MPITEST mpi_viscous_porous np=2 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s;
+MPITEST mpi_viscous_porous np=4 rc=0    4 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s;
+DRAG_SHARPEN_ALLOC np=1: peri_cfd-side allocs after warm-up = 0 (sync_points+sync_permeability+sharpened drag, 5 calls x phi_th 0/0.5 x Explicit/PointImplicit/CellExactPointImplicit); sharpened-vs-unsharpened explicit drag rel diff = 3.896e-2
+DRAG_SHARPEN_ALLOC np=2: peri_cfd-side allocs after warm-up = 0 (sync_points+sync_permeability+sharpened drag, 5 calls x phi_th 0/0.5 x Explicit/PointImplicit/CellExactPointImplicit); sharpened-vs-unsharpened explicit drag rel diff = 3.896e-2
+DRAG_SHARPEN_ALLOC np=4: peri_cfd-side allocs after warm-up = 0 (sync_points+sync_permeability+sharpened drag, 5 calls x phi_th 0/0.5 x Explicit/PointImplicit/CellExactPointImplicit); sharpened-vs-unsharpened explicit drag rel diff = 3.896e-2
+HEAT_SHARPEN np=1 NearestCell/conjugate: deep-interior points=61, interface solid points exchanging=9, per-point max rel=0.000e0, per-cell max rel=0.000e0
+HEAT_SHARPEN np=1 NearestCell/disabled: per-point max rel=0.000e0, per-cell max rel=0.000e0
+HEAT_SHARPEN np=1 NearestCell/impermeable: per-point max rel=0.000e0, per-cell max rel=0.000e0
+HEAT_SHARPEN np=1 QuadraticBSpline/conjugate: deep-interior points=77, interface solid points exchanging=9, per-point max rel=0.000e0, per-cell max rel=0.000e0
+HEAT_SHARPEN np=1 QuadraticBSpline/disabled: per-point max rel=0.000e0, per-cell max rel=0.000e0
+HEAT_SHARPEN np=1 QuadraticBSpline/impermeable: per-point max rel=0.000e0, per-cell max rel=0.000e0
+HEAT_SHARPEN np=1 Trilinear/conjugate: deep-interior points=72, interface solid points exchanging=9, per-point max rel=0.000e0, per-cell max rel=0.000e0
+HEAT_SHARPEN np=1 Trilinear/disabled: per-point max rel=0.000e0, per-cell max rel=0.000e0
+HEAT_SHARPEN np=1 Trilinear/impermeable: per-point max rel=0.000e0, per-cell max rel=0.000e0
+HEAT_SHARPEN np=2 NearestCell/conjugate: deep-interior points=61, interface solid points exchanging=9, per-point max rel=0.000e0, per-cell max rel=1.697e-16
+HEAT_SHARPEN np=2 NearestCell/disabled: per-point max rel=0.000e0, per-cell max rel=1.697e-16
+HEAT_SHARPEN np=2 NearestCell/impermeable: per-point max rel=0.000e0, per-cell max rel=1.697e-16
+HEAT_SHARPEN np=2 QuadraticBSpline/conjugate: deep-interior points=77, interface solid points exchanging=9, per-point max rel=2.231e-16, per-cell max rel=1.543e-16
+HEAT_SHARPEN np=2 QuadraticBSpline/disabled: per-point max rel=8.173e-16, per-cell max rel=2.082e-16
+HEAT_SHARPEN np=2 QuadraticBSpline/impermeable: per-point max rel=8.175e-16, per-cell max rel=1.518e-16
+HEAT_SHARPEN np=2 Trilinear/conjugate: deep-interior points=72, interface solid points exchanging=9, per-point max rel=0.000e0, per-cell max rel=2.007e-16
+HEAT_SHARPEN np=2 Trilinear/disabled: per-point max rel=4.265e-16, per-cell max rel=2.007e-16
+HEAT_SHARPEN np=2 Trilinear/impermeable: per-point max rel=4.265e-16, per-cell max rel=1.930e-16
+HEAT_SHARPEN np=4 NearestCell/conjugate: deep-interior points=61, interface solid points exchanging=9, per-point max rel=0.000e0, per-cell max rel=0.000e0
+HEAT_SHARPEN np=4 NearestCell/disabled: per-point max rel=0.000e0, per-cell max rel=0.000e0
+HEAT_SHARPEN np=4 NearestCell/impermeable: per-point max rel=0.000e0, per-cell max rel=0.000e0
+HEAT_SHARPEN np=4 QuadraticBSpline/conjugate: deep-interior points=77, interface solid points exchanging=9, per-point max rel=4.350e-16, per-cell max rel=3.085e-16
+HEAT_SHARPEN np=4 QuadraticBSpline/disabled: per-point max rel=8.173e-16, per-cell max rel=2.082e-16
+HEAT_SHARPEN np=4 QuadraticBSpline/impermeable: per-point max rel=8.175e-16, per-cell max rel=3.037e-16
+HEAT_SHARPEN np=4 Trilinear/conjugate: deep-interior points=72, interface solid points exchanging=9, per-point max rel=3.951e-16, per-cell max rel=2.007e-16
+HEAT_SHARPEN np=4 Trilinear/disabled: per-point max rel=3.951e-16, per-cell max rel=2.007e-16
+HEAT_SHARPEN np=4 Trilinear/impermeable: per-point max rel=3.951e-16, per-cell max rel=1.930e-16
+HEAT_SHARPEN_ALLOC np=1: peri_cfd-side allocs after warm-up = 0 (sync_points+sync_thermal+heat exchange, 5 calls x DISABLED/IMPERMEABLE_DEFAULT/CONJUGATE_IMPERMEABLE); surface-only deep-interior points = 210
+HEAT_SHARPEN_ALLOC np=2: peri_cfd-side allocs after warm-up = 0 (sync_points+sync_thermal+heat exchange, 5 calls x DISABLED/IMPERMEABLE_DEFAULT/CONJUGATE_IMPERMEABLE); surface-only deep-interior points = 210
+HEAT_SHARPEN_ALLOC np=4: peri_cfd-side allocs after warm-up = 0 (sync_points+sync_thermal+heat exchange, 5 calls x DISABLED/IMPERMEABLE_DEFAULT/CONJUGATE_IMPERMEABLE); surface-only deep-interior points = 210
+HEAT_SHARPEN_SYSTEM np=1 conjugate: state max_rel=0.000e0, total Q rel=0.000e0, per-point Q rel=1.039e-15, sharpened-vs-plain serial=1.350e-2
+HEAT_SHARPEN_SYSTEM np=1 disabled: state max_rel=0.000e0, total Q rel=1.775e-16, per-point Q rel=1.133e-15, sharpened-vs-plain serial=0.000e0
+HEAT_SHARPEN_SYSTEM np=1 impermeable: state max_rel=0.000e0, total Q rel=0.000e0, per-point Q rel=1.116e-15, sharpened-vs-plain serial=4.063e-2
+HEAT_SHARPEN_SYSTEM np=2 conjugate: state max_rel=0.000e0, total Q rel=0.000e0, per-point Q rel=1.039e-15, sharpened-vs-plain serial=1.350e-2
+HEAT_SHARPEN_SYSTEM np=2 disabled: state max_rel=0.000e0, total Q rel=1.775e-16, per-point Q rel=1.133e-15, sharpened-vs-plain serial=0.000e0
+HEAT_SHARPEN_SYSTEM np=2 impermeable: state max_rel=0.000e0, total Q rel=0.000e0, per-point Q rel=1.116e-15, sharpened-vs-plain serial=4.063e-2
+HEAT_SHARPEN_SYSTEM np=4 conjugate: state max_rel=0.000e0, total Q rel=0.000e0, per-point Q rel=1.039e-15, sharpened-vs-plain serial=1.350e-2
+HEAT_SHARPEN_SYSTEM np=4 disabled: state max_rel=0.000e0, total Q rel=1.775e-16, per-point Q rel=1.133e-15, sharpened-vs-plain serial=0.000e0
+HEAT_SHARPEN_SYSTEM np=4 impermeable: state max_rel=0.000e0, total Q rel=0.000e0, per-point Q rel=1.116e-15, sharpened-vs-plain serial=4.063e-2
+RESYNC_ALLOC np=1: peri_cfd-side allocs after warm-up = 0 (static: 5 not-stale checks; moving: 8 re-syncs over a 4-phase cycle); routed-count changes summed over ranks = 0
+RESYNC_ALLOC np=2: peri_cfd-side allocs after warm-up = 0 (static: 5 not-stale checks; moving: 8 re-syncs over a 4-phase cycle); routed-count changes summed over ranks = 10
+RESYNC_ALLOC np=4: peri_cfd-side allocs after warm-up = 0 (static: 5 not-stale checks; moving: 8 re-syncs over a 4-phase cycle); routed-count changes summed over ranks = 24
+DONE

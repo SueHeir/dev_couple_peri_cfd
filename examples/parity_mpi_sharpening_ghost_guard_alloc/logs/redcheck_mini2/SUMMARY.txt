@@ -1,0 +1,13 @@
+host=Elizabeths-Mac-Mini-2 arch=arm64-Darwin
+fixed np=1 rc=0 
+fixed np=2 rc=0 
+fixed np=4 rc=0 
+red1 patch applied
+red1_drag_inv_ws_fresh_vec np=1 rc=101 assertion `left == right` failed: [drag/impermeable/Explicit] rank 0/1: sharpened MPI drag allocated 5 times in 5 warm steps
+red1_drag_inv_ws_fresh_vec np=2 rc=101 assertion `left == right` failed: [drag/impermeable/Explicit] rank 1/2: sharpened MPI drag allocated 5 times in 5 warm steps
+red1_drag_inv_ws_fresh_vec np=4 rc=101 assertion `left == right` failed: [drag/impermeable/Explicit] rank 0/4: sharpened MPI drag allocated 5 times in 5 warm steps
+red2 patch applied
+red2_resync_check_clones np=1 rc=101 assertion `left == right` failed: [resync/static] rank 0/1: re-sync check allocated 10 times in 5 calls
+red2_resync_check_clones np=2 rc=101 assertion `left == right` failed: [resync/static] rank 0/2: re-sync check allocated 10 times in 5 calls
+red2_resync_check_clones np=4 rc=101 assertion `left == right` failed: [resync/static] rank 0/4: re-sync check allocated 10 times in 5 calls
+DONE
