@@ -1045,9 +1045,13 @@ mod mpi_routing {
     }
 
     /// Stride (number of `f64`s) for flat SoA reduction of LTNE heat gather state:
-    /// `[rho_g, u_g, v_g, w_g, t_g, eps_g]`.
-    const HEAT_GATHER_STRIDE: usize = 7;
-    const HEAT_CLOSURE_STRIDE: usize = 2;
+    /// `[rho_g, u_g, v_g, w_g, t_g, eps_g, cp_g, dT_g]`, where
+    /// `dT_g = Σ_c w_{p,c} (T_{g,c} - T_{s,p})` is the stencil-weighted
+    /// gas-to-solid temperature difference accumulated from exact per-cell
+    /// differences (see [`compute_interphase_heat_exchange_mpi`]).
+    const HEAT_GATHER_STRIDE: usize = 8;
+    /// Stride of the per-point closure routed forward to CFD ranks: `[hv_w]`.
+    const HEAT_CLOSURE_STRIDE: usize = 1;
 
     /// Neumaier compensated accumulation step.
     #[inline]
@@ -1458,6 +1462,7 @@ mod mpi_routing {
         gamma_cell_valid: bool,
         stage_forces_scratch: Vec<PointForce>,
         heat_cell_temp: Vec<f64>,
+        heat_routed_ts: Vec<f64>,
         pi_scratch: DragScratchBuffers,
     }
 
@@ -4229,15 +4234,33 @@ mod mpi_routing {
         let offset = global.local_offset(mesh);
         let need_cp = corr.needs_state_properties();
 
-        // Pass 1: local weighted stencil gather of (rho_g, vel_g[3], t_g, eps_g, cp_g)
-        // over routed points only, caching each touched cell's intrinsic gas
-        // temperature T_{g,c} in the reused flat SoA scratch column `heat_cell_temp`
-        // for allocation-free cell-local energy deposition in Pass 5.
+        // Pass 0: sparse forward exchange of the owned solid temperatures
+        // `T_{s,p}` to overlapping CFD ranks, so that Pass 1 can accumulate the
+        // gas-to-solid difference `dT_g = Σ_c w_{p,c} (T_{g,c} - T_{s,p})` from
+        // the same exact per-cell differences that Pass 5 deposits. Computing
+        // `Q̇_p` from `fl(Σ_c w T_{g,c}) - T_{s,p}` instead leaves an absolute
+        // rounding error ~eps·T per point that the cell-local deposition does
+        // not share, which breaks the round-off heat-pair balance whenever
+        // `|T_g - T_s| << T` (e.g. near thermal equilibrium).
+        bufs.owned_closure_flat.resize(bufs.local_count, 0.0);
+        bufs.owned_closure_flat[..bufs.local_count]
+            .copy_from_slice(&bufs.global_solid_temps[..bufs.local_count]);
+        bufs.forward_exchange_closure_internal(comm, 1);
+        bufs.heat_routed_ts.clear();
+        bufs.heat_routed_ts
+            .extend_from_slice(&bufs.routed_closure_flat[..n_routed]);
+
+        // Pass 1: local weighted stencil gather of
+        // (rho_g, vel_g[3], t_g, eps_g, cp_g, dT_g) over routed points only,
+        // caching each touched cell's intrinsic gas temperature T_{g,c} in the
+        // reused flat SoA scratch column `heat_cell_temp` for allocation-free
+        // cell-local energy deposition in Pass 5.
         bufs.partial_soa.resize(n_routed * HEAT_GATHER_STRIDE, 0.0);
         bufs.partial_soa.fill(0.0);
         bufs.heat_cell_temp.resize(n_total, 0.0);
 
         for (idx, p) in bufs.global_points.iter().enumerate() {
+            let t_s_p = bufs.heat_routed_ts[idx];
             let sx = global.axis_stencil(0, p.pos[0], cfg.wrap.periodic[0], cfg.kernel);
             let sy = global.axis_stencil(1, p.pos[1], cfg.wrap.periodic[1], cfg.kernel);
             let sz = global.axis_stencil(2, p.pos[2], cfg.wrap.periodic[2], cfg.kernel);
@@ -4274,6 +4297,7 @@ mod mpi_routing {
                         if need_cp {
                             acc[6] += w * eos.cp_state(&u_intr);
                         }
+                        acc[7] += w * (prim.t - t_s_p);
                     }
                 }
             }
@@ -4312,15 +4336,17 @@ mod mpi_routing {
             let t_g = s[4];
             let eps_g = s[5];
             let cp_g = s[6];
+            let dt_g = s[7];
 
             let du = vel_g[0] - p.vel[0];
             let dv = vel_g[1] - p.vel[1];
             let dw = vel_g[2] - p.vel[2];
             let rel_speed = (du * du + dv * dv + dw * dw).sqrt();
 
-            let t_s = bufs.global_solid_temps[k];
             let h_solid = corr.h_per_solid_vol_state(rho_g, rel_speed, eps_g, t_g, cp_g);
-            let q_dot_solid = h_solid * (t_g - t_s);
+            // `dt_g` == t_g - t_s mathematically (Σ_c w_{p,c} = 1), but carries
+            // the same per-cell rounding as the Pass 5 deposition.
+            let q_dot_solid = h_solid * dt_g;
             let q_w = q_dot_solid * p.volume;
             let hv_w = h_solid * p.volume;
 
@@ -4331,10 +4357,10 @@ mod mpi_routing {
             out_heat.t_gas.push(t_g);
             let cb = k * HEAT_CLOSURE_STRIDE;
             bufs.owned_closure_flat[cb] = hv_w;
-            bufs.owned_closure_flat[cb + 1] = t_s;
         }
 
-        // Pass 4: sparse forward exchange of `(hv_w, t_s)` to overlapping CFD ranks.
+        // Pass 4: sparse forward exchange of `hv_w` to overlapping CFD ranks
+        // (`T_{s,p}` was already routed in Pass 0).
         bufs.forward_exchange_closure_internal(comm, HEAT_CLOSURE_STRIDE);
 
         // Pass 5: scatter cell-local `-hv_w * (T_{g,c} - T_{s,p}) * w / V_c` and
@@ -4343,7 +4369,7 @@ mod mpi_routing {
             let p = bufs.global_points[idx];
             let cb = idx * HEAT_CLOSURE_STRIDE;
             let hv_w = bufs.routed_closure_flat[cb];
-            let t_s = bufs.routed_closure_flat[cb + 1];
+            let t_s = bufs.heat_routed_ts[idx];
 
             let sx = global.axis_stencil(0, p.pos[0], cfg.wrap.periodic[0], cfg.kernel);
             let sy = global.axis_stencil(1, p.pos[1], cfg.wrap.periodic[1], cfg.kernel);
