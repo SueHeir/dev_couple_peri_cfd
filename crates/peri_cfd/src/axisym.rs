@@ -57,14 +57,18 @@
 //!
 //! ## MPI invariance & GPU-aware design
 //!
-//! - **1st-ghost-ring centred gradients (`ng >= 2`)**: centred velocity
-//!   derivatives `(∂u_x/∂x, ∂u_r/∂x, ∂u_x/∂r, ∂u_r/∂r)` are computed on all
-//!   owned cells *and* the first ghost ring using the second ghost ring as the
-//!   outer stencil point. Tangential velocity derivatives at faces straddling
-//!   MPI subdomain cuts therefore match the serial 1-rank oracle to machine
-//!   precision (enable `HaloTopology::Full26` on `UniformMeshPlugin` for
-//!   2-D `Px × Py` decompositions so diagonal corner ghosts across interior
-//!   rank cuts are also exchanged).
+//! - **1st-ghost-ring centred gradients (`ng >= 2`) & diagonal corner-ghost BCs**:
+//!   centred velocity derivatives `(∂u_x/∂x, ∂u_r/∂x, ∂u_x/∂r, ∂u_r/∂r)` are
+//!   computed on all owned cells *and* the first ghost ring using the second
+//!   ghost ring as the outer stencil point. [`AxisymPorousPlugin`] automatically
+//!   registers [`fill_axisym_corner_ghost_bcs_system`] in
+//!   `MeshScheduleSet::PreFlux` (after `Halo` and `Boundary`, before `Flux`) to
+//!   populate the four 1st-ring diagonal corner ghosts in `CfdState` (and
+//!   optional `PorosityField`). Paired with `HaloTopology::Full26` on
+//!   `UniformMeshPlugin` for 2-D `Px × Py` decompositions, tangential velocity
+//!   derivatives at faces straddling MPI subdomain cuts — including corners
+//!   intersecting physical boundaries — match the serial 1-rank oracle to
+//!   machine precision.
 //! - **Allocation-free SoA layout**: all per-cell scratch columns live in
 //!   [`AxisymPorousSoaBuffers`], which is resized once and reused with zero
 //!   heap allocations on every subsequent RK stage.
@@ -73,12 +77,13 @@
 
 use std::marker::PhantomData;
 
+use cfd_boundary::BoundaryRegistry;
 use cfd_eos::{thermal_conductivity_cp, Eos, EosResource, Prandtl, Viscosity};
 use cfd_solver::{RkStage, SolverConfig, SolverState};
 use cfd_state::{CfdState, ConsVar, SolidMask, SolidWallThermal};
-use field_core::{FieldRegistry, MeshScheduleSet, StructuredMesh, UniformMesh};
+use field_core::{BoundarySide, FieldRegistry, MeshScheduleSet, StructuredMesh, UniformMesh};
 use grass_app::prelude::*;
-use grass_scheduler::{Res, ResMut, SystemExt};
+use grass_scheduler::{Local, Res, ResMut, SystemExt};
 
 #[cfg(feature = "mpi-routing")]
 use grass_mpi::CommResource;
@@ -101,6 +106,10 @@ const TEMP_FLOOR: f64 = 1e-6;
 
 /// Floor applied to intrinsic gas density `ρ` in diffusive CFL evaluation.
 const RHO_FLOOR_CFL: f64 = 1e-12;
+
+/// Schedule label for [`fill_axisym_corner_ghost_bcs_system`] in
+/// `MeshScheduleSet::PreFlux`.
+pub const AXISYM_CORNER_GHOST_BCS_LABEL: &str = "peri_cfd::axisym_corner_ghost_bcs";
 
 /// Schedule label for [`axisym_lts_clamp_porous_system`] in
 /// `MeshScheduleSet::PreUpdate` (registered strictly before
@@ -941,6 +950,10 @@ impl<M: StructuredMesh> Plugin for AxisymPorousPlugin<M> {
         if app.get_resource_ref::<AxisymPorousSoaBuffers>().is_none() {
             app.add_resource(AxisymPorousSoaBuffers::default());
         }
+        app.add_update_system(
+            fill_axisym_corner_ghost_bcs_system::<M>.label(AXISYM_CORNER_GHOST_BCS_LABEL),
+            MeshScheduleSet::PreFlux,
+        );
         if self.config.include_inviscid_source {
             app.add_update_system(axisym_inviscid_source_system::<M>, MeshScheduleSet::Flux);
         }
@@ -981,7 +994,10 @@ impl<M: StructuredMesh> Plugin for AxisymPorousPlugin<M> {
                 }
             }
             app.add_resource(lts_cfg);
-            app.add_update_system(axisym_lts_cfl_system::<M>, MeshScheduleSet::PreFlux);
+            app.add_update_system(
+                axisym_lts_cfl_system::<M>.after(AXISYM_CORNER_GHOST_BCS_LABEL),
+                MeshScheduleSet::PreFlux,
+            );
             app.add_update_system(
                 axisym_lts_clamp_porous_system::<M>
                     .label(AXISYM_LTS_CLAMP_POROUS_LABEL)
@@ -994,6 +1010,190 @@ impl<M: StructuredMesh> Plugin for AxisymPorousPlugin<M> {
             );
         }
     }
+}
+
+/// Detect which of the four 2-D `(x, r)` subdomain sides (`[XLo, XHi, YLo, YHi]`)
+/// are physical domain boundaries (as opposed to MPI subdomain seams or periodic
+/// halo wraps) from `FvMesh::for_each_face` patch tags.
+#[inline]
+fn detect_axisym_physical_sides<M: StructuredMesh>(mesh: &M) -> [bool; 4] {
+    let mut phys = [false; 4];
+    mesh.for_each_face(&mut |f| {
+        if let Some(patch) = f.patch {
+            match BoundarySide::from_index(patch) {
+                Some(BoundarySide::XLo) => phys[0] = true,
+                Some(BoundarySide::XHi) => phys[1] = true,
+                Some(BoundarySide::YLo) => phys[2] = true,
+                Some(BoundarySide::YHi) => phys[3] = true,
+                _ => {}
+            }
+        }
+    });
+    phys
+}
+
+fn fill_axisym_corner_ghost_bcs_with_sides<M: StructuredMesh>(
+    mesh: &M,
+    phys_sides: [bool; 4],
+    state: &mut CfdState,
+    mut por: Option<&mut PorosityField>,
+    eos: &dyn Eos,
+    bcs: Option<&BoundaryRegistry>,
+) {
+    let [ni, nj, nk] = mesh.dims();
+    let ng = mesh.n_ghost();
+    if ng == 0 || ni == 0 || nj == 0 || nk == 0 {
+        return;
+    }
+
+    let [phys_xlo, phys_xhi, phys_ylo, phys_yhi] = phys_sides;
+    let has_diag_halo = mesh.halo_plan().covers_diagonals();
+
+    let corners = [
+        (
+            ng - 1,
+            ng,
+            phys_xlo,
+            BoundarySide::XLo,
+            ng - 1,
+            ng,
+            phys_ylo,
+            BoundarySide::YLo,
+        ),
+        (
+            ng + ni,
+            ng + ni - 1,
+            phys_xhi,
+            BoundarySide::XHi,
+            ng - 1,
+            ng,
+            phys_ylo,
+            BoundarySide::YLo,
+        ),
+        (
+            ng - 1,
+            ng,
+            phys_xlo,
+            BoundarySide::XLo,
+            ng + nj,
+            ng + nj - 1,
+            phys_yhi,
+            BoundarySide::YHi,
+        ),
+        (
+            ng + ni,
+            ng + ni - 1,
+            phys_xhi,
+            BoundarySide::XHi,
+            ng + nj,
+            ng + nj - 1,
+            phys_yhi,
+            BoundarySide::YHi,
+        ),
+    ];
+
+    let dy0 = mesh.spacing(1, 0);
+    for k in 0..nk {
+        let kr = k + ng;
+        for &(ir_gh, ir_in, x_phys, x_side, jr_gh, jr_in, y_phys, y_side) in &corners {
+            let c_gh = mesh.idx_raw(ir_gh, jr_gh, kr);
+            if !x_phys && !y_phys {
+                if !has_diag_halo {
+                    let c_ax_x = mesh.idx_raw(ir_gh, jr_in, kr);
+                    let c_ax_y = mesh.idx_raw(ir_in, jr_gh, kr);
+                    if let Some(p) = por.as_deref_mut() {
+                        p.eps[c_gh] = 0.5 * (p.eps[c_ax_x] + p.eps[c_ax_y]);
+                        p.phi[c_gh] = 0.5 * (p.phi[c_ax_x] + p.phi[c_ax_y]);
+                    }
+                    state.u[c_gh] = (state.u[c_ax_x] + state.u[c_ax_y]) * 0.5;
+                }
+            } else {
+                let (c_src, side) = if y_phys {
+                    (mesh.idx_raw(ir_gh, jr_in, kr), y_side)
+                } else {
+                    (mesh.idx_raw(ir_in, jr_gh, kr), x_side)
+                };
+                let e_src = por.as_deref().map_or(1.0, |p| p.eps[c_src].max(EPS_FLOOR));
+                if let Some(p) = por.as_deref_mut() {
+                    p.eps[c_gh] = p.eps[c_src];
+                    p.phi[c_gh] = p.phi[c_src];
+                }
+                if let Some(bcs_ref) = bcs {
+                    let u_intr = state.u[c_src] * (1.0 / e_src);
+                    let ghost_intr = bcs_ref.get(side).ghost(&u_intr, side, eos);
+                    state.u[c_gh] = ghost_intr * e_src;
+                } else if y_phys
+                    && y_side == BoundarySide::YLo
+                    && mesh.cell_centroid(mesh.idx_raw(ng, ng, kr))[1] < dy0
+                {
+                    let mut u_gh = state.u[c_src];
+                    u_gh.rho_v = -u_gh.rho_v;
+                    state.u[c_gh] = u_gh;
+                }
+            }
+        }
+    }
+}
+
+/// Pure-reference core of [`fill_axisym_corner_ghost_bcs_system`]: populates
+/// the four 1st-ring diagonal corner ghosts in [`CfdState`] (and optional
+/// [`PorosityField`]) on 2-D axisymmetric `(x, r)` structured meshes.
+///
+/// - Interior 2×2 MPI corners (`!x_phys && !y_phys`): preserved untouched when
+///   `mesh.halo_plan().covers_diagonals()` (`HaloTopology::Full26`); otherwise
+///   guarded by averaging the two adjacent axis-ghost neighbors.
+/// - Physical-edge / MPI-seam corners and outer domain corners: populated from
+///   [`BoundaryRegistry`] using the same intrinsic ghost operator as
+///   [`crate::boundary::volume_averaged_boundary_system`] (with `YLo`
+///   symmetry-axis reflection fallback when `bcs` is `None`).
+///
+/// Allocation-free and atomic-free (writes only the four 1st-ring corner ghost
+/// cells on each `k` slab).
+pub fn fill_axisym_corner_ghost_bcs<M: StructuredMesh>(
+    mesh: &M,
+    state: &mut CfdState,
+    por: Option<&mut PorosityField>,
+    eos: &dyn Eos,
+    bcs: Option<&BoundaryRegistry>,
+) {
+    let phys_sides = detect_axisym_physical_sides(mesh);
+    fill_axisym_corner_ghost_bcs_with_sides(mesh, phys_sides, state, por, eos, bcs);
+}
+
+/// `MeshScheduleSet::PreFlux` system: populates the four 1st-ring diagonal
+/// corner ghosts in [`CfdState`] (and optional [`PorosityField`]) on 2-D
+/// axisymmetric `(x, r)` structured meshes after `Halo` and `Boundary` and
+/// before `Flux`.
+///
+/// Automatically registered by [`AxisymPorousPlugin`] under
+/// [`AXISYM_CORNER_GHOST_BCS_LABEL`]. Paired with
+/// `UniformMeshPlugin::new(cfg).with_halo_topology(HaloTopology::Full26)`,
+/// this closes viscous cross-derivative stencil mismatches across 2-D
+/// `Px × Py` MPI seams intersecting physical boundaries (`XLo`, `XHi`, `YLo`,
+/// `YHi`) on uniform and stretched meshes, both for volume-averaged porous
+/// solves (`PorosityField` present) and pure-fluid / immersed-boundary solves
+/// (`PorosityField` absent).
+///
+/// Allocation-free and atomic-free (caches physical-side flags once per mesh
+/// and writes only the four 1st-ring corner ghost cells on each `k` slab).
+pub fn fill_axisym_corner_ghost_bcs_system<M: StructuredMesh>(
+    mesh: Res<M>,
+    reg: Res<FieldRegistry>,
+    eos: Res<EosResource>,
+    bcs: Option<Res<BoundaryRegistry>>,
+    mut phys_sides_cache: Local<Option<[bool; 4]>>,
+) {
+    let phys_sides = *phys_sides_cache.get_or_insert_with(|| detect_axisym_physical_sides(&*mesh));
+    let mut state = reg.expect_mut::<CfdState>("CfdState not registered");
+    let mut por = reg.get_mut::<PorosityField>();
+    fill_axisym_corner_ghost_bcs_with_sides(
+        &*mesh,
+        phys_sides,
+        &mut state,
+        por.as_deref_mut(),
+        &*eos.0,
+        bcs.as_deref(),
+    );
 }
 
 /// Pure-reference core of [`axisym_inviscid_source_system`]: accumulates the

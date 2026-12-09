@@ -4133,3 +4133,347 @@ fn interface_closure_conservation_freestream_subcell_cfl_and_zero_realloc() {
         "expected closure LTS interface-cell dt ({dt_iface_cl:.4e}) < legacy ({dt_iface_leg:.4e})"
     );
 }
+
+#[test]
+fn axisym_corner_ghost_bcs_fills_physical_corners_and_porosity() {
+    use field_core::BoundarySide;
+
+    let eos = IdealGas::air();
+    let x_edges = vec![0.0, 0.002, 0.005, 0.009, 0.014, 0.020];
+    let y_edges = vec![0.0, 0.001, 0.003, 0.006, 0.010];
+    let mesh = UniformMesh::from_config(&UniformMeshConfig {
+        nx: 5,
+        ny: 4,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [0.020, 0.010, 0.01],
+        x_edges: Some(x_edges),
+        y_edges: Some(y_edges),
+        z_edges: None,
+    });
+    let [ni, nj, _] = mesh.dims();
+    let ng = mesh.n_ghost();
+    let n_tot = mesh.n_cells_total();
+
+    let mut bcs = BoundaryRegistry::default();
+    bcs.set(
+        BoundarySide::XLo,
+        SubsonicVelocityTempInflow {
+            vel: [45.0, 3.0, 0.0],
+            temp: 380.0,
+            r_gas: eos.r_gas,
+        },
+    );
+    bcs.set(
+        BoundarySide::XHi,
+        BackPressureOutlet {
+            p_out: 95_000.0,
+            r_gas: eos.r_gas,
+        },
+    );
+    bcs.set(BoundarySide::YLo, SlipWall);
+    bcs.set(BoundarySide::YHi, IsothermalWall::stationary(320.0));
+    bcs.set(BoundarySide::ZLo, SlipWall);
+    bcs.set(BoundarySide::ZHi, SlipWall);
+
+    let mut state = new_cfd_state(n_tot);
+    let mut por = PorosityField {
+        eps: vec![1.0; n_tot],
+        phi: vec![0.0; n_tot],
+        deps_dt: vec![0.0; n_tot],
+        solid_vol: vec![0.0; n_tot],
+    };
+
+    // Populate all cells with distinct non-uniform intrinsic states & porosities.
+    let tot = mesh.total_dims();
+    for jr in 0..tot[1] {
+        for ir in 0..tot[0] {
+            let c = mesh.idx_raw(ir, jr, ng);
+            let eps = 0.55 + 0.04 * (ir as f64) + 0.03 * (jr as f64);
+            let eps = eps.clamp(0.2, 0.98);
+            por.eps[c] = eps;
+            por.phi[c] = 1.0 - eps;
+            let t = 350.0 + 12.0 * (ir as f64) + 18.0 * (jr as f64);
+            let p = 100_000.0 + 400.0 * (ir as f64) - 250.0 * (jr as f64);
+            let rho = p / (eos.r_gas * t);
+            let ux = 25.0 + 2.0 * (ir as f64) + 1.5 * (jr as f64);
+            let ur = 4.0 + 0.7 * (ir as f64) - 0.3 * (jr as f64);
+            state.u[c] = eos.prim_to_cons(&PrimVar::new(rho, ux, ur, 0.0, p, t)) * eps;
+        }
+    }
+
+    // Poison the four 1st-ring corner ghosts so we prove they are overwritten.
+    let corners = [
+        (ng - 1, ng - 1, ng - 1, ng, BoundarySide::YLo),
+        (ng + ni, ng - 1, ng + ni, ng, BoundarySide::YLo),
+        (ng - 1, ng + nj, ng - 1, ng + nj - 1, BoundarySide::YHi),
+        (ng + ni, ng + nj, ng + ni, ng + nj - 1, BoundarySide::YHi),
+    ];
+    let poison = ConsVar {
+        rho: -999.0,
+        rho_u: -999.0,
+        rho_v: -999.0,
+        rho_w: -999.0,
+        rho_e: -999.0,
+    };
+    for &(ir_gh, jr_gh, _, _, _) in &corners {
+        let c_gh = mesh.idx_raw(ir_gh, jr_gh, ng);
+        state.u[c_gh] = poison;
+        por.eps[c_gh] = 0.01;
+        por.phi[c_gh] = 0.99;
+    }
+
+    let before_interior = state.u[mesh.idx(0, 0, 0)];
+    fill_axisym_corner_ghost_bcs(&mesh, &mut state, Some(&mut por), &eos, Some(&bcs));
+
+    assert_eq!(state.u[mesh.idx(0, 0, 0)].rho, before_interior.rho);
+    for &(ir_gh, jr_gh, ir_src, jr_src, side) in &corners {
+        let c_gh = mesh.idx_raw(ir_gh, jr_gh, ng);
+        let c_src = mesh.idx_raw(ir_src, jr_src, ng);
+        assert_eq!(por.eps[c_gh], por.eps[c_src]);
+        assert_eq!(por.phi[c_gh], por.phi[c_src]);
+        let e_src = por.eps[c_src];
+        let expected = bcs
+            .get(side)
+            .ghost(&(state.u[c_src] * (1.0 / e_src)), side, &eos)
+            * e_src;
+        let diff = (state.u[c_gh].rho - expected.rho)
+            .abs()
+            .max((state.u[c_gh].rho_u - expected.rho_u).abs())
+            .max((state.u[c_gh].rho_v - expected.rho_v).abs())
+            .max((state.u[c_gh].rho_w - expected.rho_w).abs())
+            .max((state.u[c_gh].rho_e - expected.rho_e).abs());
+        assert!(
+            diff < 1e-12,
+            "corner ({ir_gh},{jr_gh}) diff={diff:.3e} (got {:?}, expected {:?})",
+            state.u[c_gh],
+            expected
+        );
+    }
+}
+
+#[test]
+fn axisym_corner_ghost_bcs_ylo_symmetry_fallback_without_registry() {
+    let eos = IdealGas::air();
+    let mesh = UniformMesh::from_config(&UniformMeshConfig {
+        nx: 4,
+        ny: 4,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [0.008, 0.008, 0.01],
+        ..Default::default()
+    });
+    let [ni, _, _] = mesh.dims();
+    let ng = mesh.n_ghost();
+    let mut state = new_cfd_state(mesh.n_cells_total());
+    let u_src = eos.prim_to_cons(&PrimVar::new(1.1, 30.0, 7.5, 0.0, 101_325.0, 320.0));
+    state.u[mesh.idx_raw(ng - 1, ng, ng)] = u_src;
+    state.u[mesh.idx_raw(ng + ni, ng, ng)] = u_src;
+
+    fill_axisym_corner_ghost_bcs(&mesh, &mut state, None, &eos, None);
+
+    for ir_gh in [ng - 1, ng + ni] {
+        let u_gh = state.u[mesh.idx_raw(ir_gh, ng - 1, ng)];
+        assert_eq!(u_gh.rho, u_src.rho);
+        assert_eq!(u_gh.rho_u, u_src.rho_u);
+        assert!((u_gh.rho_v + u_src.rho_v).abs() < 1e-14);
+        assert_eq!(u_gh.rho_w, u_src.rho_w);
+        assert_eq!(u_gh.rho_e, u_src.rho_e);
+    }
+}
+
+#[test]
+fn axisym_corner_ghost_bcs_periodic_full26_preserves_and_face_only_averages() {
+    use field_core::{HaloPeriodicity, HaloTopology};
+
+    let eos = IdealGas::air();
+    let cfg = UniformMeshConfig {
+        nx: 6,
+        ny: 6,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.01, 0.0],
+        bounds_hi: [0.012, 0.022, 0.01],
+        ..Default::default()
+    };
+
+    for (topology, expect_preserved) in
+        [(HaloTopology::Full26, true), (HaloTopology::FaceOnly, false)]
+    {
+        let mesh = UniformMesh::from_config_periodic(
+            &cfg,
+            topology,
+            HaloPeriodicity::on([true, true, false]),
+        );
+        let ng = mesh.n_ghost();
+        let n_tot = mesh.n_cells_total();
+
+        let mut state = new_cfd_state(n_tot);
+        let mut por = PorosityField {
+            eps: vec![0.8; n_tot],
+            phi: vec![0.2; n_tot],
+            deps_dt: vec![0.0; n_tot],
+            solid_vol: vec![0.0; n_tot],
+        };
+        let u_x = eos.prim_to_cons(&PrimVar::new(1.2, 20.0, 2.0, 0.0, 100_000.0, 310.0));
+        let u_y = eos.prim_to_cons(&PrimVar::new(1.0, 40.0, -4.0, 0.0, 105_000.0, 360.0));
+        let u_diag = eos.prim_to_cons(&PrimVar::new(0.9, 10.0, 1.0, 0.0, 90_000.0, 340.0));
+
+        let c_gh = mesh.idx_raw(ng - 1, ng - 1, ng);
+        let c_ax_x = mesh.idx_raw(ng - 1, ng, ng);
+        let c_ax_y = mesh.idx_raw(ng, ng - 1, ng);
+        state.u[c_ax_x] = u_x;
+        state.u[c_ax_y] = u_y;
+        state.u[c_gh] = u_diag;
+        por.eps[c_ax_x] = 0.6;
+        por.phi[c_ax_x] = 0.4;
+        por.eps[c_ax_y] = 0.9;
+        por.phi[c_ax_y] = 0.1;
+        por.eps[c_gh] = 0.5;
+        por.phi[c_gh] = 0.5;
+
+        fill_axisym_corner_ghost_bcs(&mesh, &mut state, Some(&mut por), &eos, None);
+
+        if expect_preserved {
+            assert_eq!(state.u[c_gh].rho, u_diag.rho);
+            assert_eq!(por.eps[c_gh], 0.5);
+        } else {
+            let expected_u = (u_x + u_y) * 0.5;
+            assert!((state.u[c_gh].rho - expected_u.rho).abs() < 1e-14);
+            assert!((state.u[c_gh].rho_u - expected_u.rho_u).abs() < 1e-14);
+            assert!((state.u[c_gh].rho_v - expected_u.rho_v).abs() < 1e-14);
+            assert!((state.u[c_gh].rho_e - expected_u.rho_e).abs() < 1e-14);
+            assert!((por.eps[c_gh] - 0.75).abs() < 1e-14);
+            assert!((por.phi[c_gh] - 0.25).abs() < 1e-14);
+        }
+    }
+}
+
+#[test]
+fn axisym_porous_plugin_auto_registers_corner_ghost_bcs_in_preflux() {
+    use field_core::{BoundarySide, CommPlugin, FieldRegistryPlugin, HaloTopology, UniformMeshPlugin};
+
+    let eos = IdealGas::air();
+    let cfg = UniformMeshConfig {
+        nx: 8,
+        ny: 6,
+        nz: 1,
+        ng: 2,
+        bounds_lo: [0.0, 0.0, 0.0],
+        bounds_hi: [0.016, 0.012, 0.01],
+        ..Default::default()
+    };
+
+    let mut bcs = BoundaryRegistry::default();
+    bcs.set(
+        BoundarySide::XLo,
+        SubsonicVelocityTempInflow {
+            vel: [35.0, 2.0, 0.0],
+            temp: 360.0,
+            r_gas: eos.r_gas,
+        },
+    );
+    bcs.set(
+        BoundarySide::XHi,
+        BackPressureOutlet {
+            p_out: 98_000.0,
+            r_gas: eos.r_gas,
+        },
+    );
+    bcs.set(BoundarySide::YLo, SlipWall);
+    bcs.set(BoundarySide::YHi, IsothermalWall::stationary(310.0));
+    bcs.set(BoundarySide::ZLo, SlipWall);
+    bcs.set(BoundarySide::ZHi, SlipWall);
+
+    let eps_fn = |x: Vec3| -> f64 { 0.7 + 0.15 * (TAU * x[0] / 0.016).sin() };
+    let init_fn = move |x: Vec3| -> ConsVar {
+        let g = IdealGas::air();
+        let eps = eps_fn(x);
+        let t = 340.0 + 25.0 * (x[1] / 0.012);
+        let p = 100_000.0;
+        let rho = p / (g.r_gas * t);
+        g.prim_to_cons(&PrimVar::new(rho, 30.0, 4.0 * (x[1] / 0.012), 0.0, p, t)) * eps
+    };
+
+    let mut app = App::new();
+    app.add_plugins(CommPlugin)
+        .add_plugins(FieldRegistryPlugin)
+        .add_plugins(UniformMeshPlugin::new(cfg).with_halo_topology(HaloTopology::Full26))
+        .add_plugins(IdealGasPlugin)
+        .add_plugins(PorosityPlugin::prescribed(eps_fn))
+        .add_plugins(CfdStatePlugin::new(init_fn))
+        .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs.clone()))
+        .add_plugins(IntegratorPlugin::euler())
+        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+            cfl: 0.2,
+            fixed_dt: Some(0.0),
+            viscous: false,
+        }))
+        .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
+        .add_plugins(AxisymPorousPlugin::<UniformMesh>::interface_aware());
+    app.add_resource(Viscosity::Sutherland);
+    app.prepare();
+
+    // Poison all four 1st-ring corner ghosts before running a zero-dt step.
+    {
+        let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+        let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
+        let mut st = reg.expect_mut::<CfdState>("CfdState");
+        let mut por = reg.expect_mut::<PorosityField>("PorosityField");
+        let [ni, nj, _] = mesh.dims();
+        let ng = mesh.n_ghost();
+        for &(ir, jr) in &[
+            (ng - 1, ng - 1),
+            (ng + ni, ng - 1),
+            (ng - 1, ng + nj),
+            (ng + ni, ng + nj),
+        ] {
+            let c = mesh.idx_raw(ir, jr, ng);
+            st.u[c] = ConsVar {
+                rho: -1.0,
+                rho_u: -1.0,
+                rho_v: -1.0,
+                rho_w: -1.0,
+                rho_e: -1.0,
+            };
+            por.eps[c] = 0.01;
+            por.phi[c] = 0.99;
+        }
+    }
+
+    // One step executes Halo -> Boundary -> PreFlux (auto-registered corner BCs) -> Flux -> Update (dt = 0).
+    app.run();
+
+    let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+    let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
+    let st = reg.expect::<CfdState>("CfdState");
+    let por = reg.expect::<PorosityField>("PorosityField");
+    let [ni, nj, _] = mesh.dims();
+    let ng = mesh.n_ghost();
+    for &(ir_gh, jr_gh, ir_src, jr_src, side) in &[
+        (ng - 1, ng - 1, ng - 1, ng, BoundarySide::YLo),
+        (ng + ni, ng - 1, ng + ni, ng, BoundarySide::YLo),
+        (ng - 1, ng + nj, ng - 1, ng + nj - 1, BoundarySide::YHi),
+        (ng + ni, ng + nj, ng + ni, ng + nj - 1, BoundarySide::YHi),
+    ] {
+        let c_gh = mesh.idx_raw(ir_gh, jr_gh, ng);
+        let c_src = mesh.idx_raw(ir_src, jr_src, ng);
+        assert_eq!(por.eps[c_gh], por.eps[c_src]);
+        let e_src = por.eps[c_src];
+        let expected = bcs
+            .get(side)
+            .ghost(&(st.u[c_src] * (1.0 / e_src)), side, &eos)
+            * e_src;
+        let diff = (st.u[c_gh].rho - expected.rho)
+            .abs()
+            .max((st.u[c_gh].rho_u - expected.rho_u).abs())
+            .max((st.u[c_gh].rho_v - expected.rho_v).abs())
+            .max((st.u[c_gh].rho_e - expected.rho_e).abs());
+        assert!(
+            diff < 1e-13,
+            "auto-registered corner ({ir_gh},{jr_gh}) diff={diff:.3e}"
+        );
+    }
+}
