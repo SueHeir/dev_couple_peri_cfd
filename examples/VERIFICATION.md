@@ -713,3 +713,47 @@ repeated after the rebase.
 The MPI LTNE heat exchange (`compute_heat_exchange_mpi_system`) still ignores
 `InterfaceSharpeningConfig`, while the serial heat system honours it. That is
 recorded as a follow-up, not fixed here.
+
+## Plenum Pressure Correction — Series Darcy Path Conductance (`WeissSmithPrecondConfig::plenum_pressure_correction`, `p_out = 10 kPa`)
+
+**Defect.** `update_plenum_label_and_conductance` used the half-cell
+conductance of the plenum / porous interface as the Newton denominator of the
+plenum correction. On the smeared, weakly porous slab-edge cell this
+over-states the plenum's conductance about 350× (`G_half = 2.61e-7` vs
+`G_path = 7.52e-10`, measured `ṁ / (p_up - p_out) = 8.23e-10`). The step is
+therefore orders of magnitude too small. The correction now uses the series
+path conductance from the plenum to the pinned gas. It solves the path problem
+by CG on the Darcy line-solve conductances, over SoA columns, allocation-free,
+with MPI all-reductions. A Galerkin path-profile step is applied after the
+Darcy pressure smoother and the point-implicit preconditioners.
+`plenum_half_cell_step = true` keeps the old step for ablation.
+
+Small-cutoff 1-D channel (`nx = 40`, `M_cut = 1e-3`, `p_star` flux, LTS ratio 4,
+`abs_residual_tol = 1e-7`, 180 000 substeps per macro step, 4 macro steps).
+Every row was run on the Macs (`aarch64-apple-darwin`, `--release`,
+2026-12-09) on the rebased commit.
+
+| Test | Configuration | Result | Pass band | Verdict |
+|---|---|---|---|---|
+| `plenum_path_conductance_tests` (unit) | Exact series slab; repeated solve under a counting allocator | `G_path` matches the analytic series conductance; `0` allocations on a repeat solve | exact series value; `0` allocations | **PASS** |
+| `small_cutoff_plenum_p10000_path_conductance_4_of_4_at_darcy_balance` | path step, `ω = 0.5`, β carry on | 4/4, substeps `[46350, 240, 160, 160]`; Darcy ratio `0.981` and mass-flux mismatch `3.0–3.1 %` after every step; `G_path / G_meas = 0.91`; `G_half / G_path ≈ 347` | ratio `[0.85, 1.25]`, mismatch `< 5 %` (both unchanged from `assert_plenum_filled`); `G_path / G_meas ∈ [0.8, 1.25]`; `G_half > 100 G_path` | **PASS** |
+| `small_cutoff_plenum_p10000_path_step_fills_plenum_half_cell_step_does_not` | same command, 500 substeps from cold start | path: ratio `0.941`, mismatch `0.26 %`, `p_up = 10560.1 Pa`. Half-cell: ratio `2.385`, mismatch `634 %`, `p_up = 10179.8 Pa` | path in the band above, half-cell outside it | **PASS** |
+| `f3_mpi_weiss_smith_sstar_and_lts_ratio`, `mpirun -np 1/2/4` | Path step per stage and windowed (`K = 20`), half-cell ablation, converged and fixed-400-substep cases vs serial | `rc = 0` at `np = 1, 2, 4`; `G_path`, CG iteration count and `δp` equal serial; state `max_u_rel <= 7.4e-13` | the test's existing tolerances | **PASS** |
+| `ladder_explore`, `LADDER_P=10000 LADDER_CFG=pstar:4:0`, β carry **off** | none / path | none: 0/4, final residual `≈ 4e-6`. Path: 0/4, final residual `5.5e-4 – 2.1e-3` | — (recorded) | **recorded: path step needs the carry** |
+| same, β carry **on** (`LADDER_CARRY=1`) | none / half-cell / path (`plenum_rung_explore`) | none: 4/4, `[33580, 150, 120, 120]`, ratio `0.973`, mismatch `4.4 %`. Half-cell: 4/4, `[32510, 150, 1510, 820]`, ratio `0.976`, mismatch `4.3 %`. Path: 4/4, `[46350, 240, 160, 160]`, ratio `0.981`, mismatch `3.1 %` | — (recorded) | **recorded** |
+
+**Honest read:** at 10 kPa the residual-converged state reaches the Darcy
+band once the Darcy β is carried into the gas, with or without a plenum
+correction. The first macro step of the path step takes *more* substeps than
+no correction (46 350 vs 33 580). What the path conductance fixes is the
+Newton step itself. Its denominator now matches the measured `dṀ/dp` within
+10 %, against 350× before, and it fills the plenum in 500 substeps where the
+half-cell step does not. That is the evidence for this change, not the 4/4
+count. Without the carry the path step is worse than no correction. The rustdoc
+says so, and the two are meant to be used together.
+
+Not covered here (follow-on): the 334–3000 Pa rungs, where the path step is
+not yet stable (the half-cell step remains the documented choice there).
+`small_cutoff_plenum_reaches_darcy_balance` stays ignored. `cargo fmt --check`
+could not be run: rustfmt is missing on the Macs, and `main` is not
+rustfmt-clean with the default configuration either.

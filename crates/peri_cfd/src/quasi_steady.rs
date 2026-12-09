@@ -281,7 +281,11 @@ pub struct WeissSmithPrecondConfig {
     /// Measured stability (1-D channel, `M_cut = 1e-3`, 2026-12-09): stable
     /// for `ω ∈ [0.05, 1]` at `p_out = 10 kPa` and `ω = 0.5` at 3 kPa; not
     /// yet stable at `p_out <= 1000 Pa` (use
-    /// [`Self::plenum_half_cell_step`] there).
+    /// [`Self::plenum_half_cell_step`] there). Use it together with
+    /// [`Self::darcy_beta_gas_carry`]: without the carry the 10 kPa channel
+    /// gets 0/4 macro steps with the path step, at a final residual near
+    /// `2e-3` after 180 000 substeps, worse than the `4e-6` plateau with no
+    /// correction (measured on the Macs, 2026-12-09).
     pub plenum_pressure_correction: f64,
     /// Cadence of the plenum correction (only read when
     /// `plenum_pressure_correction > 0`).
