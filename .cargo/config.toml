@@ -1,0 +1,18 @@
+# Run each test binary's #[test] functions one at a time.
+#
+# Under `--features mpi-routing`, any test that builds a CFD or SOIL sub-App
+# reaches MPI: the CFL reduction, `update_ref_scales` and SOIL's
+# `CommunicationPlugin` lazily `MPI_Init` through `grass_mpi::get_mpi_world()`
+# and then issue `MPI_Allreduce`. MPI is initialised at the default thread
+# level, so libtest's parallel threads entering MPI at the same time is
+# undefined behaviour. In practice integration binaries (for example
+# `interface_face_flux_tests`, `point_implicit_ltne_tests`) abort
+# intermittently with SIGABRT or `MPI_ERR_OP: MPI_MIN is not defined on
+# MPI_DOUBLE`.
+#
+# One workspace-wide setting covers every library and integration test
+# binary, including ones added later, instead of a per-test lock that a new
+# test can forget. `cargo test -- --test-threads=N` or an explicit
+# RUST_TEST_THREADS in the environment still overrides it (force = false).
+[env]
+RUST_TEST_THREADS = "1"
