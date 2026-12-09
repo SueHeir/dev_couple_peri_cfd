@@ -2240,7 +2240,13 @@ fn face_area_and_half_distances<M: FvMesh>(
 /// is built on the stack (see [`exchange_cell_scalar_halo`]). The MPI
 /// backend's own `sendrecv_batch_f64_into` still builds its request list
 /// inside `grass_mpi`, which is outside this crate.
-fn solve_plenum_path_conductance<M: FvMesh>(
+///
+/// Inputs are the `QuasiSteadySoaBuffers` columns `cell_darcy_cond` (`> 0`
+/// marks a porous cell), `cell_darcy_beta_sq` (`< 0` marks pure gas) and
+/// `plenum_mask` (`> 0` marks the plenum); `pinned[side]` says whether a
+/// physical boundary side prescribes pressure. Public so the solve can be
+/// checked in isolation; the quasi-steady driver calls it itself.
+pub fn solve_plenum_path_conductance<M: FvMesh>(
     mesh: &M,
     pinned: [bool; 6],
     b: &mut QuasiSteadySoaBuffers,
@@ -6188,120 +6194,3 @@ impl OpenChannelCvBalanceTracker {
     }
 }
 
-#[cfg(test)]
-mod plenum_path_tests {
-    use super::*;
-    use std::alloc::{GlobalAlloc, Layout, System};
-    use std::cell::Cell;
-
-    struct CountingAlloc;
-
-    thread_local! {
-        static THREAD_ALLOCS: Cell<usize> = const { Cell::new(0) };
-    }
-
-    unsafe impl GlobalAlloc for CountingAlloc {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            let _ = THREAD_ALLOCS.try_with(|c| c.set(c.get() + 1));
-            unsafe { System.alloc(layout) }
-        }
-        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            unsafe { System.dealloc(ptr, layout) }
-        }
-        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            let _ = THREAD_ALLOCS.try_with(|c| c.set(c.get() + 1));
-            unsafe { System.realloc(ptr, layout, new_size) }
-        }
-    }
-
-    #[global_allocator]
-    static GLOBAL: CountingAlloc = CountingAlloc;
-
-    fn allocs() -> usize {
-        THREAD_ALLOCS.with(|c| c.get())
-    }
-
-    /// 1-D channel: 3 plenum gas cells, `n_por` porous cells of uniform
-    /// conductance `λ`, 3 pinned downstream gas cells. The series path
-    /// conductance is exactly `A λ / (n_por h)` (half cell + `n_por - 1` full
-    /// cells + half cell of Darcy resistance), and the repeat solve must not
-    /// touch the heap.
-    #[test]
-    fn path_conductance_matches_series_slab_and_repeat_solve_is_allocation_free() {
-        let (n_pl, n_por, n_dn) = (3usize, 4usize, 3usize);
-        let nx = n_pl + n_por + n_dn;
-        let (lx, ly, lz) = (1.0_f64, 0.2_f64, 0.3_f64);
-        let h = lx / nx as f64;
-        let lambda = 2.5e-7_f64;
-        let mesh = UniformMesh::from_config(&UniformMeshConfig {
-            nx,
-            ny: 1,
-            nz: 1,
-            ng: 2,
-            bounds_lo: [0.0, 0.0, 0.0],
-            bounds_hi: [lx, ly, lz],
-            ..Default::default()
-        });
-        let n_total = mesh.n_cells_total();
-        let mut b = QuasiSteadySoaBuffers::default();
-        b.cell_darcy_cond = vec![0.0; n_total];
-        b.cell_darcy_beta_sq = vec![0.0; n_total];
-        b.plenum_mask = vec![0.0; n_total];
-        for c in 0..n_total {
-            if !mesh.is_local_cell(c) {
-                continue;
-            }
-            let i = (mesh.cell_centroid(c)[0] / h).floor() as usize;
-            if i < n_pl {
-                b.cell_darcy_beta_sq[c] = -1.0;
-                b.plenum_mask[c] = 1.0;
-            } else if i < n_pl + n_por {
-                b.cell_darcy_beta_sq[c] = 1.0;
-                b.cell_darcy_cond[c] = lambda;
-            } else {
-                b.cell_darcy_beta_sq[c] = -1.0;
-            }
-        }
-        let pinned = [false; 6];
-        let solve = |b: &mut QuasiSteadySoaBuffers| {
-            solve_plenum_path_conductance(
-                &mesh,
-                pinned,
-                b,
-                #[cfg(feature = "mpi-routing")]
-                None,
-            )
-        };
-        let g_first = solve(&mut b);
-        let g_exact = ly * lz * lambda / (n_por as f64 * h);
-        assert!(
-            ((g_first - g_exact) / g_exact).abs() < 1e-9,
-            "G = {g_first:e}, series slab = {g_exact:e}"
-        );
-        assert!(b.plenum_path_cg_rel_res <= PLENUM_PATH_CG_RTOL);
-
-        let before = allocs();
-        let g_again = solve(&mut b);
-        let n_alloc = allocs() - before;
-        assert_eq!(n_alloc, 0, "repeat path solve allocated {n_alloc} times");
-        assert_eq!(g_again.to_bits(), g_first.to_bits());
-
-        // The scalar halo exchange the CG loop calls once per iteration.
-        let mut col = vec![1.0; n_total];
-        let mut send = Vec::new();
-        let mut recv = Vec::new();
-        let _ = (&mut send, &mut recv);
-        let before = allocs();
-        exchange_cell_scalar_halo(
-            &mesh,
-            &mut col,
-            #[cfg(feature = "mpi-routing")]
-            None,
-            #[cfg(feature = "mpi-routing")]
-            &mut send,
-            #[cfg(feature = "mpi-routing")]
-            &mut recv,
-        );
-        assert_eq!(allocs() - before, 0);
-    }
-}
