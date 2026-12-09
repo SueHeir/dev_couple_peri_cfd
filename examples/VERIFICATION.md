@@ -392,3 +392,22 @@ Limitations: the `50 s` explicit RK3 baseline is projected from measured
 `10,000`-step per-step cost on the same host, and `build_thermo_mechanical_peri_subapp`
 is currently serial (multi-rank MPI `peri_state` + `peri_thermal` remains
 future work once `peri_state` MPI bond-family plugins are wired into `PeriNs`).
+
+## Routing Primitive — Sparse Owner-Side Min Reduction (`MpiCouplingBuffers::reverse_reduce_min_f64`)
+
+| Test | Evidence tier | Measured result | Pass band | Status |
+|---|---|---|---|---|
+| `crates/peri_cfd/tests/mpi_reverse_reduce_min_tests.rs` (`--features mpi-routing`, `mpirun -np 1/2/4/8`) | Exact oracle: each routed copy carries the rank-local min of an analytic cell field over the part of its deposition stencil the CFD rank owns; the owner-side min must equal the serial whole-stencil min | `np = 1, 2, 4, 8`, three cases (trilinear periodic, quadratic B-spline walls, all points owned by rank 0), `384` points × stride `3`: every value equal **by `to_bits()`**; order-independent result hashes identical at every `np` (`638635939661990` / `646459029351467`); `-0.0` and `+0.0` minima both exercised (`100`/`284` and `288`/`96`); equal to the legacy `(flag, value) × n_ranks` sum encoding on non-signed-zero components; **`0`** heap allocations in 5 warm calls per rank | Bit-identical to the serial oracle; `0` allocations after warm-up | **PASS** |
+
+- **Second consumer:** `dev_couple_sph_cfd`'s `assemble_subgrid_shields_sink_mpi_with_dt` positivity guard, previously a `2 * n_ranks` `(flag, value)` stride through `reverse_reduce_f64`. Its `mpi_shields_positivity_guard` and `mpi_shields_sink` gates print the same lines (forces, sinks, clamp counts at `%.15e` / `%.3e`) at `np = 1, 2, 4, 8` with the old encoding on pristine `main`, with the old encoding on this `peri_cfd`, and with the new call (`elizabeth-hpc`, `x86_64-linux`, OpenMPI, `--release`).
+
+**Honest read:** the allocation count covers `peri_cfd`'s own code only. A delegating
+`CommBackend` pauses counting while the backend runs, because the rsmpi request scope
+inside `MpiCommBackend::sendrecv_batch_f64_into` allocates on every call (grass, not
+changed here). Signed zeros are ordered `-0.0 < +0.0` and any NaN copy gives NaN, so
+the result is decomposition-invariant for non-NaN data; NaN payloads are not
+preserved. An owned point with no routed copy gets `+inf`, which can only happen
+with more than one rank. The sum reduction now shares the same core and the same
+recycled op list. It still runs `0.0 + x` in ascending rank order, and
+`mpi_buffers_routing_tests` and the sph gates above give the same results as
+before.
