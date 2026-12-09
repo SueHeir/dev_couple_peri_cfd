@@ -21,17 +21,24 @@
 //!
 //! with `T_{g,p} = Σ_c w_{p,c} T_{g,c}` interpolated using the exact adjoint
 //! stencil weights `w_{p,c}` (`Σ_c w_{p,c} = 1`) from [`crate::deposit`].
-//! The equal-and-opposite volumetric source deposited onto CFD cell `c` is
+//! The equal-and-opposite volumetric source deposited onto CFD cell `c` uses
+//! each cell's local gas-to-solid temperature difference `(T_{g,c} - T_{s,p})`:
 //!
 //! ```text
-//!   S_{E,c} = -(1 / V_c) Σ_p w_{p,c} Q̇_{gs,p}               [W/m³]
+//!   S_{E,c} = -(1 / V_c) Σ_p w_{p,c} (h_sf · a_s)_p V_p (T_{g,c} - T_{s,p})  [W/m³]
 //! ```
 //!
-//! Because `Σ_c w_{p,c} = 1` identically and `peri_thermal`'s bond-based
-//! conduction is strictly pairwise antisymmetric (`V_i q_{ij} = -V_j q_{ji}`),
-//! total energy `E_gas + E_solid` is conserved to floating-point round-off on
-//! closed/periodic domains for both Forward Euler and Shu–Osher TVD-RK3 (when
-//! `S_{E,c}` is held constant across the three RK3 stages of a coupling step).
+//! Because `Σ_c w_{p,c} = 1` identically, `Σ_c w_{p,c} (T_{g,c} - T_{s,p}) =
+//! T_{g,p} - T_{s,p}`, so `Σ_c V_c S_{E,c} = -Σ_p Q̇_{gs,p}` is still conserved
+//! to floating-point round-off on closed/periodic domains (for both Forward
+//! Euler and Shu–Osher TVD-RK3 when `S_{E,c}` is held constant across the three
+//! RK3 stages of a coupling step), while bounding every cell's local sink by
+//! `T_{g,c} - T_{s,p}` and matching the cell-local point-implicit Jacobian
+//! `∂S_{E,c}/∂T_{g,c} = -h_{v,c}` exactly. Consequently, a wide stencil
+//! spanning a hot shock cell and a cold low-pressure expansion-fan sliver cell
+//! (`T_{g,c} << T_{g,p}`) never imposes an unphysical cross-cell cooling sink
+//! on the cold cell; excess heat extraction naturally falls on the hotter
+//! stencil cells.
 
 use std::any::TypeId;
 use std::marker::PhantomData;
@@ -426,7 +433,9 @@ impl InterphaseHeatTransfer {
 /// sliver cells).
 #[derive(Clone, Debug, Default)]
 pub struct CfdEnergySourceField {
-    /// Volumetric gas energy source `S_{E,c} = -(1/V_c) Σ_p w_{p,c} Q̇_{gs,p}` [W/m³].
+    /// Volumetric gas energy source
+    /// `S_{E,c} = -(1/V_c) Σ_p w_{p,c} (h_sf · a_s)_p V_p (T_{g,c} - T_{s,p})`
+    /// [W/m³].
     pub s_e: Vec<f64>,
     /// Cell-consistent deposited volumetric heat-transfer coefficient
     /// `h_{v,c} = (1/V_c) Σ_p w_{p,c} (h_sf · a_s)_p V_p` [W/(m³_bulk·K)],
@@ -455,9 +464,11 @@ fn neumaier_add(sum: &mut f64, comp: &mut f64, term: f64) {
 /// [`UniformMesh`].
 ///
 /// Uses the exact adjoint stencil weights `w_{p,c}` (`Σ_c w_{p,c} = 1`) from
-/// [`GlobalUniformGrid::axis_stencil`] to both interpolate the intrinsic gas state to each PD
-/// point and deposit the equal-and-opposite volumetric energy source
-/// `S_{E,c} = -(1/V_c) Σ_p w_{p,c} Q̇_{gs,p}` onto CFD cells.
+/// [`GlobalUniformGrid::axis_stencil`] to interpolate the intrinsic gas state
+/// to each PD point and deposit the equal-and-opposite cell-local energy source
+/// `S_{E,c} = -(1/V_c) Σ_p w_{p,c} (h_sf · a_s)_p V_p (T_{g,c} - T_{s,p})` onto
+/// CFD cells (conserving `Σ_c V_c S_{E,c} = -Σ_p Q̇_{gs,p}` to round-off while
+/// preventing cross-cell cooling overshoot on cold low-pressure sliver cells).
 #[allow(clippy::too_many_arguments)]
 pub fn compute_interphase_heat_exchange(
     mesh: &UniformMesh,
@@ -779,21 +790,25 @@ pub fn compute_interphase_heat_exchange_global_with_config(
             }
         }
 
-        // Pass 1: interpolate intrinsic gas state (rho, vel, T, eps, and optional c_p) at point p.
+        // Pass 1: interpolate intrinsic gas state (rho, vel, T, eps, and optional c_p) at point p
+        // and cache each stencil cell's local gas temperature T_{g,c} on the stack
+        // (allocation-free) for positivity-preserving cell-local energy deposition in Pass 2.
         let need_cp = corr.needs_state_properties();
         let mut rho_g = 0.0;
         let mut vel_g = [0.0; 3];
         let mut t_g = 0.0;
         let mut eps_g = 0.0;
         let mut cp_g = 0.0;
+        let mut stencil_t = [0.0f64; 27];
 
-        for &(c, w) in &stencil_cells[..n_stencil] {
+        for (s_idx, &(c, w)) in stencil_cells[..n_stencil].iter().enumerate() {
             if w == 0.0 {
                 continue;
             }
             let eps = porosity.eps[c];
             let u_intr = state.u[c] * (1.0 / eps);
             let prim = eos.cons_to_prim(&u_intr);
+            stencil_t[s_idx] = prim.t;
             rho_g += w * prim.rho;
             vel_g[0] += w * prim.u;
             vel_g[1] += w * prim.v;
@@ -810,8 +825,9 @@ pub fn compute_interphase_heat_exchange_global_with_config(
         let dw = vel_g[2] - p.vel[2];
         let rel_speed = (du * du + dv * dv + dw * dw).sqrt();
 
+        let t_s = solid_temps[k];
         let h_solid = corr.h_per_solid_vol_state(rho_g, rel_speed, eps_g, t_g, cp_g);
-        let q_dot_solid = h_solid * (t_g - solid_temps[k]);
+        let q_dot_solid = h_solid * (t_g - t_s);
         let q_w = q_dot_solid * p.volume;
         let hv_w = h_solid * p.volume;
 
@@ -821,15 +837,20 @@ pub fn compute_interphase_heat_exchange_global_with_config(
         out_heat.t_gas[k] = t_g;
         neumaier_add(&mut q_sum, &mut q_comp, q_w);
 
-        // Pass 2: deposit equal-and-opposite volumetric source -Q_p * w_{p,c} / V_c
-        // and cell-consistent volumetric h_v = (h_solid * V_p) * w_{p,c} / V_c
-        // onto CFD cells using the exact same stencil weights.
-        for &(c, w) in &stencil_cells[..n_stencil] {
+        // Pass 2: deposit cell-local volumetric source
+        //   S_{E,c} -= (hv_w * (T_{g,c} - T_{s,p})) * w_{p,c} / V_c
+        // and cell-consistent volumetric h_v = hv_w * w_{p,c} / V_c onto CFD
+        // cells using the exact same stencil weights. Because Σ_c w_{p,c} = 1,
+        // Σ_c w_{p,c} hv_w (T_{g,c} - T_{s,p}) == hv_w (T_{g,p} - T_{s,p}) == Q_p
+        // identically, while bounding every cell's local sink by T_{g,c} - T_{s,p}
+        // and matching ∂S_{E,c}/∂T_{g,c} = -h_{v,c} for point-implicit LTNE.
+        for (s_idx, &(c, w)) in stencil_cells[..n_stencil].iter().enumerate() {
             if w == 0.0 {
                 continue;
             }
             let inv_vc = 1.0 / mesh.cell_volume(c);
-            out_cfd_source.s_e[c] -= q_w * w * inv_vc;
+            let q_cell_w = hv_w * (stencil_t[s_idx] - t_s);
+            out_cfd_source.s_e[c] -= q_cell_w * w * inv_vc;
             out_cfd_source.h_v[c] += hv_w * w * inv_vc;
         }
     }

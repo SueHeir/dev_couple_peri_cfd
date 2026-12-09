@@ -1386,6 +1386,7 @@ mod mpi_routing {
         gamma_cell_scratch_yz: Vec<f64>,
         gamma_cell_valid: bool,
         stage_forces_scratch: Vec<PointForce>,
+        heat_cell_temp: Vec<f64>,
         pi_scratch: DragScratchBuffers,
     }
 
@@ -4031,8 +4032,11 @@ mod mpi_routing {
     ///
     /// Returns partial stencil gas states `(ρ_g, u_g, T_g, ε_g)` only to owning
     /// PD ranks, evaluates the nonlinear Nusselt correlation once per owned
-    /// point, routes `Q̇_{gs,p}` forward to overlapping CFD ranks, and scatters
-    /// `-Q̇_{gs,p} w_{p,c} / V_c` onto owned cells.
+    /// point, routes `(h_solid * V_p, T_{s,p})` forward to overlapping CFD
+    /// ranks, and scatters cell-local `-hv_w * (T_{g,c} - T_{s,p}) * w_{p,c} / V_c`
+    /// and `+hv_w * w_{p,c} / V_c` onto owned cells (conserving total `Q̇_{gs,p}`
+    /// across all ranks while bounding each cell's sink by its local
+    /// `T_{g,c} - T_{s,p}`).
     #[allow(clippy::too_many_arguments)]
     pub fn compute_interphase_heat_exchange_mpi(
         mesh: &UniformMesh,
@@ -4068,9 +4072,12 @@ mod mpi_routing {
         let need_cp = corr.needs_state_properties();
 
         // Pass 1: local weighted stencil gather of (rho_g, vel_g[3], t_g, eps_g, cp_g)
-        // over routed points only.
+        // over routed points only, caching each touched cell's intrinsic gas
+        // temperature T_{g,c} in the reused flat SoA scratch column `heat_cell_temp`
+        // for allocation-free cell-local energy deposition in Pass 5.
         bufs.partial_soa.resize(n_routed * HEAT_GATHER_STRIDE, 0.0);
         bufs.partial_soa.fill(0.0);
+        bufs.heat_cell_temp.resize(n_total, 0.0);
 
         for (idx, p) in bufs.global_points.iter().enumerate() {
             let sx = global.axis_stencil(0, p.pos[0], cfg.wrap.periodic[0], cfg.kernel);
@@ -4099,6 +4106,7 @@ mod mpi_routing {
                         let eps = porosity.eps[c];
                         let u_intr = state.u[c] * (1.0 / eps);
                         let prim = eos.cons_to_prim(&u_intr);
+                        bufs.heat_cell_temp[c] = prim.t;
                         acc[0] += w * prim.rho;
                         acc[1] += w * prim.u;
                         acc[2] += w * prim.v;
@@ -4152,8 +4160,9 @@ mod mpi_routing {
             let dw = vel_g[2] - p.vel[2];
             let rel_speed = (du * du + dv * dv + dw * dw).sqrt();
 
+            let t_s = bufs.global_solid_temps[k];
             let h_solid = corr.h_per_solid_vol_state(rho_g, rel_speed, eps_g, t_g, cp_g);
-            let q_dot_solid = h_solid * (t_g - bufs.global_solid_temps[k]);
+            let q_dot_solid = h_solid * (t_g - t_s);
             let q_w = q_dot_solid * p.volume;
             let hv_w = h_solid * p.volume;
 
@@ -4163,19 +4172,20 @@ mod mpi_routing {
             out_heat.h_solid.push(h_solid);
             out_heat.t_gas.push(t_g);
             let cb = k * HEAT_CLOSURE_STRIDE;
-            bufs.owned_closure_flat[cb] = q_w;
-            bufs.owned_closure_flat[cb + 1] = hv_w;
+            bufs.owned_closure_flat[cb] = hv_w;
+            bufs.owned_closure_flat[cb + 1] = t_s;
         }
 
-        // Pass 4: sparse forward exchange of `(q_w, hv_w)` to overlapping CFD ranks.
+        // Pass 4: sparse forward exchange of `(hv_w, t_s)` to overlapping CFD ranks.
         bufs.forward_exchange_closure_internal(comm, HEAT_CLOSURE_STRIDE);
 
-        // Pass 5: scatter `-q_w * w / V_c` and `+hv_w * w / V_c` onto owned CFD cells.
+        // Pass 5: scatter cell-local `-hv_w * (T_{g,c} - T_{s,p}) * w / V_c` and
+        // `+hv_w * w / V_c` onto owned CFD cells.
         for idx in 0..n_routed {
             let p = bufs.global_points[idx];
             let cb = idx * HEAT_CLOSURE_STRIDE;
-            let q_w = bufs.routed_closure_flat[cb];
-            let hv_w = bufs.routed_closure_flat[cb + 1];
+            let hv_w = bufs.routed_closure_flat[cb];
+            let t_s = bufs.routed_closure_flat[cb + 1];
 
             let sx = global.axis_stencil(0, p.pos[0], cfg.wrap.periodic[0], cfg.kernel);
             let sy = global.axis_stencil(1, p.pos[1], cfg.wrap.periodic[1], cfg.kernel);
@@ -4199,8 +4209,10 @@ mod mpi_routing {
                         let lk = gk - offset[2];
                         let w = wxy * wz;
                         let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
+                        let t_c = bufs.heat_cell_temp[c];
                         let inv_vc = 1.0 / mesh.cell_volume(c);
-                        out_cfd_source.s_e[c] -= q_w * w * inv_vc;
+                        let q_cell_w = hv_w * (t_c - t_s);
+                        out_cfd_source.s_e[c] -= q_cell_w * w * inv_vc;
                         out_cfd_source.h_v[c] += hv_w * w * inv_vc;
                     }
                 }
