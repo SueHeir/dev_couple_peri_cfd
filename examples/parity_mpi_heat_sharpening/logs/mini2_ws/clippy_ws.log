@@ -1,0 +1,86 @@
+[1m[92m   Compiling[0m proc-macro2 v1.0.107
+[1m[92m   Compiling[0m quote v1.0.47
+[1m[92m   Compiling[0m unicode-ident v1.0.27
+[1m[92m   Compiling[0m glob v0.3.4
+[1m[92m   Compiling[0m shlex v2.0.1
+[1m[92m   Compiling[0m find-msvc-tools v0.1.17
+[1m[92m   Compiling[0m serde_core v1.0.229
+[1m[92m   Compiling[0m libc v0.2.191
+[1m[92m   Compiling[0m cc v1.13.0
+[1m[92m   Compiling[0m clang-sys v1.9.1
+[1m[92m   Compiling[0m regex-syntax v0.8.12
+[1m[92m   Compiling[0m cfg-if v1.0.5
+[1m[92m   Compiling[0m minimal-lexical v0.2.1
+[1m[92m   Compiling[0m memchr v2.8.4
+[1m[92m   Compiling[0m serde v1.0.229
+[1m[92m   Compiling[0m nom v7.1.3
+[1m[92m   Compiling[0m regex-automata v0.4.19
+[1m[92m   Compiling[0m syn v2.0.119
+[1m[92m   Compiling[0m syn v3.0.10
+[1m[92m   Compiling[0m libloading v0.8.9
+[1m[92m   Compiling[0m shell-words v1.1.1
+[1m[92m   Compiling[0m pkg-config v0.3.34
+[1m[92m   Compiling[0m either v1.19.0
+[1m[92m   Compiling[0m bindgen v0.72.1
+[1m[92m   Compiling[0m itertools v0.13.0
+[1m[92m   Compiling[0m build-probe-mpi v0.1.6
+[1m[92m   Compiling[0m serde_derive v1.0.229
+[1m[92m   Compiling[0m regex v1.13.2
+[1m[92m   Compiling[0m cexpr v0.6.0
+[1m[92m   Compiling[0m shlex v1.3.0
+[1m[92m   Compiling[0m rustc-hash v2.1.4
+[1m[92m   Compiling[0m bitflags v2.13.2
+[1m[92m   Compiling[0m libffi-sys v2.3.0
+[1m[92m   Compiling[0m heck v0.5.0
+[1m[92m   Compiling[0m autocfg v1.5.1
+[1m[92m   Compiling[0m grass_derive v0.1.2 (https://github.com/SueHeir/grass.git?rev=3e00781a357a0793c17dcadc61d418b4c849785e#3e00781a)
+[1m[92m   Compiling[0m memoffset v0.9.1
+[1m[92m   Compiling[0m thiserror v1.0.69
+[1m[92m    Checking[0m grass_scheduler v0.1.2 (https://github.com/SueHeir/grass.git?rev=3e00781a357a0793c17dcadc61d418b4c849785e#3e00781a)
+[1m[92m   Compiling[0m thiserror-impl v1.0.69
+[1m[92m   Compiling[0m mpi v0.8.0
+[1m[92m    Checking[0m downcast-rs v1.2.1
+[1m[92m    Checking[0m custom_derive v0.1.7
+[1m[92m    Checking[0m conv v0.3.3
+[1m[92m    Checking[0m grass_app v0.1.2 (https://github.com/SueHeir/grass.git?rev=3e00781a357a0793c17dcadc61d418b4c849785e#3e00781a)
+[1m[92m    Checking[0m libffi v3.2.0
+[1m[92m   Compiling[0m mpi-derive v0.1.4
+[1m[92m    Checking[0m once_cell v1.21.4
+[1m[92m    Checking[0m smallvec v1.16.6
+[1m[92m    Checking[0m hashbrown v0.17.2
+[1m[92m   Compiling[0m getrandom v0.3.4
+[1m[92m   Compiling[0m zerocopy v0.8.66
+[1m[92m    Checking[0m equivalent v1.0.3
+[1m[92m    Checking[0m indexmap v2.14.2
+[1m[92m    Checking[0m toml_write v0.1.2
+[1m[92m    Checking[0m winnow v0.7.15
+[1m[92m   Compiling[0m field_mesh_derive v0.1.0 (https://github.com/SueHeir/field.git?rev=5c26fda8478ada20ab5886fe33b02f2cd82faca5#f289139a)
+[1m[92m    Checking[0m rand_core v0.9.5
+[1m[92m   Compiling[0m soil_derive v0.1.5 (https://github.com/SueHeir/soil.git?rev=7316cc8bd9f1ad3573a7ac89b972689e46bd0bc0#7316cc8b)
+[1m[92m    Checking[0m toml_datetime v0.6.11
+[1m[92m    Checking[0m serde_spanned v0.6.9
+[1m[92m    Checking[0m ppv-lite86 v0.2.21
+[1m[92m    Checking[0m toml_edit v0.22.27
+[1m[92m    Checking[0m rand_chacha v0.9.0
+[1m[92m    Checking[0m rand v0.9.5
+[1m[92m    Checking[0m toml v0.8.23
+[1m[92m   Compiling[0m mpi-sys v0.2.4
+[1m[92m    Checking[0m grass_multi v0.1.2 (https://github.com/SueHeir/grass.git?rev=3e00781a357a0793c17dcadc61d418b4c849785e#3e00781a)
+[1m[92m    Checking[0m grass_io v0.1.2 (https://github.com/SueHeir/grass.git?rev=3e00781a357a0793c17dcadc61d418b4c849785e#3e00781a)
+[1m[92m    Checking[0m grass_mpi v0.1.2 (https://github.com/SueHeir/grass.git?rev=3e00781a357a0793c17dcadc61d418b4c849785e#3e00781a)
+[1m[92m    Checking[0m field_core v0.1.0 (https://github.com/SueHeir/field.git?rev=5c26fda8478ada20ab5886fe33b02f2cd82faca5#f289139a)
+[1m[92m    Checking[0m soil_core v0.1.5 (https://github.com/SueHeir/soil.git?rev=7316cc8bd9f1ad3573a7ac89b972689e46bd0bc0#7316cc8b)
+[1m[92m    Checking[0m field_efvm_state v0.1.0 (https://github.com/SueHeir/dev_field_efvm.git?branch=main#44263876)
+[1m[92m    Checking[0m soil_peri_atom v0.1.0 (https://github.com/SueHeir/dev_soil_peri.git?branch=main#53d998d3)
+[1m[92m    Checking[0m soil_verlet v0.1.5 (https://github.com/SueHeir/soil.git?rev=7316cc8bd9f1ad3573a7ac89b972689e46bd0bc0#7316cc8b)
+[1m[92m    Checking[0m field_efvm_eos v0.1.0 (https://github.com/SueHeir/dev_field_efvm.git?branch=main#44263876)
+[1m[92m    Checking[0m field_efvm_riemann v0.1.0 (https://github.com/SueHeir/dev_field_efvm.git?branch=main#44263876)
+[1m[92m    Checking[0m field_efvm_boundary v0.1.0 (https://github.com/SueHeir/dev_field_efvm.git?branch=main#44263876)
+[1m[92m    Checking[0m soil_peri_bond v0.1.0 (https://github.com/SueHeir/dev_soil_peri.git?branch=main#53d998d3)
+[1m[92m    Checking[0m soil_peri_state v0.1.0 (https://github.com/SueHeir/dev_soil_peri.git?branch=main#53d998d3)
+[1m[92m    Checking[0m field_efvm_solver v0.1.0 (https://github.com/SueHeir/dev_field_efvm.git?branch=main#44263876)
+[1m[92m    Checking[0m soil_peri_thermal v0.1.0 (https://github.com/SueHeir/dev_soil_peri.git?branch=main#53d998d3)
+[1m[92m    Checking[0m field_efvm_ibm v0.1.0 (https://github.com/SueHeir/dev_field_efvm.git?branch=main#44263876)
+[1m[92m    Checking[0m peri_cfd v0.1.0 (/Users/suehr/compute/work/dev_couple_peri_cfd-fleet-cfd-pcfd-mpi-heat-sharpening-parity/crates/peri_cfd)
+[1m[92m    Checking[0m dev_couple_peri_cfd v0.1.0 (/Users/suehr/compute/work/dev_couple_peri_cfd-fleet-cfd-pcfd-mpi-heat-sharpening-parity)
+[1m[92m    Finished[0m `dev` profile [unoptimized + debuginfo] target(s) in 6.75s

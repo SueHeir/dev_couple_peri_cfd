@@ -1,0 +1,25 @@
+
+running 1 test
+HEAT_SHARPEN np=1 NearestCell/disabled: per-point max rel=0.000e0, per-cell max rel=0.000e0
+HEAT_SHARPEN np=1 NearestCell/impermeable: per-point max rel=0.000e0, per-cell max rel=0.000e0
+HEAT_SHARPEN np=1 NearestCell/conjugate: deep-interior points=61, interface solid points exchanging=9, per-point max rel=0.000e0, per-cell max rel=0.000e0
+HEAT_SHARPEN np=1 Trilinear/disabled: per-point max rel=0.000e0, per-cell max rel=0.000e0
+HEAT_SHARPEN np=1 Trilinear/impermeable: per-point max rel=0.000e0, per-cell max rel=0.000e0
+HEAT_SHARPEN np=1 Trilinear/conjugate: deep-interior points=72, interface solid points exchanging=9, per-point max rel=0.000e0, per-cell max rel=0.000e0
+HEAT_SHARPEN np=1 QuadraticBSpline/disabled: per-point max rel=0.000e0, per-cell max rel=0.000e0
+HEAT_SHARPEN np=1 QuadraticBSpline/impermeable: per-point max rel=0.000e0, per-cell max rel=0.000e0
+HEAT_SHARPEN np=1 QuadraticBSpline/conjugate: deep-interior points=77, interface solid points exchanging=9, per-point max rel=0.000e0, per-cell max rel=0.000e0
+HEAT_SHARPEN_SYSTEM np=1 disabled: state max_rel=0.000e0, total Q rel=1.775e-16, per-point Q rel=1.133e-15, sharpened-vs-plain serial=0.000e0
+
+thread 'mpi_heat_sharpening_parity_suite' (848678) panicked at crates/peri_cfd/tests/mpi_heat_sharpening_parity.rs:588:9:
+rank 0/1 (system/impermeable): MPI vs serial state max_rel=4.063e-2
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test mpi_heat_sharpening_parity_suite ... FAILED
+
+failures:
+
+failures:
+    mpi_heat_sharpening_parity_suite
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+

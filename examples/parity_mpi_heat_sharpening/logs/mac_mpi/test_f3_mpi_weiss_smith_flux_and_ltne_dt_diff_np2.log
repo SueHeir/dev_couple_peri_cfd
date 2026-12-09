@@ -1,0 +1,13 @@
+
+running 1 test
+
+running 1 test
+[peri_cfd::quasi_steady] WARNING: macro step 0 converged in 8740 of max_substeps = 12000 pseudo-steps (more than half); convergence headroom is shrinking
+test mpi_invariance_weiss_smith_muscl_and_ltne_dt_diff ... ok
+
+test mpi_invariance_weiss_smith_muscl_and_ltne_dt_diff ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.15s
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.15s
+

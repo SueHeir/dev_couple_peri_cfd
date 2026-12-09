@@ -1,0 +1,30 @@
+
+running 1 test
+
+running 1 test
+
+running 1 test
+
+running 1 test
+GATE2 ranks=4 kernel=NearestCell mode=SubcellSealed faces(ser,mpi)=(32,32) points=217 max_point_rel_diff=0.000e0 non_bitwise_values=0 totals_rel_diff=3.195e-16 face_cond=-3.474691076233e-1 face_conv=0.000000e0 face_work=1.523493e-2 serial_sum_identity=0.000e0 unattributed=[0.0, 0.0, 0.0]
+GATE2 ranks=4 kernel=NearestCell mode=FaceEpsPermeable faces(ser,mpi)=(32,32) points=217 max_point_rel_diff=0.000e0 non_bitwise_values=0 totals_rel_diff=2.828e-16 face_cond=-1.026024520438e-1 face_conv=-7.939621e-1 face_work=5.927463e-3 serial_sum_identity=0.000e0 unattributed=[0.0, 0.0, 0.0]
+GATE2 ranks=4 kernel=Trilinear mode=SubcellSealed faces(ser,mpi)=(32,32) points=217 max_point_rel_diff=1.545e-16 non_bitwise_values=96 totals_rel_diff=2.879e-16 face_cond=-1.928035708678e-1 face_conv=0.000000e0 face_work=1.446952e-2 serial_sum_identity=0.000e0 unattributed=[0.0, 0.0, 0.0]
+GATE2 ranks=4 kernel=Trilinear mode=FaceEpsPermeable faces(ser,mpi)=(32,32) points=217 max_point_rel_diff=7.715e-17 non_bitwise_values=86 totals_rel_diff=6.516e-16 face_cond=-8.825306170946e-2 face_conv=2.726018e0 face_work=4.614705e-3 serial_sum_identity=1.572e-16 unattributed=[0.0, 0.0, 0.0]
+GATE2 ranks=4 kernel=QuadraticBSpline mode=SubcellSealed faces(ser,mpi)=(32,32) points=217 max_point_rel_diff=1.670e-16 non_bitwise_values=131 totals_rel_diff=6.290e-16 face_cond=-1.765200149685e-1 face_conv=0.000000e0 face_work=1.429917e-2 serial_sum_identity=4.717e-16 unattributed=[0.0, 0.0, 0.0]
+GATE2 ranks=4 kernel=QuadraticBSpline mode=FaceEpsPermeable faces(ser,mpi)=(32,32) points=217 max_point_rel_diff=4.966e-16 non_bitwise_values=458 totals_rel_diff=1.496e-15 face_cond=-9.029962696020e-2 face_conv=2.672274e0 face_work=4.702543e-3 serial_sum_identity=7.684e-16 unattributed=[0.0, 0.0, 0.0]
+test mpi_interface_face_flux_invariance ... ok
+test mpi_interface_face_flux_invariance ... ok
+
+test mpi_interface_face_flux_invariance ... ok
+
+test mpi_interface_face_flux_invariance ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+

@@ -1446,6 +1446,17 @@ mod mpi_routing {
         /// stencils, or `0.0` when the point's stencil touches no
         /// solid-dominated cell (serial semantics: keep the raw stencil).
         drag_sharpen_inv_ws: Vec<f64>,
+        /// Per routed point, `[mode, scale]` of the sharpened LTNE heat
+        /// stencil (see [`sharpened_heat_weight`]); empty when sharpening is
+        /// disabled.
+        heat_sharpen_mode_scale: Vec<f64>,
+        /// Per owned point, the sharpened LTNE heat stencil mode (`3.0` =
+        /// deep-interior solid point that exchanges no heat with the gas).
+        heat_owned_mode: Vec<f64>,
+        /// Per local cell (`n_cells_total`), `1` for a solid-dominated interior
+        /// cell with at least one gas-dominated face neighbour (the serial
+        /// `is_iface_solid` mask of surface-only heat exchange), else `0`.
+        heat_iface_mask: Vec<u8>,
     }
 
     impl MpiCouplingBuffers {
@@ -4424,6 +4435,51 @@ mod mpi_routing {
 
     // ─── 4. LTNE heat exchange (MPI-routed) ──────────────────────────────────
 
+    /// Sharpened LTNE heat stencil mode: keep the raw adjoint stencil.
+    const HEAT_MODE_RAW: f64 = 0.0;
+    /// Sharpened LTNE heat stencil mode: keep solid-dominated cells,
+    /// renormalised by the global solid weight `W_s,p`.
+    const HEAT_MODE_SOLID: f64 = 1.0;
+    /// Sharpened LTNE heat stencil mode (surface-only exchange): keep interface
+    /// solid cells, renormalised by the global interface weight `W_i,p`.
+    const HEAT_MODE_IFACE: f64 = 2.0;
+    /// Sharpened LTNE heat stencil mode (surface-only exchange): deep-interior
+    /// solid point, no direct gas ↔ solid heat exchange.
+    const HEAT_MODE_SKIP: f64 = 3.0;
+    /// Stride of the per-point sharpening reduction `[W_s, W_i, own_iface]`.
+    const HEAT_SHARPEN_GATHER_STRIDE: usize = 3;
+    /// Stride of the per-point sharpening closure `[mode, scale]`.
+    const HEAT_SHARPEN_CLOSURE_STRIDE: usize = 2;
+
+    /// Sharpened LTNE heat stencil weight, operation for operation the serial
+    /// `compute_interphase_heat_exchange_global_with_config` renormalisation:
+    /// raw `w` ([`HEAT_MODE_RAW`]); `w * (1 / W_s,p)` on solid-dominated cells
+    /// and `0` elsewhere ([`HEAT_MODE_SOLID`]); `w * (1 / W_i,p)` on interface
+    /// solid cells and `0` elsewhere ([`HEAT_MODE_IFACE`]).
+    #[inline]
+    fn sharpened_heat_weight(
+        w: f64,
+        mode: f64,
+        scale: f64,
+        eps_c: f64,
+        phi_threshold: f64,
+        iface_c: bool,
+    ) -> f64 {
+        if mode == HEAT_MODE_RAW {
+            w
+        } else if mode == HEAT_MODE_SOLID {
+            if 1.0 - eps_c >= phi_threshold {
+                w * scale
+            } else {
+                0.0
+            }
+        } else if mode == HEAT_MODE_IFACE && iface_c {
+            w * scale
+        } else {
+            0.0
+        }
+    }
+
     /// Sparse neighborhood-routed conservative LTNE gas ↔ solid interphase heat
     /// exchange on a decomposed [`UniformMesh`].
     ///
@@ -4434,6 +4490,9 @@ mod mpi_routing {
     /// and `+hv_w * w_{p,c} / V_c` onto owned cells (conserving total `Q̇_{gs,p}`
     /// across all ranks while bounding each cell's sink by its local
     /// `T_{g,c} - T_{s,p}`).
+    ///
+    /// No interface sharpening; see
+    /// [`compute_interphase_heat_exchange_mpi_with_config`].
     #[allow(clippy::too_many_arguments)]
     pub fn compute_interphase_heat_exchange_mpi(
         mesh: &UniformMesh,
@@ -4448,6 +4507,64 @@ mod mpi_routing {
         out_heat: &mut InterphaseHeatTransfer,
         out_cfd_source: &mut CfdEnergySourceField,
     ) {
+        compute_interphase_heat_exchange_mpi_with_config(
+            mesh,
+            global,
+            state,
+            porosity,
+            eos,
+            cfg,
+            corr,
+            InterfaceSharpeningConfig::DISABLED,
+            comm,
+            bufs,
+            out_heat,
+            out_cfd_source,
+        );
+    }
+
+    /// [`compute_interphase_heat_exchange_mpi`] with full
+    /// [`InterfaceSharpeningConfig`] control, the MPI counterpart of the serial
+    /// `compute_interphase_heat_exchange_global_with_config`.
+    ///
+    /// With `phi_threshold > 0.0`, a point whose stencil touches at least one
+    /// solid-dominated cell (`1 - eps_c >= phi_threshold`) anywhere in the
+    /// global mesh keeps only those cells, renormalised by the global solid
+    /// stencil weight `W_s,p = Σ_{c solid} w_{p,c}`. With
+    /// `surface_only_heat_exchange` as well, such a point exchanges heat only
+    /// if its own host cell is an interface solid cell (solid-dominated with
+    /// at least one gas-dominated face neighbour inside the global mesh), and
+    /// then only through interface solid cells, renormalised by
+    /// `W_i,p = Σ_{c iface} w_{p,c}`; otherwise it is a deep-interior point
+    /// with `Q̇ = h = 0` and `T_gas = T_s`. Because stencils straddle rank
+    /// cuts, `(W_s,p, W_i,p, own_iface)` are assembled by one extra sparse
+    /// reverse reduction to the owning PD rank, which decides the stencil
+    /// mode and scale and sends them back with one forward exchange.
+    ///
+    /// The interface mask reads the porosity of face neighbours across rank
+    /// cuts from ghost cells, so with `surface_only_heat_exchange` the ghost
+    /// `eps` must be halo-current (as it is in `PreFlux`, after
+    /// `MeshScheduleSet::Halo`). Neighbours outside the global mesh are not
+    /// consulted, on periodic axes too, exactly as in serial.
+    ///
+    /// With `phi_threshold == 0.0` the routine is the unsharpened one,
+    /// operation for operation, with no extra communication. All scratch
+    /// lives in `bufs`, so the call is allocation-free after warm-up.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_interphase_heat_exchange_mpi_with_config(
+        mesh: &UniformMesh,
+        global: &GlobalUniformGrid,
+        state: &CfdState,
+        porosity: &PorosityField,
+        eos: &dyn Eos,
+        cfg: PorosityConfig,
+        corr: &HeatTransferCorrelation,
+        sharpening: InterfaceSharpeningConfig,
+        comm: &dyn CommBackend,
+        bufs: &mut MpiCouplingBuffers,
+        out_heat: &mut InterphaseHeatTransfer,
+        out_cfd_source: &mut CfdEnergySourceField,
+    ) {
         bufs.ensure_routing_matches(mesh, global, cfg, comm);
 
         assert_eq!(
@@ -4455,6 +4572,10 @@ mod mpi_routing {
             bufs.local_count,
             "sync_thermal must be called before compute_interphase_heat_exchange_mpi"
         );
+
+        let phi_threshold = sharpening.phi_threshold;
+        let sharpen = phi_threshold > 0.0;
+        let surface_only = sharpening.surface_only_heat_exchange && sharpen;
 
         let n_routed = bufs.global_points.len();
         let n_total = mesh.n_cells_total();
@@ -4484,6 +4605,138 @@ mod mpi_routing {
         bufs.heat_routed_ts
             .extend_from_slice(&bufs.routed_closure_flat[..n_routed]);
 
+        // Pass S (sharpening only): interface mask, global stencil weights
+        // `(W_s,p, W_i,p, own_iface)`, owner-side mode decision, and forward
+        // exchange of `[mode, scale]` to every routed copy.
+        if sharpen {
+            if surface_only {
+                bufs.heat_iface_mask.resize(n_total, 0);
+                bufs.heat_iface_mask.fill(0);
+                let gdims = global.dims;
+                for lk in 0..local_dims[2] {
+                    for lj in 0..local_dims[1] {
+                        for li in 0..local_dims[0] {
+                            let (i, j, k) = (li + ng, lj + ng, lk + ng);
+                            let c = mesh.idx_raw(i, j, k);
+                            if 1.0 - porosity.eps[c] < phi_threshold {
+                                continue;
+                            }
+                            let g = [offset[0] + li, offset[1] + lj, offset[2] + lk];
+                            let gas = |n: usize| 1.0 - porosity.eps[n] < phi_threshold;
+                            let adj_gas = (g[0] > 0 && gas(mesh.idx_raw(i - 1, j, k)))
+                                || (g[0] + 1 < gdims[0] && gas(mesh.idx_raw(i + 1, j, k)))
+                                || (g[1] > 0 && gas(mesh.idx_raw(i, j - 1, k)))
+                                || (g[1] + 1 < gdims[1] && gas(mesh.idx_raw(i, j + 1, k)))
+                                || (g[2] > 0 && gas(mesh.idx_raw(i, j, k - 1)))
+                                || (g[2] + 1 < gdims[2] && gas(mesh.idx_raw(i, j, k + 1)));
+                            bufs.heat_iface_mask[c] = u8::from(adj_gas);
+                        }
+                    }
+                }
+            }
+
+            bufs.partial_soa
+                .resize(n_routed * HEAT_SHARPEN_GATHER_STRIDE, 0.0);
+            bufs.partial_soa.fill(0.0);
+            for (idx, p) in bufs.global_points.iter().enumerate() {
+                let sx = global.axis_stencil(0, p.pos[0], cfg.wrap.periodic[0], cfg.kernel);
+                let sy = global.axis_stencil(1, p.pos[1], cfg.wrap.periodic[1], cfg.kernel);
+                let sz = global.axis_stencil(2, p.pos[2], cfg.wrap.periodic[2], cfg.kernel);
+                let mut ws = 0.0f64;
+                let mut wi = 0.0f64;
+                for &(gi, wx) in sx.as_slice() {
+                    if gi < offset[0] || gi >= offset[0] + local_dims[0] {
+                        continue;
+                    }
+                    let li = gi - offset[0];
+                    for &(gj, wy) in sy.as_slice() {
+                        if gj < offset[1] || gj >= offset[1] + local_dims[1] {
+                            continue;
+                        }
+                        let lj = gj - offset[1];
+                        let wxy = wx * wy;
+                        for &(gk, wz) in sz.as_slice() {
+                            if gk < offset[2] || gk >= offset[2] + local_dims[2] {
+                                continue;
+                            }
+                            let lk = gk - offset[2];
+                            let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
+                            if 1.0 - porosity.eps[c] >= phi_threshold {
+                                let w = wxy * wz;
+                                ws += w;
+                                if surface_only && bufs.heat_iface_mask[c] != 0 {
+                                    wi += w;
+                                }
+                            }
+                        }
+                    }
+                }
+                // Host cell of the point (serial `own_is_iface`): lies on
+                // exactly one rank.
+                let mut own_iface = 0.0f64;
+                if surface_only {
+                    let mut own_in_local = true;
+                    let mut li_own = [0usize; 3];
+                    for a in 0..3 {
+                        let h = (global.bounds_hi[a] - global.bounds_lo[a]) / global.dims[a] as f64;
+                        let g = ((p.pos[a] - global.bounds_lo[a]) / h).floor() as isize;
+                        let g_idx = if cfg.wrap.periodic[a] {
+                            g.rem_euclid(global.dims[a] as isize) as usize
+                        } else {
+                            g.clamp(0, (global.dims[a] - 1) as isize) as usize
+                        };
+                        if g_idx < offset[a] || g_idx >= offset[a] + local_dims[a] {
+                            own_in_local = false;
+                            break;
+                        }
+                        li_own[a] = g_idx - offset[a];
+                    }
+                    if own_in_local
+                        && bufs.heat_iface_mask
+                            [mesh.idx_raw(li_own[0] + ng, li_own[1] + ng, li_own[2] + ng)]
+                            != 0
+                    {
+                        own_iface = 1.0;
+                    }
+                }
+                let b = idx * HEAT_SHARPEN_GATHER_STRIDE;
+                bufs.partial_soa[b] = ws;
+                bufs.partial_soa[b + 1] = wi;
+                bufs.partial_soa[b + 2] = own_iface;
+            }
+            bufs.reverse_reduce_f64_internal(comm, HEAT_SHARPEN_GATHER_STRIDE);
+
+            bufs.owned_closure_flat
+                .resize(bufs.local_count * HEAT_SHARPEN_CLOSURE_STRIDE, 0.0);
+            bufs.heat_owned_mode.resize(bufs.local_count, HEAT_MODE_RAW);
+            for k in 0..bufs.local_count {
+                let b = k * HEAT_SHARPEN_GATHER_STRIDE;
+                let ws = bufs.owned_reduced_soa[b];
+                let wi = bufs.owned_reduced_soa[b + 1];
+                let own_iface = bufs.owned_reduced_soa[b + 2] > 0.5;
+                let (mode, scale) = if surface_only && ws > 1.0e-14 {
+                    if own_iface && wi > 1.0e-14 {
+                        (HEAT_MODE_IFACE, 1.0 / wi)
+                    } else {
+                        (HEAT_MODE_SKIP, 0.0)
+                    }
+                } else if ws > 1.0e-14 {
+                    (HEAT_MODE_SOLID, 1.0 / ws)
+                } else {
+                    (HEAT_MODE_RAW, 0.0)
+                };
+                bufs.heat_owned_mode[k] = mode;
+                let cb = k * HEAT_SHARPEN_CLOSURE_STRIDE;
+                bufs.owned_closure_flat[cb] = mode;
+                bufs.owned_closure_flat[cb + 1] = scale;
+            }
+            bufs.forward_exchange_closure_internal(comm, HEAT_SHARPEN_CLOSURE_STRIDE);
+            bufs.heat_sharpen_mode_scale.clear();
+            bufs.heat_sharpen_mode_scale.extend_from_slice(
+                &bufs.routed_closure_flat[..n_routed * HEAT_SHARPEN_CLOSURE_STRIDE],
+            );
+        }
+
         // Pass 1: local weighted stencil gather of
         // (rho_g, vel_g[3], t_g, eps_g, cp_g, dT_g) over routed points only,
         // caching each touched cell's intrinsic gas temperature T_{g,c} in the
@@ -4494,6 +4747,18 @@ mod mpi_routing {
         bufs.heat_cell_temp.resize(n_total, 0.0);
 
         for (idx, p) in bufs.global_points.iter().enumerate() {
+            let (mode, scale) = if sharpen {
+                let cb = idx * HEAT_SHARPEN_CLOSURE_STRIDE;
+                (
+                    bufs.heat_sharpen_mode_scale[cb],
+                    bufs.heat_sharpen_mode_scale[cb + 1],
+                )
+            } else {
+                (HEAT_MODE_RAW, 0.0)
+            };
+            if mode == HEAT_MODE_SKIP {
+                continue;
+            }
             let t_s_p = bufs.heat_routed_ts[idx];
             let sx = global.axis_stencil(0, p.pos[0], cfg.wrap.periodic[0], cfg.kernel);
             let sy = global.axis_stencil(1, p.pos[1], cfg.wrap.periodic[1], cfg.kernel);
@@ -4519,6 +4784,22 @@ mod mpi_routing {
                         let w = wxy * wz;
                         let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
                         let eps = porosity.eps[c];
+                        let w = if sharpen {
+                            let w = sharpened_heat_weight(
+                                w,
+                                mode,
+                                scale,
+                                eps,
+                                phi_threshold,
+                                surface_only && bufs.heat_iface_mask[c] != 0,
+                            );
+                            if w == 0.0 {
+                                continue;
+                            }
+                            w
+                        } else {
+                            w
+                        };
                         let u_intr = state.u[c] * (1.0 / eps);
                         let prim = eos.cons_to_prim(&u_intr);
                         bufs.heat_cell_temp[c] = prim.t;
@@ -4562,6 +4843,17 @@ mod mpi_routing {
         let mut q_sum = 0.0f64;
         let mut q_comp = 0.0f64;
         for k in 0..bufs.local_count {
+            let cb = k * HEAT_CLOSURE_STRIDE;
+            if sharpen && bufs.heat_owned_mode[k] == HEAT_MODE_SKIP {
+                // Deep-interior solid point (surface-only exchange): conducts
+                // purely through the solid, as in serial.
+                out_heat.q_dot_solid.push(0.0);
+                out_heat.q_watts.push(0.0);
+                out_heat.h_solid.push(0.0);
+                out_heat.t_gas.push(bufs.global_solid_temps[k]);
+                bufs.owned_closure_flat[cb] = 0.0;
+                continue;
+            }
             let p = bufs.local_points[k];
             let b = k * HEAT_GATHER_STRIDE;
             let s = &bufs.owned_reduced_soa[b..b + HEAT_GATHER_STRIDE];
@@ -4589,7 +4881,6 @@ mod mpi_routing {
             out_heat.q_watts.push(q_w);
             out_heat.h_solid.push(h_solid);
             out_heat.t_gas.push(t_g);
-            let cb = k * HEAT_CLOSURE_STRIDE;
             bufs.owned_closure_flat[cb] = hv_w;
         }
 
@@ -4600,6 +4891,18 @@ mod mpi_routing {
         // Pass 5: scatter cell-local `-hv_w * (T_{g,c} - T_{s,p}) * w / V_c` and
         // `+hv_w * w / V_c` onto owned CFD cells.
         for idx in 0..n_routed {
+            let (mode, scale) = if sharpen {
+                let cb = idx * HEAT_SHARPEN_CLOSURE_STRIDE;
+                (
+                    bufs.heat_sharpen_mode_scale[cb],
+                    bufs.heat_sharpen_mode_scale[cb + 1],
+                )
+            } else {
+                (HEAT_MODE_RAW, 0.0)
+            };
+            if mode == HEAT_MODE_SKIP {
+                continue;
+            }
             let p = bufs.global_points[idx];
             let cb = idx * HEAT_CLOSURE_STRIDE;
             let hv_w = bufs.routed_closure_flat[cb];
@@ -4627,6 +4930,22 @@ mod mpi_routing {
                         let lk = gk - offset[2];
                         let w = wxy * wz;
                         let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
+                        let w = if sharpen {
+                            let w = sharpened_heat_weight(
+                                w,
+                                mode,
+                                scale,
+                                porosity.eps[c],
+                                phi_threshold,
+                                surface_only && bufs.heat_iface_mask[c] != 0,
+                            );
+                            if w == 0.0 {
+                                continue;
+                            }
+                            w
+                        } else {
+                            w
+                        };
                         let t_c = bufs.heat_cell_temp[c];
                         let inv_vc = 1.0 / mesh.cell_volume(c);
                         let q_cell_w = hv_w * (t_c - t_s);
@@ -4683,6 +5002,12 @@ mod mpi_routing {
 
     /// CFD sub-App `PreFlux` system (`feature = "mpi-routing"`): evaluate
     /// MPI-routed conservative LTNE interphase heat exchange on `RkStage::First`.
+    ///
+    /// Applies no interface sharpening, exactly like its serial twin
+    /// `compute_heat_exchange_system` (which calls the unsharpened
+    /// `compute_interphase_heat_exchange`). The sharpened all-stages pair is
+    /// `compute_heat_exchange_all_stages_system` /
+    /// `compute_heat_exchange_all_stages_mpi_system`.
     #[allow(clippy::too_many_arguments)]
     pub fn compute_heat_exchange_mpi_system(
         mesh: Res<UniformMesh>,
@@ -4822,7 +5147,8 @@ mod mpi_routing {
 pub use mpi_routing::{
     assemble_darcy_forchheimer_exchange_mpi_sharpened_with_dt,
     assemble_darcy_forchheimer_exchange_mpi_with_dt, compute_heat_exchange_mpi_system,
-    compute_interphase_heat_exchange_mpi, darcy_forchheimer_source_mpi_system,
+    compute_interphase_heat_exchange_mpi, compute_interphase_heat_exchange_mpi_with_config,
+    darcy_forchheimer_source_mpi_system,
     deposit_point_mass_energy_rates_mpi, deposit_point_mass_energy_sources_mpi,
     deposit_solid_fraction_mpi, interpolate_gas_to_points_mpi_into,
     record_drag_sharpening_mpi_system, sync_mpi_thermal_system, sync_unsynced_points_mpi_system,

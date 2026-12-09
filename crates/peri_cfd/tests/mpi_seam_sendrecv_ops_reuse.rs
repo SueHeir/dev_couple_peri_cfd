@@ -37,6 +37,14 @@
 //!    capacity for at least one op per halo link on every rank that has links,
 //!    and that capacity is unchanged by further pseudo-time steps (the batches
 //!    really go through the recycled store, and it does not regrow).
+//! 6. **Sharpened LTNE heat exchange**
+//!    (`compute_interphase_heat_exchange_mpi_with_config`) with
+//!    `InterfaceSharpeningConfig::DISABLED`, `IMPERMEABLE_DEFAULT` and
+//!    `CONJUGATE_IMPERMEABLE` on an oblique solid/gas interface: the point
+//!    re-sync, thermal sync and heat exchange (including the extra `W_s` /
+//!    `W_i` reduction, the `[mode, scale]` forward exchange and the
+//!    surface-only interface mask) make zero allocations after one warm-up
+//!    call, and repeated calls are bit-identical.
 //!
 //! Run with:
 //! `mpirun --oversubscribe -np 4 <test-bin> --nocapture`
@@ -374,6 +382,119 @@ fn run_seam_loop(
             &mut copies,
         )
     })
+}
+
+// ── 6. Sharpened LTNE heat exchange ─────────────────────────────────────────
+
+/// Oblique solid (`φ = 0.7`) / gas (`φ = 0.1`) interface crossing the rank cuts.
+fn heat_eps(c: [f64; 3]) -> f64 {
+    if c[0] + 0.3 * (c[1] - 0.4) + 0.1 * (c[2] - 0.2) < 0.53 {
+        0.3
+    } else {
+        0.9
+    }
+}
+
+/// Zero peri_cfd-side allocations per sharpened heat-exchange step after
+/// warm-up, for each `InterfaceSharpeningConfig` preset. Returns the number of
+/// points this rank sees with `h = 0` under surface-only exchange.
+fn run_heat_sharpening_loop(
+    comm: &MpiCommBackend,
+    counted: &StaticUncounted,
+    sub_mesh: &UniformMesh,
+    global: &GlobalUniformGrid,
+    local_points: &[PeriPoint],
+) -> usize {
+    let rank = comm.rank();
+    let size = comm.size();
+    let pcfg = PorosityConfig {
+        kernel: DepositionKernel::QuadraticBSpline,
+        wrap: BoundaryWrap::NONE,
+        eps_min: 1e-6,
+    };
+    let eos = IdealGas::air();
+    let corr = HeatTransferCorrelation::WakaoKaguei {
+        d_p: 1.0e-3,
+        mu_g: 1.85e-5,
+        k_g: 0.026,
+        pr: 0.71,
+    };
+    let n = sub_mesh.n_cells_total();
+    let mut por = PorosityField::default();
+    por.eps.resize(n, 1.0);
+    por.phi.resize(n, 0.0);
+    for c in 0..n {
+        let e = heat_eps(sub_mesh.cell_centroid(c));
+        por.eps[c] = e;
+        por.phi[c] = 1.0 - e;
+    }
+    let state = CfdState {
+        u: (0..n)
+            .map(|c| {
+                let x = sub_mesh.cell_centroid(c);
+                let t = 400.0 + 80.0 * x[0] + 30.0 * (3.0 * x[1]).sin();
+                let p = 101_325.0;
+                eos.prim_to_cons(&PrimVar::new(p / (eos.r_gas * t), 3.0, -1.0, 0.5, p, t))
+                    * por.eps[c]
+            })
+            .collect(),
+        u0: Vec::new(),
+        rhs: Vec::new(),
+    };
+    let th = PeriPointThermal {
+        point_indices: (0..local_points.len()).collect(),
+        temps: local_points
+            .iter()
+            .map(|p| 300.0 + 40.0 * p.pos[0] + (p.id % 7) as f64)
+            .collect(),
+    };
+
+    let mut bufs = MpiCouplingBuffers::default();
+    bufs.set_global_grid(global.clone());
+    bufs.configure_subdomain(sub_mesh, global, pcfg);
+    let mut heat = InterphaseHeatTransfer::default();
+    let mut src = CfdEnergySourceField::default();
+    let mut n_deep = 0usize;
+
+    for (name, sharp) in [
+        ("disabled", InterfaceSharpeningConfig::DISABLED),
+        ("impermeable", InterfaceSharpeningConfig::IMPERMEABLE_DEFAULT),
+        ("conjugate", InterfaceSharpeningConfig::CONJUGATE_IMPERMEABLE),
+    ] {
+        let step = |bufs: &mut MpiCouplingBuffers,
+                        heat: &mut InterphaseHeatTransfer,
+                        src: &mut CfdEnergySourceField| {
+            bufs.sync_points(counted, local_points);
+            bufs.sync_thermal(counted, &th);
+            compute_interphase_heat_exchange_mpi_with_config(
+                sub_mesh, global, &state, &por, &eos, pcfg, &corr, sharp, counted, bufs, heat,
+                src,
+            );
+        };
+        // Warm-up (sizes the sharpening columns and the interface mask).
+        step(&mut bufs, &mut heat, &mut src);
+        let q_first = heat.q_watts.clone();
+        let se_first = src.s_e.clone();
+        comm.barrier();
+        let mut n_alloc = 0usize;
+        for _ in 0..5 {
+            n_alloc += count_allocs(|| step(&mut bufs, &mut heat, &mut src));
+            assert_eq!(heat.q_watts, q_first, "[heat/{name}] rank {rank}: repeat differs");
+            assert_eq!(src.s_e, se_first, "[heat/{name}] rank {rank}: repeat differs");
+        }
+        assert_eq!(
+            n_alloc, 0,
+            "[heat/{name}] rank {rank}/{size}: sharpened heat exchange allocated {n_alloc} \
+             times in 5 warm steps"
+        );
+        let pair = (src.total_s_e_watts + heat.total_q_watts).abs()
+            / heat.total_q_watts.abs().max(1e-30);
+        assert!(pair < 1e-12, "[heat/{name}] rank {rank}/{size}: pair_err={pair:.3e}");
+        if name == "conjugate" {
+            n_deep = heat.h_solid.iter().filter(|h| **h == 0.0).count();
+        }
+    }
+    n_deep
 }
 
 // ── 2/3. Porous halo batch (euler_porous / viscous_porous pattern) ───────────
@@ -830,6 +951,12 @@ fn mpi_seam_and_porous_halo_sendrecv_ops_allocation_free_after_warmup() {
         qs_links = run_quasi_steady_halo(comm, &counted, &sub_mesh, stride);
     }
     let (wire_links, wire_cap) = run_quasi_steady_wiring(comm);
+    let heat_deep = run_heat_sharpening_loop(comm, &counted, &sub_mesh, &global, &local_rr);
+    let heat_deep_g = comm.all_reduce_sum_f64(heat_deep as f64);
+    assert!(
+        heat_deep_g >= 1.0,
+        "np={size}: surface-only heat fixture has no deep-interior solid point"
+    );
     let ranks_with_links = comm.all_reduce_sum_f64(if wire_links > 0 { 1.0 } else { 0.0 });
     if size > 1 {
         assert!(
@@ -853,6 +980,11 @@ fn mpi_seam_and_porous_halo_sendrecv_ops_allocation_free_after_warmup() {
              (halo_sendrecv_batch 5 calls x strides 1/3, rank0 links={qs_links}); \
              live advance rank0 links={wire_links} halo_ops capacity={wire_cap} \
              (stable over a second advance); ranks with links={ranks_with_links}"
+        );
+        println!(
+            "HEAT_SHARPEN_ALLOC np={size}: peri_cfd-side allocs after warm-up = 0 \
+             (sync_points+sync_thermal+heat exchange, 5 calls x DISABLED/IMPERMEABLE_DEFAULT/\
+             CONJUGATE_IMPERMEABLE); surface-only deep-interior points = {heat_deep_g}"
         );
         for (stride, (n_old, n_backend, n_links)) in &halo_report {
             println!(

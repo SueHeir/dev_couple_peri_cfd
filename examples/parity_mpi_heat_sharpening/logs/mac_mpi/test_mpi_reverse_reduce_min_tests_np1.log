@@ -1,0 +1,9 @@
+
+running 1 test
+REVERSE_MIN[trilinear_periodic] np=1 routed_rank0=384 neg_zero=100 pos_zero=284 allocs_after_warmup=0 hash=639679519148070
+REVERSE_MIN[bspline_walls] np=1 routed_rank0=384 neg_zero=288 pos_zero=96 allocs_after_warmup=0 hash=654512656741430
+REVERSE_MIN[rank0_owns_all] np=1 routed_rank0=384 neg_zero=288 pos_zero=96 allocs_after_warmup=0 hash=654512656741430
+test mpi_reverse_reduce_min_bit_exact_rank_invariance_and_no_alloc ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
