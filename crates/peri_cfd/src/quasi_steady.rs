@@ -83,7 +83,8 @@ use crate::deposit::{
 #[cfg(not(feature = "mpi-routing"))]
 use crate::drag::darcy_forchheimer_source_system;
 use crate::drag::{
-    DragConfig, DragPrecondLaw, InterphaseForceField, PointPermeability,
+    eval_cell_drag_mu, DragConfig, DragPrecondLaw, DragViscosity, InterphaseForceField,
+    PointPermeability,
 };
 use crate::euler_porous::IntrinsicLimiter;
 #[cfg(not(feature = "mpi-routing"))]
@@ -1399,6 +1400,7 @@ pub fn precond_cfl_system<M: FvMesh>(
     reg: Res<FieldRegistry>,
     eos: Option<Res<EosResource>>,
     drag_cfg: Option<Res<DragConfig>>,
+    drag_visc: Option<Res<DragViscosity>>,
     drag_law: Option<Res<DragPrecondLaw>>,
     forces: Option<Res<InterphaseForceField>>,
     mut solver: ResMut<SolverState>,
@@ -1434,7 +1436,8 @@ pub fn precond_cfl_system<M: FvMesh>(
         })
         .max(1e-3);
 
-    let mu = drag_cfg.as_deref().map_or(0.0, |dc| dc.viscosity.max(0.0));
+    let mu_const = drag_cfg.as_deref().map_or(0.0, |dc| dc.viscosity.max(0.0));
+    let visc_law = drag_visc.as_deref().map(|v| v.0);
     let phi_min = drag_cfg.as_deref().map_or(1e-6, |dc| dc.phi_min);
     let deposited_forces = forces
         .as_deref()
@@ -1554,6 +1557,7 @@ pub fn precond_cfl_system<M: FvMesh>(
         let c_snd = eos.sound_speed(&u_intr).max(1e-12);
 
         let beta_sq = if ws.darcy_peclet_cutoff {
+            let mu_c = eval_cell_drag_mu(visc_law, mu_const, eos, state.u[c], eps).max(0.0);
             let inv_h_max = bufs.inv_hx[c].max(bufs.inv_hy[c]).max(bufs.inv_hz[c]);
             let h_c = if inv_h_max > 0.0 {
                 1.0 / inv_h_max
@@ -1564,11 +1568,11 @@ pub fn precond_cfl_system<M: FvMesh>(
                 let g = f_res.deposited_gamma_cell_tensor(c);
                 g[0].max(g[1]).max(g[2]).max(0.0)
             } else if let Some(law) = fallback_law {
-                if 1.0 - eps > phi_min && mu > 0.0 {
+                if 1.0 - eps > phi_min && mu_c > 0.0 {
                     let g = law.0.beta_df_tangent_tensor_global(
                         eps,
                         u_intr.rho,
-                        mu,
+                        mu_c,
                         [ux, uy, uz],
                     );
                     g[0].max(g[1]).max(g[2]).max(0.0)
@@ -1584,7 +1588,7 @@ pub fn precond_cfl_system<M: FvMesh>(
                 u_intr.rho,
                 eps,
                 h_c,
-                mu,
+                mu_c,
                 gamma_c,
                 &ws,
             );
@@ -1911,6 +1915,7 @@ pub fn darcy_pressure_smoother_pre_update_system<M: StructuredMesh>(
     eos: Option<Res<EosResource>>,
     solver: Res<SolverState>,
     drag_cfg: Option<Res<DragConfig>>,
+    drag_visc: Option<Res<DragViscosity>>,
     drag_law: Option<Res<DragPrecondLaw>>,
     forces: Option<Res<InterphaseForceField>>,
     mut bufs: ResMut<QuasiSteadySoaBuffers>,
@@ -1953,7 +1958,8 @@ pub fn darcy_pressure_smoother_pre_update_system<M: StructuredMesh>(
     let cfl_diff = ws.darcy_pressure_smoother_cfl;
     let eta_max = ws.darcy_pressure_smoother_max_eta.max(1.0);
 
-    let mu = drag_cfg.as_deref().map_or(0.0, |dc| dc.viscosity.max(0.0));
+    let mu_const = drag_cfg.as_deref().map_or(0.0, |dc| dc.viscosity.max(0.0));
+    let visc_law = drag_visc.as_deref().map(|v| v.0);
     let phi_min = drag_cfg.as_deref().map_or(1e-6, |dc| dc.phi_min);
     let deposited_forces = forces
         .as_deref()
@@ -2013,11 +2019,12 @@ pub fn darcy_pressure_smoother_pre_update_system<M: StructuredMesh>(
             let g = f_res.deposited_gamma_cell_tensor(c);
             [g[0].max(0.0), g[1].max(0.0), g[2].max(0.0)]
         } else if let Some(law) = fallback_law {
-            if 1.0 - eps > phi_min && mu > 0.0 {
+            let mu_c = eval_cell_drag_mu(visc_law, mu_const, eos_ref, state.u[c], eps).max(0.0);
+            if 1.0 - eps > phi_min && mu_c > 0.0 {
                 let g = law.0.beta_df_tangent_tensor_global(
                     eps,
                     u_intr.rho,
-                    mu,
+                    mu_c,
                     [ux, uy, uz],
                 );
                 [g[0].max(0.0), g[1].max(0.0), g[2].max(0.0)]
@@ -4240,7 +4247,13 @@ pub fn couple_peri_cfd_momentum_quasi_steady(
         cfd.add_update_system(darcy_forchheimer_source_mpi_system, MeshScheduleSet::PostFlux);
     }
     #[cfg(not(feature = "mpi-routing"))]
-    cfd.add_update_system(darcy_forchheimer_source_system, MeshScheduleSet::PostFlux);
+    {
+        cfd.add_update_system(
+            crate::drag::record_drag_viscosity_system,
+            MeshScheduleSet::PreFlux,
+        );
+        cfd.add_update_system(darcy_forchheimer_source_system, MeshScheduleSet::PostFlux);
+    }
     cfd.add_update_system(interpolate_gas_system, MeshScheduleSet::Output);
 
     // Note: do not call `peri.prepare()` / `cfd.prepare()` before

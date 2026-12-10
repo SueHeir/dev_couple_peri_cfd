@@ -646,7 +646,13 @@ pub fn couple_peri_cfd_momentum(
         cfd.add_update_system(darcy_forchheimer_source_mpi_system, MeshScheduleSet::PostFlux);
     }
     #[cfg(not(feature = "mpi-routing"))]
-    cfd.add_update_system(darcy_forchheimer_source_system, MeshScheduleSet::PostFlux);
+    {
+        cfd.add_update_system(
+            crate::drag::record_drag_viscosity_system,
+            MeshScheduleSet::PreFlux,
+        );
+        cfd.add_update_system(darcy_forchheimer_source_system, MeshScheduleSet::PostFlux);
+    }
     cfd.add_update_system(interpolate_gas_system, MeshScheduleSet::Output);
 
     // Note: do not call `peri.prepare()` / `cfd.prepare()` before
@@ -708,7 +714,7 @@ fn _vec3_shared(_: Vec3) {}
 mod mpi_routing {
     use std::ops::Range;
 
-    use cfd_eos::{Eos, EosResource};
+    use cfd_eos::{Eos, EosResource, Viscosity};
     use cfd_solver::{RkStage, SolverState};
     use cfd_state::CfdState;
     use field_core::{FieldRegistry, FvMesh, StructuredMesh, UniformMesh};
@@ -722,11 +728,11 @@ mod mpi_routing {
         PorosityConfig, PorosityField,
     };
     use crate::drag::{
-        anisotropic_beta_sec, anisotropic_forchheimer_b,
+        anisotropic_beta_sec, anisotropic_forchheimer_b, eval_cell_drag_mu,
         point_implicit_darcy_forchheimer_at_pressure, safe_predictor_mass_and_vel, solve_spd_3x3,
         sym3_matvec, AnisotropicPermeability, DragConfig, DragExchangeTotals, DragIntegration,
-        DragScratchBuffers, InterphaseForceField, KlinkenbergSlip, PermeabilityLaw, PointForce,
-        PointPermeability, PrincipalRotation,
+        DragScratchBuffers, DragViscosity, InterphaseForceField, KlinkenbergSlip, PermeabilityLaw,
+        PointForce, PointPermeability, PrincipalRotation,
     };
     use crate::heat::{
         ltne_deposition_cap, ltne_deposition_fill_terms, ltne_deposition_mu,
@@ -746,8 +752,8 @@ mod mpi_routing {
     const GAS_STATE_STRIDE: usize = 10;
 
     /// Stride (number of `f64`s) for flat SoA reduction of drag gather state:
-    /// `[rho, u, v, w, eps, gp_x, gp_y, gp_z, m_g_pred, u_pred_x, u_pred_y, u_pred_z, p_gas]`.
-    const DRAG_GATHER_STRIDE: usize = 13;
+    /// `[rho, u, v, w, eps, gp_x, gp_y, gp_z, m_g_pred, u_pred_x, u_pred_y, u_pred_z, p_gas, t_gas]`.
+    const DRAG_GATHER_STRIDE: usize = 14;
 
     /// Stride (number of `f64`s) for forward scatter of drag closure results:
     /// `[f_drag_x, f_drag_y, f_drag_z, drag_work]`.
@@ -1447,6 +1453,8 @@ mod mpi_routing {
         /// Darcy–Forchheimer drag by [`record_drag_sharpening_mpi_system`]
         /// (`0.0` = sharpening disabled, the default).
         pub(crate) drag_phi_threshold: f64,
+        /// Optional [`Viscosity`] recorded by [`record_drag_sharpening_mpi_system`].
+        pub(crate) drag_viscosity_law: Option<Viscosity>,
         /// Per routed point, the reciprocal of the globally reduced
         /// solid-dominated stencil weight `1 / W_s,p` used by sharpened drag
         /// stencils, or `0.0` when the point's stencil touches no
@@ -2673,6 +2681,42 @@ mod mpi_routing {
         bufs: &mut MpiCouplingBuffers,
         out_forces: &mut Vec<PointForce>,
     ) -> DragExchangeTotals {
+        assemble_darcy_forchheimer_exchange_mpi_sharpened_with_viscosity(
+            mesh,
+            global,
+            state,
+            porosity,
+            eos,
+            permeability,
+            porosity_cfg,
+            drag_cfg,
+            None,
+            dt,
+            phi_threshold,
+            comm,
+            bufs,
+            out_forces,
+        )
+    }
+
+    /// MPI-routed Darcy–Forchheimer exchange with optional sharpening and temperature-dependent [`Viscosity`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn assemble_darcy_forchheimer_exchange_mpi_sharpened_with_viscosity(
+        mesh: &UniformMesh,
+        global: &GlobalUniformGrid,
+        state: &mut CfdState,
+        porosity: &PorosityField,
+        eos: &dyn Eos,
+        permeability: &PointPermeability,
+        porosity_cfg: PorosityConfig,
+        drag_cfg: DragConfig,
+        viscosity_law: Option<Viscosity>,
+        dt: f64,
+        phi_threshold: f64,
+        comm: &dyn CommBackend,
+        bufs: &mut MpiCouplingBuffers,
+        out_forces: &mut Vec<PointForce>,
+    ) -> DragExchangeTotals {
         bufs.ensure_routing_matches(mesh, global, porosity_cfg, comm);
 
         let local_dims = mesh.dims();
@@ -2790,6 +2834,7 @@ mod mpi_routing {
                         acc[6] += w * gp[1];
                         acc[7] += w * gp[2];
                         acc[12] += w * prim.p;
+                        acc[13] += w * prim.t;
 
                         if use_point_implicit {
                             let (m_pred_c, u_pred_c) =
@@ -2937,13 +2982,20 @@ mod mpi_routing {
                             } else {
                                 f64::INFINITY
                             };
+                            let mu_c = eval_cell_drag_mu(
+                                viscosity_law,
+                                drag_cfg.viscosity,
+                                eos,
+                                state.u[c],
+                                ec,
+                            );
                             let beta_sym = eval_packed_beta_df_tensor_global(
                                 packed,
                                 &permeability.default_law,
                                 ec,
                                 rho_c,
                                 p_c,
-                                drag_cfg.viscosity,
+                                mu_c,
                                 [ux, uy, uz],
                             );
                             let factor = w * (v_bulk / mesh.cell_volume(c));
@@ -3034,13 +3086,20 @@ mod mpi_routing {
                             } else {
                                 f64::INFINITY
                             };
+                            let mu_c = eval_cell_drag_mu(
+                                viscosity_law,
+                                drag_cfg.viscosity,
+                                eos,
+                                state.u[c],
+                                ec,
+                            );
                             let beta_sym = eval_packed_beta_df_tensor_global(
                                 packed,
                                 &permeability.default_law,
                                 ec,
                                 rho_c,
                                 p_c,
-                                drag_cfg.viscosity,
+                                mu_c,
                                 [ux, uy, uz],
                             );
                             let w_vb = w * v_bulk;
@@ -3142,6 +3201,7 @@ mod mpi_routing {
                 permeability,
                 porosity_cfg,
                 drag_cfg,
+                viscosity_law,
                 dt,
                 comm,
                 bufs,
@@ -3167,6 +3227,8 @@ mod mpi_routing {
             let eps = s[4];
             let grad_p = [s[5], s[6], s[7]];
             let p_gas = s[12];
+            let t_gas = s[13];
+            let mu_p = drag_cfg.mu_at(viscosity_law, t_gas);
 
             let law = bufs.law_ref_for_local(k, permeability);
             let phi_p = (1.0 - eps).max(drag_cfg.phi_min);
@@ -3180,7 +3242,7 @@ mod mpi_routing {
                     eps,
                     rho,
                     p_gas,
-                    drag_cfg.viscosity,
+                    mu_p,
                     m_g_pred,
                     u_rel_pred,
                     dt,
@@ -3191,12 +3253,10 @@ mod mpi_routing {
                     v_bulk * pi.force_density[2],
                 ]
             } else if law.has_rotation() {
-                let fd =
-                    law.drag_force_density_at_pressure(eps, rho, p_gas, drag_cfg.viscosity, u_rel);
+                let fd = law.drag_force_density_at_pressure(eps, rho, p_gas, mu_p, u_rel);
                 [v_bulk * fd[0], v_bulk * fd[1], v_bulk * fd[2]]
             } else {
-                let beta =
-                    law.beta_df_tensor_at_pressure(eps, rho, p_gas, drag_cfg.viscosity, u_rel);
+                let beta = law.beta_df_tensor_at_pressure(eps, rho, p_gas, mu_p, u_rel);
                 [
                     v_bulk * beta[0] * u_rel[0],
                     v_bulk * beta[1] * u_rel[1],
@@ -3207,7 +3267,7 @@ mod mpi_routing {
                 eps,
                 rho,
                 p_gas,
-                drag_cfg.viscosity,
+                mu_p,
                 u_rel,
             );
 
@@ -3602,6 +3662,7 @@ mod mpi_routing {
         permeability: &PointPermeability,
         porosity_cfg: PorosityConfig,
         drag_cfg: DragConfig,
+        viscosity_law: Option<Viscosity>,
         dt: f64,
         comm: &dyn CommBackend,
         bufs: &mut MpiCouplingBuffers,
@@ -3690,6 +3751,8 @@ mod mpi_routing {
             let m_g_pred = s[8];
             let u_rel_pred = [s[9] - p.vel[0], s[10] - p.vel[1], s[11] - p.vel[2]];
             let p_gas = s[12];
+            let t_gas = s[13];
+            let mu_p = drag_cfg.mu_at(viscosity_law, t_gas);
 
             let law = bufs.law_ref_for_local(k, permeability);
             let phi_p = (1.0 - eps).max(drag_cfg.phi_min);
@@ -3697,7 +3760,7 @@ mod mpi_routing {
             let eps_c = eps.clamp(1e-6, 1.0);
             let (inv_k, beta_f) = law.inv_k_and_beta_f_tensor_at_pressure(eps_c, p_gas);
             let eps2 = eps_c * eps_c;
-            let d_scale = v_bulk * eps2 * drag_cfg.viscosity;
+            let d_scale = v_bulk * eps2 * mu_p;
             let i_scale = v_bulk * eps2 * eps_c * rho;
             let bd = [d_scale * inv_k[0], d_scale * inv_k[1], d_scale * inv_k[2]];
             let bi = [i_scale * beta_f[0], i_scale * beta_f[1], i_scale * beta_f[2]];
@@ -3741,7 +3804,7 @@ mod mpi_routing {
                 eps,
                 rho,
                 p_gas,
-                drag_cfg.viscosity,
+                mu_p,
                 m_g_pred,
                 u_rel_pred,
                 dt,
@@ -4375,9 +4438,11 @@ mod mpi_routing {
     /// registers this system.
     pub fn record_drag_sharpening_mpi_system(
         sharpening: Option<Res<InterfaceSharpeningConfig>>,
+        drag_visc: Option<Res<DragViscosity>>,
         mut mpi_bufs: ResMut<MpiCouplingBuffers>,
     ) {
         mpi_bufs.drag_phi_threshold = sharpening.map_or(0.0, |s| s.phi_threshold);
+        mpi_bufs.drag_viscosity_law = drag_visc.as_deref().map(|v| v.0);
     }
 
     /// `PostFlux` system (`feature = "mpi-routing"`): MPI-routed
@@ -4411,7 +4476,8 @@ mod mpi_routing {
         // without allocating.
         let mut stage_forces = std::mem::take(&mut mpi_bufs.stage_forces_scratch);
         let phi_threshold = mpi_bufs.drag_phi_threshold;
-        let totals = assemble_darcy_forchheimer_exchange_mpi_sharpened_with_dt(
+        let visc_law = mpi_bufs.drag_viscosity_law;
+        let totals = assemble_darcy_forchheimer_exchange_mpi_sharpened_with_viscosity(
             &mesh,
             &global,
             &mut state,
@@ -4420,6 +4486,7 @@ mod mpi_routing {
             &permeability,
             *porosity_cfg,
             *drag_cfg,
+            visc_law,
             solver.dt,
             phi_threshold,
             comm.0.as_ref(),
@@ -5377,6 +5444,7 @@ mod mpi_routing {
 #[cfg(feature = "mpi-routing")]
 pub use mpi_routing::{
     assemble_darcy_forchheimer_exchange_mpi_sharpened_with_dt,
+    assemble_darcy_forchheimer_exchange_mpi_sharpened_with_viscosity,
     assemble_darcy_forchheimer_exchange_mpi_with_dt, compute_heat_exchange_mpi_system,
     compute_interphase_heat_exchange_mpi, compute_interphase_heat_exchange_mpi_with_config,
     darcy_forchheimer_source_mpi_system,

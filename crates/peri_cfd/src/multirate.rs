@@ -1073,7 +1073,13 @@ pub fn couple_peri_cfd_multirate(
             );
         }
         #[cfg(not(feature = "mpi-routing"))]
-        cfd.add_update_system(darcy_forchheimer_source_system, MeshScheduleSet::PostFlux);
+        {
+            cfd.add_update_system(
+                crate::drag::record_drag_viscosity_system,
+                MeshScheduleSet::PreFlux,
+            );
+            cfd.add_update_system(darcy_forchheimer_source_system, MeshScheduleSet::PostFlux);
+        }
     }
 
     if let Some(correlation) = spec.heat {

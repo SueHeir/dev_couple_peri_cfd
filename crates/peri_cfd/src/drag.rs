@@ -53,7 +53,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use cfd_boundary::BoundaryCondition;
-use cfd_eos::{Eos, EosResource};
+use cfd_eos::{Eos, EosResource, Viscosity};
 use cfd_solver::{RkStage, SolverState};
 use cfd_state::{CfdState, ConsVar, PrimVar};
 use field_core::{BoundarySide, FieldRegistry, FvMesh, MeshScheduleSet, StructuredMesh, UniformMesh, Vec3};
@@ -2517,6 +2517,78 @@ impl Default for DragConfig {
     }
 }
 
+impl DragConfig {
+    /// Evaluate gas dynamic viscosity `μ(T_g)` [Pa·s] from `law`, or fall back to `self.viscosity`.
+    #[inline]
+    pub fn mu_at(&self, law: Option<Viscosity>, t_g: f64) -> f64 {
+        match law {
+            Some(v) => v.mu(t_g.max(1.0)),
+            None => self.viscosity,
+        }
+    }
+
+    /// Constant [`Viscosity`] corresponding to `self.viscosity`.
+    #[inline]
+    pub const fn viscosity_law(&self) -> Viscosity {
+        Viscosity::Constant(self.viscosity)
+    }
+}
+
+/// Optional ECS resource specifying temperature-dependent gas viscosity `μ(T_g)` for Darcy–Forchheimer drag.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DragViscosity(pub Viscosity);
+
+impl DragViscosity {
+    /// Wrap a [`Viscosity`] law for Darcy–Forchheimer drag.
+    #[inline]
+    pub const fn new(viscosity: Viscosity) -> Self {
+        Self(viscosity)
+    }
+
+    /// Standard air Sutherland viscosity `μ(T)`.
+    #[inline]
+    pub const fn sutherland() -> Self {
+        Self(Viscosity::Sutherland)
+    }
+
+    /// Fixed dynamic viscosity `μ` [Pa·s].
+    #[inline]
+    pub const fn constant(mu: f64) -> Self {
+        Self(Viscosity::Constant(mu))
+    }
+
+    /// Evaluate `μ(max(T_g, 1 K))` [Pa·s].
+    #[inline]
+    pub fn mu(&self, t_g: f64) -> f64 {
+        self.0.mu(t_g.max(1.0))
+    }
+}
+
+impl From<Viscosity> for DragViscosity {
+    #[inline]
+    fn from(v: Viscosity) -> Self {
+        Self(v)
+    }
+}
+
+#[inline]
+pub(crate) fn eval_cell_drag_mu(
+    visc: Option<Viscosity>,
+    const_mu: f64,
+    eos: &dyn Eos,
+    u_c: ConsVar,
+    ec: f64,
+) -> f64 {
+    match visc {
+        Some(Viscosity::Sutherland) => {
+            let prim = eos.cons_to_prim(&(u_c * (1.0 / ec)));
+            Viscosity::Sutherland.mu(prim.t.max(1.0))
+        }
+        Some(Viscosity::Constant(mu)) => mu,
+        None => const_mu,
+    }
+}
+
 /// Pressure-aware variant of [`point_implicit_darcy_forchheimer`] for
 /// [`PermeabilityLaw::Klinkenberg`] laws. Reduces identically to
 /// [`point_implicit_darcy_forchheimer`] when the law has no pressure dependence.
@@ -2925,6 +2997,8 @@ pub struct InterphaseForceField {
     pub total_pd_pgrad_force: Vec3,
     /// Reusable flat SoA scratch buffers for allocation-free drag assembly.
     pub(crate) scratch: DragScratchBuffers,
+    /// Optional temperature-dependent viscosity law recorded by [`record_drag_viscosity_system`].
+    pub(crate) drag_viscosity_law: Option<Viscosity>,
 }
 
 impl InterphaseForceField {
@@ -3432,6 +3506,77 @@ pub fn assemble_darcy_forchheimer_exchange_global_sharpened(
         permeability,
         porosity_cfg,
         drag_cfg,
+        None,
+        dt,
+        phi_threshold,
+        false,
+        &mut scratch,
+        out_forces,
+    )
+}
+
+/// Evaluate Darcy–Forchheimer drag + `-V_p ∇p` with an optional temperature-dependent [`Viscosity`] law.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_darcy_forchheimer_exchange_with_viscosity(
+    mesh: &UniformMesh,
+    state: &mut CfdState,
+    porosity: &PorosityField,
+    eos: &dyn Eos,
+    points: &[PeriPoint],
+    permeability: &PointPermeability,
+    porosity_cfg: PorosityConfig,
+    drag_cfg: DragConfig,
+    viscosity_law: Option<Viscosity>,
+    dt: f64,
+    out_forces: &mut Vec<PointForce>,
+) -> DragExchangeTotals {
+    let global = GlobalUniformGrid::from_serial_mesh(mesh);
+    assemble_darcy_forchheimer_exchange_global_sharpened_with_viscosity(
+        mesh,
+        &global,
+        state,
+        porosity,
+        eos,
+        points,
+        permeability,
+        porosity_cfg,
+        drag_cfg,
+        viscosity_law,
+        dt,
+        0.0,
+        out_forces,
+    )
+}
+
+/// Evaluate sharpened Darcy–Forchheimer drag + `-V_p ∇p` on a global grid with an optional [`Viscosity`] law.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_darcy_forchheimer_exchange_global_sharpened_with_viscosity(
+    mesh: &UniformMesh,
+    global: &GlobalUniformGrid,
+    state: &mut CfdState,
+    porosity: &PorosityField,
+    eos: &dyn Eos,
+    points: &[PeriPoint],
+    permeability: &PointPermeability,
+    porosity_cfg: PorosityConfig,
+    drag_cfg: DragConfig,
+    viscosity_law: Option<Viscosity>,
+    dt: f64,
+    phi_threshold: f64,
+    out_forces: &mut Vec<PointForce>,
+) -> DragExchangeTotals {
+    let mut scratch = DragScratchBuffers::default();
+    assemble_darcy_forchheimer_exchange_inner(
+        mesh,
+        global,
+        state,
+        porosity,
+        eos,
+        points,
+        permeability,
+        porosity_cfg,
+        drag_cfg,
+        viscosity_law,
         dt,
         phi_threshold,
         false,
@@ -3469,6 +3614,44 @@ pub fn assemble_darcy_forchheimer_exchange_global_sharpened_with_scratch(
         permeability,
         porosity_cfg,
         drag_cfg,
+        None,
+        dt,
+        phi_threshold,
+        true,
+        scratch,
+        out_forces,
+    )
+}
+
+/// Allocation-free variant of [`assemble_darcy_forchheimer_exchange_global_sharpened_with_viscosity`].
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_darcy_forchheimer_exchange_global_sharpened_with_viscosity_and_scratch(
+    mesh: &UniformMesh,
+    global: &GlobalUniformGrid,
+    state: &mut CfdState,
+    porosity: &PorosityField,
+    eos: &dyn Eos,
+    points: &[PeriPoint],
+    permeability: &PointPermeability,
+    porosity_cfg: PorosityConfig,
+    drag_cfg: DragConfig,
+    viscosity_law: Option<Viscosity>,
+    dt: f64,
+    phi_threshold: f64,
+    scratch: &mut DragScratchBuffers,
+    out_forces: &mut Vec<PointForce>,
+) -> DragExchangeTotals {
+    assemble_darcy_forchheimer_exchange_inner(
+        mesh,
+        global,
+        state,
+        porosity,
+        eos,
+        points,
+        permeability,
+        porosity_cfg,
+        drag_cfg,
+        viscosity_law,
         dt,
         phi_threshold,
         true,
@@ -3488,6 +3671,7 @@ fn assemble_darcy_forchheimer_exchange_inner(
     permeability: &PointPermeability,
     porosity_cfg: PorosityConfig,
     drag_cfg: DragConfig,
+    viscosity_law: Option<Viscosity>,
     dt: f64,
     phi_threshold: f64,
     populate_gamma_cell: bool,
@@ -3518,6 +3702,7 @@ fn assemble_darcy_forchheimer_exchange_inner(
             permeability,
             porosity_cfg,
             drag_cfg,
+            viscosity_law,
             dt,
             scratch,
             out_forces,
@@ -3602,17 +3787,18 @@ fn assemble_darcy_forchheimer_exchange_inner(
                     let ux = u_pred_c[0] - p.vel[0];
                     let uy = u_pred_c[1] - p.vel[1];
                     let uz = u_pred_c[2] - p.vel[2];
+                    let mu_c = eval_cell_drag_mu(viscosity_law, drag_cfg.viscosity, eos, state.u[c], ec);
                     let beta_sym = if law.has_pressure_dependence() {
                         let p_c = eos.pressure(&(state.u[c] * (1.0 / ec)));
                         law.beta_df_tensor_global_at_pressure(
                             ec,
                             rho_c,
                             p_c,
-                            drag_cfg.viscosity,
+                            mu_c,
                             [ux, uy, uz],
                         )
                     } else {
-                        law.beta_df_tensor_global(ec, rho_c, drag_cfg.viscosity, [ux, uy, uz])
+                        law.beta_df_tensor_global(ec, rho_c, mu_c, [ux, uy, uz])
                     };
                     let factor = w * (v_bulk / mesh.cell_volume(c));
                     scratch.gamma_cell[c] += factor * beta_sym[0];
@@ -3688,6 +3874,7 @@ fn assemble_darcy_forchheimer_exchange_inner(
         // 1. Gather intrinsic gas state and pressure gradient using adjoint weights.
         let mut rho = 0.0;
         let mut p_gas = 0.0;
+        let mut t_gas = 0.0;
         let mut u_g = [0.0; 3];
         let mut m_g_pred = 0.0;
         let mut u_g_pred = [0.0; 3];
@@ -3707,6 +3894,7 @@ fn assemble_darcy_forchheimer_exchange_inner(
 
             rho += w * prim.rho;
             p_gas += w * prim.p;
+            t_gas += w * prim.t;
             u_g[0] += w * prim.u;
             u_g[1] += w * prim.v;
             u_g[2] += w * prim.w;
@@ -3760,17 +3948,18 @@ fn assemble_darcy_forchheimer_exchange_inner(
                 let ux = u_pred_c[0] - p.vel[0];
                 let uy = u_pred_c[1] - p.vel[1];
                 let uz = u_pred_c[2] - p.vel[2];
+                let mu_c = eval_cell_drag_mu(viscosity_law, drag_cfg.viscosity, eos, state.u[c], ec);
                 let beta_sym = if law.has_pressure_dependence() {
                     let p_c = eos.pressure(&(state.u[c] * (1.0 / ec)));
                     law.beta_df_tensor_global_at_pressure(
                         ec,
                         rho_c,
                         p_c,
-                        drag_cfg.viscosity,
+                        mu_c,
                         [ux, uy, uz],
                     )
                 } else {
-                    law.beta_df_tensor_global(ec, rho_c, drag_cfg.viscosity, [ux, uy, uz])
+                    law.beta_df_tensor_global(ec, rho_c, mu_c, [ux, uy, uz])
                 };
                 let w_vb = w * v_bulk;
                 let dt_inv_m = dt * inv_m;
@@ -3801,6 +3990,7 @@ fn assemble_darcy_forchheimer_exchange_inner(
             }
             f_sum
         } else {
+            let mu_p = drag_cfg.mu_at(viscosity_law, t_gas);
             let f_drag = if use_point_implicit {
                 let u_rel_pred = [
                     u_g_pred[0] - p.vel[0],
@@ -3812,7 +4002,7 @@ fn assemble_darcy_forchheimer_exchange_inner(
                     eps,
                     rho,
                     p_gas,
-                    drag_cfg.viscosity,
+                    mu_p,
                     m_g_pred,
                     u_rel_pred,
                     dt,
@@ -3829,7 +4019,7 @@ fn assemble_darcy_forchheimer_exchange_inner(
                         eps,
                         rho,
                         p_gas,
-                        drag_cfg.viscosity,
+                        mu_p,
                         u_rel,
                     );
                     [v_bulk * fd[0], v_bulk * fd[1], v_bulk * fd[2]]
@@ -3838,7 +4028,7 @@ fn assemble_darcy_forchheimer_exchange_inner(
                         eps,
                         rho,
                         p_gas,
-                        drag_cfg.viscosity,
+                        mu_p,
                         u_rel,
                     );
                     [
@@ -3864,7 +4054,7 @@ fn assemble_darcy_forchheimer_exchange_inner(
                     eps,
                     rho,
                     p_gas,
-                    drag_cfg.viscosity,
+                    mu_p,
                     u_rel_tan,
                 )
             } else {
@@ -4129,6 +4319,7 @@ fn assemble_coupled_point_implicit_drag(
     permeability: &PointPermeability,
     porosity_cfg: PorosityConfig,
     drag_cfg: DragConfig,
+    viscosity_law: Option<Viscosity>,
     dt: f64,
     scratch: &mut DragScratchBuffers,
     out_forces: &mut Vec<PointForce>,
@@ -4172,6 +4363,7 @@ fn assemble_coupled_point_implicit_drag(
         let s_start = scratch.stencil_cells.len();
         let mut rho = 0.0;
         let mut p_gas = 0.0;
+        let mut t_gas = 0.0;
         let mut eps = 0.0;
         let mut grad_p = [0.0; 3];
         let mut m_g_pred = 0.0;
@@ -4212,6 +4404,7 @@ fn assemble_coupled_point_implicit_drag(
 
                     rho += w * prim.rho;
                     p_gas += w * prim.p;
+                    t_gas += w * prim.t;
                     eps += w * ec;
                     grad_p[0] += w * gp[0];
                     grad_p[1] += w * gp[1];
@@ -4252,7 +4445,8 @@ fn assemble_coupled_point_implicit_drag(
         let eps_c = eps.clamp(1e-6, 1.0);
         let (inv_k, beta_f) = law.inv_k_and_beta_f_tensor_at_pressure(eps_c, p_gas);
         let eps2 = eps_c * eps_c;
-        let d_scale = v_bulk * eps2 * drag_cfg.viscosity;
+        let mu_p = drag_cfg.mu_at(viscosity_law, t_gas);
+        let d_scale = v_bulk * eps2 * mu_p;
         let i_scale = v_bulk * eps2 * eps_c * rho;
         let bd = [d_scale * inv_k[0], d_scale * inv_k[1], d_scale * inv_k[2]];
         let bi = [i_scale * beta_f[0], i_scale * beta_f[1], i_scale * beta_f[2]];
@@ -4295,7 +4489,7 @@ fn assemble_coupled_point_implicit_drag(
             eps,
             rho,
             p_gas,
-            drag_cfg.viscosity,
+            mu_p,
             m_g_pred,
             u_rel_pred,
             dt,
@@ -4731,6 +4925,14 @@ fn assemble_coupled_point_implicit_drag(
     totals
 }
 
+/// `PreFlux` system recording [`DragViscosity`] onto [`InterphaseForceField`] for [`darcy_forchheimer_source_system`].
+pub fn record_drag_viscosity_system(
+    drag_visc: Option<Res<DragViscosity>>,
+    mut forces: ResMut<InterphaseForceField>,
+) {
+    forces.drag_viscosity_law = drag_visc.as_deref().map(|v| v.0);
+}
+
 /// `PostFlux` system: apply Darcy–Forchheimer momentum sink (and optional drag
 /// work) to `CfdState.rhs`, and accumulate stage-weighted interphase forces for
 /// export to the PD sub-App.
@@ -4751,9 +4953,10 @@ pub fn darcy_forchheimer_source_system(
     let por = reg.expect::<PorosityField>("PorosityField not registered");
     let global = GlobalUniformGrid::from_serial_mesh(&mesh);
     let phi_th = sharpening.map_or(0.0, |s| s.phi_threshold);
+    let visc_law = forces.drag_viscosity_law;
 
     let mut stage_forces = std::mem::take(&mut forces.scratch.stage_forces);
-    let totals = assemble_darcy_forchheimer_exchange_global_sharpened_with_scratch(
+    let totals = assemble_darcy_forchheimer_exchange_global_sharpened_with_viscosity_and_scratch(
         &mesh,
         &global,
         &mut state,
@@ -4763,6 +4966,7 @@ pub fn darcy_forchheimer_source_system(
         &permeability,
         *porosity_cfg,
         *drag_cfg,
+        visc_law,
         solver.dt,
         phi_th,
         &mut forces.scratch,
@@ -4796,6 +5000,8 @@ pub struct DarcyForchheimerPlugin {
     pub config: DragConfig,
     /// Per-point permeability law storage.
     pub permeability: PointPermeability,
+    /// Optional temperature-dependent viscosity law [`Viscosity`] registered as [`DragViscosity`].
+    pub viscosity_law: Option<Viscosity>,
 }
 
 impl DarcyForchheimerPlugin {
@@ -4804,6 +5010,7 @@ impl DarcyForchheimerPlugin {
         Self {
             config,
             permeability: PointPermeability::uniform(law),
+            viscosity_law: None,
         }
     }
 
@@ -4812,15 +5019,27 @@ impl DarcyForchheimerPlugin {
         Self {
             config,
             permeability: PointPermeability::per_point(laws),
+            viscosity_law: None,
         }
+    }
+
+    /// Configure a temperature-dependent gas viscosity law `μ(T_g)` via [`DragViscosity`].
+    pub fn with_viscosity(mut self, viscosity: Viscosity) -> Self {
+        self.viscosity_law = Some(viscosity);
+        self
     }
 }
 
 impl Plugin for DarcyForchheimerPlugin {
     fn build(&self, app: &mut App) {
         app.add_resource(self.config);
+        if let Some(visc) = self.viscosity_law {
+            app.add_resource(DragViscosity(visc));
+        }
         app.add_resource(self.permeability.clone());
-        app.add_resource(InterphaseForceField::default());
+        let mut forces = InterphaseForceField::default();
+        forces.drag_viscosity_law = self.viscosity_law;
+        app.add_resource(forces);
         #[cfg(feature = "mpi-routing")]
         {
             if app
@@ -4843,7 +5062,10 @@ impl Plugin for DarcyForchheimerPlugin {
             );
         }
         #[cfg(not(feature = "mpi-routing"))]
-        app.add_update_system(darcy_forchheimer_source_system, MeshScheduleSet::PostFlux);
+        {
+            app.add_update_system(record_drag_viscosity_system, MeshScheduleSet::PreFlux);
+            app.add_update_system(darcy_forchheimer_source_system, MeshScheduleSet::PostFlux);
+        }
     }
 }
 
@@ -5087,6 +5309,7 @@ pub fn point_implicit_drag_pre_update_system<M: FvMesh>(
     reg: Res<FieldRegistry>,
     solver: Res<SolverState>,
     drag_cfg: Res<DragConfig>,
+    drag_visc: Option<Res<DragViscosity>>,
     law: Res<DragPrecondLaw>,
     eos: Option<Res<EosResource>>,
     forces: Option<Res<InterphaseForceField>>,
@@ -5232,6 +5455,16 @@ pub fn point_implicit_drag_pre_update_system<M: FvMesh>(
         } else {
             f64::INFINITY
         };
+        let mu_cell = match drag_visc.as_deref().map(|v| v.0) {
+            Some(Viscosity::Sutherland) => {
+                let t_c = eos
+                    .as_deref()
+                    .map_or(300.0, |e| e.0.cons_to_prim(&(u_bulk * (1.0 / eps))).t);
+                Viscosity::Sutherland.mu(t_c.max(1.0))
+            }
+            Some(Viscosity::Constant(mu)) => mu,
+            None => drag_cfg.viscosity,
+        };
 
         if law.0.is_anisotropic() {
             let (inv_k, beta_f) = if law_has_p {
@@ -5242,9 +5475,9 @@ pub fn point_implicit_drag_pre_update_system<M: FvMesh>(
             let eps2 = eps * eps;
             let eps3_rho = eps2 * eps * rho_intr;
             let bd = [
-                eps2 * drag_cfg.viscosity * inv_k[0],
-                eps2 * drag_cfg.viscosity * inv_k[1],
-                eps2 * drag_cfg.viscosity * inv_k[2],
+                eps2 * mu_cell * inv_k[0],
+                eps2 * mu_cell * inv_k[1],
+                eps2 * mu_cell * inv_k[2],
             ];
             let bi = [
                 eps3_rho * beta_f[0],
@@ -5284,7 +5517,7 @@ pub fn point_implicit_drag_pre_update_system<M: FvMesh>(
                 law.0.inv_k_and_beta_f(eps)
             };
             let eps2 = eps * eps;
-            let beta_d = eps2 * drag_cfg.viscosity * inv_k;
+            let beta_d = eps2 * mu_cell * inv_k;
             let beta_i = eps2 * eps * rho_intr * beta_f;
             let beta_tan = beta_d + 2.0 * beta_i * speed;
             if beta_tan <= 0.0 || !beta_tan.is_finite() {
