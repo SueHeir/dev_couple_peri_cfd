@@ -33,6 +33,7 @@ pub mod point_source;
 pub mod porous_species;
 pub mod quasi_steady;
 pub mod radiation_p1;
+pub mod reacting_multispecies;
 pub mod redeposit;
 pub mod seam;
 pub mod snapshot;
@@ -209,6 +210,15 @@ pub mod prelude {
         total_volumetric_radiative_heating, FibrousOpticalClosure, OpticalClosure,
         OpticalProperties, RadiationBc, RadiationP1Config, RadiationP1Plugin, RadiationP1Report,
         RadiationP1State, STEFAN_BOLTZMANN,
+    };
+    pub use crate::reacting_multispecies::{
+        advance_homogeneous_kinetics, cons_from_primitive_mixture, exchange_reacting_halos,
+        init_reacting_cell, init_reacting_multispecies_system, owned_elemental_gas_masses,
+        owned_elemental_total_masses, owned_total_gas_energy, porous_species_config_from_eos,
+        reacting_multispecies_cfl_dt, reacting_multispecies_cfl_system,
+        reacting_multispecies_step_system, step_reacting_multispecies, MixtureThermodynamicState,
+        MultiSpeciesRiemannFlux, ReactingBoundaryCondition, ReactingMultiSpeciesCoupling,
+        ReactingMultiSpeciesPlugin, ReactingStepBudget, ReactingTimeIntegrator,
     };
     pub use crate::redeposit::{
         redeposit_and_preserve_intrinsic, redeposit_and_preserve_intrinsic_ramped,
