@@ -61,12 +61,14 @@ pub mod prelude {
         VolumeAveragedBoundaryPlugin,
     };
     pub use crate::deposit::{
-        axis_stencil, axis_stencil_stretched, deposit_solid_fraction,
+        axis_stencil, axis_stencil_stretched, deposit_extensive_scalar,
+        deposit_extensive_scalar_global, deposit_extensive_scalar_soa,
+        deposit_extensive_scalar_soa_global, deposit_solid_fraction,
         deposit_solid_fraction_global, deposit_solid_fraction_soa,
-        deposit_solid_fraction_soa_global, make_block_points, make_box_domain, make_mesh_cfg,
-        make_slab_domain, relative_volume_error, total_solid_volume, AxisStencil, BoundaryWrap,
-        DepositionKernel, DepositionStats, GlobalUniformGrid, PeriPoint, PeriPointSet,
-        PorosityConfig, PorosityField,
+        deposit_solid_fraction_soa_global, effective_cylinder_diameter, make_block_points,
+        make_box_domain, make_mesh_cfg, make_slab_domain, relative_volume_error,
+        total_solid_volume, AxisStencil, BoundaryWrap, DepositionKernel, DepositionStats,
+        GlobalUniformGrid, PeriPoint, PeriPointSet, PorosityConfig, PorosityField,
     };
     pub use crate::drag::{
         apply_point_implicit_drag_precond, apply_point_implicit_drag_precond_anisotropic,
@@ -83,12 +85,14 @@ pub mod prelude {
         darcy_forchheimer_source_system, point_implicit_darcy_forchheimer,
         point_implicit_darcy_forchheimer_at_pressure, point_implicit_drag_pre_update_system,
         record_drag_viscosity_system,
-        AnisotropicPermeability, DarcyForchheimerPlugin, DragConfig, DragExchangeTotals,
-        DragIntegration, DragPrecondLaw, DragScratchBuffers, DragViscosity, InterphaseForceField,
-        KlinkenbergPermeability, KlinkenbergSlip, PermeabilityLaw, PointForce, PointImplicitDrag,
+        AnisotropicPermeability, ContactShielding, DarcyForchheimerPlugin, DragConfig,
+        DragExchangeTotals, DragIntegration, DragPrecondLaw, DragScratchBuffers, DragViscosity,
+        FiberPermeabilityCorrelation, InterphaseForceField, KlinkenbergPermeability,
+        KlinkenbergSlip, PermeabilityLaw, PointForce, PointImplicitDrag,
         PointImplicitDragPrecondPlugin, PointPermeability, PressureInlet, PrincipalRotation,
         PrincipalRotationError, StageWeightScheme, TabulatedInterpolation, TabulatedPermeability,
-        TabulatedPermeabilityError, POINT_IMPLICIT_DRAG_PRE_UPDATE_LABEL,
+        TabulatedPermeabilityError, TwoStateFiberPermeability,
+        POINT_IMPLICIT_DRAG_PRE_UPDATE_LABEL,
     };
     pub use crate::euler_porous::{
         init_porosity_system, mms_source_system, porosity_boundary_system,
