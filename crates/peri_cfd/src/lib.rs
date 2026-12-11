@@ -29,6 +29,7 @@ pub mod interp;
 pub mod mpi_util;
 pub mod multirate;
 pub mod point_source;
+pub mod porous_species;
 pub mod quasi_steady;
 pub mod redeposit;
 pub mod seam;
@@ -151,6 +152,19 @@ pub mod prelude {
         deposit_point_mass_energy_sources, deposit_point_mass_energy_sources_global,
         point_mass_energy_source_system, total_gas_mass, PointMassEnergySourceField,
         PointMassEnergySourcePlugin,
+    };
+    pub use crate::porous_species::{
+        analytical_adr_inverse_penetration_depth, analytical_adr_profile,
+        analytical_thiele_profile, assemble_porous_species_rhs, bosanquet_effective_diffusivity,
+        darcy_forchheimer_superficial_velocity, detect_physical_sides, exchange_species_halos,
+        init_porous_species_system, porous_species_cfl_system, porous_species_step_system,
+        species_cfl_dt, step_porous_species_euler, step_porous_species_rk3,
+        stoichiometry_residual, update_1d_darcy_forchheimer_velocity,
+        FirstOrderHeterogeneousReaction, HeterogeneousReactionLaw, HeterogeneousReactionStep,
+        MultiStepHeterogeneousReaction, NoReaction, PorousDiffusivityModel, PorousSpeciesConfig,
+        PorousSpeciesPlugin, PorousSpeciesState, ReactionInput, ReactionRates,
+        SpeciesAdvectionScheme, SpeciesBoundaryCondition, SpeciesLimiter, SpeciesProperties,
+        TortuosityModel, UNIVERSAL_GAS_CONSTANT,
     };
     pub use crate::quasi_steady::{
         advance_porous_flow_quasi_steady, advance_subapp_quasi_steady,
