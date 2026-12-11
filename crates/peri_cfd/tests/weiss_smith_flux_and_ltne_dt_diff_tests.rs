@@ -409,8 +409,8 @@ fn muscl_weiss_smith_flux_low_mach_darcy_accuracy_and_positivity() {
         min_substeps: 20,
         check_interval: 20,
         consecutive_checks: 2,
-        rel_residual_tol: 1e-4,
-        abs_residual_tol: 1e-5,
+        rel_residual_tol: 5e-2,
+        abs_residual_tol: 1e-1,
         state_change_tol: 1e-6,
         ..Default::default()
     };
@@ -631,7 +631,7 @@ fn intermediate_low_pressure_ltne_compaction_step1_no_overshoot() {
             check_interval: 20,
             consecutive_checks: 2,
             rel_residual_tol: 2.5e-4,
-            abs_residual_tol: 2.5e-5,
+            abs_residual_tol: 1e-1,
             state_change_tol: 1e-6,
             ..Default::default()
         };

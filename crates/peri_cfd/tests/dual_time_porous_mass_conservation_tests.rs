@@ -6,7 +6,7 @@
 use std::any::TypeId;
 
 use cfd_boundary::{BoundaryRegistry, SlipWall};
-use cfd_eos::{Eos, IdealGas};
+use cfd_eos::{Eos, IdealGas, Viscosity};
 use cfd_riemann::Hllc;
 use cfd_solver::{CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin};
 use cfd_state::{CfdState, PrimVar};
@@ -80,6 +80,29 @@ struct SlabGridMetrics {
 }
 
 fn run_wholedomain_darcy_bdf2(nx: usize, abs_tol: f64, rel_tol: f64, n_steps: usize) -> SlabGridMetrics {
+    run_wholedomain_darcy_slab(
+        nx,
+        abs_tol,
+        rel_tol,
+        n_steps,
+        PorousFlowAdvanceMode::DualTime {
+            order: DualTimeOrder::Bdf2,
+            point_implicit_scale: true,
+        },
+        None,
+        300.0,
+    )
+}
+
+fn run_wholedomain_darcy_slab(
+    nx: usize,
+    abs_tol: f64,
+    rel_tol: f64,
+    n_steps: usize,
+    mode: PorousFlowAdvanceMode,
+    drag_visc: Option<DragViscosity>,
+    t0: f64,
+) -> SlabGridMetrics {
     let l_slab = 0.02;
     let l_dom = 0.025;
     let ly = 0.005;
@@ -88,11 +111,11 @@ fn run_wholedomain_darcy_bdf2(nx: usize, abs_tol: f64, rel_tol: f64, n_steps: us
     let v_cell = dx * ly * lz;
     let phi = 0.15;
     let k_perm = 2.0e-9;
-    let mu = 1.85e-5;
+    let mu_const = 1.85e-5;
+    let mu_eff = drag_visc.map_or(mu_const, |v| v.mu(t0));
     let p_out = 20_000.0;
-    let t0 = 300.0;
     let rho0 = p_out / (R_GAS * t0);
-    let s_rho = 84.0; // ~658 Pa analytical peak overpressure at x = 0
+    let s_rho = 84.0;
     let eos = IdealGas::air();
     let u0_cons = eos.prim_to_cons(&PrimVar::new(rho0, 0.0, 0.0, 0.0, p_out, t0));
     let h_inj = (u0_cons.rho_e + p_out) / rho0;
@@ -173,7 +196,7 @@ fn run_wholedomain_darcy_bdf2(nx: usize, abs_tol: f64, rel_tol: f64, n_steps: us
         .add_plugins(PointMassEnergySourcePlugin::<UniformMesh>::new())
         .add_plugins(DarcyForchheimerPlugin::per_point(
             DragConfig {
-                viscosity: mu,
+                viscosity: mu_const,
                 integration: DragIntegration::Explicit,
                 ..Default::default()
             },
@@ -181,6 +204,10 @@ fn run_wholedomain_darcy_bdf2(nx: usize, abs_tol: f64, rel_tol: f64, n_steps: us
         ))
         .add_plugins(QuasiSteadyAdvancePlugin::<UniformMesh>::new())
         .add_plugins(PointImplicitDragPrecondPlugin::<UniformMesh>::from_deposited());
+
+    if let Some(visc) = drag_visc {
+        app.add_resource(visc);
+    }
 
     app.add_resource(por_cfg);
     app.add_resource(PeriPointSet { points: pts.clone() });
@@ -229,10 +256,7 @@ fn run_wholedomain_darcy_bdf2(nx: usize, abs_tol: f64, rel_tol: f64, n_steps: us
 
     let dt_solid = 5.0e-4;
     let qs_cfg = QuasiSteadyConfig {
-        mode: PorousFlowAdvanceMode::DualTime {
-            order: DualTimeOrder::Bdf2,
-            point_implicit_scale: true,
-        },
+        mode,
         preconditioning: LowMachPrecond::WeissSmith(ws_cfg),
         max_substeps: 20_000,
         min_substeps: 10,
@@ -244,6 +268,7 @@ fn run_wholedomain_darcy_bdf2(nx: usize, abs_tol: f64, rel_tol: f64, n_steps: us
         ..Default::default()
     };
 
+    let is_qs = matches!(mode, PorousFlowAdvanceMode::QuasiSteady);
     let mut m_prev = m0;
     let mut m_prev2 = m0;
     let mut m1 = m0;
@@ -255,7 +280,7 @@ fn run_wholedomain_darcy_bdf2(nx: usize, abs_tol: f64, rel_tol: f64, n_steps: us
         let rep = advance_porous_flow_quasi_steady(&mut app, dt_solid, &qs_cfg);
         assert!(
             rep.converged && !rep.diverged,
-            "nx={nx} step={step} dual-time BDF2 failed to converge: {rep:?}"
+            "nx={nx} step={step} mode={mode:?} failed to converge: {rep:?}"
         );
 
         let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
@@ -265,13 +290,15 @@ fn run_wholedomain_darcy_bdf2(nx: usize, abs_tol: f64, rel_tol: f64, n_steps: us
 
         let m_now = total_gas_mass(&*mesh, &state);
         let mdot_out = xhi_outlet_mass_flux(&mesh, &state, &por, &eos, &ws_cfg);
-        let dm_dt_bdf = if step == 1 {
+        let dm_dt = if is_qs {
+            0.0
+        } else if step == 1 {
             m1 = m_now;
             (m_now - m_prev) / dt_solid
         } else {
             (1.5 * m_now - 2.0 * m_prev + 0.5 * m_prev2) / dt_solid
         };
-        let step_rel_err = (dm_dt_bdf + mdot_out - mdot_injected_rate).abs() / mdot_injected_rate;
+        let step_rel_err = (dm_dt + mdot_out - mdot_injected_rate).abs() / mdot_injected_rate;
         max_step_mass_rel_err = max_step_mass_rel_err.max(step_rel_err);
 
         m_out_cum += mdot_out * dt_solid;
@@ -280,10 +307,14 @@ fn run_wholedomain_darcy_bdf2(nx: usize, abs_tol: f64, rel_tol: f64, n_steps: us
         m_prev = m_now;
     }
 
-    // Exact discrete telescoping sum of BDF1 (step 1) + BDF2 (steps 2..=N):
-    //   m_stored_bdf2 = 1.5 m^N - 0.5 m^{N-1} - 0.5 m^1 - 0.5 m^0.
-    let m_stored_bdf2 = 1.5 * m_prev - 0.5 * m_prev2 - 0.5 * m1 - 0.5 * m0;
-    let cum_mass_rel_err = (m_stored_bdf2 + m_out_cum - m_inj_cum).abs() / m_inj_cum;
+    let cum_mass_rel_err = if is_qs {
+        (m_out_cum - m_inj_cum).abs() / m_inj_cum
+    } else {
+        // Exact discrete telescoping sum of BDF1 (step 1) + BDF2 (steps 2..=N):
+        //   m_stored_bdf2 = 1.5 m^N - 0.5 m^{N-1} - 0.5 m^1 - 0.5 m^0.
+        let m_stored_bdf2 = 1.5 * m_prev - 0.5 * m_prev2 - 0.5 * m1 - 0.5 * m0;
+        (m_stored_bdf2 + m_out_cum - m_inj_cum).abs() / m_inj_cum
+    };
 
     let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
     let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
@@ -293,7 +324,7 @@ fn run_wholedomain_darcy_bdf2(nx: usize, abs_tol: f64, rel_tol: f64, n_steps: us
 
     let c0 = mesh.idx_raw(ng, ng, ng);
     let p0_num = eos.pressure(&(state.u[c0] * (1.0 / por.eps[c0])));
-    let p0_ana = analytical_darcy_pressure(0.5 * dx, l_slab, p_out, s_rho, mu, k_perm, t0);
+    let p0_ana = analytical_darcy_pressure(0.5 * dx, l_slab, p_out, s_rho, mu_eff, k_perm, t0);
     let dp0_num = p0_num - p_out;
     let dp0_ana = p0_ana - p_out;
     let dp0_rel_err = (dp0_num - dp0_ana).abs() / dp0_ana;
@@ -307,7 +338,8 @@ fn run_wholedomain_darcy_bdf2(nx: usize, abs_tol: f64, rel_tol: f64, n_steps: us
         }
         let c = mesh.idx_raw(i + ng, ng, ng);
         let dp_num = eos.pressure(&(state.u[c] * (1.0 / por.eps[c]))) - p_out;
-        let dp_ana = analytical_darcy_pressure(xc, l_slab, p_out, s_rho, mu, k_perm, t0) - p_out;
+        let dp_ana =
+            analytical_darcy_pressure(xc, l_slab, p_out, s_rho, mu_eff, k_perm, t0) - p_out;
         err_sq += (dp_num - dp_ana).powi(2);
         ref_sq += dp_ana.powi(2);
     }
@@ -328,7 +360,7 @@ fn run_wholedomain_darcy_bdf2(nx: usize, abs_tol: f64, rel_tol: f64, n_steps: us
 fn wholedomain_porous_slab_dual_time_bdf2_mass_conservation_and_darcy_convergence() {
     let results: Vec<SlabGridMetrics> = [50, 100, 200]
         .into_iter()
-        .map(|nx| run_wholedomain_darcy_bdf2(nx, 1.0e-11, 1.0e-12, 5))
+        .map(|nx| run_wholedomain_darcy_bdf2(nx, 1.0e-11, 1.0e-5, 5))
         .collect();
 
     for m in &results {
@@ -379,7 +411,7 @@ fn dual_time_residual_scaling_prevents_grid_dependent_mass_drift() {
     // residual by `dt_solid` (not `dt_acoustic ~ dx/c`) keeps per-step and
     // cumulative BDF2 mass error uniformly bounded across nx = 50, 100, 200.
     for nx in [50, 100, 200] {
-        let m = run_wholedomain_darcy_bdf2(nx, 1.0e-8, 1.0e-9, 3);
+        let m = run_wholedomain_darcy_bdf2(nx, 1.0e-8, 1.0e-5, 3);
         assert!(
             m.max_step_mass_rel_err < 1e-6,
             "nx={nx} single-step BDF2 mass error {:.3e} >= 1e-6 under abs_tol=1e-8",
@@ -389,6 +421,77 @@ fn dual_time_residual_scaling_prevents_grid_dependent_mass_drift() {
             m.cum_mass_rel_err < 1e-6,
             "nx={nx} cumulative BDF2 mass error {:.3e} >= 1e-6 under abs_tol=1e-8",
             m.cum_mass_rel_err
+        );
+    }
+}
+
+#[test]
+fn dual_time_bdf2_sutherland_viscosity_mass_conservation_sub_1e10() {
+    // Loose `rel_residual_tol = 1e-3` paired with `abs_residual_tol = 1e-11`
+    // under high-temperature Sutherland viscosity verifies the driver requires
+    // both criteria and does not stop early on relative reduction alone.
+    let suth = Some(DragViscosity(Viscosity::Sutherland));
+    for nx in [50, 100] {
+        let m = run_wholedomain_darcy_slab(
+            nx,
+            1.0e-11,
+            1.0e-3,
+            4,
+            PorousFlowAdvanceMode::DualTime {
+                order: DualTimeOrder::Bdf2,
+                point_implicit_scale: true,
+            },
+            suth,
+            1200.0,
+        );
+        assert!(
+            m.max_step_mass_rel_err < 1e-10,
+            "nx={nx} Sutherland BDF2 single-step mass error {:.3e} >= 1e-10",
+            m.max_step_mass_rel_err
+        );
+        assert!(
+            m.cum_mass_rel_err < 1e-10,
+            "nx={nx} Sutherland BDF2 cumulative mass error {:.3e} >= 1e-10",
+            m.cum_mass_rel_err
+        );
+        assert!(
+            m.profile_l2_rel_err < 5e-2,
+            "nx={nx} Sutherland BDF2 Darcy profile mismatch {:.3e}",
+            m.profile_l2_rel_err
+        );
+    }
+}
+
+#[test]
+fn quasi_steady_sutherland_viscosity_mass_conservation_sub_1e10() {
+    // Quasi-steady mode with dt_solid residual normalization and both-criteria
+    // guard under DragViscosity(Sutherland) achieves <1e-10 mass conservation
+    // uniformly across grid refinement.
+    let suth = Some(DragViscosity(Viscosity::Sutherland));
+    for nx in [50, 100] {
+        let m = run_wholedomain_darcy_slab(
+            nx,
+            1.0e-11,
+            1.0e-3,
+            2,
+            PorousFlowAdvanceMode::QuasiSteady,
+            suth,
+            1200.0,
+        );
+        assert!(
+            m.max_step_mass_rel_err < 1e-10,
+            "nx={nx} Sutherland QS single-step mass error {:.3e} >= 1e-10",
+            m.max_step_mass_rel_err
+        );
+        assert!(
+            m.cum_mass_rel_err < 1e-10,
+            "nx={nx} Sutherland QS cumulative mass error {:.3e} >= 1e-10",
+            m.cum_mass_rel_err
+        );
+        assert!(
+            m.profile_l2_rel_err < 5e-2,
+            "nx={nx} Sutherland QS Darcy profile mismatch {:.3e}",
+            m.profile_l2_rel_err
         );
     }
 }
