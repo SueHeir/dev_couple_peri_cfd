@@ -34,9 +34,9 @@ pub struct SpeciesProperties {
     pub molar_mass: f64,
     /// Reference binary/molecular diffusivity `D_ref` [m²/s] at `(t_ref, p_ref)`.
     pub d_ref: f64,
-    /// Reference temperature `T_ref` [K] for binary diffusivity scaling.
+    /// Reference temperature `T_ref` \[K\] for binary diffusivity scaling.
     pub t_ref: f64,
-    /// Reference pressure `p_ref` [Pa] for binary diffusivity scaling.
+    /// Reference pressure `p_ref` \[Pa\] for binary diffusivity scaling.
     pub p_ref: f64,
     /// Temperature power-law exponent `n_T` in `D_AB = D_ref (T/T_ref)^n_T (p_ref/p)^n_p`.
     pub temp_exponent: f64,
@@ -165,7 +165,7 @@ pub enum PorousDiffusivityModel {
     /// Bosanquet combination of binary molecular and Knudsen diffusion:
     /// `D_eff = (ε / τ(ε)) * (D_AB * D_K) / (D_AB + D_K)`.
     Bosanquet {
-        /// Mean pore diameter `d_p` [m] (`f64::INFINITY` disables Knudsen resistance).
+        /// Mean pore diameter `d_p` \[m\] (`f64::INFINITY` disables Knudsen resistance).
         pore_diameter: f64,
         /// Tortuosity model `τ(ε)`.
         tortuosity: TortuosityModel,
@@ -283,14 +283,16 @@ pub struct ReactionInput<'a> {
     pub phi: f64,
     /// Intrinsic gas density `ρ` [kg/m³].
     pub rho: f64,
-    /// Gas temperature `T_g` [K].
+    /// Gas temperature `T_g` \[K\].
     pub t_gas: f64,
-    /// Solid temperature `T_s` [K].
+    /// Solid temperature `T_s` \[K\].
     pub t_solid: f64,
-    /// Intrinsic gas pressure `p` [Pa].
+    /// Intrinsic gas pressure `p` \[Pa\].
     pub pressure: f64,
     /// Intrinsic solid material density `ρ_s` [kg/m³].
     pub rho_solid: f64,
+    /// Specific solid surface area `S_v` [m²/m³] (`0.0` when unset).
+    pub specific_surface_area: f64,
     /// Local species mass fractions `Y_s` (`Σ Y_s = 1`).
     pub y_species: &'a [f64],
 }
@@ -657,12 +659,14 @@ pub struct PorousSpeciesState {
     pub u_darcy: Vec<[f64; 3]>,
     /// Intrinsic gas density `ρ` [kg/m³] per cell.
     pub rho: Vec<f64>,
-    /// Gas temperature `T_g` [K] per cell.
+    /// Gas temperature `T_g` \[K\] per cell.
     pub temp: Vec<f64>,
-    /// Solid temperature `T_s` [K] per cell.
+    /// Solid temperature `T_s` \[K\] per cell.
     pub temp_solid: Vec<f64>,
-    /// Intrinsic gas pressure `p` [Pa] per cell.
+    /// Intrinsic gas pressure `p` \[Pa\] per cell.
     pub pressure: Vec<f64>,
+    /// Specific solid surface area `S_v` [m²/m³] per cell (defaults to `0.0`).
+    pub specific_surface_area: Vec<f64>,
     /// Scratch effective diffusivity `D_eff,s` [m²/s], indexed `s * n_cells + c`.
     d_eff: Vec<f64>,
     omega_scratch: Vec<f64>,
@@ -702,6 +706,7 @@ impl PorousSpeciesState {
         self.temp.resize(n_cells, 300.0);
         self.temp_solid.resize(n_cells, 300.0);
         self.pressure.resize(n_cells, 101_325.0);
+        self.specific_surface_area.resize(n_cells, 0.0);
         self.d_eff.resize(ns_nc, 0.0);
         self.omega_scratch.resize(n_species, 0.0);
         self.j_raw_scratch.resize(n_species, 0.0);
@@ -753,6 +758,7 @@ impl PorousSpeciesState {
         self.temp.fill(temp);
         self.temp_solid.fill(temp);
         self.pressure.fill(pressure);
+        self.specific_surface_area.fill(0.0);
         self.omega_solid.fill(0.0);
         self.q_chem.fill(0.0);
         for c in 0..n_cells {
@@ -808,7 +814,7 @@ impl PorousSpeciesState {
         }
     }
 
-    /// Compute total owned species mass `Σ_c V_c (ε ρ Y_s)` for each species `s` [kg].
+    /// Compute total owned species mass `Σ_c V_c (ε ρ Y_s)` for each species `s` \[kg\].
     pub fn owned_species_masses<M: StructuredMesh>(&self, mesh: &M) -> Vec<f64> {
         let [ni, nj, nk] = mesh.dims();
         let ng = mesh.n_ghost();
@@ -828,12 +834,12 @@ impl PorousSpeciesState {
         totals
     }
 
-    /// Compute total owned gas mass `Σ_c V_c Σ_s C_{s,c}` [kg].
+    /// Compute total owned gas mass `Σ_c V_c Σ_s C_{s,c}` \[kg\].
     pub fn owned_total_gas_mass<M: StructuredMesh>(&self, mesh: &M) -> f64 {
         self.owned_species_masses(mesh).into_iter().sum()
     }
 
-    /// Compute total owned solid mass `Σ_c V_c ρ_s φ_c` [kg].
+    /// Compute total owned solid mass `Σ_c V_c ρ_s φ_c` \[kg\].
     pub fn owned_total_solid_mass<M: StructuredMesh>(
         mesh: &M,
         por: &PorosityField,
@@ -1451,6 +1457,11 @@ pub fn assemble_porous_species_rhs<M: StructuredMesh>(
                     t_solid: state.temp_solid[c],
                     pressure: state.pressure[c],
                     rho_solid: cfg.rho_solid,
+                    specific_surface_area: state
+                        .specific_surface_area
+                        .get(c)
+                        .copied()
+                        .unwrap_or(0.0),
                     y_species: &state.y_l_scratch[..ns],
                 };
                 let rates = cfg.reaction.evaluate(&input, &mut state.omega_scratch[..ns]);
@@ -1477,7 +1488,7 @@ pub fn assemble_porous_species_rhs<M: StructuredMesh>(
     }
 }
 
-/// Compute global explicit stability time step `dt` [s] for porous species ADR transport.
+/// Compute global explicit stability time step `dt` \[s\] for porous species ADR transport.
 pub fn species_cfl_dt<M: StructuredMesh>(
     mesh: &M,
     state: &PorousSpeciesState,
@@ -1526,6 +1537,11 @@ pub fn species_cfl_dt<M: StructuredMesh>(
                     t_solid: state.temp_solid[c],
                     pressure: state.pressure[c],
                     rho_solid: cfg.rho_solid,
+                    specific_surface_area: state
+                        .specific_surface_area
+                        .get(c)
+                        .copied()
+                        .unwrap_or(0.0),
                     y_species: &y_buf,
                 };
                 let rates = cfg.reaction.evaluate(&input, &mut omega_buf);
@@ -1618,7 +1634,7 @@ fn apply_owned_update<M: StructuredMesh>(
     }
 }
 
-/// Advance species and solid fraction by one Forward-Euler step of size `dt` [s].
+/// Advance species and solid fraction by one Forward-Euler step of size `dt` \[s\].
 pub fn step_porous_species_euler<M: StructuredMesh>(
     mesh: &M,
     state: &mut PorousSpeciesState,
@@ -1647,7 +1663,7 @@ pub fn step_porous_species_euler<M: StructuredMesh>(
     );
 }
 
-/// Advance species and solid fraction by one 3-stage SSP-RK3 step of size `dt` [s].
+/// Advance species and solid fraction by one 3-stage SSP-RK3 step of size `dt` \[s\].
 pub fn step_porous_species_rk3<M: StructuredMesh>(
     mesh: &M,
     state: &mut PorousSpeciesState,
@@ -1750,7 +1766,7 @@ pub fn darcy_forchheimer_superficial_velocity(
 }
 
 /// Update 1-D x-axis Darcy–Forchheimer superficial velocity `u_D,x` from an imposed pressure drop
-/// `delta_p = p_inlet - p_outlet` [Pa] across the current `PorosityField` profile.
+/// `delta_p = p_inlet - p_outlet` \[Pa\] across the current `PorosityField` profile.
 ///
 /// Integrates `∫ (mu / K(ε(x))) dx` and `∫ (ρ β_F(ε(x))) dx` across all owned x-cells (with MPI
 /// sum reduction when `comm` is provided) and solves the exact quadratic Darcy–Forchheimer balance.

@@ -2372,6 +2372,226 @@ impl PermeabilityLaw {
     }
 }
 
+/// Dimensionless solid-fraction permeability function `f(φ)` in `K(φ, d_f) = d_f² f(φ) g(φ)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FiberPermeabilityCorrelation {
+    /// Jackson–James (1986) 3-D random fibrous correlation `f(φ) = (3 / (80 φ)) (-ln φ - 0.931)`.
+    JacksonJames,
+    /// Kozeny–Carman fibrous correlation `f(φ) = (1 - φ)³ / (16 k_K φ²)`.
+    KozenyCarman {
+        /// Positive Kozeny constant `k_K` (typically `5.0`).
+        kozeny_const: f64,
+    },
+    /// Davies (1952/1953) random fibrous correlation `f(φ) = 1 / (64 φ^(3/2) (1 + 56 φ³))`.
+    Davies,
+}
+
+impl FiberPermeabilityCorrelation {
+    /// Evaluate dimensionless permeability `f(φ)`; returns `None` outside the correlation's positive domain.
+    #[inline]
+    pub fn dimensionless_f(self, phi: f64) -> Option<f64> {
+        if !phi.is_finite() || phi <= 0.0 || phi >= 1.0 {
+            return None;
+        }
+        match self {
+            Self::JacksonJames => {
+                let term = -phi.ln() - 0.931;
+                if term <= 0.0 {
+                    return None;
+                }
+                Some((3.0 / (80.0 * phi)) * term)
+            }
+            Self::KozenyCarman { kozeny_const } => {
+                if !kozeny_const.is_finite() || kozeny_const <= 0.0 {
+                    return None;
+                }
+                let eps = 1.0 - phi;
+                Some((eps * eps * eps) / (16.0 * kozeny_const * phi * phi))
+            }
+            Self::Davies => {
+                let phi15 = phi * phi.sqrt();
+                let phi3 = phi * phi * phi;
+                Some(1.0 / (64.0 * phi15 * (1.0 + 56.0 * phi3)))
+            }
+        }
+    }
+}
+
+/// Optional fiber-contact shielding factor `g(φ) ∈ (0, 1]`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum ContactShielding {
+    /// No contact shielding (`g(φ) = 1`).
+    #[default]
+    None,
+    /// Linear contact shielding `g(φ) = clamp(1 - alpha * φ, min_factor, 1)`.
+    Linear {
+        /// Non-negative shielding slope `alpha >= 0`.
+        alpha: f64,
+        /// Positive lower floor `min_factor ∈ (0, 1]`.
+        min_factor: f64,
+    },
+    /// Exponential contact shielding `g(φ) = clamp(exp(-alpha * φ), min_factor, 1)`.
+    Exponential {
+        /// Non-negative decay constant `alpha >= 0`.
+        alpha: f64,
+        /// Positive lower floor `min_factor ∈ (0, 1]`.
+        min_factor: f64,
+    },
+}
+
+impl ContactShielding {
+    /// Evaluate contact-shielding factor `g(φ) ∈ (0, 1]`.
+    #[inline]
+    pub fn factor(self, phi: f64) -> f64 {
+        let p = phi.max(0.0);
+        match self {
+            Self::None => 1.0,
+            Self::Linear { alpha, min_factor } => {
+                let floor = min_factor.clamp(1e-12, 1.0);
+                (1.0 - alpha.max(0.0) * p).clamp(floor, 1.0)
+            }
+            Self::Exponential { alpha, min_factor } => {
+                let floor = min_factor.clamp(1e-12, 1.0);
+                (-alpha.max(0.0) * p).exp().clamp(floor, 1.0)
+            }
+        }
+    }
+}
+
+/// Two-state fibrous permeability evaluator `K(φ, d_f) = d_f² f(φ) g(φ)` from cell-projected `(φ, S_v)`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TwoStateFiberPermeability {
+    /// Dimensionless solid-fraction permeability correlation `f(φ)`.
+    pub correlation: FiberPermeabilityCorrelation,
+    /// Optional contact-shielding factor `g(φ) <= 1`.
+    pub shielding: ContactShielding,
+    /// Dimensionless Ward Forchheimer coefficient `c_F >= 0` in `β_F = c_F / √K`.
+    pub forchheimer_cf: f64,
+}
+
+impl TwoStateFiberPermeability {
+    /// Construct a Jackson–James (1986) two-state permeability model with no contact shielding.
+    #[inline]
+    pub fn jackson_james(forchheimer_cf: f64) -> Self {
+        Self {
+            correlation: FiberPermeabilityCorrelation::JacksonJames,
+            shielding: ContactShielding::None,
+            forchheimer_cf: forchheimer_cf.max(0.0),
+        }
+    }
+
+    /// Construct a Kozeny–Carman two-state permeability model with Kozeny constant `kozeny_const > 0`.
+    #[inline]
+    pub fn kozeny_carman(kozeny_const: f64, forchheimer_cf: f64) -> Self {
+        assert!(
+            kozeny_const.is_finite() && kozeny_const > 0.0,
+            "kozeny_const must be finite and > 0"
+        );
+        Self {
+            correlation: FiberPermeabilityCorrelation::KozenyCarman { kozeny_const },
+            shielding: ContactShielding::None,
+            forchheimer_cf: forchheimer_cf.max(0.0),
+        }
+    }
+
+    /// Construct a Davies (1952/1953) two-state permeability model with no contact shielding.
+    #[inline]
+    pub fn davies(forchheimer_cf: f64) -> Self {
+        Self {
+            correlation: FiberPermeabilityCorrelation::Davies,
+            shielding: ContactShielding::None,
+            forchheimer_cf: forchheimer_cf.max(0.0),
+        }
+    }
+
+    /// Attach a contact-shielding factor `g(φ) <= 1`.
+    #[inline]
+    pub fn with_shielding(mut self, shielding: ContactShielding) -> Self {
+        self.shielding = shielding;
+        self
+    }
+
+    /// Evaluate contact-shielding factor `g(φ) ∈ (0, 1]`.
+    #[inline]
+    pub fn shielding_factor(&self, phi: f64) -> f64 {
+        self.shielding.factor(phi)
+    }
+
+    /// Evaluate shielded accessible specific surface area `S_{v,eff} = g(φ) S_v` [m²/m³].
+    #[inline]
+    pub fn effective_surface_area(&self, phi: f64, s_v: f64) -> f64 {
+        self.shielding.factor(phi) * s_v.max(0.0)
+    }
+
+    /// Evaluate `K(φ, d_f) = d_f² f(φ) g(φ)` \[m²\] directly from `(φ, d_f)`.
+    #[inline]
+    pub fn permeability_from_phi_df(&self, phi: f64, d_f: f64) -> Option<f64> {
+        if !d_f.is_finite() || d_f <= 0.0 {
+            return None;
+        }
+        let f_phi = self.correlation.dimensionless_f(phi)?;
+        let k = d_f * d_f * f_phi * self.shielding.factor(phi);
+        if k.is_finite() && k > 0.0 {
+            Some(k)
+        } else {
+            None
+        }
+    }
+
+    /// Evaluate `K(φ, d_f)` \[m²\] from cell-projected `(φ, S_v)` using `d_f = 4 φ / S_v`.
+    #[inline]
+    pub fn permeability(&self, phi: f64, s_v: f64) -> Option<f64> {
+        let d_f = crate::deposit::effective_cylinder_diameter(phi, s_v)?;
+        self.permeability_from_phi_df(phi, d_f)
+    }
+
+    /// Evaluate `(1 / K, β_F)` from cell-projected `(φ, S_v)`, returning `(0, 0)` for pure-gas cells.
+    #[inline]
+    pub fn inv_k_and_beta_f(&self, phi: f64, s_v: f64) -> (f64, f64) {
+        let Some(k) = self.permeability(phi, s_v) else {
+            return (0.0, 0.0);
+        };
+        let inv_k = 1.0 / k;
+        let beta_f = self.forchheimer_cf.max(0.0) * inv_k.sqrt();
+        (inv_k, beta_f)
+    }
+
+    /// Convert a cell's `(φ, S_v)` state into a constant [`PermeabilityLaw`].
+    #[inline]
+    pub fn to_constant_law(&self, phi: f64, s_v: f64) -> PermeabilityLaw {
+        let Some(k) = self.permeability(phi, s_v) else {
+            return PermeabilityLaw::Zero;
+        };
+        PermeabilityLaw::Constant {
+            permeability: k,
+            forchheimer: self.forchheimer_cf.max(0.0) / k.sqrt(),
+        }
+    }
+
+    /// Allocation-free SoA batch evaluation of `(1 / K, β_F)` over slices `(phi, s_v)`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if slice lengths do not match.
+    pub fn eval_inv_k_and_beta_f_soa(
+        &self,
+        phi: &[f64],
+        s_v: &[f64],
+        out_inv_k: &mut [f64],
+        out_beta_f: &mut [f64],
+    ) {
+        let n = phi.len();
+        assert_eq!(s_v.len(), n, "s_v length mismatch");
+        assert_eq!(out_inv_k.len(), n, "out_inv_k length mismatch");
+        assert_eq!(out_beta_f.len(), n, "out_beta_f length mismatch");
+        for i in 0..n {
+            let (ik, bf) = self.inv_k_and_beta_f(phi[i], s_v[i]);
+            out_inv_k[i] = ik;
+            out_beta_f[i] = bf;
+        }
+    }
+}
+
 /// Per-point permeability law storage (SoA column alongside `PeriPointSet`).
 #[derive(Clone, Debug, Default)]
 pub struct PointPermeability {

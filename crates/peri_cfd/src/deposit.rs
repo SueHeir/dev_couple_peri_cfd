@@ -1010,6 +1010,215 @@ pub fn relative_volume_error(deposited_volume: f64, point_volume: f64) -> f64 {
     (deposited_volume - point_volume).abs() / point_volume.abs().max(1e-30)
 }
 
+/// Deposit a per-particle extensive scalar (e.g. surface area `A_f` \[m²\]) conservatively onto a
+/// serial [`UniformMesh`], writing cell density `S_v = (1/V_c) Σ_p w_{p,c} q_p` into `out_density`
+/// and returning the Neumaier-compensated local integral `Σ_{c local} S_{v,c} V_c`.
+pub fn deposit_extensive_scalar(
+    mesh: &UniformMesh,
+    points: &[PeriPoint],
+    values: &[f64],
+    out_density: &mut Vec<f64>,
+    cfg: PorosityConfig,
+) -> f64 {
+    let global = GlobalUniformGrid::from_serial_mesh(mesh);
+    deposit_extensive_scalar_global(mesh, &global, points, values, out_density, cfg)
+}
+
+/// Deposit a per-particle extensive scalar conservatively onto a (possibly MPI-decomposed)
+/// [`UniformMesh`] using global grid coordinates, returning the local conserved integral.
+///
+/// # Panics
+///
+/// Panics if `values.len() != points.len()`.
+pub fn deposit_extensive_scalar_global(
+    mesh: &UniformMesh,
+    global: &GlobalUniformGrid,
+    points: &[PeriPoint],
+    values: &[f64],
+    out_density: &mut Vec<f64>,
+    cfg: PorosityConfig,
+) -> f64 {
+    assert_eq!(
+        values.len(),
+        points.len(),
+        "values length must match points length"
+    );
+
+    let n_total = mesh.n_cells_total();
+    out_density.resize(n_total, 0.0);
+    out_density.fill(0.0);
+
+    let local_dims = mesh.dims();
+    let ng = mesh.n_ghost();
+    let offset = global.local_offset(mesh);
+
+    for (p, &val) in points.iter().zip(values.iter()) {
+        let sx = global.axis_stencil(0, p.pos[0], cfg.wrap.periodic[0], cfg.kernel);
+        let sy = global.axis_stencil(1, p.pos[1], cfg.wrap.periodic[1], cfg.kernel);
+        let sz = global.axis_stencil(2, p.pos[2], cfg.wrap.periodic[2], cfg.kernel);
+
+        for &(gi, wx) in sx.as_slice() {
+            if gi < offset[0] || gi >= offset[0] + local_dims[0] {
+                continue;
+            }
+            let li = gi - offset[0];
+            for &(gj, wy) in sy.as_slice() {
+                if gj < offset[1] || gj >= offset[1] + local_dims[1] {
+                    continue;
+                }
+                let lj = gj - offset[1];
+                let wxy = wx * wy;
+                for &(gk, wz) in sz.as_slice() {
+                    if gk < offset[2] || gk >= offset[2] + local_dims[2] {
+                        continue;
+                    }
+                    let lk = gk - offset[2];
+                    let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
+                    out_density[c] += val * (wxy * wz);
+                }
+            }
+        }
+    }
+
+    let mut total_sum = 0.0f64;
+    let mut total_comp = 0.0f64;
+
+    for k in 0..local_dims[2] {
+        for j in 0..local_dims[1] {
+            for i in 0..local_dims[0] {
+                let c = mesh.idx_raw(i + ng, j + ng, k + ng);
+                let vc = mesh.cell_volume(c);
+                let density = out_density[c] / vc;
+                out_density[c] = density;
+                let term = density * vc;
+                let t = total_sum + term;
+                if total_sum.abs() >= term.abs() {
+                    total_comp += (total_sum - t) + term;
+                } else {
+                    total_comp += (term - t) + total_sum;
+                }
+                total_sum = t;
+            }
+        }
+    }
+
+    total_sum + total_comp
+}
+
+/// Allocation-free SoA extensive-scalar deposition onto a serial [`UniformMesh`].
+#[allow(clippy::too_many_arguments)]
+pub fn deposit_extensive_scalar_soa(
+    mesh: &UniformMesh,
+    px: &[f64],
+    py: &[f64],
+    pz: &[f64],
+    values: &[f64],
+    out_density: &mut Vec<f64>,
+    cfg: PorosityConfig,
+) -> f64 {
+    let global = GlobalUniformGrid::from_serial_mesh(mesh);
+    deposit_extensive_scalar_soa_global(mesh, &global, px, py, pz, values, out_density, cfg)
+}
+
+/// Allocation-free SoA extensive-scalar deposition onto a (possibly MPI-decomposed)
+/// [`UniformMesh`], returning the Neumaier-compensated local conserved integral.
+///
+/// # Panics
+///
+/// Panics if `px`, `py`, `pz`, and `values` do not all have the same length.
+#[allow(clippy::too_many_arguments)]
+pub fn deposit_extensive_scalar_soa_global(
+    mesh: &UniformMesh,
+    global: &GlobalUniformGrid,
+    px: &[f64],
+    py: &[f64],
+    pz: &[f64],
+    values: &[f64],
+    out_density: &mut Vec<f64>,
+    cfg: PorosityConfig,
+) -> f64 {
+    let n_pts = values.len();
+    assert_eq!(px.len(), n_pts, "px length must match values length");
+    assert_eq!(py.len(), n_pts, "py length must match values length");
+    assert_eq!(pz.len(), n_pts, "pz length must match values length");
+
+    let n_total = mesh.n_cells_total();
+    out_density.resize(n_total, 0.0);
+    out_density.fill(0.0);
+
+    let local_dims = mesh.dims();
+    let ng = mesh.n_ghost();
+    let offset = global.local_offset(mesh);
+
+    for p in 0..n_pts {
+        let sx = global.axis_stencil(0, px[p], cfg.wrap.periodic[0], cfg.kernel);
+        let sy = global.axis_stencil(1, py[p], cfg.wrap.periodic[1], cfg.kernel);
+        let sz = global.axis_stencil(2, pz[p], cfg.wrap.periodic[2], cfg.kernel);
+        let val = values[p];
+
+        for &(gi, wx) in sx.as_slice() {
+            if gi < offset[0] || gi >= offset[0] + local_dims[0] {
+                continue;
+            }
+            let li = gi - offset[0];
+            for &(gj, wy) in sy.as_slice() {
+                if gj < offset[1] || gj >= offset[1] + local_dims[1] {
+                    continue;
+                }
+                let lj = gj - offset[1];
+                let wxy = wx * wy;
+                for &(gk, wz) in sz.as_slice() {
+                    if gk < offset[2] || gk >= offset[2] + local_dims[2] {
+                        continue;
+                    }
+                    let lk = gk - offset[2];
+                    let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
+                    out_density[c] += val * (wxy * wz);
+                }
+            }
+        }
+    }
+
+    let mut total_sum = 0.0f64;
+    let mut total_comp = 0.0f64;
+
+    for k in 0..local_dims[2] {
+        for j in 0..local_dims[1] {
+            for i in 0..local_dims[0] {
+                let c = mesh.idx_raw(i + ng, j + ng, k + ng);
+                let vc = mesh.cell_volume(c);
+                let density = out_density[c] / vc;
+                out_density[c] = density;
+                let term = density * vc;
+                let t = total_sum + term;
+                if total_sum.abs() >= term.abs() {
+                    total_comp += (total_sum - t) + term;
+                } else {
+                    total_comp += (term - t) + total_sum;
+                }
+                total_sum = t;
+            }
+        }
+    }
+
+    total_sum + total_comp
+}
+
+/// Effective cylindrical diameter `d_f = 4 φ / S_v` \[m\] from solid volume fraction `φ` and
+/// specific surface area `S_v` [m²/m³]; returns `None` if either input is non-positive or non-finite.
+#[inline]
+pub fn effective_cylinder_diameter(phi: f64, s_v: f64) -> Option<f64> {
+    if !phi.is_finite() || !s_v.is_finite() || phi <= 0.0 || s_v <= 0.0 {
+        return None;
+    }
+    let d = 4.0 * phi / s_v;
+    if d.is_finite() && d > 0.0 {
+        Some(d)
+    } else {
+        None
+    }
+}
+
 /// Build a standard 2-ghost [`UniformMeshConfig`] spanning `[0, hi]`.
 pub fn make_mesh_cfg(nx: usize, ny: usize, nz: usize, hi: Vec3) -> UniformMeshConfig {
     UniformMeshConfig {
