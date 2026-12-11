@@ -360,7 +360,7 @@ fn run_wholedomain_darcy_slab(
 fn wholedomain_porous_slab_dual_time_bdf2_mass_conservation_and_darcy_convergence() {
     let results: Vec<SlabGridMetrics> = [50, 100, 200]
         .into_iter()
-        .map(|nx| run_wholedomain_darcy_bdf2(nx, 1.0e-11, 1.0e-12, 5))
+        .map(|nx| run_wholedomain_darcy_bdf2(nx, 1.0e-11, 1.0e-5, 5))
         .collect();
 
     for m in &results {
@@ -411,7 +411,7 @@ fn dual_time_residual_scaling_prevents_grid_dependent_mass_drift() {
     // residual by `dt_solid` (not `dt_acoustic ~ dx/c`) keeps per-step and
     // cumulative BDF2 mass error uniformly bounded across nx = 50, 100, 200.
     for nx in [50, 100, 200] {
-        let m = run_wholedomain_darcy_bdf2(nx, 1.0e-8, 1.0e-9, 3);
+        let m = run_wholedomain_darcy_bdf2(nx, 1.0e-8, 1.0e-5, 3);
         assert!(
             m.max_step_mass_rel_err < 1e-6,
             "nx={nx} single-step BDF2 mass error {:.3e} >= 1e-6 under abs_tol=1e-8",

@@ -3608,13 +3608,7 @@ fn advance_host<H: CfdAdvanceHost>(
             let res_l2 = read_current_residual(host, fallback_bufs.as_ref(), dt_solid);
             final_residual_l2 = res_l2;
 
-            let res_ok = res_l2.is_finite()
-                && if cfg.abs_residual_tol.is_finite() {
-                    res_l2 <= cfg.abs_residual_tol
-                } else {
-                    initial_residual_l2 > 0.0
-                        && res_l2 / initial_residual_l2 <= cfg.rel_residual_tol
-                };
+            let res_ok = residual_criteria_met(res_l2, initial_residual_l2, cfg);
             let du_ok = du_per_step.is_finite() && du_per_step <= cfg.state_change_tol;
 
             let legacy_ok = step >= cfg.min_substeps && res_ok && du_ok;
@@ -3919,6 +3913,28 @@ fn measure_physical_sample<H: CfdAdvanceHost>(
         dp: p_max - p_min,
         p_max,
     }
+}
+
+/// Check residual convergence: requires both absolute and relative criteria
+/// when both tolerances are finite, unless warm-started at or below `abs_residual_tol`.
+#[inline]
+fn residual_criteria_met(res_l2: f64, initial_residual_l2: f64, cfg: &QuasiSteadyConfig) -> bool {
+    if !res_l2.is_finite() {
+        return false;
+    }
+    let abs_active = cfg.abs_residual_tol.is_finite();
+    let rel_active = cfg.rel_residual_tol.is_finite();
+    if !(abs_active || rel_active) {
+        return false;
+    }
+    let warm_started = abs_active
+        && initial_residual_l2.is_finite()
+        && initial_residual_l2 <= cfg.abs_residual_tol;
+    let abs_ok = !abs_active || res_l2 <= cfg.abs_residual_tol;
+    let rel_ok = !rel_active
+        || warm_started
+        || (initial_residual_l2 > 0.0 && res_l2 / initial_residual_l2 <= cfg.rel_residual_tol);
+    abs_ok && rel_ok
 }
 
 fn read_current_residual<H: CfdAdvanceHost>(
@@ -5365,5 +5381,58 @@ impl OpenChannelCvBalanceTracker {
             .max(extra_scale.abs())
             .max(1.0e-30);
         self.energy_residual().abs() / scale
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn residual_criteria_requires_both_abs_and_rel_unless_warm_started() {
+        let cfg = QuasiSteadyConfig {
+            abs_residual_tol: 1e-4,
+            rel_residual_tol: 1e-3,
+            ..Default::default()
+        };
+        // Cold/perturbed start: initial = 1e-2 > abs_tol (1e-4).
+        // Passes abs (5e-5 <= 1e-4) but fails rel (5e-5 / 1e-2 = 5e-3 > 1e-3).
+        assert!(!residual_criteria_met(5e-5, 1e-2, &cfg));
+        // Passes rel (1e-3 <= 1e-3) when initial = 1.0, but fails abs (1e-3 > 1e-4).
+        assert!(!residual_criteria_met(1e-3, 1.0, &cfg));
+        // Passes both (5e-6 <= 1e-4 and 5e-6 / 1e-2 = 5e-4 <= 1e-3).
+        assert!(residual_criteria_met(5e-6, 1e-2, &cfg));
+
+        // Warm-started at or below abs_tol: abs alone suffices.
+        assert!(residual_criteria_met(5e-5, 8e-5, &cfg));
+        assert!(residual_criteria_met(0.0, 0.0, &cfg));
+        assert!(!residual_criteria_met(2e-4, 8e-5, &cfg));
+
+        // Single-criterion configurations via non-finite tolerance.
+        let rel_only = QuasiSteadyConfig {
+            abs_residual_tol: f64::INFINITY,
+            rel_residual_tol: 1e-3,
+            ..Default::default()
+        };
+        assert!(residual_criteria_met(1e-3, 1.0, &rel_only));
+        assert!(!residual_criteria_met(2e-3, 1.0, &rel_only));
+
+        let abs_only = QuasiSteadyConfig {
+            abs_residual_tol: 1e-4,
+            rel_residual_tol: f64::INFINITY,
+            ..Default::default()
+        };
+        assert!(residual_criteria_met(5e-5, 1e-2, &abs_only));
+        assert!(!residual_criteria_met(2e-4, 1e-2, &abs_only));
+
+        // Non-finite residual or neither tolerance finite must fail.
+        assert!(!residual_criteria_met(f64::NAN, 1.0, &cfg));
+        assert!(!residual_criteria_met(f64::INFINITY, 1.0, &cfg));
+        let neither = QuasiSteadyConfig {
+            abs_residual_tol: f64::INFINITY,
+            rel_residual_tol: f64::INFINITY,
+            ..Default::default()
+        };
+        assert!(!residual_criteria_met(0.0, 1.0, &neither));
     }
 }

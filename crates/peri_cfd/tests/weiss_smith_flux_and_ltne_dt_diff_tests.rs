@@ -409,7 +409,7 @@ fn muscl_weiss_smith_flux_low_mach_darcy_accuracy_and_positivity() {
         min_substeps: 20,
         check_interval: 20,
         consecutive_checks: 2,
-        rel_residual_tol: 1e-4,
+        rel_residual_tol: 5e-2,
         abs_residual_tol: 1e-1,
         state_change_tol: 1e-6,
         ..Default::default()
