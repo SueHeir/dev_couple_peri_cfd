@@ -31,6 +31,7 @@ pub mod multirate;
 pub mod point_source;
 pub mod porous_species;
 pub mod quasi_steady;
+pub mod radiation_p1;
 pub mod redeposit;
 pub mod seam;
 pub mod snapshot;
@@ -192,6 +193,14 @@ pub mod prelude {
         QuasiSteadyDriverState, QuasiSteadyPhysicalConvergence, QuasiSteadyReport,
         QuasiSteadySoaBuffers, ThroughFlowCriterion,
         WeissSmithPrecondConfig, DARCY_PRESSURE_SMOOTHER_LABEL, DUAL_TIME_PRE_UPDATE_LABEL,
+    };
+    pub use crate::radiation_p1::{
+        analytical_1d_slab_p1, cell_radiative_flux, exchange_scalar_halo, init_radiation_p1_system,
+        marshak_factor, net_boundary_radiative_power, radiation_p1_solve_system,
+        rosseland_conductivity, rosseland_flux_1d, solve_radiation_p1,
+        total_volumetric_radiative_heating, FibrousOpticalClosure, OpticalClosure,
+        OpticalProperties, RadiationBc, RadiationP1Config, RadiationP1Plugin, RadiationP1Report,
+        RadiationP1State, STEFAN_BOLTZMANN,
     };
     pub use crate::redeposit::{
         redeposit_and_preserve_intrinsic, redeposit_and_preserve_intrinsic_ramped,
