@@ -2568,6 +2568,12 @@ impl TwoStateFiberPermeability {
         }
     }
 
+    /// Wrap this isotropic two-state model in an anisotropic tensor evaluator.
+    #[inline]
+    pub fn anisotropic(self, k_para: f64, k_perp: f64) -> AnisotropicTwoStateFiberPermeability {
+        AnisotropicTwoStateFiberPermeability::new(self, k_para, k_perp)
+    }
+
     /// Allocation-free SoA batch evaluation of `(1 / K, β_F)` over slices `(phi, s_v)`.
     ///
     /// # Panics
@@ -2588,6 +2594,257 @@ impl TwoStateFiberPermeability {
             let (ik, bf) = self.inv_k_and_beta_f(phi[i], s_v[i]);
             out_inv_k[i] = ik;
             out_beta_f[i] = bf;
+        }
+    }
+}
+
+/// Optional deformation-gradient fiber-flattening permeability scaling.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum FiberFlatteningScaling {
+    /// No deformation-gradient anisotropy scaling (`scale = [1, 1, 1]`).
+    #[default]
+    None,
+    /// Deviatoric principal-stretch power law `s_d = clamp((λ_d / λ_mean)^exponent, min_scale, max_scale)`
+    /// with `λ_d = |F^T e_d|` along each current principal axis `e_d`.
+    IsochoricStretchPower {
+        /// Non-negative stretch exponent (`0.0` disables scaling).
+        exponent: f64,
+        /// Positive lower clamp on each directional multiplier (`<= 1.0`).
+        min_scale: f64,
+        /// Upper clamp on each directional multiplier (`>= 1.0`).
+        max_scale: f64,
+    },
+}
+
+impl FiberFlatteningScaling {
+    /// Evaluate directional multipliers `[s_0, s_1, s_2]` for `def_grad` in `rotation`'s principal frame.
+    #[inline]
+    pub fn scales(self, rotation: &PrincipalRotation, def_grad: [[f64; 3]; 3]) -> Option<[f64; 3]> {
+        match self {
+            Self::None => Some([1.0, 1.0, 1.0]),
+            Self::IsochoricStretchPower {
+                exponent,
+                min_scale,
+                max_scale,
+            } => {
+                if !exponent.is_finite() || exponent <= 0.0 {
+                    return Some([1.0, 1.0, 1.0]);
+                }
+                let f = def_grad;
+                let det = f[0][0] * (f[1][1] * f[2][2] - f[1][2] * f[2][1])
+                    - f[0][1] * (f[1][0] * f[2][2] - f[1][2] * f[2][0])
+                    + f[0][2] * (f[1][0] * f[2][1] - f[1][1] * f[2][0]);
+                if !det.is_finite() || det <= 0.0 {
+                    return None;
+                }
+                let mut lam = [0.0; 3];
+                for (d, lam_d) in lam.iter_mut().enumerate() {
+                    let e = rotation.axis(d);
+                    let wx = f[0][0] * e[0] + f[1][0] * e[1] + f[2][0] * e[2];
+                    let wy = f[0][1] * e[0] + f[1][1] * e[1] + f[2][1] * e[2];
+                    let wz = f[0][2] * e[0] + f[1][2] * e[1] + f[2][2] * e[2];
+                    let norm = (wx * wx + wy * wy + wz * wz).sqrt();
+                    if !norm.is_finite() || norm <= 0.0 {
+                        return None;
+                    }
+                    *lam_d = norm;
+                }
+                let lam_mean = (lam[0] * lam[1] * lam[2]).cbrt();
+                if !lam_mean.is_finite() || lam_mean <= 0.0 {
+                    return None;
+                }
+                let lo = min_scale.clamp(1e-12, 1.0);
+                let hi = max_scale.max(1.0);
+                Some([
+                    (lam[0] / lam_mean).powf(exponent).clamp(lo, hi),
+                    (lam[1] / lam_mean).powf(exponent).clamp(lo, hi),
+                    (lam[2] / lam_mean).powf(exponent).clamp(lo, hi),
+                ])
+            }
+        }
+    }
+}
+
+/// Anisotropic two-state fibrous permeability tensor evaluator
+/// `K(φ, d_f, F) = d_f² f(φ) g(φ) R diag(k_para, k_perp, k_perp) S(F) R^T`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AnisotropicTwoStateFiberPermeability {
+    /// Base isotropic two-state permeability model (`d_f² f(φ) g(φ)` and `c_F`).
+    pub base: TwoStateFiberPermeability,
+    /// Dimensionless permeability multiplier along principal axis `e_0` (`> 0`).
+    pub k_para: f64,
+    /// Dimensionless permeability multiplier along transverse axes `e_1, e_2` (`> 0`).
+    pub k_perp: f64,
+    /// Local-to-world principal-axis rotation `R ∈ SO(3)`.
+    pub rotation: PrincipalRotation,
+    /// Optional deformation-gradient fiber-flattening scaling.
+    pub flattening: FiberFlatteningScaling,
+}
+
+impl AnisotropicTwoStateFiberPermeability {
+    /// Construct an anisotropic two-state permeability evaluator with identity rotation and no flattening.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `k_para` or `k_perp` is non-finite or `<= 0`.
+    #[inline]
+    pub fn new(base: TwoStateFiberPermeability, k_para: f64, k_perp: f64) -> Self {
+        assert!(
+            k_para.is_finite() && k_para > 0.0,
+            "k_para must be finite and > 0"
+        );
+        assert!(
+            k_perp.is_finite() && k_perp > 0.0,
+            "k_perp must be finite and > 0"
+        );
+        Self {
+            base,
+            k_para,
+            k_perp,
+            rotation: PrincipalRotation::IDENTITY,
+            flattening: FiberFlatteningScaling::None,
+        }
+    }
+
+    /// Set the local-to-world principal-axis rotation `R ∈ SO(3)`.
+    #[inline]
+    pub fn with_rotation(mut self, rotation: PrincipalRotation) -> Self {
+        self.rotation = rotation;
+        self
+    }
+
+    /// Set the optional deformation-gradient fiber-flattening scaling.
+    #[inline]
+    pub fn with_flattening(mut self, flattening: FiberFlatteningScaling) -> Self {
+        self.flattening = flattening;
+        self
+    }
+
+    /// Evaluate principal-frame permeabilities `[K_0, K_1, K_2]` \[m²\] from `(φ, d_f, F)`.
+    #[inline]
+    pub fn principal_permeabilities_from_phi_df(
+        &self,
+        phi: f64,
+        d_f: f64,
+        def_grad: Option<[[f64; 3]; 3]>,
+    ) -> Option<[f64; 3]> {
+        let k_iso = self.base.permeability_from_phi_df(phi, d_f)?;
+        let scale = match def_grad {
+            Some(f) => self.flattening.scales(&self.rotation, f)?,
+            None => [1.0, 1.0, 1.0],
+        };
+        let k = [
+            k_iso * self.k_para * scale[0],
+            k_iso * self.k_perp * scale[1],
+            k_iso * self.k_perp * scale[2],
+        ];
+        if k.iter().all(|&v| v.is_finite() && v > 0.0) {
+            Some(k)
+        } else {
+            None
+        }
+    }
+
+    /// Evaluate principal-frame permeabilities `[K_0, K_1, K_2]` \[m²\] from cell-projected `(φ, S_v, F)`.
+    #[inline]
+    pub fn principal_permeabilities(
+        &self,
+        phi: f64,
+        s_v: f64,
+        def_grad: Option<[[f64; 3]; 3]>,
+    ) -> Option<[f64; 3]> {
+        let d_f = crate::deposit::effective_cylinder_diameter(phi, s_v)?;
+        self.principal_permeabilities_from_phi_df(phi, d_f, def_grad)
+    }
+
+    /// Evaluate global symmetric SPD tensor `[K_xx, K_yy, K_zz, K_xy, K_xz, K_yz]` \[m²\] from `(φ, d_f, F)`.
+    #[inline]
+    pub fn permeability_tensor_from_phi_df(
+        &self,
+        phi: f64,
+        d_f: f64,
+        def_grad: Option<[[f64; 3]; 3]>,
+    ) -> Option<[f64; 6]> {
+        let k_diag = self.principal_permeabilities_from_phi_df(phi, d_f, def_grad)?;
+        Some(self.rotation.rotate_diag_tensor(k_diag))
+    }
+
+    /// Evaluate global symmetric SPD tensor `[K_xx, K_yy, K_zz, K_xy, K_xz, K_yz]` \[m²\] from `(φ, S_v, F)`.
+    #[inline]
+    pub fn permeability_tensor(
+        &self,
+        phi: f64,
+        s_v: f64,
+        def_grad: Option<[[f64; 3]; 3]>,
+    ) -> Option<[f64; 6]> {
+        let k_diag = self.principal_permeabilities(phi, s_v, def_grad)?;
+        Some(self.rotation.rotate_diag_tensor(k_diag))
+    }
+
+    /// Evaluate global symmetric inverse permeability tensor `K⁻¹` [m⁻²] from `(φ, S_v, F)`.
+    #[inline]
+    pub fn inv_permeability_tensor(
+        &self,
+        phi: f64,
+        s_v: f64,
+        def_grad: Option<[[f64; 3]; 3]>,
+    ) -> Option<[f64; 6]> {
+        let k_diag = self.principal_permeabilities(phi, s_v, def_grad)?;
+        Some(
+            self.rotation
+                .rotate_diag_tensor([1.0 / k_diag[0], 1.0 / k_diag[1], 1.0 / k_diag[2]]),
+        )
+    }
+
+    /// Convert a cell's `(φ, S_v, F)` state into an anisotropic constant [`PermeabilityLaw`].
+    #[inline]
+    pub fn to_permeability_law(
+        &self,
+        phi: f64,
+        s_v: f64,
+        def_grad: Option<[[f64; 3]; 3]>,
+    ) -> PermeabilityLaw {
+        let Some(k_diag) = self.principal_permeabilities(phi, s_v, def_grad) else {
+            return PermeabilityLaw::Zero;
+        };
+        let cf = self.base.forchheimer_cf.max(0.0);
+        let beta_f = [
+            cf / k_diag[0].sqrt(),
+            cf / k_diag[1].sqrt(),
+            cf / k_diag[2].sqrt(),
+        ];
+        if self.rotation.is_identity() {
+            PermeabilityLaw::anisotropic_constant(k_diag, beta_f)
+        } else {
+            PermeabilityLaw::anisotropic_constant_rotated(k_diag, beta_f, self.rotation)
+        }
+    }
+
+    /// Allocation-free SoA batch evaluation of global permeability tensors over `(phi, s_v, def_grad)`.
+    ///
+    /// Pure-gas or out-of-domain cells write `[0.0; 6]`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if slice lengths do not match.
+    pub fn eval_permeability_tensors_soa(
+        &self,
+        phi: &[f64],
+        s_v: &[f64],
+        def_grad: Option<&[[[f64; 3]; 3]]>,
+        out_k_sym: &mut [[f64; 6]],
+    ) {
+        let n = phi.len();
+        assert_eq!(s_v.len(), n, "s_v length mismatch");
+        assert_eq!(out_k_sym.len(), n, "out_k_sym length mismatch");
+        if let Some(fg) = def_grad {
+            assert_eq!(fg.len(), n, "def_grad length mismatch");
+        }
+        for i in 0..n {
+            let f_i = def_grad.map(|fg| fg[i]);
+            out_k_sym[i] = self
+                .permeability_tensor(phi[i], s_v[i], f_i)
+                .unwrap_or([0.0; 6]);
         }
     }
 }

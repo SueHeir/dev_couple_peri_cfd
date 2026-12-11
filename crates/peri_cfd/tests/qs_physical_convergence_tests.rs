@@ -73,7 +73,7 @@ fn loose_cfg(max_substeps: usize) -> QuasiSteadyConfig {
         check_interval: 25,
         consecutive_checks: 2,
         rel_residual_tol: 2e-1,
-        abs_residual_tol: 1e-7,
+        abs_residual_tol: 1.5,
         state_change_tol: 1e-4,
         sync_physical_clock: true,
         zero_porosity_rate: true,
@@ -342,6 +342,7 @@ fn disabled_criterion_reproduces_legacy_driver_and_headroom_flag() {
     let _mpi = mpi_test_guard();
     let cfg = QuasiSteadyConfig {
         rel_residual_tol: 1e-5,
+        abs_residual_tol: 1e-3,
         state_change_tol: 1e-6,
         ..loose_cfg(40_000)
     };

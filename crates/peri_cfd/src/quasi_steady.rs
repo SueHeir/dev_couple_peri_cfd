@@ -240,10 +240,11 @@ pub struct QuasiSteadyConfig {
     pub check_interval: usize,
     /// Number of consecutive passing checks required to declare convergence.
     pub consecutive_checks: usize,
-    /// Relative L2 PDE residual reduction target (`||R*||_k / ||R*||_0 <= tol`).
+    /// Relative L2 PDE residual reduction target (`||R*||_k / ||R*||_0 <= tol`),
+    /// enforced alongside `abs_residual_tol` (and used alone when `abs_residual_tol` is non-finite).
     pub rel_residual_tol: f64,
-    /// Absolute dimensionless L2 PDE residual target (`||R*||_k / scale <= tol`).
-    /// Allows immediate convergence when warm-started near equilibrium.
+    /// Absolute dimensionless L2 PDE residual target (`||R*||_k * dt_res / scale <= tol`).
+    /// Always enforced when finite so convergence never stops early on relative reduction alone.
     pub abs_residual_tol: f64,
     /// Dimensionless per-step L2 state-change tolerance
     /// (`||U^k - U^{k-m}|| / (m * scale) <= tol`).
@@ -863,6 +864,9 @@ pub struct QuasiSteadySoaBuffers {
     /// Active macroscopic solid timestep `Δt_solid` (s) (`0.0` when dual-time
     /// source is inactive).
     pub active_dt_solid: f64,
+    /// Active physical-time residual normalization scale `Δt_solid` (s) used
+    /// in both dual-time and quasi-steady modes (`0.0` outside the driver).
+    pub active_res_dt: f64,
     /// Active BDF coefficients `[α_0, α_1, α_2]` satisfying `α_0 + α_1 + α_2 = 0`.
     pub active_alpha: [f64; 3],
     /// Whether to apply Melson–Sanetrik–Atkins point-implicit scaling in `PreUpdate`.
@@ -1206,6 +1210,7 @@ impl QuasiSteadySoaBuffers {
         self.has_u_nm1 = false;
         self.prev_dt_solid = 0.0;
         self.active_dt_solid = 0.0;
+        self.active_res_dt = 0.0;
         self.active_alpha = [0.0; 3];
     }
 
@@ -1672,9 +1677,9 @@ pub const DUAL_TIME_PRE_UPDATE_LABEL: &str = "peri_cfd_dual_time_pre_update";
 ///    `CfdState.rhs`.
 /// 2. On `RkStage::First`, records the exact unscaled dimensionless L2 and L∞
 ///    norms of `CfdState.rhs` into `bufs.last_residual_l2` /
-///    `bufs.last_residual_linf` (scaled by `dt_solid.max(dt_acoustic)` in
-///    dual-time mode so `abs_residual_tol` bounds per-step conservation error
-///    uniformly in `dx`, and by the acoustic timescale in quasi-steady mode).
+///    `bufs.last_residual_linf` (scaled by `dt_solid.max(dt_acoustic)` in both
+///    dual-time and quasi-steady modes so `abs_residual_tol` bounds per-step
+///    conservation error uniformly in `dx`).
 /// 3. Applies Weiss–Smith `P⁻¹ = M Γ⁻¹` preconditioning (when active),
 ///    Melson–Sanetrik–Atkins (1993) diagonal scaling (when dual-time point-
 ///    implicit scaling is active), and optional cell-local pseudo-timestep
@@ -1731,16 +1736,20 @@ pub fn dual_time_pre_update_system<M: FvMesh>(
     }
 
     if solver.rk_stage == RkStage::First && bufs.ref_scales[0] > 0.0 {
-        // In dual-time mode, normalize the discrete physical-time residual by
-        // `dt_solid` (not `dt_acoustic ~ dx/c`) so `abs_residual_tol` bounds the
-        // per-step conservation error uniformly in `dx` rather than relaxing as
-        // `O(1/dx)` on grid refinement.
-        let dt_res_scale = if use_dual {
-            dt_solid.max(bufs.last_dt_acoustic)
-        } else if bufs.last_dt_acoustic > 0.0 {
+        let dt_ac = if bufs.last_dt_acoustic > 0.0 {
             bufs.last_dt_acoustic
         } else {
             solver.dt
+        };
+        // Normalize the discrete residual by `dt_solid` in both dual-time and
+        // quasi-steady modes so `abs_residual_tol` bounds per-step conservation
+        // error uniformly in `dx` rather than relaxing as `O(1/dx)`.
+        let dt_res_scale = if bufs.active_res_dt > 0.0 {
+            bufs.active_res_dt.max(dt_ac)
+        } else if use_dual {
+            dt_solid.max(dt_ac)
+        } else {
+            dt_ac
         };
         #[allow(unused_mut)]
         let (mut sum_sq, mut max_abs, mut n_local) =
@@ -3276,6 +3285,7 @@ fn advance_host<H: CfdAdvanceHost>(
             host.with_res_mut::<QuasiSteadySoaBuffers, ()>(|bufs| {
                 let alpha = bufs.begin_dual_time_step(&state, n_total, dt_solid, order);
                 bufs.active_dt_solid = dt_solid;
+                bufs.active_res_dt = dt_solid;
                 bufs.active_alpha = alpha;
                 bufs.active_point_implicit_scale = point_implicit_scale;
             });
@@ -3283,6 +3293,7 @@ fn advance_host<H: CfdAdvanceHost>(
     } else if has_bufs {
         host.with_res_mut::<QuasiSteadySoaBuffers, ()>(|bufs| {
             bufs.active_dt_solid = 0.0;
+            bufs.active_res_dt = dt_solid;
             bufs.active_alpha = [0.0; 3];
             bufs.active_point_implicit_scale = false;
         });
@@ -3494,7 +3505,7 @@ fn advance_host<H: CfdAdvanceHost>(
 
         // Capture initial residual on step 1.
         if step == 1 {
-            initial_residual_l2 = read_current_residual(host, fallback_bufs.as_ref());
+            initial_residual_l2 = read_current_residual(host, fallback_bufs.as_ref(), dt_solid);
             final_residual_l2 = initial_residual_l2;
         }
 
@@ -3594,13 +3605,16 @@ fn advance_host<H: CfdAdvanceHost>(
             });
             steps_since_check = 0;
 
-            let res_l2 = read_current_residual(host, fallback_bufs.as_ref());
+            let res_l2 = read_current_residual(host, fallback_bufs.as_ref(), dt_solid);
             final_residual_l2 = res_l2;
 
             let res_ok = res_l2.is_finite()
-                && (res_l2 <= cfg.abs_residual_tol
-                    || (initial_residual_l2 > 0.0
-                        && res_l2 / initial_residual_l2 <= cfg.rel_residual_tol));
+                && if cfg.abs_residual_tol.is_finite() {
+                    res_l2 <= cfg.abs_residual_tol
+                } else {
+                    initial_residual_l2 > 0.0
+                        && res_l2 / initial_residual_l2 <= cfg.rel_residual_tol
+                };
             let du_ok = du_per_step.is_finite() && du_per_step <= cfg.state_change_tol;
 
             let legacy_ok = step >= cfg.min_substeps && res_ok && du_ok;
@@ -3715,6 +3729,7 @@ fn advance_host<H: CfdAdvanceHost>(
     if fallback_bufs.is_none() {
         let _ = host.with_res_mut::<QuasiSteadySoaBuffers, ()>(|bufs| {
             bufs.active_dt_solid = 0.0;
+            bufs.active_res_dt = 0.0;
             bufs.active_precond = LowMachPrecond::None;
             bufs.has_deposited_eps = true;
             bufs.macro_steps_completed += 1;
@@ -3909,8 +3924,14 @@ fn measure_physical_sample<H: CfdAdvanceHost>(
 fn read_current_residual<H: CfdAdvanceHost>(
     host: &H,
     fallback_bufs: Option<&QuasiSteadySoaBuffers>,
+    dt_solid: f64,
 ) -> f64 {
-    let dt_scale = host.with_res::<SolverState, f64>(|s| s.dt).unwrap_or(0.0);
+    let dt_ac = host.with_res::<SolverState, f64>(|s| s.dt).unwrap_or(0.0);
+    let dt_scale = if dt_solid > 0.0 {
+        dt_solid.max(dt_ac)
+    } else {
+        dt_ac
+    };
     if let Some(fb) = fallback_bufs {
         #[allow(unused_mut)]
         let (mut sum_sq, _max_abs, mut n_local) = host
