@@ -277,7 +277,7 @@ fn equilibration_coupled_euler_and_rk3_conserves_energy() {
             wrap: BoundaryWrap::ALL,
             eps_min: 1e-6,
         };
-        let mut parent = couple_peri_cfd_thermal(peri, cfd, por_cfg, corr, cfd_ticks, 1);
+        let mut parent = couple_peri_cfd_thermal(peri, cfd, por_cfg, corr.clone(), cfd_ticks, 1);
 
         let e0 = read_total_energy(&parent);
         let mut max_e_err = 0.0f64;

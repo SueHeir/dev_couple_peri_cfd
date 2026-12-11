@@ -8,6 +8,7 @@
 //! to solid energy.
 
 use std::marker::PhantomData;
+use std::sync::Arc;
 
 use field_core::{BoundarySide, FieldRegistry, MeshScheduleSet, StructuredMesh, UniformMesh, Vec3};
 use grass_app::prelude::*;
@@ -16,7 +17,8 @@ use grass_scheduler::{Res, ResMut};
 #[cfg(feature = "mpi-routing")]
 use grass_mpi::{CommBackend, CommResource};
 
-use crate::deposit::PorosityField;
+use crate::closure_2d::PorousClosureBundle2D;
+use crate::deposit::{effective_cylinder_diameter, PorosityField};
 #[cfg(feature = "mpi-routing")]
 use crate::mpi_util::{halo_sendrecv_batch, SendRecvOpsStore};
 use crate::porous_species::detect_physical_sides;
@@ -201,7 +203,7 @@ impl FibrousOpticalClosure {
 }
 
 /// Cellwise optical property closure model for [`RadiationP1Config`].
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum OpticalClosure {
     /// Uniform constant `(β_rad, κ_a)` [1/m] across the domain.
     Constant {
@@ -223,6 +225,15 @@ pub enum OpticalClosure {
         /// Fibrous optical closure parameters.
         closure: FibrousOpticalClosure,
         /// Fallback fiber diameter `d_f` \[m\] when `specific_surface_area` is not populated.
+        fallback_diameter: f64,
+    },
+    /// Unified 2-D `(φ, d_f)` tabulated optical closure from a [`PorousClosureBundle2D`].
+    ///
+    /// Uses cellwise `d_f = 4 φ / S_v` when `specific_surface_area` is populated, falling back to `fallback_diameter`.
+    Tabulated2D {
+        /// Shared 2-D closure bundle supplying `(β_rad, κ_a)`.
+        bundle: Arc<PorousClosureBundle2D>,
+        /// Fallback characteristic diameter `d_f` \[m\] (`> 0`).
         fallback_diameter: f64,
     },
 }
@@ -314,6 +325,24 @@ impl RadiationP1Config {
             atol: DEFAULT_ATOL,
             max_iters: DEFAULT_MAX_ITERS,
         }
+    }
+
+    /// Create a P1 configuration backed by a 2-D `(φ, d_f)` [`PorousClosureBundle2D`].
+    ///
+    /// # Panics
+    /// Panics if `fallback_diameter` is non-finite or `<= 0`.
+    pub fn from_closure_bundle(
+        bundle: Arc<PorousClosureBundle2D>,
+        fallback_diameter: f64,
+    ) -> Self {
+        assert!(
+            fallback_diameter.is_finite() && fallback_diameter > 0.0,
+            "fallback_diameter must be finite and > 0"
+        );
+        Self::new(OpticalClosure::Tabulated2D {
+            bundle,
+            fallback_diameter,
+        })
     }
 
     /// Set the boundary condition on a specific [`BoundarySide`].
@@ -473,6 +502,24 @@ impl RadiationP1State {
                     } else {
                         fib.eval(por.phi[c], fallback_diameter)
                     };
+                    self.beta_rad[c] = props.beta_rad;
+                    self.kappa_a[c] = props.kappa_a;
+                }
+            }
+            OpticalClosure::Tabulated2D {
+                bundle,
+                fallback_diameter,
+            } => {
+                let has_sv = self.specific_surface_area.len() == nc;
+                for c in 0..nc {
+                    let phi = por.phi[c];
+                    let d_f = if has_sv {
+                        effective_cylinder_diameter(phi, self.specific_surface_area[c])
+                            .unwrap_or(fallback_diameter)
+                    } else {
+                        fallback_diameter
+                    };
+                    let props = bundle.eval_optical(phi, d_f);
                     self.beta_rad[c] = props.beta_rad;
                     self.kappa_a[c] = props.kappa_a;
                 }
@@ -1243,7 +1290,7 @@ pub fn init_radiation_p1_system<M: StructuredMesh>(
     state.init_uniform_temperature(300.0);
     if let Some(por) = reg.get::<PorosityField>() {
         if por.phi.len() == state.n_cells {
-            state.populate_optical_properties(&por, cfg.closure);
+            state.populate_optical_properties(&por, cfg.closure.clone());
         }
     }
 }
@@ -1262,7 +1309,7 @@ pub fn radiation_p1_solve_system<M: StructuredMesh>(
     }
     if let Some(por) = reg.get::<PorosityField>() {
         if por.phi.len() == state.n_cells {
-            state.populate_optical_properties(&por, cfg.closure);
+            state.populate_optical_properties(&por, cfg.closure.clone());
         }
     }
     solve_radiation_p1(

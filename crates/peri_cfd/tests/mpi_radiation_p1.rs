@@ -104,7 +104,7 @@ fn run_2d_fibrous_marshak_mpi_invariance(comm: &CommHandle) {
             st.temp_solid[c] = ts;
             st.g[c] = 4.0 * STEFAN_BOLTZMANN * ts.powi(4);
         }
-        st.populate_optical_properties(&por, cfg.closure);
+        st.populate_optical_properties(&por, cfg.closure.clone());
         st
     };
 

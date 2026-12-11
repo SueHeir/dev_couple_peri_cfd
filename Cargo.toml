@@ -61,6 +61,7 @@ grass_multi     = { git = "https://github.com/SueHeir/grass.git", rev = "3e00781
 grass_mpi       = { git = "https://github.com/SueHeir/grass.git", rev = "3e00781a357a0793c17dcadc61d418b4c849785e" }
 grass_scheduler = { git = "https://github.com/SueHeir/grass.git", rev = "3e00781a357a0793c17dcadc61d418b4c849785e" }
 serde = { version = "1", features = ["derive"] }
+toml = "0.8"
 
 [[example]]
 name = "bench_f1_volume_conservation"

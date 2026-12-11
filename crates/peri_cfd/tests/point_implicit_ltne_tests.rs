@@ -614,7 +614,7 @@ fn open_channel_stiff_ltne_throughflow_matches_between_none_and_weiss_smith() {
             .add_plugins(PointImplicitLtnePlugin::<UniformMesh>::new());
 
         app.add_resource(por_cfg);
-        app.add_resource(HeatExchangeConfig { correlation: corr });
+        app.add_resource(HeatExchangeConfig { correlation: corr.clone() });
         app.add_resource(PeriPointSet { points: pts });
         app.add_resource(PeriPointThermal {
             point_indices: (0..nx).collect(),

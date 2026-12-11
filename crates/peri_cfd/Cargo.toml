@@ -34,3 +34,4 @@ grass_multi.workspace = true
 grass_mpi = { workspace = true, optional = true }
 grass_scheduler.workspace = true
 serde.workspace = true
+toml.workspace = true

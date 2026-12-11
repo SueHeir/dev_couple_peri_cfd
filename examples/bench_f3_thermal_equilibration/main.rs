@@ -223,7 +223,7 @@ fn run_equilibration_sweep() {
                     wrap: BoundaryWrap::ALL,
                     eps_min: 1e-6,
                 };
-                let mut parent = couple_peri_cfd_thermal(peri, cfd, por_cfg, corr, cfd_ticks, 1);
+                let mut parent = couple_peri_cfd_thermal(peri, cfd, por_cfg, corr.clone(), cfd_ticks, 1);
 
                 let (eg0, es0) = read_energies(&parent);
                 let e0 = eg0 + es0;
@@ -338,7 +338,7 @@ fn run_active_conduction_conservation() {
                     wrap: BoundaryWrap::ALL,
                     eps_min: 1e-6,
                 };
-                let mut parent = couple_peri_cfd_thermal(peri, cfd, por_cfg, corr, cfd_ticks, 1);
+                let mut parent = couple_peri_cfd_thermal(peri, cfd, por_cfg, corr.clone(), cfd_ticks, 1);
 
                 let (eg0, es0) = read_energies(&parent);
                 let e0 = eg0 + es0;
