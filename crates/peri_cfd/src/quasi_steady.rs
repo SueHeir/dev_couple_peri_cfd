@@ -1672,8 +1672,9 @@ pub const DUAL_TIME_PRE_UPDATE_LABEL: &str = "peri_cfd_dual_time_pre_update";
 ///    `CfdState.rhs`.
 /// 2. On `RkStage::First`, records the exact unscaled dimensionless L2 and L∞
 ///    norms of `CfdState.rhs` into `bufs.last_residual_l2` /
-///    `bufs.last_residual_linf` (scaled by the acoustic timescale so residual
-///    magnitudes are directly comparable with or without preconditioning).
+///    `bufs.last_residual_linf` (scaled by `dt_solid.max(dt_acoustic)` in
+///    dual-time mode so `abs_residual_tol` bounds per-step conservation error
+///    uniformly in `dx`, and by the acoustic timescale in quasi-steady mode).
 /// 3. Applies Weiss–Smith `P⁻¹ = M Γ⁻¹` preconditioning (when active),
 ///    Melson–Sanetrik–Atkins (1993) diagonal scaling (when dual-time point-
 ///    implicit scaling is active), and optional cell-local pseudo-timestep
@@ -1730,7 +1731,13 @@ pub fn dual_time_pre_update_system<M: FvMesh>(
     }
 
     if solver.rk_stage == RkStage::First && bufs.ref_scales[0] > 0.0 {
-        let dt_res_scale = if bufs.last_dt_acoustic > 0.0 {
+        // In dual-time mode, normalize the discrete physical-time residual by
+        // `dt_solid` (not `dt_acoustic ~ dx/c`) so `abs_residual_tol` bounds the
+        // per-step conservation error uniformly in `dx` rather than relaxing as
+        // `O(1/dx)` on grid refinement.
+        let dt_res_scale = if use_dual {
+            dt_solid.max(bufs.last_dt_acoustic)
+        } else if bufs.last_dt_acoustic > 0.0 {
             bufs.last_dt_acoustic
         } else {
             solver.dt
