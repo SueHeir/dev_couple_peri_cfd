@@ -226,7 +226,7 @@ fn run_slab_case(case: &SlabCase) {
         },
         eps_min: 1e-6,
     };
-    let mut parent = couple_peri_cfd_thermal(peri, cfd, por_cfg, corr, 3, 1);
+    let mut parent = couple_peri_cfd_thermal(peri, cfd, por_cfg, corr.clone(), 3, 1);
 
     // March to steady state from linear-ramp initial condition.
     // Pseudo-transient diffusion scales as O(nx^2) steps; scale the per-interval

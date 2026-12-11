@@ -89,6 +89,7 @@ use soil_core::{
     ParticleSimScheduleSet, Real, RunConfig, RunPlugin, ScheduleSetupSet, SingleProcessComm,
 };
 
+use crate::closure_2d::PorousClosureBundle2D;
 use crate::deposit::{
     GlobalUniformGrid, PeriPoint, PeriPointSet, PorosityConfig, PorosityField,
 };
@@ -104,6 +105,17 @@ use crate::seam::{
 
 // ─── Interphase heat-transfer correlations ───────────────────────────────────
 
+/// 2-D `(φ, d_f)` tabulated multiplier wrapping a base [`HeatTransferCorrelation`] with `h_gs_scale(φ, d_f)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TabulatedHeatTransfer {
+    /// Underlying interphase heat-transfer correlation.
+    pub base: HeatTransferCorrelation,
+    /// Shared 2-D closure bundle supplying `h_gs_scale(φ, d_f)`.
+    pub bundle: std::sync::Arc<PorousClosureBundle2D>,
+    /// Nominal characteristic diameter `d_f` \[m\] (`> 0`).
+    pub fiber_diameter: f64,
+}
+
 /// Volumetric gas ↔ solid interphase heat-transfer closure for porous media.
 ///
 /// Each variant returns the heat-transfer coefficient per unit **solid**
@@ -112,7 +124,7 @@ use crate::seam::{
 /// spheres of diameter `d_p`). Multiplying by solid fraction `φ = 1 - ε` yields
 /// the classical bulk volumetric heat-transfer coefficient `h_v = h_sf * a_sf`
 /// [W/(m³_bulk · K)].
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum HeatTransferCorrelation {
     /// Wakao, Kaguei & Funazkri (1979), *Chem. Eng. Sci.* 34(3), 325–336,
     /// doi:10.1016/0009-2509(79)85064-2:
@@ -192,6 +204,8 @@ pub enum HeatTransferCorrelation {
         /// Interfacial surface area per unit solid volume `a_s` [m⁻¹].
         a_s: f64,
     },
+    /// Base correlation scaled by `h_gs_scale(φ, d_f)` from a [`PorousClosureBundle2D`].
+    TabulatedScaled(std::sync::Arc<TabulatedHeatTransfer>),
 }
 
 /// Standard 300 K air reference `c_p` [J/(kg·K)] used only when the legacy
@@ -209,21 +223,46 @@ impl HeatTransferCorrelation {
         Self::WakaoKagueiRealGas { d_p, viscosity, pr }
     }
 
+    /// Wrap this correlation with `h_gs_scale(φ, d_f)` from a [`PorousClosureBundle2D`].
+    ///
+    /// # Panics
+    /// Panics if `fiber_diameter` is non-finite or `<= 0`.
+    pub fn with_closure_bundle(
+        self,
+        bundle: std::sync::Arc<PorousClosureBundle2D>,
+        fiber_diameter: f64,
+    ) -> Self {
+        assert!(
+            fiber_diameter.is_finite() && fiber_diameter > 0.0,
+            "fiber_diameter must be finite and > 0"
+        );
+        Self::TabulatedScaled(std::sync::Arc::new(TabulatedHeatTransfer {
+            base: self,
+            bundle,
+            fiber_diameter,
+        }))
+    }
+
     /// Returns `true` when this correlation evaluates state-dependent gas
     /// transport properties `μ_g(T)` and `k_g(T, c_p)` from the local EOS state.
     #[inline]
-    pub const fn needs_state_properties(&self) -> bool {
-        matches!(self, Self::WakaoKagueiRealGas { .. })
+    pub fn needs_state_properties(&self) -> bool {
+        match self {
+            Self::WakaoKagueiRealGas { .. } => true,
+            Self::TabulatedScaled(t) => t.base.needs_state_properties(),
+            _ => false,
+        }
     }
 
     /// Gas dynamic viscosity `μ_g(T)` [Pa·s] for Nusselt correlations
     /// (returns `None` for [`Self::ConstantSurface`]).
     #[inline]
     pub fn mu_g_state(&self, t_g: f64) -> Option<f64> {
-        match *self {
-            Self::WakaoKaguei { mu_g, .. } | Self::Gunn { mu_g, .. } => Some(mu_g),
+        match self {
+            Self::WakaoKaguei { mu_g, .. } | Self::Gunn { mu_g, .. } => Some(*mu_g),
             Self::WakaoKagueiRealGas { viscosity, .. } => Some(viscosity.mu(t_g.max(1.0))),
             Self::ConstantSurface { .. } => None,
+            Self::TabulatedScaled(t) => t.base.mu_g_state(t_g),
         }
     }
 
@@ -231,13 +270,14 @@ impl HeatTransferCorrelation {
     /// correlations (returns `None` for [`Self::ConstantSurface`]).
     #[inline]
     pub fn k_g_state(&self, t_g: f64, cp_g: f64) -> Option<f64> {
-        match *self {
-            Self::WakaoKaguei { k_g, .. } | Self::Gunn { k_g, .. } => Some(k_g),
+        match self {
+            Self::WakaoKaguei { k_g, .. } | Self::Gunn { k_g, .. } => Some(*k_g),
             Self::WakaoKagueiRealGas { viscosity, pr, .. } => {
                 let mu_g = viscosity.mu(t_g.max(1.0));
-                Some(thermal_conductivity_cp(mu_g, cp_g.max(1.0), Prandtl(pr)))
+                Some(thermal_conductivity_cp(mu_g, cp_g.max(1.0), Prandtl(*pr)))
             }
             Self::ConstantSurface { .. } => None,
+            Self::TabulatedScaled(t) => t.base.k_g_state(t_g, cp_g),
         }
     }
 
@@ -252,7 +292,7 @@ impl HeatTransferCorrelation {
         eps: f64,
         t_g: f64,
     ) -> Option<f64> {
-        match *self {
+        match self {
             Self::WakaoKaguei { d_p, mu_g, .. } | Self::Gunn { d_p, mu_g, .. } => {
                 let re = (eps * rho_g * rel_speed * d_p / mu_g).max(0.0);
                 Some(if re < 1e-12 { 0.0 } else { re })
@@ -263,6 +303,7 @@ impl HeatTransferCorrelation {
                 Some(if re < 1e-12 { 0.0 } else { re })
             }
             Self::ConstantSurface { .. } => None,
+            Self::TabulatedScaled(t) => t.base.reynolds_p_state(rho_g, rel_speed, eps, t_g),
         }
     }
 
@@ -289,7 +330,7 @@ impl HeatTransferCorrelation {
         eps: f64,
         t_g: f64,
     ) -> Option<f64> {
-        match *self {
+        match self {
             Self::WakaoKaguei { pr, .. } | Self::WakaoKagueiRealGas { pr, .. } => {
                 let re_p = self.reynolds_p_state(rho_g, rel_speed, eps, t_g).unwrap();
                 Some(2.0 + 1.1 * re_p.powf(0.6) * pr.cbrt())
@@ -302,6 +343,7 @@ impl HeatTransferCorrelation {
                 Some(c1 * (1.0 + 0.7 * re_p.powf(0.2) * pr_13) + c2 * re_p.powf(0.7) * pr_13)
             }
             Self::ConstantSurface { .. } => None,
+            Self::TabulatedScaled(t) => t.base.nusselt_state(rho_g, rel_speed, eps, t_g),
         }
     }
 
@@ -324,7 +366,7 @@ impl HeatTransferCorrelation {
         t_g: f64,
         cp_g: f64,
     ) -> f64 {
-        match *self {
+        match self {
             Self::WakaoKaguei { d_p, k_g, .. } | Self::Gunn { d_p, k_g, .. } => {
                 let nu = self.nusselt_state(rho_g, rel_speed, eps, t_g).unwrap();
                 let h_sf = nu * k_g / d_p;
@@ -339,6 +381,32 @@ impl HeatTransferCorrelation {
                 h_sf * a_s
             }
             Self::ConstantSurface { h_sf, a_s } => h_sf * a_s,
+            Self::TabulatedScaled(t) => {
+                let phi = (1.0 - eps).clamp(0.0, 1.0);
+                let scale = t.bundle.eval_h_gs_scale(phi, t.fiber_diameter);
+                scale * t.base.h_per_solid_vol_state(rho_g, rel_speed, eps, t_g, cp_g)
+            }
+        }
+    }
+
+    /// Volumetric heat-transfer coefficient per unit **solid** volume at an explicit local diameter `d_f` \[m\].
+    #[inline]
+    pub fn h_per_solid_vol_state_with_df(
+        &self,
+        rho_g: f64,
+        rel_speed: f64,
+        eps: f64,
+        t_g: f64,
+        cp_g: f64,
+        d_f: f64,
+    ) -> f64 {
+        match self {
+            Self::TabulatedScaled(t) => {
+                let phi = (1.0 - eps).clamp(0.0, 1.0);
+                let scale = t.bundle.eval_h_gs_scale(phi, d_f);
+                scale * t.base.h_per_solid_vol_state_with_df(rho_g, rel_speed, eps, t_g, cp_g, d_f)
+            }
+            _ => self.h_per_solid_vol_state(rho_g, rel_speed, eps, t_g, cp_g),
         }
     }
 
@@ -375,10 +443,27 @@ impl HeatTransferCorrelation {
 // ─── Seam & source resources ─────────────────────────────────────────────────
 
 /// Resource configuring the active interphase heat-transfer correlation on `CfdNs`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct HeatExchangeConfig {
     /// Interphase heat-transfer correlation.
     pub correlation: HeatTransferCorrelation,
+}
+
+impl HeatExchangeConfig {
+    /// Construct a [`HeatExchangeConfig`] from an interphase [`HeatTransferCorrelation`].
+    pub fn new(correlation: HeatTransferCorrelation) -> Self {
+        Self { correlation }
+    }
+
+    /// Scale the configured correlation by `h_gs_scale(φ, d_f)` from a [`PorousClosureBundle2D`].
+    pub fn with_closure_bundle(
+        mut self,
+        bundle: std::sync::Arc<PorousClosureBundle2D>,
+        fiber_diameter: f64,
+    ) -> Self {
+        self.correlation = self.correlation.with_closure_bundle(bundle, fiber_diameter);
+        self
+    }
 }
 
 /// Per-point solid temperatures exported from `PeriNs` to `CfdNs` alongside

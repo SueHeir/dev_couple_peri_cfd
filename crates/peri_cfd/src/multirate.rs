@@ -956,7 +956,7 @@ pub fn tick_peri_multirate_system(
 }
 
 /// Feature selection flags for [`couple_peri_cfd_multirate`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct MultirateExchangeSpec {
     /// Porosity deposition configuration (always active).
     pub porosity: PorosityConfig,
@@ -1082,7 +1082,7 @@ pub fn couple_peri_cfd_multirate(
         }
     }
 
-    if let Some(correlation) = spec.heat {
+    if let Some(correlation) = spec.heat.clone() {
         cfd.add_resource(HeatExchangeConfig { correlation });
         cfd.add_resource(InterphaseHeatTransfer::default());
         cfd.add_resource(CfdEnergySourceField::default());

@@ -60,6 +60,7 @@ use field_core::{BoundarySide, FieldRegistry, FvMesh, MeshScheduleSet, Structure
 use grass_app::prelude::*;
 use grass_scheduler::{Res, ResMut, SystemExt};
 
+use crate::closure_2d::PorousClosureBundle2D;
 use crate::deposit::{
     GlobalUniformGrid, PeriPoint, PeriPointSet, PorosityConfig, PorosityField,
 };
@@ -1068,6 +1069,13 @@ pub enum AnisotropicPermeability {
     /// Per-axis piecewise-monotone `(φ -> K_d, β_{F,d})` lookup tables, one
     /// [`TabulatedPermeability`] per principal axis `[0, 1, 2]`.
     Tabulated([Arc<TabulatedPermeability>; 3]),
+    /// Unified 2-D `(φ, d_f)` tabulated anisotropic closure (`diag(K_para, K_perp, K_perp)` and `diag(β_para, β_perp, β_perp)`).
+    Tabulated2D {
+        /// Shared 2-D closure bundle.
+        bundle: Arc<PorousClosureBundle2D>,
+        /// Nominal characteristic diameter `d_f` \[m\] (`> 0`).
+        fiber_diameter: f64,
+    },
     /// Rotated anisotropic permeability and Forchheimer tensor with local
     /// principal-axis frame `rotation` (`K_global = R diag(K_0, K_1, K_2) R^T`).
     ///
@@ -1147,7 +1155,40 @@ impl AnisotropicPermeability {
                 let (ik2, bf2) = tables[2].inv_k_and_beta_f_at_phi(phi);
                 ([ik0, ik1, ik2], [bf0, bf1, bf2])
             }
+            Self::Tabulated2D {
+                bundle,
+                fiber_diameter,
+            } => {
+                let (k_para, k_perp) = bundle.eval_permeability(phi, *fiber_diameter);
+                let (b_para, b_perp) = bundle.eval_forchheimer(phi, *fiber_diameter);
+                (
+                    [1.0 / k_para, 1.0 / k_perp, 1.0 / k_perp],
+                    [b_para, b_perp, b_perp],
+                )
+            }
             Self::Rotated { .. } => unreachable!("unrotated_base peels Rotated"),
+        }
+    }
+
+    /// Evaluate principal-axis `([1/K_0, 1/K_1, 1/K_2], [β_{F,0}, β_{F,1}, β_{F,2}])`
+    /// using an explicit local diameter `d_f` \[m\] for 2-D tabulated closures.
+    #[inline]
+    pub(crate) fn eval_principal_inv_k_and_beta_f_with_df(
+        &self,
+        eps: f64,
+        phi: f64,
+        d_f: f64,
+    ) -> ([f64; 3], [f64; 3]) {
+        match self.unrotated_base() {
+            Self::Tabulated2D { bundle, .. } => {
+                let (k_para, k_perp) = bundle.eval_permeability(phi, d_f);
+                let (b_para, b_perp) = bundle.eval_forchheimer(phi, d_f);
+                (
+                    [1.0 / k_para, 1.0 / k_perp, 1.0 / k_perp],
+                    [b_para, b_perp, b_perp],
+                )
+            }
+            _ => self.eval_principal_inv_k_and_beta_f(eps, phi),
         }
     }
 }
@@ -1535,6 +1576,35 @@ impl PermeabilityLaw {
         Self::Anisotropic(Arc::new(AnisotropicPermeability::Tabulated(tables)))
     }
 
+    /// Construct an anisotropic 2-D `(φ, d_f)` tabulated permeability law from a [`PorousClosureBundle2D`].
+    ///
+    /// # Panics
+    /// Panics if `fiber_diameter` is non-finite or `<= 0`.
+    #[inline]
+    pub fn from_closure_bundle_2d(
+        bundle: Arc<PorousClosureBundle2D>,
+        fiber_diameter: f64,
+    ) -> Self {
+        assert!(
+            fiber_diameter.is_finite() && fiber_diameter > 0.0,
+            "fiber_diameter must be finite and > 0"
+        );
+        Self::Anisotropic(Arc::new(AnisotropicPermeability::Tabulated2D {
+            bundle,
+            fiber_diameter,
+        }))
+    }
+
+    /// Construct a rotated anisotropic 2-D `(φ, d_f)` tabulated permeability law from a [`PorousClosureBundle2D`].
+    #[inline]
+    pub fn from_closure_bundle_2d_rotated(
+        bundle: Arc<PorousClosureBundle2D>,
+        fiber_diameter: f64,
+        rotation: PrincipalRotation,
+    ) -> Self {
+        Self::from_closure_bundle_2d(bundle, fiber_diameter).with_principal_rotation(rotation)
+    }
+
     /// Construct a rotated anisotropic constant permeability law with local
     /// principal-axis frame `rotation` (`K = R diag(K_0, K_1, K_2) R^T`).
     #[inline]
@@ -1693,6 +1763,19 @@ impl PermeabilityLaw {
                 let (ik, bf) = self.inv_k_and_beta_f(eps);
                 ([ik, ik, ik], [bf, bf, bf])
             }
+        }
+    }
+
+    /// Evaluate principal-axis `([1/K_0, 1/K_1, 1/K_2], [β_{F,0}, β_{F,1}, β_{F,2}])`
+    /// at `(ε, d_f)` for 2-D tabulated closures (identical to [`Self::inv_k_and_beta_f_tensor`] for 1-D laws).
+    #[inline]
+    pub fn inv_k_and_beta_f_tensor_with_df(&self, eps: f64, d_f: f64) -> ([f64; 3], [f64; 3]) {
+        let eps = eps.clamp(1e-6, 1.0);
+        let phi = (1.0 - eps).max(0.0);
+        match self {
+            Self::Klinkenberg(k) => k.base.inv_k_and_beta_f_tensor_with_df(eps, d_f),
+            Self::Anisotropic(aniso) => aniso.eval_principal_inv_k_and_beta_f_with_df(eps, phi, d_f),
+            _ => self.inv_k_and_beta_f_tensor(eps),
         }
     }
 

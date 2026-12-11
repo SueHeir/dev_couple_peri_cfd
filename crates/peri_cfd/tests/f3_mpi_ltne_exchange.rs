@@ -402,7 +402,7 @@ thermo = 10000
             Hllc,
             IntrinsicLimiter::VanAlbada,
         ));
-    let mut mpi_parent = couple_peri_cfd_thermal(peri_mpi, cfd_mpi, por_cfg, corr, 3, 1);
+    let mut mpi_parent = couple_peri_cfd_thermal(peri_mpi, cfd_mpi, por_cfg, corr.clone(), 3, 1);
 
     let actual_decomp = inspect_subapp_resource::<UniformMesh, [i32; 3]>(&mpi_parent, "cfd", |m| {
         m.process_grid().0
@@ -712,7 +712,7 @@ thermo = 10000
             Hllc,
             IntrinsicLimiter::VanAlbada,
         ));
-    let mut mpi_parent = couple_peri_cfd_thermal(peri_mpi, cfd_mpi, por_cfg, corr, 3, 1);
+    let mut mpi_parent = couple_peri_cfd_thermal(peri_mpi, cfd_mpi, por_cfg, corr.clone(), 3, 1);
 
     let actual_decomp = inspect_subapp_resource::<UniformMesh, [i32; 3]>(&mpi_parent, "cfd", |m| {
         m.process_grid().0

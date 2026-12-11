@@ -615,9 +615,9 @@ fn run_ltne_slab(nx: usize, ratio_target: Option<f64>) -> LtneSlabOut {
             sync_physical_clock: true,
             zero_porosity_rate: true,
         };
-        couple_peri_cfd_thermal_quasi_steady(peri, cfd, por_cfg, corr, dt_solid, qs_cfg, 1)
+        couple_peri_cfd_thermal_quasi_steady(peri, cfd, por_cfg, corr.clone(), dt_solid, qs_cfg, 1)
     } else {
-        couple_peri_cfd_thermal(peri, cfd, por_cfg, corr, 3, 1)
+        couple_peri_cfd_thermal(peri, cfd, por_cfg, corr.clone(), 3, 1)
     };
 
     let max_macro = if ratio_target.is_some() {

@@ -620,7 +620,7 @@ fn global_energy_conservation_and_deeper_penetration_with_thinning_outer_layer()
     por_dense.set_prescribed(&mesh, |_| 1.0 - 0.15);
     let mut st_dense = RadiationP1State::new(mesh.n_cells_total());
     st_dense.init_uniform_temperature(500.0);
-    st_dense.populate_optical_properties(&por_dense, cfg.closure);
+    st_dense.populate_optical_properties(&por_dense, cfg.closure.clone());
     let rep_dense = solve_serial(&mesh, &mut st_dense, &cfg, None);
     assert!(rep_dense.converged);
 
@@ -650,7 +650,7 @@ fn global_energy_conservation_and_deeper_penetration_with_thinning_outer_layer()
     por_thinned.set_prescribed(&mesh, |p| if p[0] < 0.001 { 1.0 - 0.02 } else { 1.0 - 0.15 });
     let mut st_thinned = RadiationP1State::new(mesh.n_cells_total());
     st_thinned.init_uniform_temperature(500.0);
-    st_thinned.populate_optical_properties(&por_thinned, cfg.closure);
+    st_thinned.populate_optical_properties(&por_thinned, cfg.closure.clone());
     let rep_thinned = solve_serial(&mesh, &mut st_thinned, &cfg, None);
     assert!(rep_thinned.converged);
 

@@ -487,6 +487,7 @@ dependencies = [
  "soil_peri_state",
  "soil_peri_thermal",
  "soil_verlet",
+ "toml",
 ]
 
 [[package]]

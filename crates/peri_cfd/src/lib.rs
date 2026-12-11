@@ -20,6 +20,7 @@
 
 pub mod axisym;
 pub mod boundary;
+pub mod closure_2d;
 pub mod deposit;
 pub mod drag;
 pub mod euler_porous;
@@ -60,6 +61,11 @@ pub mod prelude {
         CharacteristicInflowSpec, CharacteristicPressureOutlet, CharacteristicSubsonicInflow,
         PorousPressureOutlet, PorousSubsonicInflow, SubsonicVelocityTempInflow, VolumeAveragedBc,
         VolumeAveragedBoundaryPlugin,
+    };
+    pub use crate::closure_2d::{
+        Closure2DError, ClosureInterpolationOverrides, ClosureScalarDefaults,
+        PorousClosureBundle2D, PorousClosureManifest2D, Tabulated2DClosure,
+        Tabulated2DInterpolation,
     };
     pub use crate::deposit::{
         axis_stencil, axis_stencil_stretched, deposit_extensive_scalar,
@@ -124,7 +130,8 @@ pub mod prelude {
         try_peri_thermal_stable_dt, try_subapp_peri_thermal_stable_dt, BackPlaneFlux,
         CfdEnergySourceField, HeatExchangeConfig, HeatTransferCorrelation, InterphaseHeatTransfer,
         PeriPointThermal, PointImplicitLtnePlugin, SolidPointImplicitLtnePlugin,
-        SolidPointImplicitLtneSoa, APPLY_INTERPHASE_HEAT_SOURCE_LABEL, PERI_THERMAL_SUBCYCLE_CFL,
+        SolidPointImplicitLtneSoa, TabulatedHeatTransfer, APPLY_INTERPHASE_HEAT_SOURCE_LABEL,
+        PERI_THERMAL_SUBCYCLE_CFL,
         POINT_IMPLICIT_LTNE_PRE_UPDATE_LABEL, SOLID_POINT_IMPLICIT_LTNE_LABEL,
     };
     #[cfg(feature = "mpi-routing")]
@@ -166,7 +173,8 @@ pub mod prelude {
         species_cfl_dt, step_porous_species_euler, step_porous_species_rk3,
         stoichiometry_residual, update_1d_darcy_forchheimer_velocity,
         FirstOrderHeterogeneousReaction, HeterogeneousReactionLaw, HeterogeneousReactionStep,
-        MultiStepHeterogeneousReaction, NoReaction, PorousDiffusivityModel, PorousSpeciesConfig,
+        MultiStepHeterogeneousReaction, NoReaction, PorousDiffusivityModel,
+        PorousSpeciesClosure2D, PorousSpeciesConfig,
         PorousSpeciesPlugin, PorousSpeciesState, ReactionInput, ReactionRates,
         SpeciesAdvectionScheme, SpeciesBoundaryCondition, SpeciesLimiter, SpeciesProperties,
         TortuosityModel, UNIVERSAL_GAS_CONSTANT,

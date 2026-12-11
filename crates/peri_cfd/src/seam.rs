@@ -873,6 +873,32 @@ mod mpi_routing {
                             [11.0, ik[0], ik[1], ik[2], bf[0], bf[1], bf[2], 0.0]
                         }
                     }
+                    AnisotropicPermeability::Tabulated2D {
+                        bundle,
+                        fiber_diameter,
+                    } => {
+                        let mut matches_default = false;
+                        if let PermeabilityLaw::Anisotropic(def_aniso) = default_law {
+                            if let AnisotropicPermeability::Tabulated2D {
+                                bundle: def_bundle,
+                                fiber_diameter: def_df,
+                            } = def_aniso.unrotated_base()
+                            {
+                                if (std::sync::Arc::ptr_eq(bundle, def_bundle)
+                                    || bundle == def_bundle)
+                                    && (*fiber_diameter == *def_df)
+                                {
+                                    matches_default = true;
+                                }
+                            }
+                        }
+                        if matches_default {
+                            [10.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+                        } else {
+                            let (ik, bf) = law.inv_k_and_beta_f_tensor(eps_p);
+                            [11.0, ik[0], ik[1], ik[2], bf[0], bf[1], bf[2], 0.0]
+                        }
+                    }
                     AnisotropicPermeability::Rotated { .. } => {
                         unreachable!("unrotated_base peels Rotated")
                     }

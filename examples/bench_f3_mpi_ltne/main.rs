@@ -355,7 +355,7 @@ thermo = 1000000
         },
         eps_min: 1e-6,
     };
-    let mut parent = couple_peri_cfd_thermal(peri, cfd, por_cfg, corr, 3, 1);
+    let mut parent = couple_peri_cfd_thermal(peri, cfd, por_cfg, corr.clone(), 3, 1);
 
     let decomp = inspect_subapp_resource::<UniformMesh, [i32; 3]>(&parent, "cfd", |m| {
         m.process_grid().0
@@ -682,7 +682,7 @@ thermo = 1000000
         },
         eps_min: 1e-6,
     };
-    let mut parent = couple_peri_cfd_thermal(peri, cfd, por_cfg, corr, 3, 1);
+    let mut parent = couple_peri_cfd_thermal(peri, cfd, por_cfg, corr.clone(), 3, 1);
 
     let decomp = inspect_subapp_resource::<UniformMesh, [i32; 3]>(&parent, "cfd", |m| {
         m.process_grid().0

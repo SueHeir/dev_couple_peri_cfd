@@ -15,7 +15,8 @@ use grass_scheduler::{Res, ResMut};
 #[cfg(feature = "mpi-routing")]
 use grass_mpi::{CommBackend, CommResource, SendRecvOp};
 
-use crate::deposit::PorosityField;
+use crate::closure_2d::PorousClosureBundle2D;
+use crate::deposit::{effective_cylinder_diameter, PorosityField};
 use crate::drag::PermeabilityLaw;
 
 /// Universal gas constant `R_u` [J/(mol·K)] (CODATA 2018 exact).
@@ -514,6 +515,30 @@ impl HeterogeneousReactionLaw for MultiStepHeterogeneousReaction {
     }
 }
 
+/// Anisotropic 2-D `(φ, d_f)` tabulated tortuosity binding for [`PorousSpeciesConfig`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PorousSpeciesClosure2D {
+    /// Shared 2-D closure bundle supplying `(τ_para, τ_perp)`.
+    pub bundle: Arc<PorousClosureBundle2D>,
+    /// Fallback characteristic diameter `d_f` \[m\] when `specific_surface_area` is unavailable.
+    pub fiber_diameter: f64,
+    /// Coordinate axis (`0 = x`, `1 = y`, `2 = z`) aligned with `τ_para`; orthogonal axes use `τ_perp`.
+    pub parallel_axis: usize,
+}
+
+impl PorousSpeciesClosure2D {
+    /// Evaluate tortuosity `τ(φ, d_f)` along `axis ∈ {0, 1, 2}` from local `(φ, S_v)`.
+    #[inline]
+    pub fn tortuosity_for_axis(&self, axis: usize, phi: f64, s_v: f64) -> f64 {
+        let d_f = effective_cylinder_diameter(phi, s_v).unwrap_or(self.fiber_diameter);
+        if axis == self.parallel_axis {
+            self.bundle.tau_para.eval(phi, d_f)
+        } else {
+            self.bundle.tau_perp.eval(phi, d_f)
+        }
+    }
+}
+
 /// Configuration for multi-species porous advection–diffusion–reaction transport.
 #[derive(Clone)]
 pub struct PorousSpeciesConfig {
@@ -521,6 +546,8 @@ pub struct PorousSpeciesConfig {
     pub species: Vec<SpeciesProperties>,
     /// Effective porous diffusivity model (Bosanquet or direct reference).
     pub diffusivity: PorousDiffusivityModel,
+    /// Optional 2-D `(φ, d_f)` tabulated anisotropic tortuosity closure overriding scalar tortuosity.
+    pub closure_bundle: Option<PorousSpeciesClosure2D>,
     /// Advective face-reconstruction scheme (`Upwind`, `Muscl`, or `Central`).
     pub advection: SpeciesAdvectionScheme,
     /// Boundary conditions indexed by `BoundarySide::as_index()` (`[XLo, XHi, YLo, YHi, ZLo, ZHi]`).
@@ -572,6 +599,7 @@ impl PorousSpeciesConfig {
         Self {
             species,
             diffusivity: PorousDiffusivityModel::default(),
+            closure_bundle: None,
             advection: SpeciesAdvectionScheme::default(),
             boundaries: [
                 SpeciesBoundaryCondition::ZeroGradient,
@@ -619,6 +647,78 @@ impl PorousSpeciesConfig {
     pub fn with_diffusivity(mut self, diffusivity: PorousDiffusivityModel) -> Self {
         self.diffusivity = diffusivity;
         self
+    }
+
+    /// Attach a 2-D `(φ, d_f)` tabulated [`PorousClosureBundle2D`] for anisotropic tortuosity (`τ_para` along axis 0, `τ_perp` along axes 1–2).
+    ///
+    /// # Panics
+    /// Panics if `fiber_diameter` is non-finite or `<= 0`.
+    pub fn with_closure_bundle(
+        self,
+        bundle: Arc<PorousClosureBundle2D>,
+        fiber_diameter: f64,
+    ) -> Self {
+        self.with_closure_bundle_parallel_axis(bundle, fiber_diameter, 0)
+    }
+
+    /// Attach a 2-D `(φ, d_f)` tabulated [`PorousClosureBundle2D`] with an explicit parallel axis (`0 = x`, `1 = y`, `2 = z`).
+    ///
+    /// # Panics
+    /// Panics if `fiber_diameter` is non-finite or `<= 0`, or if `parallel_axis >= 3`.
+    pub fn with_closure_bundle_parallel_axis(
+        mut self,
+        bundle: Arc<PorousClosureBundle2D>,
+        fiber_diameter: f64,
+        parallel_axis: usize,
+    ) -> Self {
+        assert!(
+            fiber_diameter.is_finite() && fiber_diameter > 0.0,
+            "fiber_diameter must be finite and > 0"
+        );
+        assert!(parallel_axis < 3, "parallel_axis must be 0, 1, or 2");
+        self.closure_bundle = Some(PorousSpeciesClosure2D {
+            bundle,
+            fiber_diameter,
+            parallel_axis,
+        });
+        self
+    }
+
+    /// Evaluate effective porous diffusivity `D_eff` [m²/s] for `species_idx` along `axis ∈ {0, 1, 2}`.
+    #[inline]
+    pub fn effective_diffusivity_axis(
+        &self,
+        species_idx: usize,
+        axis: usize,
+        eps: f64,
+        s_v: f64,
+        temp: f64,
+        pressure: f64,
+    ) -> f64 {
+        let sp = &self.species[species_idx];
+        match &self.closure_bundle {
+            None => bosanquet_effective_diffusivity(sp, eps, temp, pressure, self.diffusivity),
+            Some(cb) => {
+                let eps_c = eps.clamp(EPS_FLOOR, 1.0);
+                let phi = (1.0 - eps_c).max(0.0);
+                let tau = cb.tortuosity_for_axis(axis, phi, s_v).max(1e-12);
+                match self.diffusivity {
+                    PorousDiffusivityModel::Bosanquet { pore_diameter, .. } => {
+                        bosanquet_effective_diffusivity(
+                            sp,
+                            eps_c,
+                            temp,
+                            pressure,
+                            PorousDiffusivityModel::Bosanquet {
+                                pore_diameter,
+                                tortuosity: TortuosityModel::Constant(tau),
+                            },
+                        )
+                    }
+                    PorousDiffusivityModel::DirectReference => (eps_c / tau) * sp.d_ref,
+                }
+            }
+        }
     }
 
     /// Set the advection scheme.
@@ -1181,14 +1281,16 @@ pub fn assemble_porous_species_rhs<M: StructuredMesh>(
     );
     fill_physical_boundary_ghosts(mesh, phys_sides, state, por, cfg);
 
-    // Precompute effective porous diffusivity D_eff on all cells (owned + ghosts).
-    for c in 0..nc {
-        let eps = por.eps[c].clamp(cfg.eps_min, 1.0);
-        let t = state.temp[c];
-        let p = state.pressure[c];
-        for s in 0..ns {
-            state.d_eff[s * nc + c] =
-                bosanquet_effective_diffusivity(&cfg.species[s], eps, t, p, cfg.diffusivity);
+    // Precompute effective porous diffusivity D_eff once when isotropic (no 2-D anisotropic bundle).
+    if cfg.closure_bundle.is_none() {
+        for c in 0..nc {
+            let eps = por.eps[c].clamp(cfg.eps_min, 1.0);
+            let t = state.temp[c];
+            let p = state.pressure[c];
+            for s in 0..ns {
+                state.d_eff[s * nc + c] =
+                    bosanquet_effective_diffusivity(&cfg.species[s], eps, t, p, cfg.diffusivity);
+            }
         }
     }
 
@@ -1201,6 +1303,18 @@ pub fn assemble_porous_species_rhs<M: StructuredMesh>(
     let hi_sides = [BoundarySide::XHi, BoundarySide::YHi, BoundarySide::ZHi];
 
     for axis in 0..3 {
+        if cfg.closure_bundle.is_some() {
+            for c in 0..nc {
+                let eps = por.eps[c].clamp(cfg.eps_min, 1.0);
+                let t = state.temp[c];
+                let p = state.pressure[c];
+                let s_v = state.specific_surface_area.get(c).copied().unwrap_or(0.0);
+                for s in 0..ns {
+                    state.d_eff[s * nc + c] =
+                        cfg.effective_diffusivity_axis(s, axis, eps, s_v, t, p);
+                }
+            }
+        }
         let n_ax = dims[axis];
         let n_other1 = dims[(axis + 1) % 3];
         let n_other2 = dims[(axis + 2) % 3];
@@ -1513,21 +1627,30 @@ pub fn species_cfl_dt<M: StructuredMesh>(
                 let c = mesh.idx_raw(i + ng, j + ng, k + ng);
                 let eps = por.eps[c].clamp(cfg.eps_min, 1.0);
                 let u = state.u_darcy[c];
-                let mut d_max = 0.0f64;
+                let mut d_max = [0.0f64; 3];
+                let s_v = state
+                    .specific_surface_area
+                    .get(c)
+                    .copied()
+                    .unwrap_or(0.0);
                 for s in 0..ns {
                     y_buf[s] = state.y[s * nc + c];
-                    let d = bosanquet_effective_diffusivity(
-                        &cfg.species[s],
-                        eps,
-                        state.temp[c],
-                        state.pressure[c],
-                        cfg.diffusivity,
-                    );
-                    d_max = d_max.max(d);
+                    for (axis, d_ax) in d_max.iter_mut().enumerate() {
+                        let d = cfg.effective_diffusivity_axis(
+                            s,
+                            axis,
+                            eps,
+                            s_v,
+                            state.temp[c],
+                            state.pressure[c],
+                        );
+                        *d_ax = d_ax.max(d);
+                    }
                 }
                 let lam_adv = (u[0].abs() / dx + u[1].abs() / dy + u[2].abs() / dz) / eps;
-                let lam_diff =
-                    2.0 * d_max * (1.0 / (dx * dx) + 1.0 / (dy * dy) + 1.0 / (dz * dz)) / eps;
+                let lam_diff = 2.0
+                    * (d_max[0] / (dx * dx) + d_max[1] / (dy * dy) + d_max[2] / (dz * dz))
+                    / eps;
 
                 let input = ReactionInput {
                     eps,

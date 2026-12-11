@@ -321,7 +321,7 @@ fn run_real_gas_sliver_mpi(comm: &CommHandle) {
         p_out,
         t_in,
         u_in,
-        corr,
+        corr.clone(),
         por_cfg,
         &pts_0,
         &temps_0,
@@ -334,7 +334,7 @@ fn run_real_gas_sliver_mpi(comm: &CommHandle) {
         p_out,
         t_in,
         u_in,
-        corr,
+        corr.clone(),
         por_cfg,
         &pts_0,
         &temps_0,
@@ -526,14 +526,14 @@ fn run_cross_cell_sliver_mpi(comm: &CommHandle) {
             1.5e5,
             4200.0,
             50.0,
-            corr,
+            corr.clone(),
             por_cfg,
             &all_pts,
             &all_temps,
             Some((decomp, rank, size)),
         );
         let mut ser_app = build_real_gas_sliver_app(
-            nx, ny, dx, 1.5e5, 4200.0, 50.0, corr, por_cfg, &all_pts, &all_temps, None,
+            nx, ny, dx, 1.5e5, 4200.0, 50.0, corr.clone(), por_cfg, &all_pts, &all_temps, None,
         );
 
         // Deposit porosity on both apps.
