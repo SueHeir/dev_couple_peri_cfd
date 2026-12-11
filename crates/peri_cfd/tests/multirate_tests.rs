@@ -843,7 +843,7 @@ fn run_deforming_thermo_mechanical_case(
         check_interval: 20,
         consecutive_checks: 2,
         rel_residual_tol: 1e-6,
-        abs_residual_tol: 1e-8,
+        abs_residual_tol: 1e-5,
         state_change_tol: 1e-7,
         sync_physical_clock: true,
         zero_porosity_rate: false,

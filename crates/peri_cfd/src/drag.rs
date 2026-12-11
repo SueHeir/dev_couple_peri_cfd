@@ -5037,8 +5037,10 @@ impl Plugin for DarcyForchheimerPlugin {
             app.add_resource(DragViscosity(visc));
         }
         app.add_resource(self.permeability.clone());
-        let mut forces = InterphaseForceField::default();
-        forces.drag_viscosity_law = self.viscosity_law;
+        let forces = InterphaseForceField {
+            drag_viscosity_law: self.viscosity_law,
+            ..Default::default()
+        };
         app.add_resource(forces);
         #[cfg(feature = "mpi-routing")]
         {
