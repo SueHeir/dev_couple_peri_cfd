@@ -30,8 +30,8 @@ use cfd_eos::{
 };
 use cfd_riemann::Hllc;
 use cfd_solver::{
-    CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin, SolverState,
-    ThermallyPerfectGasPlugin,
+    record_unusable_states, unusable_state, CfdStatePlugin, IdealGasPlugin, IntegratorPlugin,
+    SolverConfig, SolverPlugin, SolverState, ThermallyPerfectGasPlugin,
 };
 use cfd_state::{CfdState, ConsVar, PrimVar, SolidMask, SolidWallThermal};
 use field_core::{
@@ -2381,6 +2381,9 @@ fn lts_clamp_porous_cells_stiff_cell_exact_drag_no_overshoot() {
         app.add_resource(DepositionStats::default());
         app.add_resource(PorosityRateTracker::default());
         app.add_update_system(deposit_points_system, field_core::MeshScheduleSet::PreHalo);
+        if !clamp_porous {
+            record_unusable_states(&mut app);
+        }
         app.prepare();
 
         // Rescale initial conserved state to match deposited porosity so intrinsic state is uniform.
@@ -2433,6 +2436,7 @@ fn lts_clamp_porous_cells_stiff_cell_exact_drag_no_overshoot() {
                 }
             }
         }
+        all_finite &= unusable_state(&app).is_none();
         let max_ratio = app
             .get_resource_ref::<AxisymPorousSoaBuffers>()
             .unwrap()
@@ -2600,6 +2604,9 @@ fn lts_clamp_porous_cells_stiff_point_implicit_ltne_no_overshoot() {
             cfd_energy_source_system::<UniformMesh>,
             field_core::MeshScheduleSet::PostFlux,
         );
+        if !clamp_porous {
+            record_unusable_states(&mut app);
+        }
         app.prepare();
 
         {
@@ -2651,6 +2658,7 @@ fn lts_clamp_porous_cells_stiff_point_implicit_ltne_no_overshoot() {
                 }
             }
         }
+        all_finite &= unusable_state(&app).is_none();
         let max_ratio = app
             .get_resource_ref::<AxisymPorousSoaBuffers>()
             .unwrap()

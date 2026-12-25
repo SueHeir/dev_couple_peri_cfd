@@ -107,19 +107,20 @@ fn run_stiff_slab(px: i32, py: i32, pz: i32, comm: Option<&CommHandle>) -> (f64,
     peri.add_plugins(SolidPointImplicitLtnePlugin);
     peri.prepare();
 
-    // `PeriThermalPlugin` builds reference bond families and surface-correction
-    // factors on the first tick; run a zero-dt initialization tick so
-    // `peri_thermal_stable_dt` sees the populated `BondStore` without advancing T.
-    {
+    // The first tick builds the families and correction factors that
+    // `peri_thermal_stable_dt` needs; temperatures stay frozen during it.
+    let set_update = |peri: &mut grass_app::App, on: bool| {
         let cell = peri
             .get_mut_resource(std::any::TypeId::of::<peri_thermal::ThermalConfig>())
             .unwrap();
         cell.borrow_mut()
             .downcast_mut::<peri_thermal::ThermalConfig>()
             .unwrap()
-            .dt = Some(0.0);
-    }
+            .update_temperature = on;
+    };
+    set_update(&mut peri, false);
     peri.run();
+    set_update(&mut peri, true);
 
     let dt_stable = peri_thermal_stable_dt(&peri);
     assert!(
