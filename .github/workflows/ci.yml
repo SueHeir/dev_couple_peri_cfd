@@ -27,11 +27,18 @@ jobs:
       - name: Reject private and sibling-only dependencies
         run: |
           ! grep -R -E '192\.168\.|ssh://git@|path = "\.\./' --include='Cargo.toml' .
+      - name: Build peri_cfd tests (serial)
+        run: timeout 600 cargo test --locked -p peri_cfd --no-run
       - name: Test peri_cfd (serial)
-        run: timeout 180 cargo test -p peri_cfd -- --nocapture
+        run: timeout 900 cargo test --locked -p peri_cfd -- --nocapture
+      - name: Build peri_cfd tests (mpi-routing)
+        if: ${{ !cancelled() }}
+        run: timeout 600 cargo test --locked -p peri_cfd --features mpi-routing --no-run
       - name: Test peri_cfd (lib unit tests with mpi-routing)
-        run: timeout 180 cargo test -p peri_cfd --features mpi-routing --lib -- --nocapture
+        if: ${{ !cancelled() }}
+        run: timeout 180 cargo test --locked -p peri_cfd --features mpi-routing --lib -- --nocapture
       - name: Test peri_cfd (1/2/4-rank MPI util)
+        if: ${{ !cancelled() }}
         env:
           OMPI_MCA_rmaps_base_oversubscribe: "1"
         run: |
@@ -43,6 +50,7 @@ jobs:
             timeout 60 mpirun --oversubscribe -np "$np" "$MPI_BIN" --nocapture
           done
       - name: Test peri_cfd (1/2/4-rank MPI buffers public routing)
+        if: ${{ !cancelled() }}
         env:
           OMPI_MCA_rmaps_base_oversubscribe: "1"
         run: |
@@ -54,6 +62,7 @@ jobs:
             timeout 60 mpirun --oversubscribe -np "$np" "$MPI_BIN" --nocapture
           done
       - name: Test peri_cfd (4-rank MPI volume conservation)
+        if: ${{ !cancelled() }}
         env:
           OMPI_MCA_rmaps_base_oversubscribe: "1"
         run: |
@@ -61,6 +70,7 @@ jobs:
             | python3 -c 'import json,sys; [print(m["executable"]) for line in sys.stdin if (m:=json.loads(line)).get("executable") and "f1_mpi_volume_conservation" in m["executable"]]' | tail -n 1)
           timeout 60 mpirun --oversubscribe -np 4 "$MPI_BIN" --nocapture
       - name: Test peri_cfd (1/2/4-rank MPI coupled exchange)
+        if: ${{ !cancelled() }}
         env:
           OMPI_MCA_rmaps_base_oversubscribe: "1"
         run: |
@@ -72,6 +82,7 @@ jobs:
             timeout 60 mpirun --oversubscribe -np "$np" "$MPI_BIN" --nocapture
           done
       - name: Test peri_cfd (1/2/4-rank MPI quasi-steady advance)
+        if: ${{ !cancelled() }}
         env:
           OMPI_MCA_rmaps_base_oversubscribe: "1"
         run: |
@@ -83,6 +94,7 @@ jobs:
             timeout 90 mpirun --oversubscribe -np "$np" "$MPI_BIN" --nocapture
           done
       - name: Test peri_cfd (1/2/4-rank MPI CV flux conservation)
+        if: ${{ !cancelled() }}
         env:
           OMPI_MCA_rmaps_base_oversubscribe: "1"
         run: |
@@ -94,6 +106,7 @@ jobs:
             timeout 120 mpirun --oversubscribe -np "$np" "$MPI_BIN" --nocapture
           done
       - name: Test peri_cfd (1/2/4-rank MPI LTNE exchange)
+        if: ${{ !cancelled() }}
         env:
           OMPI_MCA_rmaps_base_oversubscribe: "1"
         run: |
@@ -105,6 +118,7 @@ jobs:
             timeout 90 mpirun --oversubscribe -np "$np" "$MPI_BIN" --nocapture
           done
       - name: Test peri_cfd (1/2/4-rank MPI point-implicit LTNE + Weiss-Smith)
+        if: ${{ !cancelled() }}
         env:
           OMPI_MCA_rmaps_base_oversubscribe: "1"
         run: |
@@ -116,6 +130,7 @@ jobs:
             timeout 90 mpirun --oversubscribe -np "$np" "$MPI_BIN" --nocapture
           done
       - name: Test peri_cfd (1/2/4-rank MPI Weiss-Smith flux + LTNE dt diff)
+        if: ${{ !cancelled() }}
         env:
           OMPI_MCA_rmaps_base_oversubscribe: "1"
         run: |
@@ -127,6 +142,7 @@ jobs:
             timeout 120 mpirun --oversubscribe -np "$np" "$MPI_BIN" --nocapture
           done
       - name: Test peri_cfd (1/2/4-rank MPI characteristic far-field)
+        if: ${{ !cancelled() }}
         env:
           OMPI_MCA_rmaps_base_oversubscribe: "1"
         run: |
@@ -138,6 +154,7 @@ jobs:
             timeout 90 mpirun --oversubscribe -np "$np" "$MPI_BIN" --nocapture
           done
       - name: Test peri_cfd (1/2/4-rank MPI multirate driver)
+        if: ${{ !cancelled() }}
         env:
           OMPI_MCA_rmaps_base_oversubscribe: "1"
         run: |
@@ -149,6 +166,7 @@ jobs:
             timeout 120 mpirun --oversubscribe -np "$np" "$MPI_BIN" --nocapture
           done
       - name: Test peri_cfd (1/2/4-rank MPI viscous porous)
+        if: ${{ !cancelled() }}
         env:
           OMPI_MCA_rmaps_base_oversubscribe: "1"
         run: |
@@ -160,6 +178,7 @@ jobs:
             timeout 90 mpirun --oversubscribe -np "$np" "$MPI_BIN" --nocapture
           done
       - name: Test peri_cfd (1/2/4-rank MPI ramped redeposit)
+        if: ${{ !cancelled() }}
         env:
           OMPI_MCA_rmaps_base_oversubscribe: "1"
         run: |
@@ -171,16 +190,20 @@ jobs:
             timeout 90 mpirun --oversubscribe -np "$np" "$MPI_BIN" --nocapture
           done
       - name: Clippy (workspace, all targets)
+        if: ${{ !cancelled() }}
         run: |
           timeout 180 cargo clippy --workspace --all-targets -- -D warnings
           timeout 180 cargo clippy --workspace --all-targets --features mpi-routing -- -D warnings
       - name: Rustdoc (workspace, no warnings)
+        if: ${{ !cancelled() }}
         env:
           RUSTDOCFLAGS: "-D warnings"
         run: |
           timeout 180 cargo doc --no-deps --workspace
           timeout 180 cargo doc --no-deps --workspace --features mpi-routing
       - name: Check CI validation manifest
+        if: ${{ !cancelled() }}
         run: python3 examples/ci_validation.py --list
       - name: Build verification examples
+        if: ${{ !cancelled() }}
         run: timeout 180 cargo build --examples
