@@ -146,3 +146,7 @@ serde.workspace = true
 
 [profile.release]
 opt-level = 3
+
+# Optimised, with debug assertions and overflow checks still on.
+[profile.test]
+opt-level = 3
