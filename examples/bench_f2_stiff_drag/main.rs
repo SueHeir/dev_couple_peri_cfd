@@ -11,7 +11,8 @@ use cfd_boundary::{
 use cfd_eos::{Eos, IdealGas};
 use cfd_riemann::Hllc;
 use cfd_solver::{
-    CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin, SolverState,
+    record_unusable_states, CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig,
+    SolverPlugin, SolverState,
 };
 use cfd_state::{CfdState, PrimVar};
 use field_core::{
@@ -318,6 +319,11 @@ fn run_stiff_slab(
             IntrinsicLimiter::MonotonizedCentral,
         ));
 
+    // The explicit control case is expected to blow up.
+    if integration == DragIntegration::Explicit {
+        record_unusable_states(&mut cfd);
+    }
+
     let porosity_cfg = PorosityConfig {
         kernel: DepositionKernel::Trilinear,
         wrap: BoundaryWrap::NONE,
@@ -378,7 +384,10 @@ fn run_stiff_slab(
                     (ok, dp, (m_up - m_dn).abs() / m_mid)
                 })
             });
-        if !ok_now {
+        let usable = inspect_subapp_resource::<SolverState, bool>(&parent, "cfd", |s| {
+            s.unusable().is_none()
+        });
+        if !ok_now || !usable {
             return StiffSlabResult {
                 ok: false,
                 tau_drag,
