@@ -161,7 +161,7 @@ dependencies = [
 [[package]]
 name = "field_efvm_boundary"
 version = "0.1.0"
-source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#7dd1028ab69befca4c5263f751aad67666ca6987"
+source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#8ce189dc7ad77eaa931fa6a37bdf7482c631f74b"
 dependencies = [
  "field_core",
  "field_efvm_eos",
@@ -173,7 +173,7 @@ dependencies = [
 [[package]]
 name = "field_efvm_eos"
 version = "0.1.0"
-source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#7dd1028ab69befca4c5263f751aad67666ca6987"
+source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#8ce189dc7ad77eaa931fa6a37bdf7482c631f74b"
 dependencies = [
  "field_efvm_state",
 ]
@@ -181,9 +181,10 @@ dependencies = [
 [[package]]
 name = "field_efvm_ibm"
 version = "0.1.0"
-source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#7dd1028ab69befca4c5263f751aad67666ca6987"
+source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#8ce189dc7ad77eaa931fa6a37bdf7482c631f74b"
 dependencies = [
  "field_core",
+ "field_efvm_boundary",
  "field_efvm_eos",
  "field_efvm_riemann",
  "field_efvm_solver",
@@ -197,7 +198,7 @@ dependencies = [
 [[package]]
 name = "field_efvm_riemann"
 version = "0.1.0"
-source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#7dd1028ab69befca4c5263f751aad67666ca6987"
+source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#8ce189dc7ad77eaa931fa6a37bdf7482c631f74b"
 dependencies = [
  "field_efvm_eos",
  "field_efvm_state",
@@ -206,7 +207,7 @@ dependencies = [
 [[package]]
 name = "field_efvm_solver"
 version = "0.1.0"
-source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#7dd1028ab69befca4c5263f751aad67666ca6987"
+source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#8ce189dc7ad77eaa931fa6a37bdf7482c631f74b"
 dependencies = [
  "field_core",
  "field_efvm_eos",
@@ -221,7 +222,7 @@ dependencies = [
 [[package]]
 name = "field_efvm_state"
 version = "0.1.0"
-source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#7dd1028ab69befca4c5263f751aad67666ca6987"
+source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#8ce189dc7ad77eaa931fa6a37bdf7482c631f74b"
 dependencies = [
  "field_core",
 ]
@@ -665,7 +666,7 @@ checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
 [[package]]
 name = "soil_core"
 version = "0.1.5"
-source = "git+https://github.com/SueHeir/soil.git?rev=7316cc8bd9f1ad3573a7ac89b972689e46bd0bc0#7316cc8bd9f1ad3573a7ac89b972689e46bd0bc0"
+source = "git+https://github.com/SueHeir/soil.git?rev=f3809d908ea98fe3439163694150df7ecba78f37#f3809d908ea98fe3439163694150df7ecba78f37"
 dependencies = [
  "grass_app",
  "grass_derive",
@@ -680,7 +681,7 @@ dependencies = [
 [[package]]
 name = "soil_derive"
 version = "0.1.5"
-source = "git+https://github.com/SueHeir/soil.git?rev=7316cc8bd9f1ad3573a7ac89b972689e46bd0bc0#7316cc8bd9f1ad3573a7ac89b972689e46bd0bc0"
+source = "git+https://github.com/SueHeir/soil.git?rev=f3809d908ea98fe3439163694150df7ecba78f37#f3809d908ea98fe3439163694150df7ecba78f37"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -690,7 +691,7 @@ dependencies = [
 [[package]]
 name = "soil_peri_atom"
 version = "0.1.0"
-source = "git+https://github.com/SueHeir/dev_soil_peri.git?branch=main#53d998d38370d119a93407410f585dccd220d044"
+source = "git+https://github.com/SueHeir/dev_soil_peri.git?branch=main#e5019b078415a82e52f9f5f248967eef09bd87fa"
 dependencies = [
  "grass_app",
  "grass_scheduler",
@@ -702,7 +703,7 @@ dependencies = [
 [[package]]
 name = "soil_peri_bond"
 version = "0.1.0"
-source = "git+https://github.com/SueHeir/dev_soil_peri.git?branch=main#53d998d38370d119a93407410f585dccd220d044"
+source = "git+https://github.com/SueHeir/dev_soil_peri.git?branch=main#e5019b078415a82e52f9f5f248967eef09bd87fa"
 dependencies = [
  "grass_app",
  "grass_scheduler",
@@ -714,7 +715,7 @@ dependencies = [
 [[package]]
 name = "soil_peri_state"
 version = "0.1.0"
-source = "git+https://github.com/SueHeir/dev_soil_peri.git?branch=main#53d998d38370d119a93407410f585dccd220d044"
+source = "git+https://github.com/SueHeir/dev_soil_peri.git?branch=main#e5019b078415a82e52f9f5f248967eef09bd87fa"
 dependencies = [
  "grass_app",
  "grass_scheduler",
@@ -727,13 +728,12 @@ dependencies = [
 [[package]]
 name = "soil_peri_thermal"
 version = "0.1.0"
-source = "git+https://github.com/SueHeir/dev_soil_peri.git?branch=main#53d998d38370d119a93407410f585dccd220d044"
+source = "git+https://github.com/SueHeir/dev_soil_peri.git?branch=main#e5019b078415a82e52f9f5f248967eef09bd87fa"
 dependencies = [
  "grass_app",
  "grass_scheduler",
  "serde",
  "soil_core",
- "soil_derive",
  "soil_peri_atom",
  "soil_peri_bond",
  "soil_peri_state",
@@ -742,7 +742,7 @@ dependencies = [
 [[package]]
 name = "soil_verlet"
 version = "0.1.5"
-source = "git+https://github.com/SueHeir/soil.git?rev=7316cc8bd9f1ad3573a7ac89b972689e46bd0bc0#7316cc8bd9f1ad3573a7ac89b972689e46bd0bc0"
+source = "git+https://github.com/SueHeir/soil.git?rev=f3809d908ea98fe3439163694150df7ecba78f37#f3809d908ea98fe3439163694150df7ecba78f37"
 dependencies = [
  "grass_app",
  "grass_scheduler",
