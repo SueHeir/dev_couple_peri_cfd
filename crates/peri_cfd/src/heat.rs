@@ -75,7 +75,7 @@ use grass_app::prelude::*;
 use grass_multi::{tick_n_times, MultiAppExt, MultiRes, MultiResMut};
 use grass_scheduler::prelude::*;
 use grass_scheduler::{Res, ResMut};
-use peri_atom::{PeriAtom, PeriAtomPlugin, PeriLatticePlugin, PeriMaterialTable};
+use peri_atom::{PeriAtom, PeriAtomPlugin, PeriLatticePlugin, PeriMaterialTable, StepTimestep};
 use peri_thermal::boundary::{correction_factors, FixedLayer, FluxLayer};
 use peri_thermal::kernel::micro_conductivity;
 use peri_thermal::{
@@ -2494,12 +2494,15 @@ pub fn apply_solid_point_implicit_ltne_system(
     reg: Res<AtomDataRegistry>,
     cfg: Res<ThermalConfig>,
     run_config: Res<RunConfig>,
+    scheduler: Option<Res<SchedulerManager>>,
+    step: Option<Res<StepTimestep>>,
     mut soa: ResMut<SolidPointImplicitLtneSoa>,
 ) {
     if !cfg.update_temperature || !soa.synced {
         return;
     }
-    let dt = cfg.active_dt(&atoms, &run_config);
+    let stage = scheduler.map_or(0, |s| s.index);
+    let dt = cfg.step_dt(step.as_deref(), &atoms, &run_config, stage);
     let nlocal = atoms.nlocal() as usize;
     let pd = reg.expect::<PeriAtom>("apply_solid_point_implicit_ltne_system");
     let mut th_guard = reg.expect_mut::<PeriThermalAtom>("apply_solid_point_implicit_ltne_system");
@@ -3197,6 +3200,46 @@ thermo = 100
                 (temp - expected_t).abs() < 1e-10,
                 "point {i}: T={temp} != expected {expected_t}",
             );
+        }
+    }
+
+    #[test]
+    fn solid_point_implicit_ltne_uses_the_timestep_of_the_step() {
+        use super::SolidPointImplicitLtnePlugin;
+        use peri_atom::StepTimestep;
+
+        let _mpi = crate::mpi_util::mpi_test_guard();
+        let (nx, ny, dx) = (6usize, 4usize, 0.01);
+        let (t_s, t_g, h, rho_s_cs) = (300.0, 500.0, 4.0e8, 1.0e5);
+        let run_dt = 1.0e-4;
+        let step_dt = 3.0 * run_dt;
+
+        let toml = make_test_thermal_toml(nx, ny, dx, 0.0, rho_s_cs, t_s, 400.0, run_dt, false);
+        let thermal_dt = format!("surface_correction = true\ndt = {run_dt:.16e}\n");
+        assert!(toml.contains(&thermal_dt));
+        let toml = toml.replace(&thermal_dt, "surface_correction = true\n");
+        let mut app = build_peri_thermal_plugin_subapp(&toml, 1.0, None, None);
+        app.add_plugins(SolidPointImplicitLtnePlugin);
+        app.add_resource(StepTimestep(step_dt));
+        let n_pts = nx * ny;
+        app.add_resource(InterphaseHeatTransfer {
+            point_indices: (0..n_pts).collect(),
+            q_dot_solid: vec![h * (t_g - t_s); n_pts],
+            q_watts: vec![0.0; n_pts],
+            h_solid: vec![h; n_pts],
+            t_gas: vec![t_g; n_pts],
+            total_q_watts: 0.0,
+            applied: false,
+        });
+        app.prepare();
+        app.run();
+
+        let alpha = step_dt * h / rho_s_cs;
+        let expected = (t_s + alpha * t_g) / (1.0 + alpha);
+        let reg = app.get_resource_ref::<AtomDataRegistry>().unwrap();
+        let th = reg.expect::<PeriThermalAtom>("step_timestep");
+        for &temp in th.temperature.iter().take(n_pts) {
+            assert!((temp - expected).abs() < 1e-9, "T = {temp}, expected {expected}");
         }
     }
 
