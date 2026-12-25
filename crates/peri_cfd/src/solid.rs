@@ -18,7 +18,7 @@ use field_core::Vec3;
 use grass_app::prelude::*;
 use grass_scheduler::prelude::*;
 use grass_scheduler::{Res, ResMut};
-use peri_atom::{PeriAtom, PeriMaterial, PeriMaterialTable};
+use peri_atom::{FamilyQuadrature, PeriAtom, PeriMaterial, PeriMaterialTable};
 use peri_state::{
     cell_spacing, directional_moment_matrix, probe_reference_family, solve_directional_weights,
     state_based_force, state_dilatation, PeriStateAtom, RefBond, StateConfig, StateWorkspace,
@@ -343,6 +343,14 @@ fn min_image_diff(xi: [f64; 3], xj: [f64; 3], pflags: [bool; 3], box_size: [f64;
     d
 }
 
+/// Quadrature rule of the families [`init_state_families_serial`] builds, which conduction must share.
+fn family_quadrature(cfg: &StateConfig) -> FamilyQuadrature {
+    FamilyQuadrature {
+        partial_volume: cfg.partial_volume,
+        dim: cfg.dim,
+    }
+}
+
 /// Build the reference bond family, weighted volumes, and surface-correction
 /// factors on a serial `Atom` + `AtomDataRegistry` using `peri_state`'s exact
 /// quadrature and surface-correction functions.
@@ -578,6 +586,7 @@ pub fn build_state_peri_subapp(
             micromodulus: c_bb,
             critical_stretch: f64::INFINITY,
         }],
+        family: Some(family_quadrature(&spec.state_cfg)),
         ..Default::default()
     };
     let size = [
@@ -726,6 +735,7 @@ pub fn build_thermo_mechanical_peri_subapp(
             micromodulus: c_bb,
             critical_stretch: f64::INFINITY,
         }],
+        family: Some(family_quadrature(&spec.state_cfg)),
         ..Default::default()
     };
     let size = [
@@ -818,7 +828,8 @@ pub fn build_thermo_mechanical_peri_subapp(
                                 xi[a] -= (xi[a] / box_size[a]).round() * box_size[a];
                             }
                         }
-                        geom.push((xi, pd.volume[j]));
+                        let weight = table.pair_fraction(bond.r0, pd.volume[i], pd.volume[j]);
+                        geom.push((xi, weight * pd.volume[j]));
                     }
                 }
                 if !geom.is_empty() {
