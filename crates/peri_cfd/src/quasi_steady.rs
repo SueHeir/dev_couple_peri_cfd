@@ -746,9 +746,11 @@ pub fn weiss_smith_preconditioned_flux_normal(
 /// Diagnostic summary returned by each macroscopic porous-flow advance.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct QuasiSteadyReport {
-    /// Whether both residual and state-change tolerances were satisfied before
-    /// `max_substeps`.
+    /// Whether both residual and state-change tolerances were satisfied by
+    /// `max_substeps`, or the solve ended at round-off (`accepted_at_round_off`).
     pub converged: bool,
+    /// Whether the solve reached `max_substeps` before its tolerances held for `consecutive_checks` checks and counts as converged only because its residual is at round-off.
+    pub accepted_at_round_off: bool,
     /// Whether NaN/Inf or non-positive intrinsic density/pressure was detected.
     pub diverged: bool,
     /// Number of full pseudo-time steps executed.
@@ -3478,6 +3480,7 @@ fn advance_host<H: CfdAdvanceHost>(
     let mut final_residual_l2 = f64::NAN;
     let mut final_state_change_l2 = f64::NAN;
     let mut converged = false;
+    let mut accepted_at_round_off = false;
     let mut diverged = false;
     let mut pass_streak = 0usize;
     let mut round_off_streak = 0usize;
@@ -3705,6 +3708,7 @@ fn advance_host<H: CfdAdvanceHost>(
             }
             if step == cfg.max_substeps && round_off_streak >= consecutive_needed {
                 converged = true;
+                accepted_at_round_off = true;
                 break;
             }
         }
@@ -3837,6 +3841,7 @@ fn advance_host<H: CfdAdvanceHost>(
 
     QuasiSteadyReport {
         converged,
+        accepted_at_round_off,
         diverged,
         substeps,
         pseudo_time_elapsed,

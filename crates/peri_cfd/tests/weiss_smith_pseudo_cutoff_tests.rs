@@ -263,7 +263,7 @@ fn a_solve_at_round_off_is_accepted_at_the_cap_and_its_solution_is_exact() {
     let precond = LowMachPrecond::WeissSmith(weiss_smith(1.0e-3, 0.2));
     let cap = 2_000;
     let (report, cells) = solve(1.0e-3, precond, UNREACHABLE, cap);
-    assert!(report.converged, "{report:?}");
+    assert!(report.converged && report.accepted_at_round_off, "{report:?}");
     assert_eq!(report.substeps, cap, "a reachable tolerance must come first");
     assert!(report.final_residual_l2 > UNREACHABLE, "{report:?}");
     let (_, reference) = solve(1.0e-3, precond, UNREACHABLE, 5 * cap);
@@ -277,12 +277,13 @@ fn a_solve_at_round_off_is_accepted_at_the_cap_and_its_solution_is_exact() {
 
 #[test]
 fn an_unconverged_solve_is_refused() {
-    let (_, reference) = solve(
+    let (met, reference) = solve(
         1.0e-3,
         LowMachPrecond::WeissSmith(weiss_smith(1.0e-3, 0.2)),
         1.0e-10,
         12_000,
     );
+    assert!(met.converged && !met.accepted_at_round_off, "{met:?}");
     for (name, cutoff, cap) in [("stalled", 0.0, 12_000), ("cut short", 0.2, 600)] {
         let precond = LowMachPrecond::WeissSmith(weiss_smith(1.0e-3, cutoff));
         let (report, cells) = solve(1.0e-3, precond, UNREACHABLE, cap);
@@ -292,6 +293,7 @@ fn an_unconverged_solve_is_refused() {
             report.substeps, report.final_residual_l2
         );
         assert!(!report.converged && !report.diverged, "{name}: {report:?}");
+        assert!(!report.accepted_at_round_off, "{name}: {report:?}");
         assert!(error > 1.0e-9, "{name}: solution error {error:.3e}");
     }
 }
