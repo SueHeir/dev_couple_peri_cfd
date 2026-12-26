@@ -69,8 +69,14 @@ The last fix gives the pseudo-time operator its own lower bound on the cutoff,
 `pseudo_min_mach = 0.015`; the flux keeps `min_mach`. The solution matches a march with
 no preconditioner to `1.8e-10`, while raising the flux cutoff to `0.05` changes it by
 `4%`. `f3_mpi_weiss_smith_flux_and_ltne_dt_diff` and, with `mpi-routing`,
-`weiss_smith_flux_and_ltne_dt_diff_tests` now pass with unchanged tolerances. Study of the
-bound, one rank unless noted:
+`weiss_smith_flux_and_ltne_dt_diff_tests` now pass with unchanged tolerances.
+
+The stall is reduced, not cured: in `f3_mpi_weiss_smith_flux_and_ltne_dt_diff` the march
+meets its tolerance at step `2,180` with a momentum error of `3e-5`, but if it is
+continued the residual rises again, to `1.6e-2` by step `36,000`. The bound was chosen by
+trial. Converged solutions agree to `1e-10` for bounds from `0.01` to `0.05`.
+
+Study of the bound, one rank unless noted:
 
 | `pseudo_min_mach` | Low-pressure case, substeps to its tolerance | Stiff heat-exchange case, residual after `6,000` substeps | 200 unconverged substeps, 4 ranks against one (limit `1e-10`) |
 |---|---|---|---|
@@ -460,6 +466,10 @@ its starting value against `1e-6`.
 | Zero-rate control, `\|∂ε/∂t\|` and `\|W_comp\|` | `0`, `0` | `0`, `0` | `0`, `0` | `0`, `0` |
 | Halving, `u_x` error (`16×4`) | `4.60e-3`, `1.81e-3`, `1.03e-3` | `4.54e-3`, `1.78e-3`, `1.02e-3` | `4.55e-3`, `2.37e-3`, `1.43e-3` | decreasing |
 | Halving, `ΔT_s` error | `3.89e-2`, `1.63e-2`, `5.35e-3` | `3.86e-2`, `1.61e-2`, `5.33e-3` | `3.84e-2`, `1.58e-2`, `5.11e-3` | decreasing |
+
+These 2-D displacements are regression values, not validated ones. The peridynamic force
+law uses 3-D constants for every dimension, so a 2-D solid is `1.86` times stiffer than
+plane strain at a horizon of `2.01 dx` (3-D: `1.03`).
 
 The smaller family makes the slab `11%` more compliant at the free end. The 2-D bands
 hold, but the gate as a whole does not pass, because its 3-D part fails. The other shipped
