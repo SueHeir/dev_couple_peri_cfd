@@ -8,10 +8,14 @@
 > previous dependency versions too. `results.csv`, `results_mpi.csv`, `audit/` and the
 > plots are from 2026-12-07 and 2026-12-09, when all seven gates passed, and are not
 > current. The 2-D solids of Gate 6 then had 3-D neighbourhoods and 3-D elastic constants,
-> which made them too stiff. In plane strain `max u_x` is `5.939 mm` instead of `2.871 mm`,
+> which made them too stiff. The 3-D curve and the halving data in those files and plots
+> also come from solids that were too narrow (below). In plane strain `max u_x` is `5.939 mm` instead of `2.871 mm`,
 > close to the `6.031 mm` of classical elasticity under the same load, and the 2-D bands
-> still hold. The 2-D halving study of Gate 6 now stops as well: its residual stalls
-> between `2e-6` and `5e-6`, depending on round-off, against `1e-8`. Details are in [`VERIFICATION.md`](../VERIFICATION.md).
+> still hold. The 2-D halving study and the 3-D case of Gate 6 are `4` cells across, too
+> narrow for the neighbour search, which needs `5`. They lost bonds on one side, and the
+> false sideways flow this caused stalled the gas solve. Such a solid is now refused,
+> so this benchmark cannot finish until those two cases are wider.
+> Details are in [`VERIFICATION.md`](../VERIFICATION.md).
 
 Verification and validation benchmark for the generic multirate coupling
 schedule (`crates/peri_cfd/src/multirate.rs`), which alternates warm-started
