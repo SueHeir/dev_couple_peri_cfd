@@ -13,16 +13,36 @@ initial sizing and using no `f64` atomics for future GPU compatibility.
 
 ## Gates & Pass Bands
 
-Executed in `--release` mode on **`Elizabeths-Mac-Mini-2`** (`arm64-apple-darwin`):
+Executed in `--release` mode on x86_64 Linux on 2026-12-26, with soil `f3809d9`,
+dev_soil_peri `e5019b0` and dev_field_efvm `8ce189dc` (`ddccf51b` changes only
+immersed-boundary code, which this benchmark does not use):
 
 | Gate | Reference | Measured result | Pass band | Status |
 |---|---|---|---|---|
-| Gate 1a: 1-D Darcy–Forchheimer `10^4×` ratio sweep (`QuasiSteady` + Weiss–Smith) | Compressible DF integral + explicit RK3 (`N_x = 80`) | `Δp` err vs analytic `0.549%`; vs RK3 `1.310e-4`; profile L2 `2.256e-6`; load `0.99986`; cold `2,775` (down from `23,225` unpreconditioned, `8.4×` fewer) / warm `25` substeps across `1.0× – 9,918.5×` | analytic `≤ 2.0%`; vs RK3 `≤ 1e-3`; prof L2 `≤ 1e-3`; load `1 ± 0.02`; warm `< 0.25 × cold` | **PASS** |
-| Gate 1b: 1-D Darcy–Forchheimer steady recovery (`DualTime BDF2` + Weiss–Smith) | Compressible DF integral + explicit RK3 (`N_x = 80`) | `Δp` err vs analytic `0.552% – 0.561%`; vs RK3 `8.037e-5 – 3.884e-4`; prof L2 `1.471e-6 – 7.320e-6`; load `0.99986`; cold `23,625 / 6,875 / 3,700` (down from `173,750 / 117,000 / 60,100`) across `100× – 10,009×` | analytic `≤ 2.0%`; vs RK3 `≤ 1e-3`; prof L2 `≤ 1e-3`; load `1 ± 0.02` | **PASS** |
-| Gate 1c: Grid convergence at `10^4×` | Compressible DF integral | `N_x = 40 → 80 → 160`: `1.276% → 0.549% → 0.246%` (`1,050 / 2,775 / 9,525` cold substeps vs `15,700 / 23,225 / 30,000` unpreconditioned) | monotonic, finest `≤ 1.0%` | **PASS** |
+| Gate 1a: 1-D Darcy–Forchheimer `10^4×` ratio sweep (`QuasiSteady` + Weiss–Smith) | Compressible DF integral + explicit RK3 (`N_x = 80`) | `Δp` err vs analytic `0.549%`; vs RK3 `4.238e-7`; profile L2 `1.674e-8`; load `0.99986`; cold `4,350 – 4,575` / warm `25` substeps across `1.0× – 9,934.6×` | analytic `≤ 2.0%`; vs RK3 `≤ 1e-3`; prof L2 `≤ 1e-3`; load `1 ± 0.02`; warm `< 0.25 × cold` | **PASS** |
+| Gate 1b: 1-D Darcy–Forchheimer steady recovery (`DualTime BDF2` + Weiss–Smith) | Compressible DF integral + explicit RK3 (`N_x = 80`) | `Δp` err vs analytic `0.552% – 0.561%`; vs RK3 `8.067e-6 – 2.296e-4`; prof L2 `1.103e-7 – 4.582e-6`; load `0.99986`; cold `76,125 / 13,950 / 7,125`, warm `350 / 475 / 1,500` across `100× – 10,009×` | analytic `≤ 2.0%`; vs RK3 `≤ 1e-3`; prof L2 `≤ 1e-3`; load `1 ± 0.02` | **PASS** |
+| Gate 1c: Grid convergence at `10^4×` | Compressible DF integral | `N_x = 40 → 80 → 160`: `1.276% → 0.549% → 0.248%` (`1,300 / 4,575 / 9,750` cold substeps) | monotonic, finest `≤ 1.0%` | **PASS** |
 | Gate 1d: Truncated negative control (`max_substeps = 5`) | Convergence monitor | `converged = false`, `Δp` rel err `92.05%` | `converged = false`, err `≥ 10%` | **PASS** |
-| Gate 2: Steady 1-D LTNE throughflow slab (`100× – 10,000×`) | Amiri & Vafai (1994) / Nield & Bejan (2017, §2.2) + explicit RK3 (`N_x = 64`, `WakaoKaguei` + `peri_thermal`) | `L2(T_g) = 9.951e-4`, `L2(T_s) = 3.636e-4`, vs RK3 `(1.409e-4, 2.213e-4)`, flux balance `5.744e-4`, mean `10.2` CFD substeps/macro step (`978×` fewer than explicit at `10^4×`) | analytic L2 `≤ 1.5e-2`; vs RK3 `≤ 2.0e-3`; flux `≤ 2.0e-2` | **PASS** |
+| Gate 2: Steady 1-D LTNE throughflow slab (`100× – 10,000×`) | Amiri & Vafai (1994) / Nield & Bejan (2017, §2.2) + explicit RK3 (`N_x = 64`, `WakaoKaguei` + `peri_thermal`) | `L2(T_g) ≤ 9.962e-4`, `L2(T_s) ≤ 3.671e-4`, vs RK3 `≤ (1.462e-4, 2.297e-4)`, flux balance `≤ 6.014e-4`; mean `30.7 / 218 / 543` CFD substeps per macro step at `100× / 1,000× / 10,000×` | analytic L2 `≤ 1.5e-2`; vs RK3 `≤ 2.0e-3`; flux `≤ 2.0e-2` | **PASS** |
 | Gate 3: Dual-time transient relaxation (`BDF1` & `BDF2`) | Exact DF relaxation ODE + explicit RK3 | BDF1 order `0.978`; BDF2 order `2.016`; BDF2 finest err vs RK3 `9.538e-4` | BDF1 `≥ 0.90`; BDF2 `≥ 1.80`; finest `≤ 2.0e-3` | **PASS** |
+
+### What changed since the previous record
+
+Every gate still passes. The accuracy moved little, but the driver now does far
+more work per step. The cause is in this repository, not in the dependencies: the
+run gives the same output, digit for digit, with the previous dependency versions.
+`f7267f4` and `035b40d` scale the residual by the solid timestep and always
+enforce the absolute tolerance; `4984766` enforces the relative one as well.
+
+| Quantity | Previous | Now |
+|---|---|---|
+| Gate 1a cold substeps | `2,775` | `4,350 – 4,575` |
+| Gate 1a `Δp` vs RK3 | `1.310e-4` | `≤ 4.238e-7` |
+| Gate 1b cold substeps | `23,625 / 6,875 / 3,700` | `76,125 / 13,950 / 7,125` |
+| Gate 1b `Δp` vs RK3, largest | `3.884e-4` | `2.296e-4` |
+| Gate 2 mean substeps per macro step | `10.2` at every ratio | `30.7 / 218 / 543` |
+| Gate 2 flux balance, largest | `5.744e-4` | `6.014e-4` |
+| Gate 3 orders and finest error | `0.978`, `2.016`, `9.538e-4` | unchanged |
 
 ## Plots
 
@@ -50,8 +70,9 @@ python3 examples/bench_f2_quasi_steady_advance/sweep.py \
   allocation-free SoA driver reproduces both closed-form 1-D compressible
   Darcy–Forchheimer and steady LTNE analytical solutions and matches explicit
   RK3 references to `O(10⁻⁶–10⁻⁴)` across a full `10^4×` timestep-ratio sweep,
-  with `O(1)` warm-started CFD substeps per macroscopic solid step (`15–25`
-  substeps instead of `10^4`). In transient regimes, Jameson dual-time
+  with `25` warm-started CFD substeps per macroscopic solid step for
+  Darcy–Forchheimer flow. With heat exchange (Gate 2) the count grows with the
+  timestep ratio, to `543` at `10^4×`. In transient regimes, Jameson dual-time
   stepping with Melson–Sanetrik–Atkins point-implicit scaling achieves full
   1st-order (`BDF1 = 0.978`) and 2nd-order (`BDF2 = 2.016`) temporal accuracy.
 - **Where this test is weak:** All quantitative gates are 1-D stationary-solid
@@ -60,12 +81,16 @@ python3 examples/bench_f2_quasi_steady_advance/sweep.py \
   here. Weiss–Smith low-Mach preconditioning with cell-local pseudo-time
   stepping and allocation-free SoA Anderson acceleration cuts cold-start
   relaxation by `8×–17×` (`O(10⁴) → O(10²–10³)` pseudo-steps, e.g., `11,460 →
-  840–980` on `N_x = 40` and `23,225 → 2,775` on `N_x = 80`) while preserving
+  840–980` on `N_x = 40` and `23,225 → 2,775` on `N_x = 80`, measured with the
+  earlier residual scaling and not repeated since) while preserving
   unchanged steady-state accuracy (`O(10⁻⁴)` vs explicit RK3); multigrid or
   implicit linear solvers would be required for `O(10¹)` cold-start counts on
   very fine (`N_x ≥ 160`) meshes.
 
 ## Convergence-criterion audit (`QuasiSteadyPhysicalConvergence`, 2026-12-09)
+
+**Not re-measured.** This audit predates the residual change described above, so
+its substep and refusal counts do not describe the present driver.
 
 The driver's default stop test is the normalised residual plus the per-step
 state change. That test can be met before the flow is steady. The opt-in
@@ -89,7 +114,7 @@ Legacy: `mini-1`, 151 s. Physical: `mini-2`, 281 s. Both use `--release`. The
 
 | Row | Residual-only stop vs physical stop | Gate values, legacy → physical | Verdict |
 |---|---|---|---|
-| Gate 1a `QuasiSteady`, `1×–10^4×` (5 rows) | The residual test stopped one check (25 substeps) before the face-flux balance held, on both the cold and the warm step (`2` refusals per row). Cold `2,800 → 2,825`, warm `25 → 50` | analytic `5.500e-3 → 5.499e-3`, vs RK3 `1.360e-4 → 8.820e-5`, profile L2 `2.393e-6 → 1.543e-6`, load `0.99986` | PASS both. **Not** false convergence: the gates pass by a wide margin either way |
+| Gate 1a: 1-D Darcy–Forchheimer `10^4×` ratio sweep (`QuasiSteady` + Weiss–Smith) | Compressible DF integral + explicit RK3 (`N_x = 80`) | `Δp` err vs analytic `0.549%`; vs RK3 `4.238e-7`; profile L2 `1.674e-8`; load `0.99986`; cold `4,350 – 4,575` / warm `25` substeps across `1.0× – 9,934.6×` | analytic `≤ 2.0%`; vs RK3 `≤ 1e-3`; prof L2 `≤ 1e-3`; load `1 ± 0.02`; warm `< 0.25 × cold` | **PASS** |
 | Gate 1b `DualTime BDF2` (3 rows) | Criterion not applied (`DualTime`) | identical | PASS both |
 | Gate 1c grid ladder `N_x = 40/80/160` | `2/2/1` refusals, stop one check later | `1.276e-2 → 5.500e-3 → 2.480e-3` vs `1.276e-2 → 5.499e-3 → 2.480e-3` | PASS both. Not false convergence |
 | Gate 1d negative control (`max_substeps = 5`) | Unconverged under both | err `92.05%` both | PASS both (still unconverged) |
