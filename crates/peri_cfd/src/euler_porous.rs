@@ -79,6 +79,10 @@ use grass_app::prelude::*;
 use grass_scheduler::{Res, ResMut, SystemExt};
 
 #[cfg(feature = "mpi-routing")]
+use cfd_solver::MusclSlopes;
+#[cfg(feature = "mpi-routing")]
+use field_core::HaloPlan;
+#[cfg(feature = "mpi-routing")]
 use grass_mpi::{CommBackend, CommResource, SendRecvOp};
 
 use crate::deposit::PorosityField;
@@ -323,6 +327,16 @@ pub struct MmsSourceFn(pub Arc<dyn Fn(Vec3, f64) -> ConsVar + Send + Sync>);
 /// Per-cell limited slopes of **intrinsic** conserved variables `U_intr = U_ε / ε`.
 #[derive(Default)]
 pub struct IntrinsicMusclSlopes(pub Vec<[ConsVar; 3]>);
+
+#[cfg(feature = "mpi-routing")]
+impl IntrinsicMusclSlopes {
+    /// Copy each owner's limited slopes into its ghosts.
+    pub fn exchange(&mut self, plan: &HaloPlan, comm: &dyn CommBackend) {
+        let mut slopes = MusclSlopes(std::mem::take(&mut self.0));
+        slopes.exchange(plan, comm);
+        self.0 = slopes.0;
+    }
+}
 
 /// Registers [`PorosityField`] on [`FieldRegistry`] and initializes it with a
 /// user-provided `ε(x)` closure, a time-varying `(ε(x, t), ∂ε/∂t(x, t))` pair,
@@ -1079,13 +1093,14 @@ fn reconstruct_intrinsic(
 }
 
 /// Compute limited MUSCL slopes on **intrinsic** conserved states `U_intr = U_ε / ε`,
-/// and wrap boundary-adjacent slopes into the first ghost layer on periodic axes
-/// so periodic seams remain strictly conservative and 2nd-order accurate.
+/// and fill the first ghost layer on periodic axes and rank seams so both sides of
+/// a seam face compute the same flux.
 pub fn compute_intrinsic_slopes_system<M: StructuredMesh + CartesianMesh>(
     mesh: Res<M>,
     reg: Res<FieldRegistry>,
     limiter: Res<IntrinsicLimiter>,
     bcs: Option<Res<BoundaryRegistry>>,
+    #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
     mut slopes: ResMut<IntrinsicMusclSlopes>,
 ) {
     let state = reg.expect::<CfdState>("CfdState not registered");
@@ -1205,6 +1220,14 @@ pub fn compute_intrinsic_slopes_system<M: StructuredMesh + CartesianMesh>(
                     }
                 }
             }
+        }
+    }
+
+    // One ghost layer cannot hold the stencil of a ghost's slope, so its owner sends it.
+    #[cfg(feature = "mpi-routing")]
+    if ng < 2 {
+        if let Some(comm) = comm.as_deref() {
+            slopes.exchange(mesh.halo_plan(), comm.0.as_ref());
         }
     }
 }
