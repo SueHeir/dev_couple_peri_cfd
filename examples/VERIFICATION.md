@@ -516,8 +516,8 @@ cell-local LTNE Jacobian.
 | Check (`cargo test`, `mini-2` unless noted) | Measured result | Status |
 |---|---|---|
 | `main` @ `874377f`, `cargo test --workspace` (debug) | `242` passed, `0` failed (`mini-2`); `242` passed, `0` failed (Linux x86_64, `elizabeth-hpc` qsub) | **PASS** |
-| `main`, serial `weiss_smith_flux_and_ltne_dt_diff_tests` | 4/4 ok (`mini-1` debug, `mini-2` release and debug) | PASS then; now passes only without `mpi-routing` |
-| `main`, `f3_mpi_weiss_smith_flux_and_ltne_dt_diff` `mpirun -np 1/2/4` (debug, as in CI) | ok at every `np` on `mini-2` and on `mini-1` | PASS then; now **FAIL** |
+| `main`, serial `weiss_smith_flux_and_ltne_dt_diff_tests` | 4/4 ok (debug and release) | PASS then; now passes only without `mpi-routing` |
+| `main`, `f3_mpi_weiss_smith_flux_and_ltne_dt_diff` `mpirun -np 1/2/4` (debug, as in CI) | ok at every `np` on two machines | PASS then; now **FAIL** |
 | `main` + `git revert 7a4396c` only, serial | `p_out = 3000`: not converged at 12000, `final_residual_l2 = 1.959e-4`, `residual_ratio = 2.265e-3` (the reported failure, reproduced exactly) | FAIL (expected) |
 | `main` + `git revert 7a4396c` only, MPI `np = 1` | not converged at 12000, `residual_ratio = 1.745e-3` (reported range `1.7e-3–2.3e-3`) | FAIL (expected) |
 
@@ -665,7 +665,7 @@ transient. Every report now also records:
 | `crates/peri_cfd/tests/qs_physical_convergence_tests.rs`: cold start from rest, 1-D DF channel (`N_x = 40`, inlet plenum + slab), loose residual tolerances (`rel 0.2`) | Regression (`mini-2`, `--release`) | Residual test alone stops at `275` substeps. At that point the face-flux mismatch is `14.0%` and the slab `Δp = 3573 Pa` against the compressible DF integral's `3214 Pa` (`+11%`), so this is **false convergence**. With the criterion: `403` refusals, stop at `10,350`, mismatch `8.1e-4`, `Δp = 2634` against `2601 Pa` (`1.3%`). The warm step 2 converges faster | mismatch `≤ 1e-3`; DF `≤ 2%` | **PASS** |
 | Same file: gas at rest, no inflow | Regression | `Δp`-change check alone converges at `50` substeps (`Δp/p = 1.1e-15`). Adding the first-step guard refuses all `400` substeps (`17` refusals), and step 2 then converges | refuse on step 1; accept on step 2 | **PASS** |
 | Same file: disabled criterion and headroom | Regression | `disabled()` gives the same `substeps` and the same `final_residual_l2` / `final_state_change_l2` bits as no resource. A cap `1.25×` the converged count sets `headroom_exceeded` | bit-identical | **PASS** |
-| `f2_mpi_quasi_steady_advance` with `QS_PHYSICAL=1`, `mpirun -np 1/2/4` (`mini-2`) | Decomposition invariance | Every rank exits on the same substep as the serial oracle with the criterion active. `quasi_steady_ws` `1300` (`0` refusals). `quasi_steady_ws_aa`: residual test at `900`, `4` refusals, exit `1000` at every `np`. Final mismatch `4.8e-6` (serial) and `4.5e-6`/`4.6e-6` (`np = 2/4`). The existing state-vs-oracle checks pass. `QS_PHYSICAL=0` runs are unchanged | identical exit step; existing state band | PASS then; now **FAIL** without the variable, not re-run with it |
+| `f2_mpi_quasi_steady_advance` with `QS_PHYSICAL=1`, `mpirun -np 1/2/4` | Decomposition invariance | Every rank exits on the same substep as the serial oracle with the criterion active. `quasi_steady_ws` `1300` (`0` refusals). `quasi_steady_ws_aa`: residual test at `900`, `4` refusals, exit `1000` at every `np`. Final mismatch `4.8e-6` (serial) and `4.5e-6`/`4.6e-6` (`np = 2/4`). The existing state-vs-oracle checks pass. `QS_PHYSICAL=0` runs are unchanged | identical exit step; existing state band | PASS then; now **FAIL** without the variable, not re-run with it |
 | Full `cargo test --release -p peri_cfd -- --test-threads=1` (`mini-1`) | Regression | `245` passed, `0` failed | all pass | **PASS** |
 
 **Ladder audit: which rows had passed only through false convergence.** Every
