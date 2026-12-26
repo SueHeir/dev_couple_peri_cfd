@@ -221,7 +221,8 @@ thermo-mechanical porous skeletons (`peri_state` + `peri_thermal` with live
 
 **This benchmark fails at present**: the quasi-steady gas solve is no longer accepted as
 converged (see [`VERIFICATION.md`](VERIFICATION.md)). The table, the plots and the
-paragraph below describe the run of 2026-12-07.
+paragraph below describe the run of 2026-12-07, whose 2-D solids had 3-D neighbourhoods;
+the corrected 2-D values are in the same file.
 
 **Honest read:** validates multirate coupling fidelity against fully
 time-accurate explicit RK3 on a short window, verifies global mass/energy

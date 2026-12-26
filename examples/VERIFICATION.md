@@ -30,9 +30,9 @@ on 2026-12-11.
 | `bench_f0_deformed_porous_block` | **PASS** | Committed data kept. Old and new versions agree in every case run with both. Gate 4 compaction passes by `4e-5` percentage points; see its README |
 | `bench_f6_fraction_interface_heatflux` | **PASS** | Data replaced; three uncorrected cylinder cases were not re-measured. Old and new versions agree in every case run with both |
 | `bench_f2_mpi_coupling`, `bench_f3_mpi_ltne` (serial, 1/2/4 ranks) | **PASS** | New versions only. `bench_f2_mpi_coupling --scaling` was not re-measured |
-| `bench_multirate_long_duration` | **FAIL** | Stops at the first exchange of the halving study; see its section |
-| `cargo test -p peri_cfd` (serial) | **PASS** | `297` passed, `0` failed |
-| Six MPI test files, below | **FAIL** | The quasi-steady solve they start from is not accepted as converged |
+| `bench_multirate_long_duration` | **FAIL** | Stops at the first exchange of the halving study. The 2-D cases of Gate 6 were re-measured; see its section |
+| `cargo test -p peri_cfd` (serial) | **PASS** | `303` passed, `0` failed |
+| Five MPI test files, below | **FAIL** | The quasi-steady solve they start from is not accepted as converged |
 
 `f7267f4` and `035b40d` multiply the residual by the solid timestep instead of the
 acoustic one (450 to 785,000 times larger here) and always enforce the absolute
@@ -43,19 +43,46 @@ not. No tolerance is changed here. Values are for one rank.
 | Test (`--features mpi-routing`, 1/2/4 ranks) | Fails since | Final residual | Tolerance (absolute, relative) | Reading |
 |---|---|---|---|---|
 | `f2_mpi_quasi_steady_advance` | `f7267f4` | `3.49e-6` | `1e-7`, `1e-5` | Still converging at the cap of `2,000` substeps |
-| `f2_mpi_darcy_diff_precond_and_cell_drag` | `035b40d` | `3.09e-10` | `1e-10`, `1e-7` | At round-off: the state changes by `4e-17` per substep |
-| `f3_mpi_point_implicit_ltne` | `035b40d` | `5.41e-12` | `1e-12`, `1e-12` | At round-off (`1e-16`) |
+| `f2_mpi_darcy_diff_precond_and_cell_drag` | `035b40d` | `8.06e-10` | `1e-10`, `1e-7` | At round-off: the state changes by `8e-17` per substep |
+| `f3_mpi_point_implicit_ltne` | `035b40d` | `2.53e-12` | `1e-12`, `1e-12` | At round-off (`1e-16`) |
 | `f3_mpi_real_gas_ltne_sliver` | `035b40d` | `2.30e-12` | `1e-12`, `1e-12` | At round-off (`8e-16`) |
 | `multirate_mpi_tests` | `4984766` | `2.14e-11`, ratio `4.5e-5` | `1e-9`, `1e-7` | At round-off (`2e-16`); the warm start leaves no room for the relative test |
-| `f3_mpi_weiss_smith_flux_and_ltne_dt_diff` | `035b40d` | `4.54e-2` | `2.5e-5`, `2.5e-4` | Stalls; the one-rank solve does not reach the tolerance in `12,000` substeps |
 
 With a round-off floor added to the stopping rule in a trial build, `f2_mpi_quasi_steady_advance`
 still fails on 2 ranks and `f3_mpi_real_gas_ltne_sliver` on 4 ranks (`1.119e-10` against `1e-10`).
 `bench_multirate_long_duration` has a second cause in 3-D: its residual wanders above `7e-8`.
 
-`weiss_smith_flux_and_ltne_dt_diff_tests` passes in the serial build and fails when
-built with `mpi-routing` (`p_out = 3000 Pa`, final residual `0.130` against `0.1`).
-That failure is older than the three commits; its origin was not traced.
+`1.119e-10` is amplified round-off, not a decomposition error: one rank whose initial
+energy is changed by at most one unit in the last place differs from itself by `1.1e-10`
+to `2.8e-10`.
+
+### Solver fixes (2026-12-26)
+
+| Fault | Before | After | Check |
+|---|---|---|---|
+| MUSCL flux with one ghost layer computed two different fluxes at a rank seam | A closed box lost `8.9e-4` of its mass on 2 ranks and `5.2e-4` on 4 in 300 steps | `7e-15` on 1, 2 and 4 ranks; equal to one rank cell by cell | `mpi_muscl_seam_conservation` |
+| 2-D solids got the family of a 3-D cell | `60` neighbours to `4.243 dx` at a horizon of `2.01 dx` | `20` neighbours to `2.236 dx` | `solid_family_dimension_tests` |
+| Porous and reacting timestep limits skipped a NaN cell | The old step was kept | Every rank stops | `unusable_state_timestep_tests` |
+| Low-Mach pseudo-time march stalled at `min_mach = 1e-3` | Residual `1.9e-2` after `12,000` substeps, solution `4%` off | Converges in `3,900` substeps to a residual of `7e-11` | `weiss_smith_pseudo_cutoff_tests` |
+
+The last fix gives the pseudo-time operator its own lower bound on the cutoff,
+`pseudo_min_mach = 0.015`; the flux keeps `min_mach`. The solution matches a march with
+no preconditioner to `1.8e-10`, while raising the flux cutoff to `0.05` changes it by
+`4%`. `f3_mpi_weiss_smith_flux_and_ltne_dt_diff` and, with `mpi-routing`,
+`weiss_smith_flux_and_ltne_dt_diff_tests` now pass with unchanged tolerances. Study of the
+bound, one rank unless noted:
+
+| `pseudo_min_mach` | Low-pressure case, substeps to its tolerance | Stiff heat-exchange case, residual after `6,000` substeps | 200 unconverged substeps, 4 ranks against one (limit `1e-10`) |
+|---|---|---|---|
+| `0` | stalls | `5.4e-12` | `5.6e-11` |
+| `0.01` | `5,100` | `5.4e-12` | `8.5e-12` |
+| **`0.015`** | `2,180` | `2.5e-12` | `5.5e-12` |
+| `0.02` | `1,480` | `1.5e-12` | `3.2e-9` |
+| `0.03` | `1,120` | `2.6e-12` | `1.5e-10` |
+| `0.05` | `840` | `2.1e-8` | `1.5e-12` |
+
+The last column is round-off amplified by the transient: one rank perturbed in the last
+one or two places gives `1.8e-9` at `0.02` and `1.1e-11` at `0.015`.
 
 ## Summary ledger (Rung F1)
 
@@ -412,11 +439,33 @@ long-duration heating, global mass/energy conservation, wall-clock speed-up,
 halving study (`Δt_exch = 2 s`): `8,000` substeps end at a residual of `1.75e-10`,
 `1.3e-2` of its starting value, against a relative tolerance of `1e-6`. The state then
 changes by `1.5e-16` per substep, so more substeps cannot help. Gate 7 stops at its first
-exchange on 1, 2 and 4 ranks. Since `f7267f4` the 2-D deforming case failed; since
-`4984766` the 1-D case fails too. The part of Gate 1 that still runs agrees with the
-values below, at `1,120` and `2,060` substeps instead of `500` and `740`. Gates 2 to 7
-are **not re-measured**, and Gate 6 is also expected to move because its solid now
-conducts with partial-volume weights.
+exchange on 1, 2 and 4 ranks. The part of Gate 1 that still runs agrees with the
+values below, at `1,120` and `2,060` substeps instead of `500` and `740`. Gates 2 to 5
+and 7 are **not re-measured**.
+
+**Gate 6, 2-D, re-measured on 2026-12-26** (`--mode deform`, x86_64 Linux, unchanged
+tolerances and bands). The 3-D case, which runs before the halving study, was skipped for
+this measurement: it fails at its first exchange, at a residual of `3.4e-12` and `1.3e-6` of
+its starting value against `1e-6`.
+
+| 2-D quantity | 2026-12-07 | Before the family fix | After | Band |
+|---|---|---|---|---|
+| Neighbours of an interior point (`24×6`) | `47` | `47` | `20` | |
+| `max u_x` | `2.871 mm` | `2.874 mm` | `3.200 mm` | `≥ 1 mm` |
+| Largest `φ` | `0.14484` | `0.14483` | `0.14590` | |
+| `peak \|∂ε/∂t\|` | `0.799 s⁻¹` | `0.797 s⁻¹` | `1.241 s⁻¹` | `≥ 1e-3 s⁻¹` |
+| `peak \|W_comp\|` | `0.779 W` | `0.777 W` | `0.878 W` | `> 0` |
+| Mean `T_s` at `1.2 s` | `398.53 K` | `398.47 K` | `398.52 K` | rise `≥ 2 K` |
+| Mass, solid energy, coupled energy errors | `3.4e-6`, `5.5e-17`, `1.3e-6` | `3.5e-10`, `5.5e-17`, `1.1e-7` | `2.0e-10`, `1.3e-15`, `6.6e-8` | `1e-4`, `1e-12`, `1e-3` |
+| Zero-rate control, `\|∂ε/∂t\|` and `\|W_comp\|` | `0`, `0` | `0`, `0` | `0`, `0` | `0`, `0` |
+| Halving, `u_x` error (`16×4`) | `4.60e-3`, `1.81e-3`, `1.03e-3` | `4.54e-3`, `1.78e-3`, `1.02e-3` | `4.55e-3`, `2.37e-3`, `1.43e-3` | decreasing |
+| Halving, `ΔT_s` error | `3.89e-2`, `1.63e-2`, `5.35e-3` | `3.86e-2`, `1.61e-2`, `5.33e-3` | `3.84e-2`, `1.58e-2`, `5.11e-3` | decreasing |
+
+The smaller family makes the slab `11%` more compliant at the free end. The 2-D bands
+hold, but the gate as a whole does not pass, because its 3-D part fails. The other shipped
+2-D solid, the `16×4` case of `multirate_tests`, moves from `u_x = 2.482 mm` to
+`3.076 mm` and from `|∂ε/∂t| = 0.297` to `0.245 s⁻¹`, and passes. The deforming block of
+`bench_f0` is 3-D and is not affected.
 
 | Benchmark | Evidence tier | Measured result | Pass band | Status |
 |---|---|---|---|---|
@@ -522,8 +571,8 @@ cell-local LTNE Jacobian.
 | Check (`cargo test`, `mini-2` unless noted) | Measured result | Status |
 |---|---|---|
 | `main` @ `874377f`, `cargo test --workspace` (debug) | `242` passed, `0` failed (`mini-2`); `242` passed, `0` failed (Linux x86_64, `elizabeth-hpc` qsub) | **PASS** |
-| `main`, serial `weiss_smith_flux_and_ltne_dt_diff_tests` | 4/4 ok (debug and release) | PASS then; now passes only without `mpi-routing` |
-| `main`, `f3_mpi_weiss_smith_flux_and_ltne_dt_diff` `mpirun -np 1/2/4` (debug, as in CI) | ok at every `np` on two machines | PASS then; now **FAIL** |
+| `main`, serial `weiss_smith_flux_and_ltne_dt_diff_tests` | 4/4 ok (debug and release) | PASS |
+| `main`, `f3_mpi_weiss_smith_flux_and_ltne_dt_diff` `mpirun -np 1/2/4` (debug, as in CI) | ok at every `np` on two machines | **PASS**; failed between `035b40d` and the pseudo-time cutoff of 2026-12-26 |
 | `main` + `git revert 7a4396c` only, serial | `p_out = 3000`: not converged at 12000, `final_residual_l2 = 1.959e-4`, `residual_ratio = 2.265e-3` (the reported failure, reproduced exactly) | FAIL (expected) |
 | `main` + `git revert 7a4396c` only, MPI `np = 1` | not converged at 12000, `residual_ratio = 1.745e-3` (reported range `1.7e-3–2.3e-3`) | FAIL (expected) |
 

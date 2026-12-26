@@ -7,7 +7,9 @@
 > residual is scaled and tested; this benchmark kept its tolerances. It fails with the
 > previous dependency versions too. `results.csv`, `results_mpi.csv`, `audit/` and the
 > plots are from 2026-12-07 and 2026-12-09, when all seven gates passed, and are not
-> current. Details are in [`VERIFICATION.md`](../VERIFICATION.md).
+> current. The 2-D solids of Gate 6 then had 3-D neighbourhoods; with 2-D ones `max u_x`
+> is `3.200 mm` instead of `2.871 mm`, and the 2-D bands still hold. Details are in
+> [`VERIFICATION.md`](../VERIFICATION.md).
 
 Verification and validation benchmark for the generic multirate coupling
 schedule (`crates/peri_cfd/src/multirate.rs`), which alternates warm-started
