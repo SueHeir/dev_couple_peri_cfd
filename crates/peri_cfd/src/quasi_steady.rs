@@ -157,6 +157,11 @@ pub struct WeissSmithPrecondConfig {
     /// preconditioning reference velocity `U_r = min(c, max(|u|, M_cut * c))`
     /// near stagnation points (default `0.05`).
     pub min_mach: f64,
+    /// Lowest cutoff Mach number of the pseudo-time preconditioner (default `0.05`).
+    ///
+    /// The larger of this and `min_mach` sets `β` in the pseudo-time operator only. The
+    /// flux keeps `min_mach`, so the converged solution does not depend on this value.
+    pub pseudo_min_mach: f64,
     /// Optional physical velocity floor [m/s] included in `U_r` (default `0.0`).
     pub min_velocity: f64,
     /// Optional pseudo-time CFL override. When `None`, uses `SolverConfig.cfl`
@@ -200,6 +205,7 @@ impl Default for WeissSmithPrecondConfig {
     fn default() -> Self {
         Self {
             min_mach: 0.05,
+            pseudo_min_mach: 0.05,
             min_velocity: 0.0,
             cfl_pseudo: Some(1.0),
             local_time_stepping: true,
@@ -1420,9 +1426,10 @@ pub fn precond_cfl_system<M: FvMesh>(
     bufs.last_dt_acoustic = solver.dt;
     bufs.last_dt_pseudo = solver.dt;
 
-    let LowMachPrecond::WeissSmith(ws) = bufs.active_precond else {
+    let LowMachPrecond::WeissSmith(mut ws) = bufs.active_precond else {
         return;
     };
+    ws.min_mach = ws.min_mach.max(ws.pseudo_min_mach);
     let Some(eos_res) = eos else {
         return;
     };
