@@ -27,6 +27,8 @@ on 2026-12-11.
 |---|---|---|
 | All F1 sweeps; F2 Darcy–Forchheimer, momentum, static load, stiff drag; F3 equilibration, throughflow slab, Schumann | **PASS** | Committed tables kept: differences from them are solver-tolerance or round-off level |
 | `bench_f2_quasi_steady_advance` | **PASS** | Data replaced; it needs more substeps than before |
+| `bench_f0_deformed_porous_block` | **PASS** | Committed data kept. Old and new versions agree in every case run with both. Gate 4 compaction passes by `4e-5` percentage points; see its README |
+| `bench_f6_fraction_interface_heatflux` | **PASS** | Data replaced; three uncorrected cylinder cases were not re-measured. Old and new versions agree in every case run with both |
 | `bench_f2_mpi_coupling`, `bench_f3_mpi_ltne` (serial, 1/2/4 ranks) | **PASS** | New versions only. `bench_f2_mpi_coupling --scaling` was not re-measured |
 | `bench_multirate_long_duration` | **FAIL** | Stops at the first exchange of the halving study; see its section |
 | `cargo test -p peri_cfd` (serial) | **PASS** | `297` passed, `0` failed |

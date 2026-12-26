@@ -42,6 +42,14 @@ All release simulations were executed on **`Elizabeths-Mac-Mini`** and **`Elizab
 | **Gate 3:** Global momentum conservation at coupled steady state ($u_{\text{in}} = 30\text{ m/s}$, $\Delta\rho/\rho = 12.1\%$, compaction $= 5.32\%$) | Discrete conservation (`Trilinear` $C^0$ vs `QuadraticBSpline` B2 $C^1$) | **B2 ($C^1$):** drag pair **`7.17e-15`**, gas flux **`1.24e-14`** (cell **`1.33e-6`**), clamp **`1.13e-13`**. **Trilinear ($C^0$):** drag pair **`6.53e-15`**, gas flux **`5.75e-15`** (cell **`2.91e-6`**), clamp **`9.87e-13`** | Drag pair $\le 10^{-13}$, clamp $\le 10^{-8}$, gas mom $\le 10^{-4}$ | **PASS** |
 | **Gate 4:** Two-way coupled steady state vs one-way + grid/$\delta$ convergence | Coupled self-convergence + one-way contrast (`Trilinear` $C^0$ vs `QuadraticBSpline` B2 $C^1$) | **B2 ($C^1$):** high-compressibility ($M_{\text{in}}=0.13$, $\Delta\rho/\rho = 20.78\%$): $\Delta p$ **`+6.46%`** (`25.16 → 26.79 kPa`), compaction **`+4.63%`** (`9.66% → 10.10%`), $\phi_{\max} = 0.1761$, $\theta_{\min} = -17.96\%$, interior $\phi(x)$ ripple **`0.91%`** max / **`0.35%`** RMS (**`0`** interior dips; **`8.6×` max / `8.2×` RMS reduction** vs Trilinear **`7.77%`** / **`2.82%`**, `2` dips). Ladder ($u_{\text{in}}=40\text{ m/s}$, $N_{x,\text{pd}}=16,32,64$): $\Delta p$ `21.70 → 22.05 → 22.23 kPa` (`0.3565 → 0.1765 kPa`, `2.02×` drop); compaction `8.3135% → 8.2684% → 8.2235%` (`0.0451% → 0.0449%`, monotonic). **Trilinear ($C^0$):** also **PASS** ($\Delta p$ `+6.03%`, compaction `+4.15%`, monotonic ladder) | Two-way shift $\ge 2\%$, $\Delta\rho/\rho > 10\%$, monotonic step reduction in both $\Delta p$ and compaction (unrelaxed for both kernels) | **PASS** |
 
+**Re-measured on 2026-12-26** on x86_64 Linux with soil `f3809d9`, dev_soil_peri `e5019b0`
+and dev_field_efvm `8ce189dc`: all four gates pass and the coupled results agree with the
+table to `4e-5`, so the committed data stay. One pass is very narrow. For B2, the
+compaction steps of the grid ladder are `0.04495% → 0.04491%` (`0.04512% → 0.04494%` in the
+committed data). The gate asks only that the second is smaller, so it does not show that
+compaction converges at a useful rate; `Δp` does (`0.357 → 0.177 kPa`). The animation was not
+made again.
+
 ## Plots
 
 ### Gate 1 — Rigid Block Compressible Re/Mach Sweep
