@@ -6,7 +6,7 @@
 > value and the tolerance is `1e-6`. `f7267f4`, `035b40d` and `4984766` changed how that
 > residual is scaled and tested; this benchmark kept its tolerances. It fails with the
 > previous dependency versions too. `results.csv`, `results_mpi.csv`, `audit/` and the
-> plots are from 2026-12-08 and 2026-12-09, when all seven gates passed, and are not
+> plots are from 2026-12-07 and 2026-12-09, when all seven gates passed, and are not
 > current. Details are in [`VERIFICATION.md`](../VERIFICATION.md).
 
 Verification and validation benchmark for the generic multirate coupling

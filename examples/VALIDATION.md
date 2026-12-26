@@ -211,7 +211,7 @@ thermo-mechanical porous skeletons (`peri_state` + `peri_thermal` with live
 
 | Benchmark | Evidence tier | Measured result | Pass band | Status |
 |---|---|---|---|---|
-| [`bench_multirate_long_duration`](bench_multirate_long_duration/README.md) | Short-window RK3 equivalence + halving convergence + 50 s global conservation + 2-D/3-D deforming (`deps_dt != 0`) + 1/2/4-rank MPI invariance | 1-D `50 s` adaptive (`117` exch, `2.23 s` wall, **`367.1×`** proj. speed-up): mass `3.79e-6`, coupled E `3.19e-6`, solid E `3.70e-16`; 2-D/3-D deforming (`live ∂ε/∂t ≠ 0`): `u_x = 2.87 / 5.91 mm`, `peak |∂ε/∂t| = 0.80 / 1.80 s⁻¹`, mass `3.40e-6 / 5.50e-6`, coupled E `1.32e-6 / 1.05e-6`, solid E `5.50e-17 / 3.48e-16`, monotone 2-D halving; 1/2/4-rank MPI (`49` exch, exact `Δt_exch` match): `max |ΔT_s| = 9.65e-8 K`, `max |ΔT_g| = 8.04e-8 K`, `ddp = 1.09e-11`, `y`-spread `5.21e-9 K`, mass `≤ 2.88e-9`, coupled E `≤ 9.70e-10` | Short `≤ 2% / 0.5% / 1%`; order `≥ 0.85`; `t_end ≥ 40 s`; deforming `u_x ≥ 1 mm`, `|∂ε/∂t| ≥ 1e-3`, coupled E `≤ 1e-3`; MPI `|ΔT| ≤ 1e-6 K`, `ddp ≤ 1e-7`, `y`-spread `≤ 1e-5 K`, mass `≤ 1e-4`, solid E `≤ 1e-12` | **FAIL** since 2026-12-11; the values are from 2026-12-08 |
+| [`bench_multirate_long_duration`](bench_multirate_long_duration/README.md) | Short-window RK3 equivalence + halving convergence + 50 s global conservation + 2-D/3-D deforming (`deps_dt != 0`) + 1/2/4-rank MPI invariance | 1-D `50 s` adaptive (`117` exch, `2.23 s` wall, **`367.1×`** proj. speed-up): mass `3.79e-6`, coupled E `3.19e-6`, solid E `3.70e-16`; 2-D/3-D deforming (`live ∂ε/∂t ≠ 0`): `u_x = 2.87 / 5.91 mm`, `peak |∂ε/∂t| = 0.80 / 1.80 s⁻¹`, mass `3.40e-6 / 5.50e-6`, coupled E `1.32e-6 / 1.05e-6`, solid E `5.50e-17 / 3.48e-16`, monotone 2-D halving; 1/2/4-rank MPI (`49` exch, exact `Δt_exch` match): `max |ΔT_s| = 9.65e-8 K`, `max |ΔT_g| = 8.04e-8 K`, `ddp = 1.09e-11`, `y`-spread `5.21e-9 K`, mass `≤ 2.88e-9`, coupled E `≤ 9.70e-10` | Short `≤ 2% / 0.5% / 1%`; order `≥ 0.85`; `t_end ≥ 40 s`; deforming `u_x ≥ 1 mm`, `|∂ε/∂t| ≥ 1e-3`, coupled E `≤ 1e-3`; MPI `|ΔT| ≤ 1e-6 K`, `ddp ≤ 1e-7`, `y`-spread `≤ 1e-5 K`, mass `≤ 1e-4`, solid E `≤ 1e-12` | **FAIL** since 2026-12-11; the values are from 2026-12-07 |
 
 ![Generic 50 s multirate porous-slab heating](bench_multirate_long_duration/plots/long_duration_heating_50s.png)
 
@@ -221,7 +221,7 @@ thermo-mechanical porous skeletons (`peri_state` + `peri_thermal` with live
 
 **This benchmark fails at present**: the quasi-steady gas solve is no longer accepted as
 converged (see [`VERIFICATION.md`](VERIFICATION.md)). The table, the plots and the
-paragraph below describe the run of 2026-12-08.
+paragraph below describe the run of 2026-12-07.
 
 **Honest read:** validates multirate coupling fidelity against fully
 time-accurate explicit RK3 on a short window, verifies global mass/energy
