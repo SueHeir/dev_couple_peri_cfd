@@ -345,6 +345,42 @@ fn min_image_diff(xi: [f64; 3], xj: [f64; 3], pflags: [bool; 3], box_size: [f64;
     d
 }
 
+/// Panics if a neighbour at the minimum-image separation `d` also has weight through its next periodic image, because a bond names its partner by tag and holds one image only; `d = 0` checks the point's own images.
+#[inline]
+pub(crate) fn assert_one_periodic_image(
+    d: [f64; 3],
+    pflags: [bool; 3],
+    box_size: [f64; 3],
+    horizon: f64,
+    volume: f64,
+    family: FamilyQuadrature,
+) {
+    const EDGE: f64 = 1.0 - 1.0e-9;
+    let weight = |r: f64| {
+        let scheme = family.partial_volume;
+        scheme.fraction_for_volume(r * EDGE, horizon, volume, family.dim)
+    };
+    for axis in 0..3 {
+        if !pflags[axis] || box_size[axis] <= 0.0 {
+            continue;
+        }
+        let mut image = d;
+        image[axis] = box_size[axis] - d[axis].abs();
+        let r = image.iter().map(|c| c * c).sum::<f64>().sqrt();
+        if weight(r) > 1.0e-6 {
+            let search = family
+                .partial_volume
+                .search_radius_for_volume(horizon, volume, family.dim);
+            panic!(
+                "periodic {} axis is too narrow: its width is {:.6e} m, and a neighbour is within the search radius {search:.6e} m through two images, so one bond would be lost; the minimum safe width is {:.6e} m, twice the search radius",
+                ["x", "y", "z"][axis],
+                box_size[axis],
+                2.0 * search,
+            );
+        }
+    }
+}
+
 /// Quadrature rule of the families [`init_state_families_serial`] builds, reused by conduction.
 fn family_quadrature(cfg: &StateConfig) -> FamilyQuadrature {
     FamilyQuadrature {
@@ -355,7 +391,10 @@ fn family_quadrature(cfg: &StateConfig) -> FamilyQuadrature {
 
 /// Build the reference bond family, weighted volumes, and surface-correction
 /// factors on a serial `Atom` + `AtomDataRegistry` using `peri_state`'s exact
-/// quadrature and surface-correction functions; panics on a 2-D directional correction.
+/// quadrature and surface-correction functions; panics on a 2-D directional correction
+/// or a periodic axis too narrow for the family.
+///
+/// Only the reference shape is checked: a bond flips to the wrong image once its ends move apart sideways by more than half the width less its length along that axis (`0.5 dx` at 5 cells and `1 dx` at 6, for a horizon of `2.01 dx`).
 pub fn init_state_families_serial(
     atoms: &Atom,
     reg: &AtomDataRegistry,
@@ -376,6 +415,7 @@ pub fn init_state_families_serial(
     let delta = table.horizon;
     let pflags = domain.periodic_flags();
     let box_size = domain.size;
+    let family = family_quadrature(cfg);
 
     let mut probes = vec![peri_state::ProbeResponse::default(); n];
     let mut dir_matrices = if cfg.surface_correction == SurfaceCorrection::Directional {
@@ -455,12 +495,13 @@ pub fn init_state_families_serial(
             for &by in &bys {
                 for &bz in &bzs {
                     for &j in &bins[(bx * nby + by) * nbz + bz] {
-                        if i == j {
-                            continue;
-                        }
                         let d = min_image_diff(pd.ref_pos[i], pd.ref_pos[j], pflags, box_size);
                         let r2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
-                        if r2 <= 0.0 || r2 > search2 {
+                        if r2 > search2 {
+                            continue;
+                        }
+                        assert_one_periodic_image(d, pflags, box_size, delta, pd.volume[j], family);
+                        if i == j || r2 <= 0.0 {
                             continue;
                         }
                         let r0 = r2.sqrt();

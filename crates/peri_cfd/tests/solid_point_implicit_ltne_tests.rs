@@ -66,9 +66,9 @@ fn make_2d_slab_subapp(
 
 #[test]
 fn peri_thermal_stable_dt_accounts_for_surface_correction_scaling() {
-    let mut app_uncorr = make_2d_slab_subapp(8, 4, 0.01, 25.0, 1.0e6, 300.0, false, Vec::new());
+    let mut app_uncorr = make_2d_slab_subapp(8, 6, 0.01, 25.0, 1.0e6, 300.0, false, Vec::new());
     app_uncorr.prepare();
-    let mut app_corr = make_2d_slab_subapp(8, 4, 0.01, 25.0, 1.0e6, 300.0, true, Vec::new());
+    let mut app_corr = make_2d_slab_subapp(8, 6, 0.01, 25.0, 1.0e6, 300.0, true, Vec::new());
     app_corr.prepare();
 
     let dt_uncorr = peri_thermal_stable_dt(&app_uncorr);
@@ -86,7 +86,7 @@ fn peri_thermal_stable_dt_accounts_for_surface_correction_scaling() {
 #[test]
 fn step_peri_thermal_subcycled_conserves_energy_and_clamps() {
     let nx = 6usize;
-    let ny = 4usize;
+    let ny = 6usize;
     let dx = 0.01;
     let rho_s_cs = 1.0e6;
     let k_s = 40.0;
@@ -200,7 +200,7 @@ fn solid_point_implicit_ltne_plugin_removes_explicit_stability_limit_and_matches
     // (explicit Euler diverges immediately at alpha = 50) and fixed at T_cold on
     // the right face (i == nx - 1).
     let nx = 8usize;
-    let ny = 4usize;
+    let ny = 6usize;
     let dx = 0.01;
     let rho_s_cs = 1.0e6;
     let k_s = 10.0;

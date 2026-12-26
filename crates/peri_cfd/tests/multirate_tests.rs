@@ -945,7 +945,7 @@ fn run_deforming_thermo_mechanical_case(
 #[test]
 fn thermo_mechanical_2d_deforming_multirate_live_deps_dt() {
     let (peak_deps_dt, peak_w_comp, max_ux, mean_dts, mass_err, solid_e_err, coupled_e_err) =
-        run_deforming_thermo_mechanical_case(16, 4, 1, 0.20, 0.04);
+        run_deforming_thermo_mechanical_case(16, 6, 1, 0.20, 0.04);
     assert!(
         peak_deps_dt > 1e-4,
         "expected live deps_dt != 0 during 2-D compaction, got {peak_deps_dt:.3e}"
@@ -979,7 +979,7 @@ fn thermo_mechanical_2d_deforming_multirate_live_deps_dt() {
 #[test]
 fn thermo_mechanical_3d_deforming_multirate_live_deps_dt() {
     let (peak_deps_dt, peak_w_comp, max_ux, mean_dts, mass_err, solid_e_err, coupled_e_err) =
-        run_deforming_thermo_mechanical_case(16, 4, 4, 0.16, 0.04);
+        run_deforming_thermo_mechanical_case(16, 6, 6, 0.16, 0.04);
     assert!(
         peak_deps_dt > 1e-4,
         "expected live deps_dt != 0 during 3-D compaction, got {peak_deps_dt:.3e}"

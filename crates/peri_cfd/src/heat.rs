@@ -75,7 +75,10 @@ use grass_app::prelude::*;
 use grass_multi::{tick_n_times, MultiAppExt, MultiRes, MultiResMut};
 use grass_scheduler::prelude::*;
 use grass_scheduler::{Res, ResMut};
-use peri_atom::{PeriAtom, PeriAtomPlugin, PeriLatticePlugin, PeriMaterialTable, StepTimestep};
+use peri_atom::{
+    FamilyQuadrature, PartialVolumeScheme, PeriAtom, PeriAtomPlugin, PeriLatticePlugin,
+    PeriMaterialTable, StepTimestep,
+};
 use peri_thermal::boundary::{correction_factors, FixedLayer, FluxLayer};
 use peri_thermal::kernel::micro_conductivity;
 use peri_thermal::{
@@ -95,6 +98,7 @@ use crate::deposit::{
 };
 use crate::viscous_porous::InterfaceSharpeningConfig;
 use crate::interp::InterpolatedGasField;
+use crate::solid::assert_one_periodic_image;
 use crate::quasi_steady::{
     LowMachPrecond, QuasiSteadySoaBuffers, DARCY_PRESSURE_SMOOTHER_LABEL, DUAL_TIME_PRE_UPDATE_LABEL,
 };
@@ -1295,7 +1299,7 @@ fn min_image_disp(xi: [f64; 3], xj: [f64; 3], pflags: [bool; 3], box_size: [f64;
 /// Builds symmetric reference peridynamic bonds within `horizon` (respecting
 /// `domain.periodic_flags()`), computes axis-wise `correction_factors` when
 /// `thermal_cfg.surface_correction` is enabled, and applies any configured
-/// `thermal_cfg.fixed_layers`.
+/// `thermal_cfg.fixed_layers`; panics on a periodic axis too narrow for the family.
 #[allow(clippy::unnecessary_cast)]
 pub fn build_peri_thermal_subapp(
     points: &[PeriPoint],
@@ -1384,6 +1388,10 @@ pub fn build_peri_thermal_subapp(
         if horizon > 0.0 {
             let delta_sq = horizon * horizon;
             let kappa_unit = micro_conductivity(1.0, horizon, thermal_cfg.dim);
+            let family = FamilyQuadrature {
+                partial_volume: PartialVolumeScheme::None,
+                dim: thermal_cfg.dim.n(),
+            };
 
             let mut pd = reg.expect_mut::<PeriAtom>("build_peri_thermal_subapp");
             let mut th = reg.expect_mut::<PeriThermalAtom>("build_peri_thermal_subapp");
@@ -1397,12 +1405,13 @@ pub fn build_peri_thermal_subapp(
                 geom.clear();
                 let pos_i = pd.ref_pos[i];
                 for j in 0..n {
-                    if i == j {
-                        continue;
-                    }
                     let xi = min_image_disp(pos_i, pd.ref_pos[j], pflags, box_size);
                     let r2 = xi[0] * xi[0] + xi[1] * xi[1] + xi[2] * xi[2];
-                    if r2 > 0.0 && r2 <= delta_sq {
+                    if r2 > delta_sq {
+                        continue;
+                    }
+                    assert_one_periodic_image(xi, pflags, box_size, horizon, pd.volume[j], family);
+                    if i != j && r2 > 0.0 {
                         let r0 = r2.sqrt();
                         bond_store.bonds[i].push(BondEntry {
                             partner_tag: atoms_mut.tag[j],
@@ -1478,6 +1487,8 @@ pub fn record_back_plane_flux(
 ///
 /// The returned `App` is left unprepared so [`couple_peri_cfd_thermal`] can
 /// prepare it exactly once through `grass_multi::SubApps::prepare`.
+///
+/// A periodic axis too narrow for the family is not refused here and loses bonds silently, until dev_soil_peri, which builds the family, refuses it.
 pub fn build_peri_thermal_plugin_subapp(
     toml_cfg: &str,
     phi: f64,
@@ -3154,7 +3165,7 @@ thermo = 100
         // under `mpi-routing`); serialise against other MPI-touching tests.
         let _mpi = crate::mpi_util::mpi_test_guard();
         let nx = 6usize;
-        let ny = 4usize;
+        let ny = 8usize;
         let dx = 0.01;
         let t_in = 320.0;
         let dt = 1.0e-4;
@@ -3209,7 +3220,7 @@ thermo = 100
         use peri_atom::StepTimestep;
 
         let _mpi = crate::mpi_util::mpi_test_guard();
-        let (nx, ny, dx) = (6usize, 4usize, 0.01);
+        let (nx, ny, dx) = (6usize, 8usize, 0.01);
         let (t_s, t_g, h, rho_s_cs) = (300.0, 500.0, 4.0e8, 1.0e5);
         let run_dt = 1.0e-4;
         let step_dt = 3.0 * run_dt;
