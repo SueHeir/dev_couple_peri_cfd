@@ -725,7 +725,11 @@ fn run_deforming_thermo_mechanical_sweep(
         horizon,
         state_cfg: StateConfig {
             weighted_volume: WeightedVolumeMode::Discrete,
-            surface_correction: SurfaceCorrection::Directional,
+            surface_correction: if dim == Dim::Two {
+                SurfaceCorrection::None
+            } else {
+                SurfaceCorrection::Directional
+            },
             dim: dim.n(),
             ..Default::default()
         },

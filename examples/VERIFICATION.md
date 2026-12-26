@@ -34,7 +34,7 @@ on 2026-12-11.
 | `bench_f6_fraction_interface_heatflux` | **PASS** | Data replaced; three uncorrected cylinder cases were not re-measured. Old and new versions agree in every case run with both |
 | `bench_f2_mpi_coupling`, `bench_f3_mpi_ltne` (serial, 1/2/4 ranks) | **PASS** | New versions only. `bench_f2_mpi_coupling --scaling` was not re-measured |
 | `bench_multirate_long_duration` | **FAIL** | Stops at the first exchange of the halving study. The 2-D cases of Gate 6 were re-measured, and their own halving study now fails too; see its section |
-| `cargo test -p peri_cfd` (serial) | **PASS** | `305` passed, `0` failed, with `c2decc6` |
+| `cargo test -p peri_cfd` (serial) | **PASS** | `306` passed, `0` failed, with `c2decc6` |
 | Five MPI test files, below | **FAIL** | The quasi-steady solve they start from is not accepted as converged |
 
 `f7267f4` and `035b40d` multiply the residual by the solid timestep instead of the
@@ -496,6 +496,10 @@ state changes by less than `2e-11` per substep. Ignoring the refusals, the error
 decrease (`u_x`: `4.18e-3`, `2.08e-3`, `1.18e-3`; `ΔT_s`: `3.67e-2`, `1.53e-2`, `4.98e-3`) and
 are the same for all three caps tried. These are not accepted results. No tolerance or cap
 is changed.
+
+The 2-D cases use no surface correction. They used to ask for the directional one, which
+has no 2-D form and only multiplied each bond by one; it is now refused in 2-D. The results
+agree to round-off.
 
 The other 2-D bands hold, but the gate as a whole does not pass: its 3-D part fails as
 before, and so does the halving study. The other shipped 2-D solid, the `16×4` case of

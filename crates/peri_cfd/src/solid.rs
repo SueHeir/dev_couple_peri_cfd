@@ -355,7 +355,7 @@ fn family_quadrature(cfg: &StateConfig) -> FamilyQuadrature {
 
 /// Build the reference bond family, weighted volumes, and surface-correction
 /// factors on a serial `Atom` + `AtomDataRegistry` using `peri_state`'s exact
-/// quadrature and surface-correction functions.
+/// quadrature and surface-correction functions; panics on a 2-D directional correction.
 pub fn init_state_families_serial(
     atoms: &Atom,
     reg: &AtomDataRegistry,
@@ -363,6 +363,10 @@ pub fn init_state_families_serial(
     cfg: &StateConfig,
     domain: &Domain,
 ) {
+    assert!(
+        cfg.dim != 2 || cfg.surface_correction != SurfaceCorrection::Directional,
+        "directional surface correction has no 2-D form; use `Energy` or `None`"
+    );
     let n = atoms.nlocal() as usize;
     let mut bond_store = reg.expect_mut::<BondStore>("init_state_families_serial");
     let mut pd = reg.expect_mut::<PeriAtom>("init_state_families_serial");

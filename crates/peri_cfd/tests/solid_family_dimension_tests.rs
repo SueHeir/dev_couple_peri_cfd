@@ -6,7 +6,7 @@ use grass_app::prelude::*;
 use peri_atom::PeriAtom;
 use peri_cfd::deposit::PeriPoint;
 use peri_cfd::solid::{build_thermo_mechanical_peri_subapp, ClampCollar, StateSolidSpec};
-use peri_state::{StateConfig, WeightedVolumeMode};
+use peri_state::{StateConfig, SurfaceCorrection, WeightedVolumeMode};
 use peri_thermal::kernel::Dim;
 use peri_thermal::{PeriThermalAtom, ThermalConfig};
 use soil_core::{Atom, AtomDataRegistry, BondStore};
@@ -219,4 +219,14 @@ fn the_analytic_weighted_volume_is_that_of_a_disc() {
     let modulus_ratio = plane_strain_ratio(WeightedVolumeMode::Analytic);
     println!("analytic: {modulus_ratio:.4}, lattice sum {:.4}", disc_quadrature());
     assert!((modulus_ratio / disc_quadrature() - 1.0).abs() < 0.05);
+}
+
+#[test]
+#[should_panic(expected = "directional surface correction has no 2-D form")]
+fn directional_correction_is_refused_in_two_dimensions() {
+    let cfg = StateConfig {
+        surface_correction: SurfaceCorrection::Directional,
+        ..Default::default()
+    };
+    solid_with([8, 8, 1], 2, Dim::Two, cfg);
 }
