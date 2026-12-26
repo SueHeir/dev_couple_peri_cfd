@@ -1,22 +1,10 @@
 # `bench_multirate_long_duration` — Generic Multirate Long-Duration Porous-Slab Heating
 
-> **Status: FAIL (2026-12-26).** The run stops at the first exchange of the halving study
-> because the quasi-steady gas solve is not accepted as converged. The state no longer
-> changes (`1.5e-16` per substep), but the residual stays at `1.3e-2` of its starting
-> value and the tolerance is `1e-6`. `f7267f4`, `035b40d` and `4984766` changed how that
-> residual is scaled and tested; this benchmark kept its tolerances. It fails with the
-> previous dependency versions too. `results.csv`, `results_mpi.csv`, `audit/` and the
-> plots are from 2026-12-07 and 2026-12-09, when all seven gates passed, and are not
-> current. The 2-D solids of Gate 6 then had 3-D neighbourhoods and 3-D elastic constants,
-> which made them too stiff. The 3-D curve and the halving data in those files and plots
-> also come from solids that were too narrow (below). In plane strain `max u_x` is `5.939 mm` instead of `2.871 mm`,
-> close to the `6.031 mm` of classical elasticity under the same load, and the 2-D bands
-> still hold. The 2-D halving study and the 3-D case of Gate 6 used to be `4` cells across,
-> too narrow for the neighbour search, which needs `5`. They lost bonds on one side, and the
-> false sideways flow this caused stalled the gas solve. They are now `6` cells across, but
-> the program still stops before the halving study: in Gate 2, or with `--mode deform` in the
-> 3-D case, both at round-off. In a trial that accepts round-off, all seven gates pass.
-> Details are in [`VERIFICATION.md`](../VERIFICATION.md).
+> **Status: PASS (2026-12-26).** All seven gates pass. `results.csv`, `results_mpi.csv`,
+> `audit/` and the plots are from 2026-12-07 and 2026-12-09 and are not current: the 2-D
+> solids of Gate 6 then had 3-D neighbourhoods and 3-D elastic constants, and the solids of
+> the 3-D case and of the halving study were too narrow. Current values are in
+> [`VERIFICATION.md`](../VERIFICATION.md).
 
 Verification and validation benchmark for the generic multirate coupling
 schedule (`crates/peri_cfd/src/multirate.rs`), which alternates warm-started

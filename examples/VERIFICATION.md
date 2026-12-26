@@ -33,27 +33,44 @@ on 2026-12-11.
 | `bench_f0_deformed_porous_block` | **PASS** | Committed data kept. Old and new versions agree in every case run with both. Gate 4 compaction passes by `4e-5` percentage points; see its README |
 | `bench_f6_fraction_interface_heatflux` | **PASS** | Data replaced; three uncorrected cylinder cases were not re-measured. Old and new versions agree in every case run with both |
 | `bench_f2_mpi_coupling`, `bench_f3_mpi_ltne` (serial, 1/2/4 ranks) | **PASS** | New versions only. `bench_f2_mpi_coupling --scaling` was not re-measured |
-| `bench_multirate_long_duration` | **FAIL** | Stops at the first exchange of the halving study. The 3-D case of Gate 6 also stops at round-off, so the 2-D halving study after it is not reached; see below |
-| `cargo test -p peri_cfd` (serial) | **PASS** | `310` passed, `0` failed, with `c2decc6` |
-| Five MPI test files, below | **FAIL** | The quasi-steady solve they start from is not accepted as converged |
+| `bench_multirate_long_duration` | **PASS** | All seven gates, with the round-off stop below. The committed data and plots are older; see its section |
+| `cargo test -p peri_cfd` (serial) | **PASS** | `313` passed, `0` failed, with `c2decc6` |
+| Two MPI test files, below | **FAIL** | `f2_mpi_quasi_steady_advance` on 1, 2 and 4 ranks, `f3_mpi_real_gas_ltne_sliver` on 4 ranks. The other 33 files pass on 1, 2 and 4 ranks |
 
 `f7267f4` and `035b40d` multiply the residual by the solid timestep instead of the
 acoustic one (450 to 785,000 times larger here) and always enforce the absolute
 tolerance. `4984766` enforces the relative tolerance too. The serial tests were given
 looser tolerances in the same commits; these files and the multirate benchmark were
-not. No tolerance is changed here. Values are for one rank.
+not. No tolerance is changed here. The table lists what the solves reach at their substep
+cap on one rank.
 
-| Test (`--features mpi-routing`, 1/2/4 ranks) | Fails since | Final residual | Tolerance (absolute, relative) | Reading |
-|---|---|---|---|---|
-| `f2_mpi_quasi_steady_advance` | `f7267f4` | `3.49e-6` | `1e-7`, `1e-5` | Still converging at the cap of `2,000` substeps |
-| `f2_mpi_darcy_diff_precond_and_cell_drag` | `035b40d` | `8.06e-10` | `1e-10`, `1e-7` | At round-off: the state changes by `8e-17` per substep |
-| `f3_mpi_point_implicit_ltne` | `035b40d` | `2.53e-12` | `1e-12`, `1e-12` | At round-off (`1e-16`) |
-| `f3_mpi_real_gas_ltne_sliver` | `035b40d` | `2.30e-12` | `1e-12`, `1e-12` | At round-off (`8e-16`) |
-| `multirate_mpi_tests` | `4984766` | `2.14e-11`, ratio `4.5e-5` | `1e-9`, `1e-7` | At round-off (`2e-16`); the warm start leaves no room for the relative test |
+| Test (`--features mpi-routing`, 1/2/4 ranks) | Refused since | Final residual | Tolerance (absolute, relative) | Reading | Now |
+|---|---|---|---|---|---|
+| `f2_mpi_quasi_steady_advance` | `f7267f4` | `3.49e-6` | `1e-7`, `1e-5` | Still converging at the cap of `2,000` substeps | **FAIL** |
+| `f2_mpi_darcy_diff_precond_and_cell_drag` | `035b40d` | `8.06e-10` | `1e-10`, `1e-7` | At round-off: the state changes by `8e-17` per substep | PASS |
+| `f3_mpi_point_implicit_ltne` | `035b40d` | `2.53e-12` | `1e-12`, `1e-12` | At round-off (`1e-16`) | PASS |
+| `f3_mpi_real_gas_ltne_sliver` | `035b40d` | `2.30e-12` | `1e-12`, `1e-12` | At round-off (`8e-16`) | PASS on 1 and 2 ranks; **FAIL** on 4: parity `1.119e-10` against `1e-10` |
+| `multirate_mpi_tests` | `4984766` | `2.14e-11`, ratio `4.5e-5` | `1e-9`, `1e-7` | At round-off (`2e-16`); the warm start leaves no room for the relative test | PASS |
 
-With a round-off floor added to the stopping rule in a trial build, `f2_mpi_quasi_steady_advance`
-still fails on 2 ranks and `f3_mpi_real_gas_ltne_sliver` on 4 ranks (`1.119e-10` against `1e-10`).
-`bench_multirate_long_duration` had a second cause in 3-D, a solid that is too narrow (below).
+**Round-off stop.** A solve that reaches `max_substeps` is accepted if its residual is at
+most `64 ε Δt_solid / Δt_acoustic` (at most `1e-6`) at the last checks and its state passes
+the state-change test. A solve that meets its tolerances stops as before, digit for digit.
+"Error" is the largest difference in density / momentum from a march three times as long,
+on 1 to 4 ranks.
+
+| Case accepted this way | Residual | Limit | Error |
+|---|---|---|---|
+| `f2_mpi_darcy_diff_precond_and_cell_drag` | `1.0e-9` | `1.1e-8` | `1e-14` / `6e-13` |
+| `f3_mpi_point_implicit_ltne` | `2.5e-12` | `1.9e-11` | `1e-14` / `1e-11` |
+| `f3_mpi_real_gas_ltne_sliver` | `2.8e-12` | `6.4e-12` | `1e-13` / `2e-12` |
+| `multirate_mpi_tests` | `2.4e-11` | `8.8e-10` | `5e-14` / `2e-12` |
+| `bench_multirate_long_duration`, 1-D | `2.9e-10` | `1.2e-8` | `3e-14` / `9e-13` |
+
+Solves of the last two that meet their tolerances have errors up to `7e-8` / `9e-7`. A stalled
+solve (residual `1.9e-2`, error `4e-2`) and one cut short (`1.2e-5`, `1.3e-5`) are still
+refused (`weiss_smith_pseudo_cutoff_tests`). Applying the limit before the cap was rejected:
+two solves of `dual_time_porous_mass_conservation_tests` then stopped while still converging,
+with mass errors of `1.0e-10` and `4.0e-10` against `1e-10`.
 
 `1.119e-10` is amplified round-off, not a decomposition error: one rank whose initial
 energy is changed by at most one unit in the last place differs from itself by `1.1e-10`
@@ -82,9 +99,8 @@ the search radius. A lattice that loses no bond is accepted below that width (`5
 `5.02 dx`), and each partner is then counted once. A neighbour at exactly half the width is refused only
 if it carries weight (`narrow_periodic_solid_tests`).
 
-**Effect on `bench_multirate_long_duration`** (x86_64 Linux, unchanged tolerances and caps; with the
-round-off stop, a trial rule that accepts a solve ending at round-off at the substep cap; refused solves
-were ignored so that every run could finish):
+**Effect on `bench_multirate_long_duration`** (x86_64 Linux, unchanged tolerances and caps, with the
+round-off stop; refused solves were ignored so that every run could finish):
 
 | Case | Exchanges refused | Largest transverse speed | `max u_x`, or errors of the halving study |
 |---|---|---|---|
@@ -97,9 +113,8 @@ The false transverse flow holds the van Albada limiter at its kink at zero slope
 stops falling. The narrow solid is the trigger and the limiter only the mechanism. An earlier reading of
 the 3-D stall as a limiter fault was incomplete.
 
-The `5`- and `6`-cell rows are trial builds. Without the round-off stop, the halving study at `6` across
-converges in all `30` exchanges, but only in a run that skips the 3-D case, which comes first. The 3-D
-case still stops at its first exchange, at `3.3e-12` and `1.2e-6` of its starting value against `1e-6`.
+Without the round-off stop, the halving study at `6` across also converges in all `30` exchanges. The
+3-D case then stops at its first exchange, at `3.3e-12` and `1.2e-6` of its starting value against `1e-6`.
 That is round-off and has nothing to do with the width.
 
 **Other periodic solids in this repository.** Every example and test that builds one was checked:
@@ -153,19 +168,6 @@ caps and bands do not change.
 | 3-D peak `\|∂ε/∂t\|` | `1.793 s⁻¹` | `1.655 s⁻¹` |
 | 3-D peak `\|W_comp\|`, grows with the area | `0.136 W` | `0.288 W` |
 | 3-D mean `T_s` at `0.6 s` | `354.93 K` | `354.91 K` |
-
-**None of these values comes from a run of this version, which does not get that far.** The program stops in
-Gate 2, and with `--mode deform` in the 3-D case, before the halving study. The table uses the round-off
-stop; the halving errors are the same without it when the 3-D case is skipped.
-
-| Gate | This version | Trial with the round-off stop |
-|---|---|---|
-| 1 | pass | pass |
-| 2 to 5 | stops at the first exchange, at round-off | pass |
-| 6, 2-D adaptive and zero-rate control | bands hold with `--mode deform` | pass |
-| 6, 3-D | stops at its first exchange, at round-off | pass |
-| 6, 2-D halving | not reached | pass |
-| 7 | stops on 1, 2 and 4 ranks, at round-off | pass |
 
 The 2-D and 3-D cases are uniform across the flow, so they do not test transverse flow.
 
@@ -557,18 +559,23 @@ long-duration heating, global mass/energy conservation, wall-clock speed-up,
 `peri_thermal` with live `∂ε/∂t ≠ 0` and `-p ∂ε/∂t` compaction work), and
 1/2/4-rank MPI (`--features mpi-routing`) adaptive multirate invariance.
 
-**The benchmark fails at present.** The serial run stops at the first exchange of the
-halving study (`Δt_exch = 2 s`): `8,000` substeps end at a residual of `1.75e-10`,
-`1.3e-2` of its starting value, against a relative tolerance of `1e-6`. The state then
-changes by `1.5e-16` per substep, so more substeps cannot help. Gate 7 stops at its first
-exchange on 1, 2 and 4 ranks. The part of Gate 1 that still runs agrees with the
-values below, at `1,120` and `2,060` substeps instead of `500` and `740`. Gates 2 to 5
-and 7 are **not re-measured**.
+**All seven gates pass again** since the round-off stop and the wider solids of Gate 6. The
+committed tables and plots are still those of 2026-12-07. On 2026-12-26 (x86_64 Linux,
+unchanged tolerances and bands) the gates other than Gate 6 gave:
+
+| Gate | 2026-12-07 | 2026-12-26 |
+|---|---|---|
+| 1, `Δt_exch = 5 ms`: `ΔT_s`, `T_g`, `Δp` errors | `8.971e-4`, `3.316e-4`, `7.211e-5` | `8.957e-4`, `3.317e-4`, `7.118e-5` |
+| 2, halving: `ΔT_s` error at `2`, `1`, `0.5`, `0.25 s` | `9.505e-2`, `3.931e-2`, `1.606e-2`, `5.238e-3` | `9.505e-2`, `3.931e-2`, `1.606e-2`, `5.239e-3` |
+| 2, adaptive `T_s` error; coarse control `ΔT_s` error | `2.912e-5`; `61.8%` | `2.924e-5`; `61.8%` |
+| 3 and 4, `50 s`: mass, solid energy, coupled energy errors | `3.790e-6`, `3.696e-16`, `3.188e-6` | `3.021e-11`, `1.355e-15`, `2.034e-11` |
+| 5, speed-up over projected RK3 | `367×` | `177×`, with other jobs running |
+| 7, 2 and 4 ranks: `ΔT_s`, `ΔT_g` | at most `9.65e-8 K` | below `1e-10 K` |
+| 7, `Δp`; substeps against one rank | at most `1.09e-11` | `4.2e-13`; `+1.2%`, `+1.3%` (band `2%`) |
 
 **Gate 6, 2-D, re-measured on 2026-12-26** (`--mode deform`, x86_64 Linux, unchanged
 tolerances and bands). The 3-D case, which runs before the halving study, was skipped for
-this measurement: it failed at its first exchange, at a residual of `3.4e-12` and `1.3e-6` of
-its starting value against `1e-6`. At `6` cells across it still does.
+this measurement. The round-off stop does not change these values.
 
 | 2-D quantity | 2026-12-07 | 3-D family, 3-D constants | 2-D family, 3-D constants | 2-D family, plane strain (current) | Band |
 |---|---|---|---|---|---|
@@ -580,8 +587,8 @@ its starting value against `1e-6`. At `6` cells across it still does.
 | Mean `T_s` at `1.2 s` | `398.53 K` | `398.47 K` | `398.52 K` | `399.13 K` | rise `≥ 2 K` |
 | Mass, solid energy, coupled energy errors | `3.4e-6`, `5.5e-17`, `1.3e-6` | `3.5e-10`, `5.5e-17`, `1.1e-7` | `2.0e-10`, `1.3e-15`, `6.6e-8` | `2.8e-11`, `1.9e-15`, `2.2e-7` | `1e-4`, `1e-12`, `1e-3` |
 | Zero-rate control, `\|∂ε/∂t\|` and `\|W_comp\|` | `0`, `0` | `0`, `0` | `0`, `0` | `0`, `0` | `0`, `0` |
-| Halving, `u_x` error (`16×4`) | `4.60e-3`, `1.81e-3`, `1.03e-3` | `4.54e-3`, `1.78e-3`, `1.02e-3` | `4.55e-3`, `2.37e-3`, `1.43e-3` | **FAIL**, not reached | decreasing |
-| Halving, `ΔT_s` error | `3.89e-2`, `1.63e-2`, `5.35e-3` | `3.86e-2`, `1.61e-2`, `5.33e-3` | `3.84e-2`, `1.58e-2`, `5.11e-3` | **FAIL**, not reached | decreasing |
+| Halving, `u_x` error (`16×4`) | `4.60e-3`, `1.81e-3`, `1.03e-3` | `4.54e-3`, `1.78e-3`, `1.02e-3` | `4.55e-3`, `2.37e-3`, `1.43e-3` | `2.87e-3`, `1.41e-3`, `1.19e-4` (`16×6`) | decreasing |
+| Halving, `ΔT_s` error | `3.89e-2`, `1.63e-2`, `5.35e-3` | `3.86e-2`, `1.61e-2`, `5.33e-3` | `3.84e-2`, `1.58e-2`, `5.11e-3` | `3.60e-2`, `1.52e-2`, `5.00e-3` (`16×6`) | decreasing |
 
 The first three columns are too stiff: with 3-D constants a 2-D solid has `1.75` to `2`
 times the stiffness of plane strain, depending on Poisson's ratio. With the current ones
@@ -611,18 +618,17 @@ The 2-D cases use no surface correction. They used to ask for the directional on
 has no 2-D form and only multiplied each bond by one; it is now refused in 2-D. The results
 agree to round-off.
 
-The other 2-D bands hold, but the gate as a whole does not pass: its 3-D part stops at
-round-off, before the halving study. In plane strain the `16×4` case of `multirate_tests` moved from
+All bands of the gate hold. In plane strain the `16×4` case of `multirate_tests` moved from
 `u_x = 3.076 mm` to `5.509 mm` and from `|∂ε/∂t| = 0.245` to `0.742 s⁻¹`; that solid was
 too narrow as well, and at `6` cells it gives `6.260 mm` and `1.066 s⁻¹`. The deforming block of `bench_f0` is 3-D and is not affected.
 
 | Benchmark | Evidence tier | Measured result | Pass band | Status |
 |---|---|---|---|---|
-| [`bench_multirate_long_duration`](bench_multirate_long_duration/README.md) | 7-gate suite: RK3 equivalence + halving + 50 s conservation + speed-up + 2-D/3-D deforming (`deps_dt != 0`) + 1/2/4-rank MPI invariance | Short (`0.05 s`, vs 10k RK3): `ΔT_s` L2 `8.971e-4`, `T_g` L2 `3.316e-4`, `Δp` err `7.211e-5` (`9.84×`/`15.80×`); halving (`10 s`): monotone, order `1.384`, adaptive `T_s` L2 `2.912e-5`, neg. ctrl `61.8%`; `50 s` adaptive (`117` exch, `2.230 s` wall vs `818.8 s` proj. RK3, **`367.1×`**): mass `3.790e-6`, solid E `3.696e-16`, coupled E `3.188e-6`; Gate 6 2-D (`24×6×1`, `1.2 s`): `u_x = 2.871 mm`, `peak |∂ε/∂t| = 0.799 s⁻¹`, `peak |W_comp| = 0.779 W`, `T_s = 398.53 K`, mass `3.40e-6`, solid E `5.50e-17`, coupled E `1.32e-6` (neg. ctrl `0.0`); Gate 6 3-D (`16×4×4`, `0.6 s`): `u_x = 5.910 mm`, `peak |∂ε/∂t| = 1.803 s⁻¹`, `T_s = 355.01 K`, mass `5.50e-6`, solid E `3.48e-16`, coupled E `1.05e-6`; 2-D halving monotone (`u_x`: `4.60e-3 → 1.81e-3 → 1.03e-3`, `ΔT_s`: `3.89e-2 → 1.63e-2 → 5.35e-3`); Gate 7 1/2/4-rank MPI (`24×8×1`, `5 s`, `49` exch, exact `Δt_exch`): `np=2` `ΔT_s = 4.28e-8 K`, `ΔT_g = 2.80e-8 K`, `ddp = 4.61e-12`; `np=4` `ΔT_s = 9.65e-8 K`, `ΔT_g = 8.04e-8 K`, `ddp = 1.09e-11`, `y`-spread `5.21e-9 K`, mass `≤ 2.88e-9`, solid E `≤ 9.62e-17`, coupled E `≤ 9.70e-10` | Short `≤ 2%/0.5%/1%`; order `≥ 0.85`; `t_end ≥ 40 s`; deforming `u_x ≥ 1 mm`, `|∂ε/∂t| ≥ 1e-3`, coupled E `≤ 1e-3`; MPI `|ΔT| ≤ 1e-6 K`, `ddp ≤ 1e-7`, `y`-spread `≤ 1e-5 K`, mass `≤ 1e-4`, solid E `≤ 1e-12` | **FAIL** since 2026-12-11; the values are from 2026-12-07 |
+| [`bench_multirate_long_duration`](bench_multirate_long_duration/README.md) | 7-gate suite: RK3 equivalence + halving + 50 s conservation + speed-up + 2-D/3-D deforming (`deps_dt != 0`) + 1/2/4-rank MPI invariance | Short (`0.05 s`, vs 10k RK3): `ΔT_s` L2 `8.971e-4`, `T_g` L2 `3.316e-4`, `Δp` err `7.211e-5` (`9.84×`/`15.80×`); halving (`10 s`): monotone, order `1.384`, adaptive `T_s` L2 `2.912e-5`, neg. ctrl `61.8%`; `50 s` adaptive (`117` exch, `2.230 s` wall vs `818.8 s` proj. RK3, **`367.1×`**): mass `3.790e-6`, solid E `3.696e-16`, coupled E `3.188e-6`; Gate 6 2-D (`24×6×1`, `1.2 s`): `u_x = 2.871 mm`, `peak |∂ε/∂t| = 0.799 s⁻¹`, `peak |W_comp| = 0.779 W`, `T_s = 398.53 K`, mass `3.40e-6`, solid E `5.50e-17`, coupled E `1.32e-6` (neg. ctrl `0.0`); Gate 6 3-D (`16×4×4`, `0.6 s`): `u_x = 5.910 mm`, `peak |∂ε/∂t| = 1.803 s⁻¹`, `T_s = 355.01 K`, mass `5.50e-6`, solid E `3.48e-16`, coupled E `1.05e-6`; 2-D halving monotone (`u_x`: `4.60e-3 → 1.81e-3 → 1.03e-3`, `ΔT_s`: `3.89e-2 → 1.63e-2 → 5.35e-3`); Gate 7 1/2/4-rank MPI (`24×8×1`, `5 s`, `49` exch, exact `Δt_exch`): `np=2` `ΔT_s = 4.28e-8 K`, `ΔT_g = 2.80e-8 K`, `ddp = 4.61e-12`; `np=4` `ΔT_s = 9.65e-8 K`, `ΔT_g = 8.04e-8 K`, `ddp = 1.09e-11`, `y`-spread `5.21e-9 K`, mass `≤ 2.88e-9`, solid E `≤ 9.62e-17`, coupled E `≤ 9.70e-10` | Short `≤ 2%/0.5%/1%`; order `≥ 0.85`; `t_end ≥ 40 s`; deforming `u_x ≥ 1 mm`, `|∂ε/∂t| ≥ 1e-3`, coupled E `≤ 1e-3`; MPI `|ΔT| ≤ 1e-6 K`, `ddp ≤ 1e-7`, `y`-spread `≤ 1e-5 K`, mass `≤ 1e-4`, solid E `≤ 1e-12` | **PASS** again since 2026-12-26; the values are from 2026-12-07 |
 
 - **Companion integration suites:**
   - `crates/peri_cfd/tests/multirate_tests.rs` (9 tests passing): adaptive controller math, allocation-free SoA snapshots, algebraic conservation tracker, `relax_initial_gas_equilibrium` + `seed_cfd_state`, macro-step `PorosityRateTracker` locking, and 2-D & 3-D deforming thermo-mechanical (`peri_state` + `peri_thermal`, live `∂ε/∂t ≠ 0`) multirate runs.
-  - `crates/peri_cfd/tests/multirate_mpi_tests.rs` (**fails** at `np = 1, 2, 4` under `--features mpi-routing`, see the status section): 2-D adaptive multirate slab with misaligned SOIL/CFD x-cuts and all four exchange channels (including `PeriPointMassSource` MPI routing) matching the serial oracle across `1×1×1`, `2×1×1`, and `2×2×1`.
+  - `crates/peri_cfd/tests/multirate_mpi_tests.rs` (passes at `np = 1, 2, 4` under `--features mpi-routing`): 2-D adaptive multirate slab with misaligned SOIL/CFD x-cuts and all four exchange channels (including `PeriPointMassSource` MPI routing) matching the serial oracle across `1×1×1`, `2×1×1`, and `2×2×1`.
 
 ![Multirate exchange-interval halving convergence](bench_multirate_long_duration/plots/exchange_interval_convergence.png)
 
@@ -883,7 +889,7 @@ criterion. Bands are unchanged. The audit logs are committed under
 | `bench_f2_quasi_steady_advance` Gate 1a/1c (`QuasiSteady`) | 5 ratios + 3 grids | The residual test stopped one check (`25` substeps) early on each cold and warm step: cold `2,800 → 2,825`, vs RK3 `1.36e-4 → 8.82e-5` | PASS both; **no** false-convergence pass |
 | `bench_f2_quasi_steady_advance` Gate 2 LTNE (`QuasiSteady`) | `100×/1000×/10^4×` | On every warm macro step the residual test stopped while the flux mismatch was `> 1e-3` (`≈ 3` refusals per step; mean substeps `10.2 → ≈ 46`). The solid-steady march absorbs this: `L2(T_g) 9.951e-4 → 9.960e-4` | PASS both; **no** false-convergence pass. The "10.2 substeps/step" figure is residual-only |
 | `bench_f2_quasi_steady_advance` Gates 1b, 1d, 3 | `DualTime` / negative control | Criterion not applicable / still unconverged | PASS both |
-| `bench_multirate_long_duration` initial `QuasiSteady` gas relax (Gate 6 serial, Gate 7 `np = 1/2/4`) | 7 + 7 relaxes | `0` refusals; the residual stop is the physical stop (mismatch `≤ 2.5e-5`) | all 7 gates PASS then; now **FAIL** |
+| `bench_multirate_long_duration` initial `QuasiSteady` gas relax (Gate 6 serial, Gate 7 `np = 1/2/4`) | 7 + 7 relaxes | `0` refusals; the residual stop is the physical stop (mismatch `≤ 2.5e-5`) | all 7 gates PASS |
 | `weiss_smith_flux_and_ltne_dt_diff_tests` step-1 `p_out = 1/3/10 kPa` | 3 | `DualTime BDF2`, so the criterion does not apply. `2000/2500/1500` of `12000` substeps, no headroom flag | PASS |
 
 **Where this is weak.** None of the ladders on `main` contains the

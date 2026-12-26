@@ -1,4 +1,4 @@
-//! The pseudo-time preconditioner cutoff lets a low-Mach solve converge without changing its solution.
+//! Convergence of a low-Mach porous solve: the pseudo-time preconditioner cutoff and the round-off stop.
 
 use std::any::TypeId;
 
@@ -253,4 +253,45 @@ fn the_pseudo_time_cutoff_converges_to_the_solution_of_an_unpreconditioned_march
     println!("flux cutoff 0.05: change {change:.2e}");
     assert!(report.converged, "{report:?}");
     assert!(change > 1.0e-2, "the flux cutoff changed the solution by only {change:.3e}");
+}
+
+/// A residual tolerance below the round-off level of this solve.
+const UNREACHABLE: f64 = 1.0e-14;
+
+#[test]
+fn a_solve_at_round_off_is_accepted_at_the_cap_and_its_solution_is_exact() {
+    let precond = LowMachPrecond::WeissSmith(weiss_smith(1.0e-3, 0.2));
+    let cap = 2_000;
+    let (report, cells) = solve(1.0e-3, precond, UNREACHABLE, cap);
+    assert!(report.converged, "{report:?}");
+    assert_eq!(report.substeps, cap, "a reachable tolerance must come first");
+    assert!(report.final_residual_l2 > UNREACHABLE, "{report:?}");
+    let (_, reference) = solve(1.0e-3, precond, UNREACHABLE, 5 * cap);
+    let error = difference(&cells, &reference);
+    println!(
+        "accepted at residual {:.2e}, solution error {error:.2e}",
+        report.final_residual_l2
+    );
+    assert!(error < 1.0e-10, "solution error {error:.3e}");
+}
+
+#[test]
+fn an_unconverged_solve_is_refused() {
+    let (_, reference) = solve(
+        1.0e-3,
+        LowMachPrecond::WeissSmith(weiss_smith(1.0e-3, 0.2)),
+        1.0e-10,
+        12_000,
+    );
+    for (name, cutoff, cap) in [("stalled", 0.0, 12_000), ("cut short", 0.2, 600)] {
+        let precond = LowMachPrecond::WeissSmith(weiss_smith(1.0e-3, cutoff));
+        let (report, cells) = solve(1.0e-3, precond, UNREACHABLE, cap);
+        let error = difference(&cells, &reference);
+        println!(
+            "{name}: refused after {} steps at residual {:.2e}, solution error {error:.2e}",
+            report.substeps, report.final_residual_l2
+        );
+        assert!(!report.converged && !report.diverged, "{name}: {report:?}");
+        assert!(error > 1.0e-9, "{name}: solution error {error:.3e}");
+    }
 }

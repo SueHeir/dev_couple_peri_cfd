@@ -251,6 +251,7 @@ pub struct QuasiSteadyConfig {
     pub rel_residual_tol: f64,
     /// Absolute dimensionless L2 PDE residual target (`||R*||_k * dt_res / scale <= tol`).
     /// Always enforced when finite so convergence never stops early on relative reduction alone.
+    /// A solve whose residual is at round-off when it reaches `max_substeps` also counts as converged.
     pub abs_residual_tol: f64,
     /// Dimensionless per-step L2 state-change tolerance
     /// (`||U^k - U^{k-m}|| / (m * scale) <= tol`).
@@ -3479,6 +3480,7 @@ fn advance_host<H: CfdAdvanceHost>(
     let mut converged = false;
     let mut diverged = false;
     let mut pass_streak = 0usize;
+    let mut round_off_streak = 0usize;
     let mut steps_since_check = 0usize;
 
     for step in 1..=cfg.max_substeps {
@@ -3693,6 +3695,17 @@ fn advance_host<H: CfdAdvanceHost>(
                 }
             } else {
                 pass_streak = 0;
+            }
+
+            let at_round_off = res_l2 <= residual_round_off_floor(dt_solid, dt_ac);
+            if step >= cfg.min_substeps && at_round_off && du_ok && physical_ok {
+                round_off_streak += 1;
+            } else {
+                round_off_streak = 0;
+            }
+            if step == cfg.max_substeps && round_off_streak >= consecutive_needed {
+                converged = true;
+                break;
             }
         }
 
@@ -3919,6 +3932,16 @@ fn measure_physical_sample<H: CfdAdvanceHost>(
         mass_flux_dn: f_dn,
         dp: p_max - p_min,
         p_max,
+    }
+}
+
+/// Round-off level of the residual: each cell's flux difference carries about `ε U / Δt_acoustic`, scaled here by `Δt_solid / U`, times 64 (the largest measured multiple is 40) and at most `1e-6`.
+#[inline]
+fn residual_round_off_floor(dt_solid: f64, dt_acoustic: f64) -> f64 {
+    if dt_solid > 0.0 && dt_acoustic > 0.0 {
+        (64.0 * f64::EPSILON * (dt_solid / dt_acoustic).max(1.0)).min(1.0e-6)
+    } else {
+        0.0
     }
 }
 
@@ -5441,5 +5464,14 @@ mod tests {
             ..Default::default()
         };
         assert!(!residual_criteria_met(0.0, 1.0, &neither));
+    }
+
+    #[test]
+    fn the_round_off_floor_scales_with_the_timestep_ratio_and_is_capped() {
+        let unit = 64.0 * f64::EPSILON;
+        assert_eq!(residual_round_off_floor(1.0e-9, 1.0e-6), unit);
+        assert!((residual_round_off_floor(1.0e-3, 1.0e-6) / unit - 1.0e3).abs() < 1.0e-9);
+        assert_eq!(residual_round_off_floor(1.0e6, 1.0e-9), 1.0e-6);
+        assert_eq!(residual_round_off_floor(1.0, 0.0), 0.0);
     }
 }
