@@ -157,7 +157,7 @@ pub struct WeissSmithPrecondConfig {
     /// preconditioning reference velocity `U_r = min(c, max(|u|, M_cut * c))`
     /// near stagnation points (default `0.05`).
     pub min_mach: f64,
-    /// Lowest cutoff Mach number of the pseudo-time preconditioner (default `0.05`).
+    /// Lowest cutoff Mach number of the pseudo-time preconditioner (default `0.02`).
     ///
     /// The larger of this and `min_mach` sets `β` in the pseudo-time operator only. The
     /// flux keeps `min_mach`, so the converged solution does not depend on this value.
@@ -205,7 +205,7 @@ impl Default for WeissSmithPrecondConfig {
     fn default() -> Self {
         Self {
             min_mach: 0.05,
-            pseudo_min_mach: 0.05,
+            pseudo_min_mach: 0.02,
             min_velocity: 0.0,
             cfl_pseudo: Some(1.0),
             local_time_stepping: true,
