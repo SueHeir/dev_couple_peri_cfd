@@ -1,7 +1,10 @@
-AUDIT,multirate_init_relax,gate6:2d_live,physical=0,converged=true,substeps=520,residual_met_at=Some(520),refusals=0,imbalance=NaN,dp_rel=NaN,headroom_exceeded=false
-AUDIT,multirate_init_relax,gate6:2d_zero_rate,physical=0,converged=true,substeps=520,residual_met_at=Some(520),refusals=0,imbalance=NaN,dp_rel=NaN,headroom_exceeded=false
-AUDIT,multirate_init_relax,gate6:3d_live,physical=0,converged=true,substeps=700,residual_met_at=Some(700),refusals=0,imbalance=NaN,dp_rel=NaN,headroom_exceeded=false
-AUDIT,multirate_init_relax,gate6:2d_conv,physical=0,converged=true,substeps=500,residual_met_at=Some(500),refusals=0,imbalance=NaN,dp_rel=NaN,headroom_exceeded=false
-AUDIT,multirate_init_relax,gate6:2d_conv,physical=0,converged=true,substeps=500,residual_met_at=Some(500),refusals=0,imbalance=NaN,dp_rel=NaN,headroom_exceeded=false
-AUDIT,multirate_init_relax,gate6:2d_conv,physical=0,converged=true,substeps=500,residual_met_at=Some(500),refusals=0,imbalance=NaN,dp_rel=NaN,headroom_exceeded=false
-AUDIT,multirate_init_relax,gate6:2d_conv,physical=0,converged=true,substeps=500,residual_met_at=Some(500),refusals=0,imbalance=NaN,dp_rel=NaN,headroom_exceeded=false
+AUDIT,multirate_exchange,1d,exchange=1,dt_exch=2.000000,substeps=8000,residual=1.754e-10,accepted_at_round_off=true
+AUDIT,multirate_exchange,1d,exchange=1,dt_exch=5.000000,substeps=8000,residual=2.943e-10,accepted_at_round_off=true
+AUDIT,multirate_init_relax,gate6:2d_live,physical=0,converged=true,substeps=520,residual_met_at=Some(520),refusals=0,imbalance=NaN,dp_rel=NaN,headroom_exceeded=false,accepted_at_round_off=false
+AUDIT,multirate_init_relax,gate6:2d_zero_rate,physical=0,converged=true,substeps=520,residual_met_at=Some(520),refusals=0,imbalance=NaN,dp_rel=NaN,headroom_exceeded=false,accepted_at_round_off=false
+AUDIT,multirate_init_relax,gate6:3d_live,physical=0,converged=true,substeps=700,residual_met_at=Some(700),refusals=0,imbalance=NaN,dp_rel=NaN,headroom_exceeded=false,accepted_at_round_off=false
+AUDIT,multirate_exchange,gate6:3d_live,exchange=1,dt_exch=0.040000,substeps=8000,residual=3.319e-12,accepted_at_round_off=true
+AUDIT,multirate_init_relax,gate6:2d_conv,physical=0,converged=true,substeps=500,residual_met_at=Some(500),refusals=0,imbalance=NaN,dp_rel=NaN,headroom_exceeded=false,accepted_at_round_off=false
+AUDIT,multirate_init_relax,gate6:2d_conv,physical=0,converged=true,substeps=500,residual_met_at=Some(500),refusals=0,imbalance=NaN,dp_rel=NaN,headroom_exceeded=false,accepted_at_round_off=false
+AUDIT,multirate_init_relax,gate6:2d_conv,physical=0,converged=true,substeps=500,residual_met_at=Some(500),refusals=0,imbalance=NaN,dp_rel=NaN,headroom_exceeded=false,accepted_at_round_off=false
+AUDIT,multirate_init_relax,gate6:2d_conv,physical=0,converged=true,substeps=500,residual_met_at=Some(500),refusals=0,imbalance=NaN,dp_rel=NaN,headroom_exceeded=false,accepted_at_round_off=false

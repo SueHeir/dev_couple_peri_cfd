@@ -3765,10 +3765,13 @@ fn advance_host<H: CfdAdvanceHost>(
             is_root = r == 0;
         }
         if is_root {
-            eprintln!(
-                "[peri_cfd::quasi_steady] WARNING: macro step {macro_step_index} converged in {substeps} of max_substeps = {} pseudo-steps (more than half); convergence headroom is shrinking",
-                cfg.max_substeps
+            let warning = headroom_warning(
+                macro_step_index,
+                substeps,
+                cfg.max_substeps,
+                accepted_at_round_off.then_some(final_residual_l2),
             );
+            eprintln!("[peri_cfd::quasi_steady] WARNING: {warning}");
         }
     }
 
@@ -3821,6 +3824,7 @@ fn advance_host<H: CfdAdvanceHost>(
     if !ok_end {
         diverged = true;
         converged = false;
+        accepted_at_round_off = false;
     }
 
     let dt_acoustic_mean = if substeps > 0 {
@@ -3937,6 +3941,23 @@ fn measure_physical_sample<H: CfdAdvanceHost>(
         mass_flux_dn: f_dn,
         dp: p_max - p_min,
         p_max,
+    }
+}
+
+/// Warning text for a converged solve that used more than half of `max_substeps`; `round_off_residual` is the final residual of a solve accepted at round-off.
+fn headroom_warning(
+    macro_step: usize,
+    substeps: usize,
+    max_substeps: usize,
+    round_off_residual: Option<f64>,
+) -> String {
+    match round_off_residual {
+        Some(residual) => format!(
+            "macro step {macro_step} accepted at round-off (residual {residual:.2e}) after all {max_substeps} pseudo-steps; its tolerances were not met"
+        ),
+        None => format!(
+            "macro step {macro_step} converged in {substeps} of max_substeps = {max_substeps} pseudo-steps (more than half); convergence headroom is shrinking"
+        ),
     }
 }
 
@@ -5422,6 +5443,15 @@ impl OpenChannelCvBalanceTracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_headroom_warning_says_when_a_solve_was_accepted_at_round_off() {
+        let met = headroom_warning(3, 7_900, 8_000, None);
+        assert!(met.contains("converged in 7900 of max_substeps = 8000"), "{met}");
+        let round_off = headroom_warning(3, 8_000, 8_000, Some(3.3e-12));
+        assert!(round_off.contains("accepted at round-off (residual 3.30e-12)"), "{round_off}");
+        assert!(!round_off.contains("converged"), "{round_off}");
+    }
 
     #[test]
     fn residual_criteria_requires_both_abs_and_rel_unless_warm_started() {

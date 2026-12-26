@@ -272,7 +272,7 @@ fn build_porous_channel_cfd_app(
 
 fn audit_init_relax(tag: &str, rep: &QuasiSteadyReport) {
     eprintln!(
-        "AUDIT,multirate_init_relax,{tag},physical={},converged={},substeps={},residual_met_at={:?},refusals={},imbalance={:.3e},dp_rel={:.3e},headroom_exceeded={}",
+        "AUDIT,multirate_init_relax,{tag},physical={},converged={},substeps={},residual_met_at={:?},refusals={},imbalance={:.3e},dp_rel={:.3e},headroom_exceeded={},accepted_at_round_off={}",
         u8::from(std::env::var("QS_PHYSICAL").as_deref() == Ok("1")),
         rep.converged,
         rep.substeps,
@@ -281,7 +281,21 @@ fn audit_init_relax(tag: &str, rep: &QuasiSteadyReport) {
         rep.mass_flux_rel_imbalance,
         rep.pressure_spread_rel,
         rep.headroom_exceeded,
+        rep.accepted_at_round_off,
     );
+}
+
+/// Prints an audit line for an exchange whose gas solve was accepted at round-off.
+fn audit_round_off(tag: &str, rep: &MultirateStepReport) {
+    if rep.cfd_report.accepted_at_round_off {
+        eprintln!(
+            "AUDIT,multirate_exchange,{tag},exchange={},dt_exch={:.6},substeps={},residual={:.3e},accepted_at_round_off=true",
+            rep.exchange_index,
+            rep.dt_exch,
+            rep.cfd_report.substeps,
+            rep.cfd_report.final_residual_l2,
+        );
+    }
 }
 
 fn build_cfd_app(fixed_dt: Option<f64>) -> App {
@@ -563,6 +577,7 @@ fn run_multirate_run(
             rep.t_end,
             rep.cfd_report
         );
+        audit_round_off("1d", &rep);
 
         dt_min_seen = dt_min_seen.min(rep.dt_exch);
         dt_max_seen = dt_max_seen.max(rep.dt_exch);
@@ -822,6 +837,7 @@ fn run_deforming_thermo_mechanical_sweep(
             rep.exchange_index,
             rep.cfd_report
         );
+        audit_round_off(&format!("gate6:{case_label}"), &rep);
         peak_deps_dt = peak_deps_dt.max(rep.max_abs_deps_dt);
         peak_w_comp = peak_w_comp.max(rep.compaction_work_watts.abs());
 
@@ -1270,6 +1286,7 @@ thermo = 1000000
         dt_min_seen = dt_min_seen.min(rep.dt_exch);
         dt_max_seen = dt_max_seen.max(rep.dt_exch);
         if is_root {
+            audit_round_off(&format!("gate7:np={np}"), rep);
             println!(
                 "MPI_HISTORY,{},{},{:.6},{:.6},{},{}",
                 np,

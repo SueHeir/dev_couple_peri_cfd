@@ -220,6 +220,10 @@ x86_64 Linux on 2026-12-26:
 
 ![1/2/4-rank MPI adaptive multirate invariance](bench_multirate_long_duration/plots/mpi_multirate_invariance.png)
 
+**Round-off acceptance:** six gas solves over all runs reach their substep cap without meeting
+their tolerances and are accepted because their residual is at round-off: three serial ones and the
+first exchange of Gate 7 on each rank count.
+
 **Honest read:** validates multirate coupling fidelity against fully
 time-accurate explicit RK3 on a short window, verifies global mass/energy
 conservation over a `50 s` heating transient, demonstrates live `∂ε/∂t ≠ 0`

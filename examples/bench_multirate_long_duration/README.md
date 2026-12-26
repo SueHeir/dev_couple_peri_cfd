@@ -1,8 +1,9 @@
 # `bench_multirate_long_duration` — Generic Multirate Long-Duration Porous-Slab Heating
 
 > **Status: PASS (2026-12-26).** All seven gates pass. `results.csv`, `results_mpi.csv`,
-> `audit/` and the plots are from this version (x86_64 Linux). Four solves reach their substep
-> cap and are accepted at round-off (`QuasiSteadyReport::accepted_at_round_off`); this is why
+> `audit/` and the plots are from this version (x86_64 Linux). Six solves over all runs
+> reach their substep cap and are accepted at round-off: three serial ones, and the first exchange
+> of Gate 7 on 1, 2 and 4 ranks. The audit logs list them (`accepted_at_round_off=true`). This is why
 > the `2 s` exchange interval costs more substeps than the `1 s` one. The 2-D and 3-D cases of
 > Gate 6 are uniform across the flow, so they do not test transverse flow. How these values
 > differ from the run of 2026-12-07 is in [`VERIFICATION.md`](../VERIFICATION.md).

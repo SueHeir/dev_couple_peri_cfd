@@ -33,8 +33,8 @@ on 2026-12-11.
 | `bench_f0_deformed_porous_block` | **PASS** | Committed data kept. Old and new versions agree in every case run with both. Gate 4 compaction passes by `4e-5` percentage points; see its README |
 | `bench_f6_fraction_interface_heatflux` | **PASS** | Data replaced; three uncorrected cylinder cases were not re-measured. Old and new versions agree in every case run with both |
 | `bench_f2_mpi_coupling`, `bench_f3_mpi_ltne` (serial, 1/2/4 ranks) | **PASS** | New versions only. `bench_f2_mpi_coupling --scaling` was not re-measured |
-| `bench_multirate_long_duration` | **PASS** | Data, plots and audit logs replaced. Four of its solves are accepted at round-off; see its section |
-| `cargo test -p peri_cfd` (serial) | **PASS** | `313` passed, `0` failed, with `c2decc6` |
+| `bench_multirate_long_duration` | **PASS** | Data, plots and audit logs replaced. Six solves over all runs are accepted at round-off; see its section |
+| `cargo test -p peri_cfd` (serial) | **PASS** | `314` passed, `0` failed, with `c2decc6` |
 | Two MPI test files, below | **FAIL** | `f2_mpi_quasi_steady_advance` on 2 ranks, `f3_mpi_real_gas_ltne_sliver` on 4 ranks. The other 33 files pass on 1, 2 and 4 ranks |
 
 `f7267f4` and `035b40d` multiply the residual by the solid timestep instead of the
@@ -569,7 +569,8 @@ long-duration heating, global mass/energy conservation, wall-clock speed-up,
 plots and audit logs are from 2026-12-26 (x86_64 Linux, unchanged tolerances and bands). Three
 serial solves reach the cap of `8,000` substeps and are accepted at round-off: the first exchange at
 `2 s`, the first of the `5 s` control, and the first of the 3-D case. So is the first exchange of
-Gate 7, at its cap of `12,000`, on every rank count. All other solves meet their tolerances. The gates
+Gate 7, at its cap of `12,000`, on 1, 2 and 4 ranks: six over all runs. The audit logs list them
+(`accepted_at_round_off=true`). All other solves meet their tolerances. The gates
 other than Gate 6, against the run of 2026-12-07:
 
 | Gate | 2026-12-07 | 2026-12-26 |
@@ -578,7 +579,7 @@ other than Gate 6, against the run of 2026-12-07:
 | 2, halving: `ΔT_s` error at `2`, `1`, `0.5`, `0.25 s` | `9.505e-2`, `3.931e-2`, `1.606e-2`, `5.238e-3` | `9.505e-2`, `3.931e-2`, `1.606e-2`, `5.239e-3` |
 | 2, adaptive `T_s` error; coarse control `ΔT_s` error | `2.912e-5`; `61.8%` | `2.924e-5`; `61.8%` |
 | 3 and 4, `50 s`: mass, solid energy, coupled energy errors | `3.790e-6`, `3.696e-16`, `3.188e-6` | `3.021e-11`, `1.355e-15`, `2.034e-11` |
-| 5, speed-up over projected RK3 | `367×` | `147×`, another machine with other jobs running |
+| 5, speed-up over projected RK3 | `367×` | `147×`, another machine with other jobs running; it varies with the load |
 | 7, 2 and 4 ranks: `ΔT_s`, `ΔT_g` | at most `9.65e-8 K` | below `1e-10 K` |
 | 7, `Δp`; substeps against one rank | at most `1.09e-11` | `4.2e-13`; `+1.2%`, `+1.3%` (band `2%`) |
 
