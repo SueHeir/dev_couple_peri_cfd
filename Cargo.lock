@@ -691,19 +691,18 @@ dependencies = [
 [[package]]
 name = "soil_peri_atom"
 version = "0.1.0"
-source = "git+https://github.com/SueHeir/dev_soil_peri.git?branch=main#e5019b078415a82e52f9f5f248967eef09bd87fa"
+source = "git+https://github.com/SueHeir/dev_soil_peri.git?branch=main#c2decc688f0d0a830d9b7e3efa943310d38fc474"
 dependencies = [
  "grass_app",
  "grass_scheduler",
  "serde",
  "soil_core",
- "soil_derive",
 ]
 
 [[package]]
 name = "soil_peri_bond"
 version = "0.1.0"
-source = "git+https://github.com/SueHeir/dev_soil_peri.git?branch=main#e5019b078415a82e52f9f5f248967eef09bd87fa"
+source = "git+https://github.com/SueHeir/dev_soil_peri.git?branch=main#c2decc688f0d0a830d9b7e3efa943310d38fc474"
 dependencies = [
  "grass_app",
  "grass_scheduler",
@@ -715,7 +714,7 @@ dependencies = [
 [[package]]
 name = "soil_peri_state"
 version = "0.1.0"
-source = "git+https://github.com/SueHeir/dev_soil_peri.git?branch=main#e5019b078415a82e52f9f5f248967eef09bd87fa"
+source = "git+https://github.com/SueHeir/dev_soil_peri.git?branch=main#c2decc688f0d0a830d9b7e3efa943310d38fc474"
 dependencies = [
  "grass_app",
  "grass_scheduler",
@@ -728,7 +727,7 @@ dependencies = [
 [[package]]
 name = "soil_peri_thermal"
 version = "0.1.0"
-source = "git+https://github.com/SueHeir/dev_soil_peri.git?branch=main#e5019b078415a82e52f9f5f248967eef09bd87fa"
+source = "git+https://github.com/SueHeir/dev_soil_peri.git?branch=main#c2decc688f0d0a830d9b7e3efa943310d38fc474"
 dependencies = [
  "grass_app",
  "grass_scheduler",

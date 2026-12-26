@@ -18,7 +18,9 @@ use field_core::Vec3;
 use grass_app::prelude::*;
 use grass_scheduler::prelude::*;
 use grass_scheduler::{Res, ResMut};
-use peri_atom::{FamilyQuadrature, PeriAtom, PeriMaterial, PeriMaterialTable};
+use peri_atom::{
+    FamilyQuadrature, PeriAtom, PeriMaterial, PeriMaterialTable, PlaneCondition,
+};
 use peri_state::{
     directional_moment_matrix, probe_reference_family, solve_directional_weights,
     state_based_force, state_dilatation, PeriStateAtom, RefBond, StateConfig, StateWorkspace,
@@ -486,7 +488,9 @@ pub fn init_state_families_serial(
             .sum();
         let m_used = match cfg.weighted_volume {
             WeightedVolumeMode::Discrete => m_discrete_raw,
-            WeightedVolumeMode::Analytic => cfg.influence.analytic_weighted_volume(delta),
+            WeightedVolumeMode::Analytic => {
+                cfg.influence.analytic_weighted_volume_for_dim(delta, cfg.dim)
+            }
         };
         st.weighted_volume[i] = m_used;
         st.ref_weighted_volume[i] = m_used;
@@ -590,6 +594,7 @@ pub fn build_state_peri_subapp(
             critical_stretch: f64::INFINITY,
         }],
         family: Some(family_quadrature(&spec.state_cfg)),
+        planar: (spec.state_cfg.dim == 2).then_some(PlaneCondition::Strain),
         ..Default::default()
     };
     let size = [
@@ -747,6 +752,7 @@ pub fn build_thermo_mechanical_peri_subapp(
             critical_stretch: f64::INFINITY,
         }],
         family: Some(family_quadrature(&spec.state_cfg)),
+        planar: (spec.state_cfg.dim == 2).then_some(PlaneCondition::Strain),
         ..Default::default()
     };
     let size = [

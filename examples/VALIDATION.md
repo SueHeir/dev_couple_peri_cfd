@@ -46,8 +46,9 @@ pending.
 ---
 
 **Current status (2026-12-26).** The dependencies moved to soil `f3809d9`,
-dev_soil_peri `e5019b0` and dev_field_efvm `ddccf51b`. No gated number changed. See the
-status section of [`VERIFICATION.md`](VERIFICATION.md) for what was re-measured.
+dev_soil_peri `c2decc6` and dev_field_efvm `ddccf51b`. Only 2-D state-based solids changed:
+they are now in plane strain. See the status section of
+[`VERIFICATION.md`](VERIFICATION.md) for what was re-measured.
 `bench_multirate_long_duration` fails, with the old versions as well.
 
 ## Summary ledger (Rung F2)

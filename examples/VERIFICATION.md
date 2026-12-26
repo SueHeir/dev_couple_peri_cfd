@@ -14,10 +14,13 @@ corresponding `sweep.py` scripts.
 
 ## Status on the current dependencies (2026-12-26)
 
-soil `f3809d9`, dev_soil_peri `e5019b0`, dev_field_efvm `ddccf51b`; grass and field
-unchanged. Measured on x86_64 Linux, `--release`, with unchanged gates and settings.
+soil `f3809d9`, dev_soil_peri `c2decc6`, dev_field_efvm `ddccf51b`; grass and field
+unchanged. The table was measured with dev_soil_peri `e5019b0`. `c2decc6` gives 2-D
+state-based solids the constants of plane strain. That changes Gate 6 of
+`bench_multirate_long_duration` and one case of `multirate_tests`, which were re-measured.
+Measured on x86_64 Linux, `--release`, with unchanged gates and settings.
 
-**Moving the dependencies changed no gated number.** Every benchmark in the first two
+**Moving the dependencies up to `e5019b0` changed no gated number.** Every benchmark in the first two
 rows was run with the old and the new versions on one machine, and the outputs agree
 digit for digit, wall-clock columns aside. The failures below exist with the old
 versions too. They come from three commits to `crates/peri_cfd/src/quasi_steady.rs`
@@ -30,8 +33,8 @@ on 2026-12-11.
 | `bench_f0_deformed_porous_block` | **PASS** | Committed data kept. Old and new versions agree in every case run with both. Gate 4 compaction passes by `4e-5` percentage points; see its README |
 | `bench_f6_fraction_interface_heatflux` | **PASS** | Data replaced; three uncorrected cylinder cases were not re-measured. Old and new versions agree in every case run with both |
 | `bench_f2_mpi_coupling`, `bench_f3_mpi_ltne` (serial, 1/2/4 ranks) | **PASS** | New versions only. `bench_f2_mpi_coupling --scaling` was not re-measured |
-| `bench_multirate_long_duration` | **FAIL** | Stops at the first exchange of the halving study. The 2-D cases of Gate 6 were re-measured; see its section |
-| `cargo test -p peri_cfd` (serial) | **PASS** | `303` passed, `0` failed |
+| `bench_multirate_long_duration` | **FAIL** | Stops at the first exchange of the halving study. The 2-D cases of Gate 6 were re-measured, and their own halving study now fails too; see its section |
+| `cargo test -p peri_cfd` (serial) | **PASS** | `305` passed, `0` failed, with `c2decc6` |
 | Five MPI test files, below | **FAIL** | The quasi-steady solve they start from is not accepted as converged |
 
 `f7267f4` and `035b40d` multiply the residual by the solid timestep instead of the
@@ -454,28 +457,50 @@ tolerances and bands). The 3-D case, which runs before the halving study, was sk
 this measurement: it fails at its first exchange, at a residual of `3.4e-12` and `1.3e-6` of
 its starting value against `1e-6`.
 
-| 2-D quantity | 2026-12-07 | Before the family fix | After | Band |
-|---|---|---|---|---|
-| Neighbours of an interior point (`24×6`) | `47` | `47` | `20` | |
-| `max u_x` | `2.871 mm` | `2.874 mm` | `3.200 mm` | `≥ 1 mm` |
-| Largest `φ` | `0.14484` | `0.14483` | `0.14590` | |
-| `peak \|∂ε/∂t\|` | `0.799 s⁻¹` | `0.797 s⁻¹` | `1.241 s⁻¹` | `≥ 1e-3 s⁻¹` |
-| `peak \|W_comp\|` | `0.779 W` | `0.777 W` | `0.878 W` | `> 0` |
-| Mean `T_s` at `1.2 s` | `398.53 K` | `398.47 K` | `398.52 K` | rise `≥ 2 K` |
-| Mass, solid energy, coupled energy errors | `3.4e-6`, `5.5e-17`, `1.3e-6` | `3.5e-10`, `5.5e-17`, `1.1e-7` | `2.0e-10`, `1.3e-15`, `6.6e-8` | `1e-4`, `1e-12`, `1e-3` |
-| Zero-rate control, `\|∂ε/∂t\|` and `\|W_comp\|` | `0`, `0` | `0`, `0` | `0`, `0` | `0`, `0` |
-| Halving, `u_x` error (`16×4`) | `4.60e-3`, `1.81e-3`, `1.03e-3` | `4.54e-3`, `1.78e-3`, `1.02e-3` | `4.55e-3`, `2.37e-3`, `1.43e-3` | decreasing |
-| Halving, `ΔT_s` error | `3.89e-2`, `1.63e-2`, `5.35e-3` | `3.86e-2`, `1.61e-2`, `5.33e-3` | `3.84e-2`, `1.58e-2`, `5.11e-3` | decreasing |
+| 2-D quantity | 2026-12-07 | 3-D family, 3-D constants | 2-D family, 3-D constants | 2-D family, plane strain (current) | Band |
+|---|---|---|---|---|---|
+| Neighbours of an interior point (`24×6`) | `47` | `47` | `20` | `20` | |
+| `max u_x` | `2.871 mm` | `2.874 mm` | `3.200 mm` | `5.939 mm` | `≥ 1 mm` |
+| Largest `φ` | `0.14484` | `0.14483` | `0.14590` | `0.15126` | |
+| `peak \|∂ε/∂t\|` | `0.799 s⁻¹` | `0.797 s⁻¹` | `1.241 s⁻¹` | `3.187 s⁻¹` | `≥ 1e-3 s⁻¹` |
+| `peak \|W_comp\|` | `0.779 W` | `0.777 W` | `0.878 W` | `2.415 W` | `> 0` |
+| Mean `T_s` at `1.2 s` | `398.53 K` | `398.47 K` | `398.52 K` | `399.13 K` | rise `≥ 2 K` |
+| Mass, solid energy, coupled energy errors | `3.4e-6`, `5.5e-17`, `1.3e-6` | `3.5e-10`, `5.5e-17`, `1.1e-7` | `2.0e-10`, `1.3e-15`, `6.6e-8` | `2.8e-11`, `1.9e-15`, `2.2e-7` | `1e-4`, `1e-12`, `1e-3` |
+| Zero-rate control, `\|∂ε/∂t\|` and `\|W_comp\|` | `0`, `0` | `0`, `0` | `0`, `0` | `0`, `0` | `0`, `0` |
+| Halving, `u_x` error (`16×4`) | `4.60e-3`, `1.81e-3`, `1.03e-3` | `4.54e-3`, `1.78e-3`, `1.02e-3` | `4.55e-3`, `2.37e-3`, `1.43e-3` | **FAIL**, stops | decreasing |
+| Halving, `ΔT_s` error | `3.89e-2`, `1.63e-2`, `5.35e-3` | `3.86e-2`, `1.61e-2`, `5.33e-3` | `3.84e-2`, `1.58e-2`, `5.11e-3` | **FAIL**, stops | decreasing |
 
-These 2-D displacements are regression values, not validated ones. The peridynamic force
-law uses 3-D constants for every dimension, so a 2-D solid is `1.86` times stiffer than
-plane strain at a horizon of `2.01 dx` (3-D: `1.03`).
+The first three columns are too stiff: with 3-D constants a 2-D solid has `1.75` to `2`
+times the stiffness of plane strain, depending on Poisson's ratio. With the current ones
+`C11 + G` is `0.9994` of plane strain (`solid_family_dimension_tests`).
 
-The smaller family makes the slab `11%` more compliant at the free end. The 2-D bands
-hold, but the gate as a whole does not pass, because its 3-D part fails. The other shipped
-2-D solid, the `16×4` case of `multirate_tests`, moves from `u_x = 2.482 mm` to
-`3.076 mm` and from `|∂ε/∂t| = 0.297` to `0.245 s⁻¹`, and passes. The deforming block of
-`bench_f0` is 3-D and is not affected.
+**Is `5.939 mm` right?** An independent check applied the fluid force on each point at the
+end of the run to the solid alone:
+
+| Model | Free-end displacement |
+|---|---|
+| Classical linear elasticity, laterally confined | `6.031 mm` |
+| 3-D peridynamic block, `6×6` periodic cells | `5.968 mm` |
+| 2-D peridynamic slab | `5.941 mm` |
+| Coupled run | `5.939 mm` |
+
+The remaining `1.5%` is lattice error at a horizon of `2.01 dx` plus finite strain (about
+`9%`). This checks the solid under a given load, not the load itself.
+
+**The 2-D halving study fails since the constants changed.** The `0.16 s` and `0.08 s` runs
+finish. The `0.04 s` run stops at its third exchange: `8,000` substeps end at a residual of
+`2.3e-6`, `1.5e-5` of its starting value, against `1e-8` and `1e-6`. With the 3-D constants
+all four runs finished. More substeps do not help. In a trial with ten times as many, one
+exchange of the `0.04 s` run and one of the `0.02 s` run still end at about `3e-6`, while the
+state changes by less than `2e-11` per substep. Ignoring the refusals, the errors would still
+decrease (`u_x`: `4.18e-3`, `2.08e-3`, `1.18e-3`; `ΔT_s`: `3.67e-2`, `1.53e-2`, `4.98e-3`) and
+are the same for all three caps tried. These are not accepted results. No tolerance or cap
+is changed.
+
+The other 2-D bands hold, but the gate as a whole does not pass: its 3-D part fails as
+before, and so does the halving study. The other shipped 2-D solid, the `16×4` case of
+`multirate_tests`, moves from `u_x = 3.076 mm` to `5.509 mm` and from `|∂ε/∂t| = 0.245` to
+`0.742 s⁻¹`, and passes. The deforming block of `bench_f0` is 3-D and is not affected.
 
 | Benchmark | Evidence tier | Measured result | Pass band | Status |
 |---|---|---|---|---|

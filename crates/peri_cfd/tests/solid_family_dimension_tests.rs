@@ -1,19 +1,30 @@
 //! Family size and conduction of the thermo-mechanical solid in two and three dimensions.
 
+use std::any::TypeId;
+
 use grass_app::prelude::*;
 use peri_atom::PeriAtom;
 use peri_cfd::deposit::PeriPoint;
 use peri_cfd::solid::{build_thermo_mechanical_peri_subapp, ClampCollar, StateSolidSpec};
-use peri_state::StateConfig;
+use peri_state::{StateConfig, WeightedVolumeMode};
 use peri_thermal::kernel::Dim;
 use peri_thermal::{PeriThermalAtom, ThermalConfig};
-use soil_core::{AtomDataRegistry, BondStore};
+use soil_core::{Atom, AtomDataRegistry, BondStore};
 
 const DX: f64 = 0.01;
 const K: f64 = 2.0;
 
 /// Periodic lattice of spacing `DX`; a one-layer `z` axis has unit thickness.
 fn solid(n: [usize; 3], state_dim: usize, dim: Dim) -> App {
+    solid_with(n, state_dim, dim, StateConfig::default())
+}
+
+fn solid_with(
+    n: [usize; 3],
+    state_dim: usize,
+    dim: Dim,
+    state_cfg: StateConfig,
+) -> App {
     let dz = if n[2] > 1 { DX } else { 1.0 };
     let mut points = Vec::new();
     for k in 0..n[2] {
@@ -41,7 +52,7 @@ fn solid(n: [usize; 3], state_dim: usize, dim: Dim) -> App {
         horizon: 2.01 * DX,
         state_cfg: StateConfig {
             dim: state_dim,
-            ..Default::default()
+            ..state_cfg
         },
         box_lo: [0.0; 3],
         box_hi: [n[0] as f64 * DX, n[1] as f64 * DX, n[2] as f64 * dz],
@@ -144,4 +155,68 @@ fn two_dimensional_conduction_uses_the_partial_volumes_of_the_plate() {
 #[should_panic(expected = "state_cfg.dim")]
 fn mechanical_and_thermal_dimensions_must_agree() {
     solid([8, 8, 1], 3, Dim::Two);
+}
+
+/// C11 + G of the in-plane modes along x, over its plane-strain value.
+fn plane_strain_ratio(weighted_volume: WeightedVolumeMode) -> f64 {
+    let n = [96, 8, 1];
+    let q = 2.0 * std::f64::consts::PI / (n[0] as f64 * DX);
+    let amplitude = 1.0e-9;
+    let mut stiffness = 0.0;
+    for axis in 0..2 {
+        let cfg = StateConfig {
+            weighted_volume,
+            ..Default::default()
+        };
+        let mut app = solid_with(n, 2, Dim::Two, cfg);
+        {
+            let cell = app.get_mut_resource(TypeId::of::<Atom>()).unwrap();
+            let mut borrowed = cell.borrow_mut();
+            let atoms = borrowed.downcast_mut::<Atom>().unwrap();
+            for x in atoms.pos.iter_mut() {
+                x[axis] += amplitude * (q * x[0]).sin();
+            }
+        }
+        app.run();
+        let atoms = app.get_resource_ref::<Atom>().unwrap();
+        let reg = app.get_resource_ref::<AtomDataRegistry>().unwrap();
+        let pd = reg.expect::<PeriAtom>("read force");
+        let (mut num, mut den) = (0.0, 0.0);
+        for ((force, x), volume) in atoms.force.iter().zip(&pd.ref_pos).zip(&pd.volume) {
+            let mode = (q * x[0]).sin();
+            num -= force[axis] * mode;
+            den += amplitude * q * q * mode * mode * volume;
+        }
+        stiffness += num / den;
+    }
+    let (youngs, nu) = (1.0e4, 0.2);
+    let bulk = youngs / (3.0 * (1.0 - 2.0 * nu));
+    let shear = youngs / (2.0 * (1.0 + nu));
+    stiffness / (bulk + 7.0 / 3.0 * shear)
+}
+
+#[test]
+fn a_two_dimensional_solid_is_in_plane_strain() {
+    let ratio = plane_strain_ratio(WeightedVolumeMode::Discrete);
+    println!("(C11 + G) / plane strain = {ratio:.4}");
+    assert!((ratio - 1.0).abs() < 0.01, "ratio {ratio:.4}");
+}
+
+/// Lattice sum of `|xi|` over the family, relative to its integral over the horizon disc.
+fn disc_quadrature() -> f64 {
+    let mut sum = 0.0;
+    for j in -3..=3i32 {
+        for i in -3..=3i32 {
+            let r = f64::from(i * i + j * j).sqrt();
+            sum += r * (2.51 - r).clamp(0.0, 1.0);
+        }
+    }
+    sum / (2.0 * std::f64::consts::PI * 2.01f64.powi(3) / 3.0)
+}
+
+#[test]
+fn the_analytic_weighted_volume_is_that_of_a_disc() {
+    let modulus_ratio = plane_strain_ratio(WeightedVolumeMode::Analytic);
+    println!("analytic: {modulus_ratio:.4}, lattice sum {:.4}", disc_quadrature());
+    assert!((modulus_ratio / disc_quadrature() - 1.0).abs() < 0.05);
 }
