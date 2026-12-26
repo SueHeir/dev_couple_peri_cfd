@@ -1,10 +1,11 @@
 # `bench_multirate_long_duration` — Generic Multirate Long-Duration Porous-Slab Heating
 
 > **Status: PASS (2026-12-26).** All seven gates pass. `results.csv`, `results_mpi.csv`,
-> `audit/` and the plots are from 2026-12-07 and 2026-12-09 and are not current: the 2-D
-> solids of Gate 6 then had 3-D neighbourhoods and 3-D elastic constants, and the solids of
-> the 3-D case and of the halving study were too narrow. Current values are in
-> [`VERIFICATION.md`](../VERIFICATION.md).
+> `audit/` and the plots are from this version (x86_64 Linux). Four solves reach their substep
+> cap and are accepted at round-off (`QuasiSteadyReport::accepted_at_round_off`); this is why
+> the `2 s` exchange interval costs more substeps than the `1 s` one. The 2-D and 3-D cases of
+> Gate 6 are uniform across the flow, so they do not test transverse flow. How these values
+> differ from the run of 2026-12-07 is in [`VERIFICATION.md`](../VERIFICATION.md).
 
 Verification and validation benchmark for the generic multirate coupling
 schedule (`crates/peri_cfd/src/multirate.rs`), which alternates warm-started
@@ -128,17 +129,16 @@ python3 examples/bench_multirate_long_duration/sweep.py \
   temperature-dependent point gas mass & energy sources) with non-reflecting
   characteristic BCs; proves equivalence to fully time-accurate explicit RK3
   on a short window; verifies monotone exchange-interval halving convergence;
-  closes global mass and coupled gas+solid energy conservation to `O(10⁻⁶)`
-  (solid energy to `10⁻¹⁶`) over a `50 s` transient with `367×` projected
-  wall-clock speed-up on `Elizabeths-Mac-Mini` (`aarch64`); extends to 2-D and
+  closes global mass and coupled gas+solid energy conservation to `3e-11`
+  (solid energy to `1.4e-15`) over a `50 s` transient with `147×` projected
+  wall-clock speed-up while other jobs were running; extends to 2-D and
   3-D deforming thermo-mechanical porous skeletons (`peri_state` +
   `peri_thermal`) with live `∂ε/∂t ≠ 0` and `-p ∂ε/∂t` compaction-work
   accounting; and verifies 1/2/4-rank MPI (`--features mpi-routing`) invariance
-  to `O(10⁻⁸ K)` in `T_s`/`T_g` and `O(10⁻¹¹)` in `Δp` with exact adaptive
+  to below `1e-9 K` in `T_s`/`T_g` and `4e-13` in `Δp` with exact adaptive
   `Δt_exch` trajectory agreement across ranks.
 - **Limitations:** The `50 s` explicit RK3 wall-clock baseline is projected
-  from the measured `10,000`-step short-window per-step cost on the same host
-  (`Elizabeths-Mac-Mini`, `aarch64`). The 2-D/3-D deforming `peri_state` +
+  from the measured `10,000`-step short-window per-step cost on the same host. The 2-D/3-D deforming `peri_state` +
   `peri_thermal` sub-App builder (`build_thermo_mechanical_peri_subapp`) is
   currently serial (in-process `PeriNs`); combining live `peri_state`
   deformation with multi-rank SOIL MPI decomposition is a natural next step

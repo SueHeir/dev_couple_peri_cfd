@@ -203,16 +203,16 @@ demonstrates generic multirate coupling (`crates/peri_cfd/src/multirate.rs`) for
 (1) `50 s` porous-slab heating (`φ = 0.14`, `T_s0 = 300 K`, `T_in = 600 K`,
 characteristic BCs, Darcy–Forchheimer drag, `WakaoKaguei` LTNE with
 `PointImplicitLtnePlugin`, `peri_thermal` conduction, and generic point gas
-mass/energy release), (2) 2-D (`24×6×1`) and 3-D (`16×6×6`, `16×4×4` in the table) deforming
+mass/energy release), (2) 2-D (`24×6×1`) and 3-D (`16×6×6`) deforming
 thermo-mechanical porous skeletons (`peri_state` + `peri_thermal` with live
 `∂ε/∂t ≠ 0` and `-p ∂ε/∂t` compaction work), and (3) 1/2/4-rank MPI
 (`--features mpi-routing`) adaptive multirate invariance (`1×1×1`, `2×1×1`,
 `2×2×1` with misaligned SOIL/CFD x-cuts). Sweeps ran in `--release` mode on
-**`Elizabeths-Mac-Mini`** / **`Elizabeths-Mac-Mini-2`** (`aarch64-apple-darwin`):
+x86_64 Linux on 2026-12-26:
 
 | Benchmark | Evidence tier | Measured result | Pass band | Status |
 |---|---|---|---|---|
-| [`bench_multirate_long_duration`](bench_multirate_long_duration/README.md) | Short-window RK3 equivalence + halving convergence + 50 s global conservation + 2-D/3-D deforming (`deps_dt != 0`) + 1/2/4-rank MPI invariance | 1-D `50 s` adaptive (`117` exch, `2.23 s` wall, **`367.1×`** proj. speed-up): mass `3.79e-6`, coupled E `3.19e-6`, solid E `3.70e-16`; 2-D/3-D deforming (`live ∂ε/∂t ≠ 0`): `u_x = 2.87 / 5.91 mm`, `peak |∂ε/∂t| = 0.80 / 1.80 s⁻¹`, mass `3.40e-6 / 5.50e-6`, coupled E `1.32e-6 / 1.05e-6`, solid E `5.50e-17 / 3.48e-16`, monotone 2-D halving; 1/2/4-rank MPI (`49` exch, exact `Δt_exch` match): `max |ΔT_s| = 9.65e-8 K`, `max |ΔT_g| = 8.04e-8 K`, `ddp = 1.09e-11`, `y`-spread `5.21e-9 K`, mass `≤ 2.88e-9`, coupled E `≤ 9.70e-10` | Short `≤ 2% / 0.5% / 1%`; order `≥ 0.85`; `t_end ≥ 40 s`; deforming `u_x ≥ 1 mm`, `|∂ε/∂t| ≥ 1e-3`, coupled E `≤ 1e-3`; MPI `|ΔT| ≤ 1e-6 K`, `ddp ≤ 1e-7`, `y`-spread `≤ 1e-5 K`, mass `≤ 1e-4`, solid E `≤ 1e-12` | **PASS** again since 2026-12-26; the values are from 2026-12-07 |
+| [`bench_multirate_long_duration`](bench_multirate_long_duration/README.md) | Short-window RK3 equivalence + halving convergence + 50 s global conservation + 2-D/3-D deforming (`deps_dt != 0`) + 1/2/4-rank MPI invariance | 1-D `50 s` adaptive (`117` exch, `14.7 s` wall, **`147×`** proj. speed-up, other jobs running): mass `3.02e-11`, coupled E `2.03e-11`, solid E `1.36e-15`; 2-D/3-D deforming (`live ∂ε/∂t ≠ 0`): `u_x = 5.94 / 5.77 mm`, `peak |∂ε/∂t| = 3.19 / 1.66 s⁻¹`, mass `2.82e-11 / 3.20e-10`, coupled E `2.24e-7 / 2.93e-7`, solid E `1.59e-15` / below `1e-16`, monotone 2-D halving; 1/2/4-rank MPI (`49` exch, exact `Δt_exch` match): `ΔT_s`, `ΔT_g` below `1e-9 K`, `ddp = 4.19e-13`, `y`-spread `9.55e-12 K`, mass `≤ 2.82e-12`, coupled E `≤ 1.37e-12` | Short `≤ 2% / 0.5% / 1%`; order `≥ 0.85`; `t_end ≥ 40 s`; deforming `u_x ≥ 1 mm`, `|∂ε/∂t| ≥ 1e-3`, coupled E `≤ 1e-3`; MPI `|ΔT| ≤ 1e-6 K`, `ddp ≤ 1e-7`, `y`-spread `≤ 1e-5 K`, mass `≤ 1e-4`, solid E `≤ 1e-12` | **PASS** |
 
 ![Generic 50 s multirate porous-slab heating](bench_multirate_long_duration/plots/long_duration_heating_50s.png)
 
@@ -220,16 +220,11 @@ thermo-mechanical porous skeletons (`peri_state` + `peri_thermal` with live
 
 ![1/2/4-rank MPI adaptive multirate invariance](bench_multirate_long_duration/plots/mpi_multirate_invariance.png)
 
-**The table, the plots and the paragraph below describe the run of 2026-12-07**, whose 2-D
-solids had 3-D neighbourhoods and whose 3-D and halving cases used solids that were too narrow.
-The benchmark passes again since 2026-12-26; the current values are in
-[`VERIFICATION.md`](VERIFICATION.md).
-
 **Honest read:** validates multirate coupling fidelity against fully
 time-accurate explicit RK3 on a short window, verifies global mass/energy
 conservation over a `50 s` heating transient, demonstrates live `∂ε/∂t ≠ 0`
 compaction-work closure on 2-D and 3-D `peri_state` + `peri_thermal` skeletons,
-and proves 1/2/4-rank MPI adaptive multirate invariance to `O(10⁻⁸ K)`. See
+and proves 1/2/4-rank MPI adaptive multirate invariance to below `1e-9 K`. See
 [`VERIFICATION.md`](VERIFICATION.md) for the full convergence, deforming, and
 MPI ledger.
 
