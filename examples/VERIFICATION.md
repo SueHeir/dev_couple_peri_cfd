@@ -12,6 +12,45 @@ All Rung F1 sweeps below were executed in `--release` mode on
 **`Elizabeths-Mac-Mini`** (`arm64-apple-darwin`) and verified with the
 corresponding `sweep.py` scripts.
 
+## Status on the current dependencies (2026-12-26)
+
+soil `f3809d9`, dev_soil_peri `e5019b0`, dev_field_efvm `ddccf51b`; grass and field
+unchanged. Measured on x86_64 Linux, `--release`, with unchanged gates and settings.
+
+**Moving the dependencies changed no gated number.** Every benchmark in the first two
+rows was run with the old and the new versions on one machine, and the outputs agree
+digit for digit, wall-clock columns aside. The failures below exist with the old
+versions too. They come from three commits to `crates/peri_cfd/src/quasi_steady.rs`
+on 2026-12-11.
+
+| Benchmark or test | Status | Note |
+|---|---|---|
+| All F1 sweeps; F2 Darcy–Forchheimer, momentum, static load, stiff drag; F3 equilibration, throughflow slab, Schumann | **PASS** | Committed tables kept: differences from them are solver-tolerance or round-off level |
+| `bench_f2_quasi_steady_advance` | **PASS** | Data replaced; it needs more substeps than before |
+| `bench_f2_mpi_coupling`, `bench_f3_mpi_ltne` (serial, 1/2/4 ranks) | **PASS** | New versions only. `bench_f2_mpi_coupling --scaling` was not re-measured |
+| `bench_multirate_long_duration` | **FAIL** | Stops at the first exchange of the halving study; see its section |
+| `cargo test -p peri_cfd` (serial) | **PASS** | `297` passed, `0` failed |
+| Six MPI test files, below | **FAIL** | The quasi-steady solve they start from is not accepted as converged |
+
+`f7267f4` and `035b40d` multiply the residual by the solid timestep instead of the
+acoustic one (450 to 785,000 times larger here) and always enforce the absolute
+tolerance. `4984766` enforces the relative tolerance too. The serial tests were given
+looser tolerances in the same commits; these files and the multirate benchmark were
+not. No tolerance is changed here. Values are for one rank.
+
+| Test (`--features mpi-routing`, 1/2/4 ranks) | Fails since | Final residual | Tolerance (absolute, relative) | Reading |
+|---|---|---|---|---|
+| `f2_mpi_quasi_steady_advance` | `f7267f4` | `3.49e-6` | `1e-7`, `1e-5` | Still converging at the cap of `2,000` substeps |
+| `f2_mpi_darcy_diff_precond_and_cell_drag` | `035b40d` | `3.09e-10` | `1e-10`, `1e-7` | At round-off: the state changes by `4e-17` per substep |
+| `f3_mpi_point_implicit_ltne` | `035b40d` | `5.41e-12` | `1e-12`, `1e-12` | At round-off (`1e-16`) |
+| `f3_mpi_real_gas_ltne_sliver` | `035b40d` | `2.30e-12` | `1e-12`, `1e-12` | At round-off (`8e-16`) |
+| `multirate_mpi_tests` | `4984766` | `2.14e-11`, ratio `4.5e-5` | `1e-9`, `1e-7` | At round-off (`2e-16`); the warm start leaves no room for the relative test |
+| `f3_mpi_weiss_smith_flux_and_ltne_dt_diff` | `035b40d` | `4.54e-2` | `2.5e-5`, `2.5e-4` | Stalls; the one-rank solve does not reach the tolerance in `12,000` substeps |
+
+`weiss_smith_flux_and_ltne_dt_diff_tests` passes in the serial build and fails when
+built with `mpi-routing` (`p_out = 3000 Pa`, final residual `0.130` against `0.1`).
+That failure is older than the three commits; its origin was not traced.
+
 ## Summary ledger (Rung F1)
 
 | Benchmark | Evidence tier | Measured result | Pass band | Status |
@@ -286,7 +325,7 @@ deferred in `cfd_boundary`.
 ## Rung F2 Addendum — Quasi-Steady & Dual-Time Sub-Cycled Porous-Flow Advance (`10^4×` Timestep-Ratio Sweep)
 
 [`bench_f2_quasi_steady_advance`](bench_f2_quasi_steady_advance/README.md) (run
-in `--release` mode on **`Elizabeths-Mac-Mini-2`**, `arm64-apple-darwin`)
+in `--release` mode on x86_64 Linux, 2026-12-26)
 verifies and validates the allocation-free SoA quasi-steady and Jameson (1991)
 dual-time porous-flow advance driver (`crates/peri_cfd/src/quasi_steady.rs`,
 with Melson–Sanetrik–Atkins point-implicit diagonal scaling) across a `10^4×`
@@ -294,7 +333,7 @@ macroscopic-to-acoustic timestep-ratio sweep (`Δt_solid / Δt_acoustic ∈ [1, 
 
 | Benchmark | Evidence tier | Measured result | Pass band | Status |
 |---|---|---|---|---|
-| [`bench_f2_quasi_steady_advance`](bench_f2_quasi_steady_advance/README.md) | Analytical (1-D compressible DF + steady LTNE BVP + DF relaxation ODE) + explicit RK3 reference + neg. control | DF `QuasiSteady` (`1× – 9,993×`): `Δp` err `0.551%`, vs RK3 `4.191e-6`, prof L2 `8.842e-8`, load `0.99986`, warm `25` vs cold `23,225` substeps (`929×`); DF `DualTime BDF2` (`100× – 10,009×`): `Δp` err `0.554% – 0.561%`, vs RK3 `8.857e-6 – 2.341e-4`; DF grid conv `@10^4×`: `1.276% → 0.551% → 0.248%`; neg. ctrl (`max = 5`): `converged = false`, err `99.98%`; LTNE (`100× – 10^4×`, `N_x = 64`): `L2(T_g, T_s) = (1.023e-3, 3.756e-4)`, vs RK3 `(2.286e-4, 2.715e-4)`, flux `1.133e-3`, `15.0` substeps/macro step; Dual-time transient: BDF1 order `0.978`, BDF2 order `2.016`, finest err vs RK3 `9.538e-4` | DF analytic `≤ 2.0%`, vs RK3 `≤ 1e-3`, load `1 ± 0.02`, monotonic grid conv (`≤ 1%` finest); neg. ctrl unconverged (`≥ 10%`); LTNE analytic `≤ 1.5e-2`, vs RK3 `≤ 2e-3`, flux `≤ 2e-2`; BDF1 `≥ 0.90`, BDF2 `≥ 1.80`, finest `≤ 2e-3` | **PASS** |
+| [`bench_f2_quasi_steady_advance`](bench_f2_quasi_steady_advance/README.md) | Analytical (1-D compressible DF + steady LTNE BVP + DF relaxation ODE) + explicit RK3 reference + neg. control | DF `QuasiSteady` (`1× – 9,935×`): `Δp` err `0.549%`, vs RK3 `≤ 4.238e-7`, prof L2 `≤ 1.674e-8`, load `0.99986`, warm `25` vs cold `4,350 – 4,575` substeps; DF `DualTime BDF2` (`100× – 10,009×`): `Δp` err `0.552% – 0.561%`, vs RK3 `8.067e-6 – 2.296e-4`; DF grid conv `@10^4×`: `1.276% → 0.549% → 0.248%`; neg. ctrl (`max = 5`): `converged = false`, err `92.05%`; LTNE (`100× – 10^4×`, `N_x = 64`): `L2(T_g, T_s) ≤ (9.962e-4, 3.671e-4)`, vs RK3 `≤ (1.462e-4, 2.297e-4)`, flux `≤ 6.014e-4`, `30.7 / 218 / 543` substeps/macro step; Dual-time transient: BDF1 order `0.978`, BDF2 order `2.016`, finest err vs RK3 `9.538e-4` | DF analytic `≤ 2.0%`, vs RK3 `≤ 1e-3`, load `1 ± 0.02`, monotonic grid conv (`≤ 1%` finest); neg. ctrl unconverged (`≥ 10%`); LTNE analytic `≤ 1.5e-2`, vs RK3 `≤ 2e-3`, flux `≤ 2e-2`; BDF1 `≥ 0.90`, BDF2 `≥ 1.80`, finest `≤ 2e-3` | **PASS** |
 
 - **Companion integration suite** (`crates/peri_cfd/tests/quasi_steady_advance_tests.rs`, 5 tests passing): verifies zero-allocation SoA buffer reuse (`prev_*`, `u_n_*`, `u_nm1_*` capacities and pointer stability across repeated macroscopic steps), exact physical clock synchronization (`SolverState.time += dt_solid`), zero spurious `deps_dt`, warm-start acceleration, stiff dual-time stability at `Δt_solid < Δt_acoustic`, steady fixed-point mass-source conservation (`|Σ V rhs_ρ| / ṁ_src < 1e-4`), and truncated-substep negative control.
 
@@ -306,10 +345,10 @@ macroscopic-to-acoustic timestep-ratio sweep (`Δt_solid / Δt_acoustic ∈ [1, 
 
 **Honest read:** Closes the acoustic-vs-solid timescale gap for coupled porous
 flows over fixed-solid macroscopic timesteps (`Δt_solid ≫ Δt_acoustic`),
-cutting warm-started CFD work from `O(10⁴)` explicit acoustic steps to `15–25`
-pseudo-steps per macroscopic step with `O(10⁻⁶–10⁻⁴)` fidelity against explicit
-RK3. Limitations: quantitative gates are 1-D stationary-solid or uniform
-transient; cold-start low-Mach relaxation still uses explicit RK3 pseudo-time
+cutting warm-started CFD work from `O(10⁴)` explicit acoustic steps to `25`
+pseudo-steps per macroscopic step for Darcy–Forchheimer flow, and to `31–543` with
+heat exchange, with `O(10⁻⁷–10⁻⁴)` fidelity against explicit RK3. Limitations:
+quantitative gates are 1-D stationary-solid or uniform transient; cold-start low-Mach relaxation still uses explicit RK3 pseudo-time
 marching (without low-Mach preconditioning or multigrid acceleration).
 
 ---
@@ -361,15 +400,25 @@ explicit RK3 equivalence, exchange-interval halving convergence, `50 s`
 long-duration heating, global mass/energy conservation, wall-clock speed-up,
 2-D & 3-D deforming thermo-mechanical porous skeletons (`peri_state` +
 `peri_thermal` with live `∂ε/∂t ≠ 0` and `-p ∂ε/∂t` compaction work), and
-1/2/4-rank MPI (`--features mpi-routing`) adaptive multirate invariance:
+1/2/4-rank MPI (`--features mpi-routing`) adaptive multirate invariance.
+
+**The benchmark fails at present.** The serial run stops at the first exchange of the
+halving study (`Δt_exch = 2 s`): `8,000` substeps end at a residual of `1.75e-10`,
+`1.3e-2` of its starting value, against a relative tolerance of `1e-6`. The state then
+changes by `1.5e-16` per substep, so more substeps cannot help. Gate 7 stops at its first
+exchange on 1, 2 and 4 ranks. Since `f7267f4` the 2-D deforming case failed; since
+`4984766` the 1-D case fails too. The part of Gate 1 that still runs agrees with the
+values below, at `1,120` and `2,060` substeps instead of `500` and `740`. Gates 2 to 7
+are **not re-measured**, and Gate 6 is also expected to move because its solid now
+conducts with partial-volume weights.
 
 | Benchmark | Evidence tier | Measured result | Pass band | Status |
 |---|---|---|---|---|
-| [`bench_multirate_long_duration`](bench_multirate_long_duration/README.md) | 7-gate suite: RK3 equivalence + halving + 50 s conservation + speed-up + 2-D/3-D deforming (`deps_dt != 0`) + 1/2/4-rank MPI invariance | Short (`0.05 s`, vs 10k RK3): `ΔT_s` L2 `8.971e-4`, `T_g` L2 `3.316e-4`, `Δp` err `7.211e-5` (`9.84×`/`15.80×`); halving (`10 s`): monotone, order `1.384`, adaptive `T_s` L2 `2.912e-5`, neg. ctrl `61.8%`; `50 s` adaptive (`117` exch, `2.230 s` wall vs `818.8 s` proj. RK3, **`367.1×`**): mass `3.790e-6`, solid E `3.696e-16`, coupled E `3.188e-6`; Gate 6 2-D (`24×6×1`, `1.2 s`): `u_x = 2.871 mm`, `peak |∂ε/∂t| = 0.799 s⁻¹`, `peak |W_comp| = 0.779 W`, `T_s = 398.53 K`, mass `3.40e-6`, solid E `5.50e-17`, coupled E `1.32e-6` (neg. ctrl `0.0`); Gate 6 3-D (`16×4×4`, `0.6 s`): `u_x = 5.910 mm`, `peak |∂ε/∂t| = 1.803 s⁻¹`, `T_s = 355.01 K`, mass `5.50e-6`, solid E `3.48e-16`, coupled E `1.05e-6`; 2-D halving monotone (`u_x`: `4.60e-3 → 1.81e-3 → 1.03e-3`, `ΔT_s`: `3.89e-2 → 1.63e-2 → 5.35e-3`); Gate 7 1/2/4-rank MPI (`24×8×1`, `5 s`, `49` exch, exact `Δt_exch`): `np=2` `ΔT_s = 4.28e-8 K`, `ΔT_g = 2.80e-8 K`, `ddp = 4.61e-12`; `np=4` `ΔT_s = 9.65e-8 K`, `ΔT_g = 8.04e-8 K`, `ddp = 1.09e-11`, `y`-spread `5.21e-9 K`, mass `≤ 2.88e-9`, solid E `≤ 9.62e-17`, coupled E `≤ 9.70e-10` | Short `≤ 2%/0.5%/1%`; order `≥ 0.85`; `t_end ≥ 40 s`; deforming `u_x ≥ 1 mm`, `|∂ε/∂t| ≥ 1e-3`, coupled E `≤ 1e-3`; MPI `|ΔT| ≤ 1e-6 K`, `ddp ≤ 1e-7`, `y`-spread `≤ 1e-5 K`, mass `≤ 1e-4`, solid E `≤ 1e-12` | **PASS** |
+| [`bench_multirate_long_duration`](bench_multirate_long_duration/README.md) | 7-gate suite: RK3 equivalence + halving + 50 s conservation + speed-up + 2-D/3-D deforming (`deps_dt != 0`) + 1/2/4-rank MPI invariance | Short (`0.05 s`, vs 10k RK3): `ΔT_s` L2 `8.971e-4`, `T_g` L2 `3.316e-4`, `Δp` err `7.211e-5` (`9.84×`/`15.80×`); halving (`10 s`): monotone, order `1.384`, adaptive `T_s` L2 `2.912e-5`, neg. ctrl `61.8%`; `50 s` adaptive (`117` exch, `2.230 s` wall vs `818.8 s` proj. RK3, **`367.1×`**): mass `3.790e-6`, solid E `3.696e-16`, coupled E `3.188e-6`; Gate 6 2-D (`24×6×1`, `1.2 s`): `u_x = 2.871 mm`, `peak |∂ε/∂t| = 0.799 s⁻¹`, `peak |W_comp| = 0.779 W`, `T_s = 398.53 K`, mass `3.40e-6`, solid E `5.50e-17`, coupled E `1.32e-6` (neg. ctrl `0.0`); Gate 6 3-D (`16×4×4`, `0.6 s`): `u_x = 5.910 mm`, `peak |∂ε/∂t| = 1.803 s⁻¹`, `T_s = 355.01 K`, mass `5.50e-6`, solid E `3.48e-16`, coupled E `1.05e-6`; 2-D halving monotone (`u_x`: `4.60e-3 → 1.81e-3 → 1.03e-3`, `ΔT_s`: `3.89e-2 → 1.63e-2 → 5.35e-3`); Gate 7 1/2/4-rank MPI (`24×8×1`, `5 s`, `49` exch, exact `Δt_exch`): `np=2` `ΔT_s = 4.28e-8 K`, `ΔT_g = 2.80e-8 K`, `ddp = 4.61e-12`; `np=4` `ΔT_s = 9.65e-8 K`, `ΔT_g = 8.04e-8 K`, `ddp = 1.09e-11`, `y`-spread `5.21e-9 K`, mass `≤ 2.88e-9`, solid E `≤ 9.62e-17`, coupled E `≤ 9.70e-10` | Short `≤ 2%/0.5%/1%`; order `≥ 0.85`; `t_end ≥ 40 s`; deforming `u_x ≥ 1 mm`, `|∂ε/∂t| ≥ 1e-3`, coupled E `≤ 1e-3`; MPI `|ΔT| ≤ 1e-6 K`, `ddp ≤ 1e-7`, `y`-spread `≤ 1e-5 K`, mass `≤ 1e-4`, solid E `≤ 1e-12` | **FAIL** since 2026-12-11; the values are from 2026-12-08 |
 
 - **Companion integration suites:**
   - `crates/peri_cfd/tests/multirate_tests.rs` (9 tests passing): adaptive controller math, allocation-free SoA snapshots, algebraic conservation tracker, `relax_initial_gas_equilibrium` + `seed_cfd_state`, macro-step `PorosityRateTracker` locking, and 2-D & 3-D deforming thermo-mechanical (`peri_state` + `peri_thermal`, live `∂ε/∂t ≠ 0`) multirate runs.
-  - `crates/peri_cfd/tests/multirate_mpi_tests.rs` (passing at `np = 1, 2, 4` under `--features mpi-routing`): 2-D adaptive multirate slab with misaligned SOIL/CFD x-cuts and all four exchange channels (including `PeriPointMassSource` MPI routing) matching the serial oracle across `1×1×1`, `2×1×1`, and `2×2×1`.
+  - `crates/peri_cfd/tests/multirate_mpi_tests.rs` (**fails** at `np = 1, 2, 4` under `--features mpi-routing`, see the status section): 2-D adaptive multirate slab with misaligned SOIL/CFD x-cuts and all four exchange channels (including `PeriPointMassSource` MPI routing) matching the serial oracle across `1×1×1`, `2×1×1`, and `2×2×1`.
 
 ![Multirate exchange-interval halving convergence](bench_multirate_long_duration/plots/exchange_interval_convergence.png)
 
@@ -467,8 +516,8 @@ cell-local LTNE Jacobian.
 | Check (`cargo test`, `mini-2` unless noted) | Measured result | Status |
 |---|---|---|
 | `main` @ `874377f`, `cargo test --workspace` (debug) | `242` passed, `0` failed (`mini-2`); `242` passed, `0` failed (Linux x86_64, `elizabeth-hpc` qsub) | **PASS** |
-| `main`, serial `weiss_smith_flux_and_ltne_dt_diff_tests` | 4/4 ok (`mini-1` debug, `mini-2` release and debug) | **PASS** |
-| `main`, `f3_mpi_weiss_smith_flux_and_ltne_dt_diff` `mpirun -np 1/2/4` (debug, as in CI) | ok at every `np` on `mini-2` and on `mini-1` | **PASS** |
+| `main`, serial `weiss_smith_flux_and_ltne_dt_diff_tests` | 4/4 ok (`mini-1` debug, `mini-2` release and debug) | PASS then; now passes only without `mpi-routing` |
+| `main`, `f3_mpi_weiss_smith_flux_and_ltne_dt_diff` `mpirun -np 1/2/4` (debug, as in CI) | ok at every `np` on `mini-2` and on `mini-1` | PASS then; now **FAIL** |
 | `main` + `git revert 7a4396c` only, serial | `p_out = 3000`: not converged at 12000, `final_residual_l2 = 1.959e-4`, `residual_ratio = 2.265e-3` (the reported failure, reproduced exactly) | FAIL (expected) |
 | `main` + `git revert 7a4396c` only, MPI `np = 1` | not converged at 12000, `residual_ratio = 1.745e-3` (reported range `1.7e-3–2.3e-3`) | FAIL (expected) |
 
@@ -584,6 +633,9 @@ allocation-free end to end. That code is in `grass` and is not changed here.
 
 ## Convergence Criterion — Opt-In Physical Steadiness for the Quasi-Steady Driver (`QuasiSteadyPhysicalConvergence`)
 
+**Counts below are not current.** They were taken on 2026-12-09, before the residual
+was rescaled (see the status section), and the ladder audit was not repeated.
+
 **What changed.** By default `QuasiSteady` mode stops when the normalised L2
 residual and the per-step state change meet their tolerances. A slow
 reservoir-filling mode can meet that test far from steady state, and on a cold
@@ -613,7 +665,7 @@ transient. Every report now also records:
 | `crates/peri_cfd/tests/qs_physical_convergence_tests.rs`: cold start from rest, 1-D DF channel (`N_x = 40`, inlet plenum + slab), loose residual tolerances (`rel 0.2`) | Regression (`mini-2`, `--release`) | Residual test alone stops at `275` substeps. At that point the face-flux mismatch is `14.0%` and the slab `Δp = 3573 Pa` against the compressible DF integral's `3214 Pa` (`+11%`), so this is **false convergence**. With the criterion: `403` refusals, stop at `10,350`, mismatch `8.1e-4`, `Δp = 2634` against `2601 Pa` (`1.3%`). The warm step 2 converges faster | mismatch `≤ 1e-3`; DF `≤ 2%` | **PASS** |
 | Same file: gas at rest, no inflow | Regression | `Δp`-change check alone converges at `50` substeps (`Δp/p = 1.1e-15`). Adding the first-step guard refuses all `400` substeps (`17` refusals), and step 2 then converges | refuse on step 1; accept on step 2 | **PASS** |
 | Same file: disabled criterion and headroom | Regression | `disabled()` gives the same `substeps` and the same `final_residual_l2` / `final_state_change_l2` bits as no resource. A cap `1.25×` the converged count sets `headroom_exceeded` | bit-identical | **PASS** |
-| `f2_mpi_quasi_steady_advance` with `QS_PHYSICAL=1`, `mpirun -np 1/2/4` (`mini-2`) | Decomposition invariance | Every rank exits on the same substep as the serial oracle with the criterion active. `quasi_steady_ws` `1300` (`0` refusals). `quasi_steady_ws_aa`: residual test at `900`, `4` refusals, exit `1000` at every `np`. Final mismatch `4.8e-6` (serial) and `4.5e-6`/`4.6e-6` (`np = 2/4`). The existing state-vs-oracle checks pass. `QS_PHYSICAL=0` runs are unchanged | identical exit step; existing state band | **PASS** |
+| `f2_mpi_quasi_steady_advance` with `QS_PHYSICAL=1`, `mpirun -np 1/2/4` (`mini-2`) | Decomposition invariance | Every rank exits on the same substep as the serial oracle with the criterion active. `quasi_steady_ws` `1300` (`0` refusals). `quasi_steady_ws_aa`: residual test at `900`, `4` refusals, exit `1000` at every `np`. Final mismatch `4.8e-6` (serial) and `4.5e-6`/`4.6e-6` (`np = 2/4`). The existing state-vs-oracle checks pass. `QS_PHYSICAL=0` runs are unchanged | identical exit step; existing state band | PASS then; now **FAIL** without the variable, not re-run with it |
 | Full `cargo test --release -p peri_cfd -- --test-threads=1` (`mini-1`) | Regression | `245` passed, `0` failed | all pass | **PASS** |
 
 **Ladder audit: which rows had passed only through false convergence.** Every
@@ -627,7 +679,7 @@ criterion. Bands are unchanged. The audit logs are committed under
 | `bench_f2_quasi_steady_advance` Gate 1a/1c (`QuasiSteady`) | 5 ratios + 3 grids | The residual test stopped one check (`25` substeps) early on each cold and warm step: cold `2,800 → 2,825`, vs RK3 `1.36e-4 → 8.82e-5` | PASS both; **no** false-convergence pass |
 | `bench_f2_quasi_steady_advance` Gate 2 LTNE (`QuasiSteady`) | `100×/1000×/10^4×` | On every warm macro step the residual test stopped while the flux mismatch was `> 1e-3` (`≈ 3` refusals per step; mean substeps `10.2 → ≈ 46`). The solid-steady march absorbs this: `L2(T_g) 9.951e-4 → 9.960e-4` | PASS both; **no** false-convergence pass. The "10.2 substeps/step" figure is residual-only |
 | `bench_f2_quasi_steady_advance` Gates 1b, 1d, 3 | `DualTime` / negative control | Criterion not applicable / still unconverged | PASS both |
-| `bench_multirate_long_duration` initial `QuasiSteady` gas relax (Gate 6 serial, Gate 7 `np = 1/2/4`) | 7 + 7 relaxes | `0` refusals; the residual stop is the physical stop (mismatch `≤ 2.5e-5`) | all 7 gates PASS |
+| `bench_multirate_long_duration` initial `QuasiSteady` gas relax (Gate 6 serial, Gate 7 `np = 1/2/4`) | 7 + 7 relaxes | `0` refusals; the residual stop is the physical stop (mismatch `≤ 2.5e-5`) | all 7 gates PASS then; now **FAIL** |
 | `weiss_smith_flux_and_ltne_dt_diff_tests` step-1 `p_out = 1/3/10 kPa` | 3 | `DualTime BDF2`, so the criterion does not apply. `2000/2500/1500` of `12000` substeps, no headroom flag | PASS |
 
 **Where this is weak.** None of the ladders on `main` contains the

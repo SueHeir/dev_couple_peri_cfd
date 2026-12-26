@@ -1,5 +1,14 @@
 # `bench_multirate_long_duration` — Generic Multirate Long-Duration Porous-Slab Heating
 
+> **Status: FAIL (2026-12-26).** The run stops at the first exchange of the halving study
+> because the quasi-steady gas solve is not accepted as converged. The state no longer
+> changes (`1.5e-16` per substep), but the residual stays at `1.3e-2` of its starting
+> value and the tolerance is `1e-6`. `f7267f4`, `035b40d` and `4984766` changed how that
+> residual is scaled and tested; this benchmark kept its tolerances. It fails with the
+> previous dependency versions too. `results.csv`, `results_mpi.csv`, `audit/` and the
+> plots are from 2026-12-08 and 2026-12-09, when all seven gates passed, and are not
+> current. Details are in [`VERIFICATION.md`](../VERIFICATION.md).
+
 Verification and validation benchmark for the generic multirate coupling
 schedule (`crates/peri_cfd/src/multirate.rs`), which alternates warm-started
 low-Mach Weiss–Smith preconditioned CFD quasi-steady / dual-time (`DualTime`
