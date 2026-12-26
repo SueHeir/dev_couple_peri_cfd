@@ -114,7 +114,7 @@ Legacy: `mini-1`, 151 s. Physical: `mini-2`, 281 s. Both use `--release`. The
 
 | Row | Residual-only stop vs physical stop | Gate values, legacy → physical | Verdict |
 |---|---|---|---|
-| Gate 1a: 1-D Darcy–Forchheimer `10^4×` ratio sweep (`QuasiSteady` + Weiss–Smith) | Compressible DF integral + explicit RK3 (`N_x = 80`) | `Δp` err vs analytic `0.549%`; vs RK3 `4.238e-7`; profile L2 `1.674e-8`; load `0.99986`; cold `4,350 – 4,575` / warm `25` substeps across `1.0× – 9,934.6×` | analytic `≤ 2.0%`; vs RK3 `≤ 1e-3`; prof L2 `≤ 1e-3`; load `1 ± 0.02`; warm `< 0.25 × cold` | **PASS** |
+| Gate 1a `QuasiSteady`, `1×–10^4×` (5 rows) | The residual test stopped one check (25 substeps) before the face-flux balance held, on both the cold and the warm step (`2` refusals per row). Cold `2,800 → 2,825`, warm `25 → 50` | analytic `5.500e-3 → 5.499e-3`, vs RK3 `1.360e-4 → 8.820e-5`, profile L2 `2.393e-6 → 1.543e-6`, load `0.99986` | PASS both. **Not** false convergence: the gates pass by a wide margin either way |
 | Gate 1b `DualTime BDF2` (3 rows) | Criterion not applied (`DualTime`) | identical | PASS both |
 | Gate 1c grid ladder `N_x = 40/80/160` | `2/2/1` refusals, stop one check later | `1.276e-2 → 5.500e-3 → 2.480e-3` vs `1.276e-2 → 5.499e-3 → 2.480e-3` | PASS both. Not false convergence |
 | Gate 1d negative control (`max_substeps = 5`) | Unconverged under both | err `92.05%` both | PASS both (still unconverged) |

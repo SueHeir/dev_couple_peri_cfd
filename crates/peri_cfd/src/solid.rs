@@ -343,7 +343,7 @@ fn min_image_diff(xi: [f64; 3], xj: [f64; 3], pflags: [bool; 3], box_size: [f64;
     d
 }
 
-/// Quadrature rule of the families [`init_state_families_serial`] builds, which conduction must share.
+/// Quadrature rule for conduction; [`init_state_families_serial`] always builds 3-D families, even when `dim` is 2.
 fn family_quadrature(cfg: &StateConfig) -> FamilyQuadrature {
     FamilyQuadrature {
         partial_volume: cfg.partial_volume,

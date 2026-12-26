@@ -49,6 +49,10 @@ not. No tolerance is changed here. Values are for one rank.
 | `multirate_mpi_tests` | `4984766` | `2.14e-11`, ratio `4.5e-5` | `1e-9`, `1e-7` | At round-off (`2e-16`); the warm start leaves no room for the relative test |
 | `f3_mpi_weiss_smith_flux_and_ltne_dt_diff` | `035b40d` | `4.54e-2` | `2.5e-5`, `2.5e-4` | Stalls; the one-rank solve does not reach the tolerance in `12,000` substeps |
 
+With a round-off floor added to the stopping rule in a trial build, `f2_mpi_quasi_steady_advance`
+still fails on 2 ranks and `f3_mpi_real_gas_ltne_sliver` on 4 ranks (`1.119e-10` against `1e-10`).
+`bench_multirate_long_duration` has a second cause in 3-D: its residual wanders above `7e-8`.
+
 `weiss_smith_flux_and_ltne_dt_diff_tests` passes in the serial build and fails when
 built with `mpi-routing` (`p_out = 3000 Pa`, final residual `0.130` against `0.1`).
 That failure is older than the three commits; its origin was not traced.
