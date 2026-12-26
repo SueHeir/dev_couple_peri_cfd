@@ -20,7 +20,7 @@ use grass_scheduler::prelude::*;
 use grass_scheduler::{Res, ResMut};
 use peri_atom::{FamilyQuadrature, PeriAtom, PeriMaterial, PeriMaterialTable};
 use peri_state::{
-    cell_spacing, directional_moment_matrix, probe_reference_family, solve_directional_weights,
+    directional_moment_matrix, probe_reference_family, solve_directional_weights,
     state_based_force, state_dilatation, PeriStateAtom, RefBond, StateConfig, StateWorkspace,
     SurfaceCorrection, WeightedVolumeMode, BOND_INTACT,
 };
@@ -343,7 +343,7 @@ fn min_image_diff(xi: [f64; 3], xj: [f64; 3], pflags: [bool; 3], box_size: [f64;
     d
 }
 
-/// Quadrature rule for conduction; [`init_state_families_serial`] always builds 3-D families, even when `dim` is 2.
+/// Quadrature rule of the families [`init_state_families_serial`] builds, reused by conduction.
 fn family_quadrature(cfg: &StateConfig) -> FamilyQuadrature {
     FamilyQuadrature {
         partial_volume: cfg.partial_volume,
@@ -380,12 +380,11 @@ pub fn init_state_families_serial(
     let mut m_max = 0.0f64;
     let mut scratch: Vec<RefBond> = Vec::with_capacity(512);
 
-    // Precompute cell spacings.
-    let dx_all: Vec<f64> = (0..n).map(|i| cell_spacing(pd.volume[i])).collect();
-
     // Spatial hash grid for O(N) family discovery instead of O(N²).
-    let max_dx = dx_all.iter().copied().fold(0.0f64, f64::max);
-    let max_search = cfg.partial_volume.search_radius(delta, max_dx);
+    let max_volume = pd.volume.iter().take(n).copied().fold(0.0f64, f64::max);
+    let max_search = cfg
+        .partial_volume
+        .search_radius_for_volume(delta, max_volume, cfg.dim);
     let cell_w = max_search.max(1e-12);
     let nbx = ((box_size[0] / cell_w).floor() as usize).max(1);
     let nby = ((box_size[1] / cell_w).floor() as usize).max(1);
@@ -408,7 +407,9 @@ pub fn init_state_families_serial(
     }
 
     for i in 0..n {
-        let search = cfg.partial_volume.search_radius(delta, dx_all[i]);
+        let search = cfg
+            .partial_volume
+            .search_radius_for_volume(delta, pd.volume[i], cfg.dim);
         let search2 = search * search;
         bond_store.bonds[i].clear();
         scratch.clear();
@@ -463,7 +464,9 @@ pub fn init_state_families_serial(
                             r0,
                         });
                         let vj = pd.volume[j];
-                        let frac = cfg.partial_volume.fraction(r0, delta, dx_all[j]);
+                        let frac = cfg
+                            .partial_volume
+                            .fraction_for_volume(r0, delta, vj, cfg.dim);
                         if frac > 0.0 {
                             scratch.push(RefBond {
                                 xi: d,
@@ -697,6 +700,9 @@ pub fn build_state_peri_subapp(
 ///   should be the effective bulk volumetric heat capacity `φ_0 ρ_s c_s`
 ///   [J/(m³_bulk·K)], so `Σ_i (φ_0 ρ_s c_s) V_bulk T_i = Σ_i (ρ_s c_s) V_solid T_i`
 ///   closes discrete solid energy conservation to machine round-off.
+///
+/// # Panics
+/// If `spec.state_cfg.dim` and `thermal_cfg.dim` differ.
 #[allow(clippy::unnecessary_cast)]
 pub fn build_thermo_mechanical_peri_subapp(
     points: &[PeriPoint],
@@ -704,6 +710,11 @@ pub fn build_thermo_mechanical_peri_subapp(
     clamp: ClampCollar,
     mut thermal_cfg: ThermalConfig,
 ) -> App {
+    assert_eq!(
+        spec.state_cfg.dim,
+        thermal_cfg.dim.n(),
+        "state_cfg.dim and thermal_cfg.dim must be the same number of dimensions"
+    );
     if thermal_cfg.dt.is_none() {
         thermal_cfg.dt = Some(spec.dt);
     }

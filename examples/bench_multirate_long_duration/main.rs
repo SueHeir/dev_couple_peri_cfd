@@ -726,6 +726,7 @@ fn run_deforming_thermo_mechanical_sweep(
         state_cfg: StateConfig {
             weighted_volume: WeightedVolumeMode::Discrete,
             surface_correction: SurfaceCorrection::Directional,
+            dim: dim.n(),
             ..Default::default()
         },
         box_lo: [0.0, 0.0, 0.0],
