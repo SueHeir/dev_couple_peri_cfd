@@ -35,7 +35,7 @@ on 2026-12-11.
 | `bench_f2_mpi_coupling`, `bench_f3_mpi_ltne` (serial, 1/2/4 ranks) | **PASS** | New versions only. `bench_f2_mpi_coupling --scaling` was not re-measured |
 | `bench_multirate_long_duration` | **PASS** | Data, plots and audit logs replaced. Six solves over all runs are accepted at round-off; see its section |
 | `cargo test -p peri_cfd` (serial) | **PASS** | `314` passed, `0` failed, with `c2decc6` |
-| Two MPI test files, below | **FAIL** | `f2_mpi_quasi_steady_advance` on 2 ranks, `f3_mpi_real_gas_ltne_sliver` on 4 ranks. The other 33 files pass on 1, 2 and 4 ranks |
+| One MPI test file, below | **FAIL** | `f3_mpi_real_gas_ltne_sliver` on 4 ranks. The other 34 files pass on 1, 2 and 4 ranks |
 
 `f7267f4` and `035b40d` multiply the residual by the solid timestep instead of the
 acoustic one (450 to 785,000 times larger here) and always enforce the absolute
@@ -46,7 +46,7 @@ substep cap they had then.
 
 | Test (`--features mpi-routing`, 1/2/4 ranks) | Refused since | Final residual | Tolerance (absolute, relative) | Reading | Now |
 |---|---|---|---|---|---|
-| `f2_mpi_quasi_steady_advance` | `f7267f4` | `3.49e-6` | `1e-7`, `1e-5` | Was still converging at its cap of `2,000` substeps; the cap is now `4,000` | PASS on 1 and 4 ranks; **FAIL** on 2: `1,300` substeps against `1,280` on one rank |
+| `f2_mpi_quasi_steady_advance` | `f7267f4` | `3.49e-6` | `1e-7`, `1e-5` | Was still converging at its cap of `2,000` substeps; the cap is now `4,000` | PASS; its solve with Anderson acceleration is compared in another way (below) |
 | `f2_mpi_darcy_diff_precond_and_cell_drag` | `035b40d` | `8.06e-10` | `1e-10`, `1e-7` | At round-off: the state changes by `8e-17` per substep | PASS |
 | `f3_mpi_point_implicit_ltne` | `035b40d` | `2.53e-12` | `1e-12`, `1e-12` | At round-off (`1e-16`) | PASS |
 | `f3_mpi_real_gas_ltne_sliver` | `035b40d` | `2.30e-12` | `1e-12`, `1e-12` | At round-off (`8e-16`) | PASS on 1 and 2 ranks; **FAIL** on 4: parity `1.119e-10` against `1e-10` |
@@ -72,12 +72,24 @@ refused (`weiss_smith_pseudo_cutoff_tests`). Applying the limit before the cap w
 two solves of `dual_time_porous_mass_conservation_tests` then stopped while still converging,
 with mass errors of `1.0e-10` and `4.0e-10` against `1e-10`.
 
-**`f2_mpi_quasi_steady_advance` on 2 ranks.** The test needs exactly the substep count of one rank. Three of
-its four solves give it on 1, 2 and 4 ranks (`2,780`, `2,360`, `2,160`). The one with Anderson acceleration
-stops one check later on 2 ranks: at step `1,260` its residual is `1.56e-7` against the tolerance `1e-7`,
-where one rank has `3.4e-8`. The states then differ by `6.0e-9` (band `1e-5`). This is amplified round-off:
-on one rank, with the inlet velocity changed by `1` to `8` units of `2.2e-16`, the same solve stops at `1,280`,
-`1,300`, `1,360` or `1,480` substeps, and the states differ by at most `2.4e-8`. The comparison is not loosened.
+**The Anderson solve of `f2_mpi_quasi_steady_advance`.** Three of the four solves of this test must take
+exactly the substeps of one rank, and they do on 1, 2 and 4 ranks (`2,780`, `2,360`, `2,160`). The fourth
+uses Anderson acceleration, and its substep count depends on round-off: it takes `1,300` on 2 ranks and
+`1,280` on one, and one rank whose inlet velocity changes by `1` to `8` units of `2.2e-16` takes `1,280` to
+`1,480`. The converged states differ by at most `3e-8`, but they cannot show a fault in the acceleration, which
+changes the path and not the solution. That solve is therefore checked in two steps:
+
+1. After exactly `100` substeps, before round-off grows, the state must match one rank to `1e-9`.
+2. Run to convergence, all ranks must stop at the same substep and the state must match to `1e-5`, as before.
+
+| Code, 2 and 4 ranks | Difference after `100` substeps | Test |
+|---|---|---|
+| Correct, inlet unchanged or changed by `-3` to `8` units | at most `1.4e-11` | passes, also on one rank |
+| One rank's share missing from the Anderson sums | `5.6e-1`, `2.0e-1` | fails |
+| Ghost cells counted in the sums | `2.3e-2`, `2.3e-2` | fails |
+| Sums not reduced over the ranks | `3.3e-1`, `3.1` | fails |
+| Right-hand side not reduced | `6.6e-1`, `4.6e-1` | fails |
+| Off-diagonal terms not reduced | `4.9e-2`, `7.3e-2` | fails |
 
 `1.119e-10` is amplified round-off, not a decomposition error: one rank whose initial
 energy is changed by at most one unit in the last place differs from itself by `1.1e-10`

@@ -10,6 +10,8 @@
 //!    pseudo-time stepping, and Anderson acceleration).
 //! 2. Both the convergence exit step and the converged cell-by-cell conserved
 //!    state `CfdState.u` match a 1-rank serial oracle on every rank.
+//! 3. With Anderson acceleration, whose exit step depends on round-off, the state
+//!    matches the oracle after `100` substeps and again once converged.
 //!
 //! Run with:
 //! `mpirun --oversubscribe -np 4 cargo test --release --features mpi-routing --test f2_mpi_quasi_steady_advance`
@@ -157,6 +159,170 @@ fn build_porous_slab_subapps(
     parent
 }
 
+/// Largest difference of the conserved state on this rank from the same cells of the serial run, relative to the larger of each serial value and one.
+fn max_state_difference(mpi_parent: &App, ser_parent: &App, cfg_mesh: &UniformMeshConfig) -> f64 {
+    let global = GlobalUniformGrid::from_mesh_config(cfg_mesh);
+    let (max_rel_u, n_checked) =
+        inspect_subapp_resource::<UniformMesh, (f64, usize)>(mpi_parent, "cfd", |sub_mesh| {
+            inspect_subapp_resource::<FieldRegistry, (f64, usize)>(
+                mpi_parent,
+                "cfd",
+                |sub_reg| {
+                    inspect_subapp_resource::<UniformMesh, (f64, usize)>(
+                        ser_parent,
+                        "cfd",
+                        |ser_mesh| {
+                            inspect_subapp_resource::<FieldRegistry, (f64, usize)>(
+                                ser_parent,
+                                "cfd",
+                                |ser_reg| {
+                                    let sub_state = sub_reg.expect::<CfdState>("CfdState");
+                                    let ser_state = ser_reg.expect::<CfdState>("CfdState");
+                                    let offset = global.local_offset(sub_mesh);
+                                    let [lni, lnj, lnk] = sub_mesh.dims();
+                                    let ng = sub_mesh.n_ghost();
+                                    let mut max_rel = 0.0f64;
+                                    let mut count = 0usize;
+                                    for k in 0..lnk {
+                                        for j in 0..lnj {
+                                            for i in 0..lni {
+                                                let c_sub =
+                                                    sub_mesh.idx_raw(i + ng, j + ng, k + ng);
+                                                let c_ser = ser_mesh.idx_raw(
+                                                    offset[0] + i + ng,
+                                                    offset[1] + j + ng,
+                                                    offset[2] + k + ng,
+                                                );
+                                                let a = sub_state.u[c_sub];
+                                                let b = ser_state.u[c_ser];
+                                                for (va, vb) in [
+                                                    (a.rho, b.rho),
+                                                    (a.rho_u, b.rho_u),
+                                                    (a.rho_v, b.rho_v),
+                                                    (a.rho_w, b.rho_w),
+                                                    (a.rho_e, b.rho_e),
+                                                ] {
+                                                    let rel =
+                                                        (va - vb).abs() / vb.abs().max(1.0);
+                                                    max_rel = max_rel.max(rel);
+                                                }
+                                                count += 1;
+                                            }
+                                        }
+                                    }
+                                    (max_rel, count)
+                                },
+                            )
+                        },
+                    )
+                },
+            )
+        });
+    assert!(n_checked > 0);
+    max_rel_u
+}
+
+/// Advances the CFD sub-App by one macro step.
+fn advance(parent: &App, dt_solid: f64, qs_cfg: &QuasiSteadyConfig) -> QuasiSteadyReport {
+    let subs_cell = parent.resource_cell(TypeId::of::<SubApps>()).unwrap();
+    let mut subs = subs_cell.borrow_mut();
+    let subs = subs.downcast_mut::<SubApps>().unwrap();
+    advance_subapp_quasi_steady(subs, "cfd", dt_solid, qs_cfg)
+}
+
+/// Substeps after which a solve with Anderson acceleration is compared with one rank, before round-off has grown.
+const ANDERSON_SUBSTEPS: usize = 100;
+
+/// Largest state difference allowed after [`ANDERSON_SUBSTEPS`]; round-off alone gives about `1e-11`, a wrong sum over the ranks more than `1e-2`.
+const ANDERSON_TOL: f64 = 1.0e-9;
+
+/// Checks a solve with Anderson acceleration against one rank: the state after a fixed number of substeps, then the converged state and one common exit step.
+#[allow(clippy::too_many_arguments)]
+fn verify_anderson(
+    comm: &MpiCommBackend,
+    cfg_mesh: &UniformMeshConfig,
+    all_pts: &[PeriPoint],
+    local_pts: &[PeriPoint],
+    law: PermeabilityLaw,
+    qs_cfg: &QuasiSteadyConfig,
+    dt_solid: f64,
+    state_tol: f64,
+    label: &str,
+) {
+    let (rank, size) = (comm.rank(), comm.size());
+    let build = |points: &[PeriPoint], use_mpi: bool| {
+        build_porous_slab_subapps(
+            cfg_mesh.clone(),
+            points.to_vec(),
+            law.clone(),
+            5.0,
+            101_325.0,
+            300.0,
+            0.14,
+            use_mpi,
+        )
+    };
+
+    let fixed = QuasiSteadyConfig {
+        max_substeps: ANDERSON_SUBSTEPS,
+        ..*qs_cfg
+    };
+    let (mpi, serial) = (build(local_pts, true), build(all_pts, false));
+    for (name, parent) in [("mpi", &mpi), ("serial", &serial)] {
+        let rep = advance(parent, dt_solid, &fixed);
+        assert!(
+            rep.substeps == ANDERSON_SUBSTEPS && !rep.converged && !rep.diverged,
+            "{label} rank={rank}/{size}: {name} run did not take {ANDERSON_SUBSTEPS} substeps: {rep:?}"
+        );
+    }
+    let early = -comm.all_reduce_min_f64(-max_state_difference(&mpi, &serial, cfg_mesh));
+    if rank == 0 {
+        eprintln!("QS_ANDERSON,{label},np={size},substeps={ANDERSON_SUBSTEPS},state_diff={early:.3e}");
+    }
+    assert!(
+        early < ANDERSON_TOL,
+        "{label} rank={rank}/{size}: state differs from serial by {early:.3e} after {ANDERSON_SUBSTEPS} substeps (tol {ANDERSON_TOL:.0e})"
+    );
+
+    let (mpi, serial) = (build(local_pts, true), build(all_pts, false));
+    let rep_mpi = advance(&mpi, dt_solid, qs_cfg);
+    let rep_ser = advance(&serial, dt_solid, qs_cfg);
+    assert!(
+        rep_mpi.converged && !rep_mpi.diverged,
+        "{label} rank={rank}/{size}: did not converge: {rep_mpi:?}"
+    );
+    assert!(
+        rep_ser.converged && !rep_ser.diverged,
+        "{label}: serial oracle did not converge: {rep_ser:?}"
+    );
+    let range = |v: f64| (comm.all_reduce_min_f64(v), -comm.all_reduce_min_f64(-v));
+    let (min_steps, max_steps) = range(rep_mpi.substeps as f64);
+    assert_eq!(min_steps, max_steps, "{label}: exit substep differs across ranks");
+    let (min_res, max_res) = range(rep_mpi.final_residual_l2);
+    assert!(
+        (max_res - min_res).abs() <= 1e-13 * max_res.abs().max(1.0),
+        "{label}: final_residual_l2 differs across ranks ({min_res:.6e} vs {max_res:.6e})"
+    );
+    let (min_p, max_p) = range(rep_mpi.min_pressure);
+    assert!(
+        (max_p - min_p).abs() <= 1e-12 * max_p.abs().max(1.0),
+        "{label}: min_pressure differs across ranks ({min_p} vs {max_p})"
+    );
+    let time = inspect_subapp_resource::<SolverState, f64>(&mpi, "cfd", |s| s.time);
+    assert!((time - dt_solid).abs() < 1e-11, "{label} rank={rank}/{size}: clock={time}");
+    let last = -comm.all_reduce_min_f64(-max_state_difference(&mpi, &serial, cfg_mesh));
+    if rank == 0 {
+        eprintln!(
+            "QS_ANDERSON,{label},np={size},substeps={},serial_substeps={},state_diff={last:.3e}",
+            rep_mpi.substeps, rep_ser.substeps
+        );
+    }
+    assert!(
+        last < state_tol,
+        "{label} rank={rank}/{size}: converged state differs from serial by {last:.3e} (tol {state_tol:.1e})"
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn verify_mode(
     comm: &MpiCommBackend,
@@ -272,65 +438,7 @@ fn verify_mode(
         );
 
         // 5. Cell-by-cell converged conserved state matches 1-rank serial oracle.
-        let global = GlobalUniformGrid::from_mesh_config(cfg_mesh);
-        let (max_rel_u, n_checked) =
-            inspect_subapp_resource::<UniformMesh, (f64, usize)>(&mpi_parent, "cfd", |sub_mesh| {
-                inspect_subapp_resource::<FieldRegistry, (f64, usize)>(
-                    &mpi_parent,
-                    "cfd",
-                    |sub_reg| {
-                        inspect_subapp_resource::<UniformMesh, (f64, usize)>(
-                            &ser_parent,
-                            "cfd",
-                            |ser_mesh| {
-                                inspect_subapp_resource::<FieldRegistry, (f64, usize)>(
-                                    &ser_parent,
-                                    "cfd",
-                                    |ser_reg| {
-                                        let sub_state = sub_reg.expect::<CfdState>("CfdState");
-                                        let ser_state = ser_reg.expect::<CfdState>("CfdState");
-                                        let offset = global.local_offset(sub_mesh);
-                                        let [lni, lnj, lnk] = sub_mesh.dims();
-                                        let ng = sub_mesh.n_ghost();
-                                        let mut max_rel = 0.0f64;
-                                        let mut count = 0usize;
-                                        for k in 0..lnk {
-                                            for j in 0..lnj {
-                                                for i in 0..lni {
-                                                    let c_sub =
-                                                        sub_mesh.idx_raw(i + ng, j + ng, k + ng);
-                                                    let c_ser = ser_mesh.idx_raw(
-                                                        offset[0] + i + ng,
-                                                        offset[1] + j + ng,
-                                                        offset[2] + k + ng,
-                                                    );
-                                                    let a = sub_state.u[c_sub];
-                                                    let b = ser_state.u[c_ser];
-                                                    for (va, vb) in [
-                                                        (a.rho, b.rho),
-                                                        (a.rho_u, b.rho_u),
-                                                        (a.rho_v, b.rho_v),
-                                                        (a.rho_w, b.rho_w),
-                                                        (a.rho_e, b.rho_e),
-                                                    ] {
-                                                        let rel =
-                                                            (va - vb).abs() / vb.abs().max(1.0);
-                                                        max_rel = max_rel.max(rel);
-                                                    }
-                                                    count += 1;
-                                                }
-                                            }
-                                        }
-                                        (max_rel, count)
-                                    },
-                                )
-                            },
-                        )
-                    },
-                )
-            });
-
-        assert!(n_checked > 0);
+        let max_rel_u = max_state_difference(&mpi_parent, &ser_parent, cfg_mesh);
         assert!(
             max_rel_u < state_tol,
             "{label} step={macro_step} rank={rank}/{size}: max cell state diff vs serial = {max_rel_u:.3e} (tol {state_tol:.1e})"
@@ -451,7 +559,7 @@ fn mpi_advance_subapp_quasi_steady_identical_exit_and_state() {
         sync_physical_clock: true,
         zero_porosity_rate: true,
     };
-    verify_mode(
+    verify_anderson(
         &comm,
         &cfg_mesh,
         &all_pts,
@@ -459,7 +567,6 @@ fn mpi_advance_subapp_quasi_steady_identical_exit_and_state() {
         law.clone(),
         &qs_aa_cfg,
         dt_solid,
-        1,
         1e-5,
         "quasi_steady_ws_aa",
     );
