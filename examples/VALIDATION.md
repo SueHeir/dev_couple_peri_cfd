@@ -203,7 +203,7 @@ demonstrates generic multirate coupling (`crates/peri_cfd/src/multirate.rs`) for
 (1) `50 s` porous-slab heating (`φ = 0.14`, `T_s0 = 300 K`, `T_in = 600 K`,
 characteristic BCs, Darcy–Forchheimer drag, `WakaoKaguei` LTNE with
 `PointImplicitLtnePlugin`, `peri_thermal` conduction, and generic point gas
-mass/energy release), (2) 2-D (`24×6×1`) and 3-D (`16×4×4`) deforming
+mass/energy release), (2) 2-D (`24×6×1`) and 3-D (`16×6×6`, `16×4×4` in the table) deforming
 thermo-mechanical porous skeletons (`peri_state` + `peri_thermal` with live
 `∂ε/∂t ≠ 0` and `-p ∂ε/∂t` compaction work), and (3) 1/2/4-rank MPI
 (`--features mpi-routing`) adaptive multirate invariance (`1×1×1`, `2×1×1`,

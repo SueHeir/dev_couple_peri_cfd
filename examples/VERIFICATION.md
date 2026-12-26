@@ -33,7 +33,7 @@ on 2026-12-11.
 | `bench_f0_deformed_porous_block` | **PASS** | Committed data kept. Old and new versions agree in every case run with both. Gate 4 compaction passes by `4e-5` percentage points; see its README |
 | `bench_f6_fraction_interface_heatflux` | **PASS** | Data replaced; three uncorrected cylinder cases were not re-measured. Old and new versions agree in every case run with both |
 | `bench_f2_mpi_coupling`, `bench_f3_mpi_ltne` (serial, 1/2/4 ranks) | **PASS** | New versions only. `bench_f2_mpi_coupling --scaling` was not re-measured |
-| `bench_multirate_long_duration` | **FAIL** | Stops at the first exchange of the halving study. The 2-D halving study and the 3-D case of Gate 6 use a solid that is too narrow and is now refused; see below |
+| `bench_multirate_long_duration` | **FAIL** | Stops at the first exchange of the halving study. The 3-D case of Gate 6 also stops at round-off, so the 2-D halving study after it is not reached; see below |
 | `cargo test -p peri_cfd` (serial) | **PASS** | `310` passed, `0` failed, with `c2decc6` |
 | Five MPI test files, below | **FAIL** | The quasi-steady solve they start from is not accepted as converged |
 
@@ -106,7 +106,7 @@ That is round-off and has nothing to do with the width.
 
 | Case | Cells across | Needed |
 |---|---|---|
-| `bench_multirate_long_duration`, 2-D halving (`16x4`) and 3-D (`16x4x4`) | **`4`** | `5` |
+| `bench_multirate_long_duration`, 2-D halving (now `16x6`) and 3-D (now `16x6x6`) | `4`, now `6` | `5` |
 | `multirate_tests`, 2-D (now `16x6`) and 3-D (now `16x6x6`) | `4`, now `6` | `5` |
 | `solid_point_implicit_ltne_tests`, three tests | `4`, now `6` | `5` |
 | two unit tests in `heat.rs`, no conduction | `4`, now `8` | `7` |
@@ -141,8 +141,35 @@ so a bond flips to the wrong image once its ends move apart sideways by more tha
 `1 dx` at `6`. No case here moves sideways. A 2-D solid that is periodic through a thickness below the safe
 width is refused as well, although it has no neighbours that way; switch that periodic axis off.
 
-**Still open.** The `16x4` and `16x4x4` cases of `bench_multirate_long_duration` are still shipped at `4`
-cells and are refused. `build_peri_thermal_plugin_subapp` uses the family builder of dev_soil_peri, which has the
+**The two narrow cases of `bench_multirate_long_duration` are now `6` cells across.** The benchmark computes
+the width from the horizon: the first whole number of cells above the safe width of `5.02 dx`. Tolerances,
+caps and bands do not change.
+
+| Gate 6 quantity | `4` across, refused solves ignored | `6` across |
+|---|---|---|
+| Halving, `u_x` errors | `4.18e-3`, `2.08e-3`, `1.18e-3` | `2.87e-3`, `1.41e-3`, `1.19e-4` |
+| Halving, `ΔT_s` errors | `3.67e-2`, `1.53e-2`, `4.98e-3` | `3.60e-2`, `1.52e-2`, `5.00e-3` |
+| 3-D `max u_x` | `5.919 mm` | `5.766 mm` |
+| 3-D peak `\|∂ε/∂t\|` | `1.793 s⁻¹` | `1.655 s⁻¹` |
+| 3-D peak `\|W_comp\|`, grows with the area | `0.136 W` | `0.288 W` |
+| 3-D mean `T_s` at `0.6 s` | `354.93 K` | `354.91 K` |
+
+**None of these values comes from a run of this version, which does not get that far.** The program stops in
+Gate 2, and with `--mode deform` in the 3-D case, before the halving study. The table uses the round-off
+stop; the halving errors are the same without it when the 3-D case is skipped.
+
+| Gate | This version | Trial with the round-off stop |
+|---|---|---|
+| 1 | pass | pass |
+| 2 to 5 | stops at the first exchange, at round-off | pass |
+| 6, 2-D adaptive and zero-rate control | bands hold with `--mode deform` | pass |
+| 6, 3-D | stops at its first exchange, at round-off | pass |
+| 6, 2-D halving | not reached | pass |
+| 7 | stops on 1, 2 and 4 ranks, at round-off | pass |
+
+The 2-D and 3-D cases are uniform across the flow, so they do not test transverse flow.
+
+**Still open.** `build_peri_thermal_plugin_subapp` uses the family builder of dev_soil_peri, which has the
 same fault and does not refuse a narrow solid yet.
 
 ### Solver fixes (2026-12-26)
@@ -541,7 +568,7 @@ and 7 are **not re-measured**.
 **Gate 6, 2-D, re-measured on 2026-12-26** (`--mode deform`, x86_64 Linux, unchanged
 tolerances and bands). The 3-D case, which runs before the halving study, was skipped for
 this measurement: it failed at its first exchange, at a residual of `3.4e-12` and `1.3e-6` of
-its starting value against `1e-6`. Its solid is now refused before that.
+its starting value against `1e-6`. At `6` cells across it still does.
 
 | 2-D quantity | 2026-12-07 | 3-D family, 3-D constants | 2-D family, 3-D constants | 2-D family, plane strain (current) | Band |
 |---|---|---|---|---|---|
@@ -553,8 +580,8 @@ its starting value against `1e-6`. Its solid is now refused before that.
 | Mean `T_s` at `1.2 s` | `398.53 K` | `398.47 K` | `398.52 K` | `399.13 K` | rise `≥ 2 K` |
 | Mass, solid energy, coupled energy errors | `3.4e-6`, `5.5e-17`, `1.3e-6` | `3.5e-10`, `5.5e-17`, `1.1e-7` | `2.0e-10`, `1.3e-15`, `6.6e-8` | `2.8e-11`, `1.9e-15`, `2.2e-7` | `1e-4`, `1e-12`, `1e-3` |
 | Zero-rate control, `\|∂ε/∂t\|` and `\|W_comp\|` | `0`, `0` | `0`, `0` | `0`, `0` | `0`, `0` | `0`, `0` |
-| Halving, `u_x` error (`16×4`) | `4.60e-3`, `1.81e-3`, `1.03e-3` | `4.54e-3`, `1.78e-3`, `1.02e-3` | `4.55e-3`, `2.37e-3`, `1.43e-3` | **FAIL**, refused | decreasing |
-| Halving, `ΔT_s` error | `3.89e-2`, `1.63e-2`, `5.35e-3` | `3.86e-2`, `1.61e-2`, `5.33e-3` | `3.84e-2`, `1.58e-2`, `5.11e-3` | **FAIL**, refused | decreasing |
+| Halving, `u_x` error (`16×4`) | `4.60e-3`, `1.81e-3`, `1.03e-3` | `4.54e-3`, `1.78e-3`, `1.02e-3` | `4.55e-3`, `2.37e-3`, `1.43e-3` | **FAIL**, not reached | decreasing |
+| Halving, `ΔT_s` error | `3.89e-2`, `1.63e-2`, `5.35e-3` | `3.86e-2`, `1.61e-2`, `5.33e-3` | `3.84e-2`, `1.58e-2`, `5.11e-3` | **FAIL**, not reached | decreasing |
 
 The first three columns are too stiff: with 3-D constants a 2-D solid has `1.75` to `2`
 times the stiffness of plane strain, depending on Poisson's ratio. With the current ones
@@ -576,7 +603,7 @@ The remaining `1.5%` is lattice error at a horizon of `2.01 dx` plus finite stra
 **The 2-D halving study and the 3-D case stalled because their solids were too narrow.** Both are
 `4` cells across each periodic direction, and at a horizon of `2.01 dx` they need `5`. See
 [Periodic solids that are too narrow](#periodic-solids-that-are-too-narrow). Such a solid is now
-refused, so neither case runs until its width is changed. The errors of the study given in the first
+refused, and both cases are `6` cells across. The errors of the study given in the first
 three columns come from the same narrow solid. In the first two columns the `24×6` solid was too narrow
 too: its 3-D neighbourhood reaches `4.243 dx`, and it kept `47` of `60` neighbours.
 
@@ -584,8 +611,8 @@ The 2-D cases use no surface correction. They used to ask for the directional on
 has no 2-D form and only multiplied each bond by one; it is now refused in 2-D. The results
 agree to round-off.
 
-The other 2-D bands hold, but the gate as a whole does not pass: its 3-D part and the
-halving study are refused. In plane strain the `16×4` case of `multirate_tests` moved from
+The other 2-D bands hold, but the gate as a whole does not pass: its 3-D part stops at
+round-off, before the halving study. In plane strain the `16×4` case of `multirate_tests` moved from
 `u_x = 3.076 mm` to `5.509 mm` and from `|∂ε/∂t| = 0.245` to `0.742 s⁻¹`; that solid was
 too narrow as well, and at `6` cells it gives `6.260 mm` and `1.066 s⁻¹`. The deforming block of `bench_f0` is 3-D and is not affected.
 

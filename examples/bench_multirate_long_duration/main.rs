@@ -639,6 +639,14 @@ fn run_multirate_run(
 
 // ─── Gate 6: 2-D & 3-D deforming thermo-mechanical porous skeletons ──────────
 
+/// Horizon of the deforming solids, in cells.
+const DEFORM_HORIZON_CELLS: f64 = 2.01;
+
+/// Width of the deforming periodic solids: the first whole number of cells above the safe width, which is twice the search radius (horizon plus half a cell), so 6 for `5.02`.
+fn deform_cells_across() -> usize {
+    (2.0 * (DEFORM_HORIZON_CELLS + 0.5)).floor() as usize + 1
+}
+
 struct DeformRunSummary {
     ux_free: Vec<f64>,
     ts_free: Vec<f64>,
@@ -715,7 +723,7 @@ fn run_deforming_thermo_mechanical_sweep(
     } else {
         Dim::One
     };
-    let horizon = 2.01 * dx;
+    let horizon = DEFORM_HORIZON_CELLS * dx;
     let dt_solid_max = 2.0e-4;
     let spec_solid = StateSolidSpec {
         youngs_mod: 15_000.0,
@@ -1022,19 +1030,21 @@ fn run_gate6_deforming_skeletons() {
         s2d_zero.rel_coupled_e_err,
     );
 
+    let across = deform_cells_across();
+
     // 3. 3-D deforming thermo-mechanical porous block with live deps_dt != 0.
     let s3d = run_deforming_thermo_mechanical_sweep(
         "3d_live",
         16,
-        4,
-        4,
+        across,
+        across,
         0.6,
         ExchangeIntervalPolicy::Adaptive(adapt_def),
         false,
         true,
     );
     println!(
-        "DEFORM_SUMMARY,3d_live,16,4,4,0.6000,{},{},{},{:.6},{:.6e},{:.6},{:.6e},{:.6e},{:.6e},{:.6},{:.6e},{:.6e},{:.6e}",
+        "DEFORM_SUMMARY,3d_live,16,{across},{across},0.6000,{},{},{},{:.6},{:.6e},{:.6},{:.6e},{:.6e},{:.6e},{:.6},{:.6e},{:.6e},{:.6e}",
         s3d.exchanges,
         s3d.cfd_substeps,
         s3d.solid_substeps,
@@ -1057,7 +1067,7 @@ fn run_gate6_deforming_skeletons() {
         let s = run_deforming_thermo_mechanical_sweep(
             "2d_conv",
             16,
-            4,
+            across,
             1,
             0.32,
             ExchangeIntervalPolicy::Fixed { dt_exch },

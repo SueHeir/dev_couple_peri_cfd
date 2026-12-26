@@ -11,10 +11,11 @@
 > which made them too stiff. The 3-D curve and the halving data in those files and plots
 > also come from solids that were too narrow (below). In plane strain `max u_x` is `5.939 mm` instead of `2.871 mm`,
 > close to the `6.031 mm` of classical elasticity under the same load, and the 2-D bands
-> still hold. The 2-D halving study and the 3-D case of Gate 6 are `4` cells across, too
-> narrow for the neighbour search, which needs `5`. They lost bonds on one side, and the
-> false sideways flow this caused stalled the gas solve. Such a solid is now refused,
-> so this benchmark cannot finish until those two cases are wider.
+> still hold. The 2-D halving study and the 3-D case of Gate 6 used to be `4` cells across,
+> too narrow for the neighbour search, which needs `5`. They lost bonds on one side, and the
+> false sideways flow this caused stalled the gas solve. They are now `6` cells across, but
+> the program still stops before the halving study: in Gate 2, or with `--mode deform` in the
+> 3-D case, both at round-off. In a trial that accepts round-off, all seven gates pass.
 > Details are in [`VERIFICATION.md`](../VERIFICATION.md).
 
 Verification and validation benchmark for the generic multirate coupling
@@ -81,7 +82,7 @@ driven by solid-state change rates (`|ΔT_s|`, `|Δφ|`, `|Δṁ|`).
      so `PorosityRateTracker` holds the macroscopic porosity rate
      `∂ε/∂t = (ε^n - ε^{n-1}) / Δt_exch` live across all dual-time pseudo-steps
      and `-p ∂ε/∂t` compaction work is tracked in `MultirateConservationTracker`.
-   - Pass bands (both 2-D `24×6×1` and 3-D `16×4×4`): `max u_x ≥ 1.0 mm`,
+   - Pass bands (both 2-D `24×6×1` and 3-D `16×6×6`): `max u_x ≥ 1.0 mm`,
      `peak |∂ε/∂t| ≥ 1e-3 s⁻¹`, `peak |W_comp| > 0`, solid heating
      `≥ 2.0 K` (2-D) / `≥ 1.0 K` (3-D), CV mass `≤ 1e-4`, solid energy
      `≤ 1e-12`, coupled energy `≤ 1e-3`; zero-rate negative control
