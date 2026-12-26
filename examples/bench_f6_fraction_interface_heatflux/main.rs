@@ -30,8 +30,9 @@ use cfd_boundary::{
 };
 use cfd_eos::{sutherland_viscosity, thermal_conductivity_pr, Eos, IdealGas, Prandtl, Viscosity};
 use cfd_ibm::{
-    compute_wall_heat_flux, compute_wall_heat_flux_per_cell, Cylinder, CylinderIbmPlugin,
-    GhostCellIbmPlugin, IsothermalGhostCellIbmPlugin, SolidWallInviscidFluxPlugin,
+    compute_wall_heat_flux, compute_wall_heat_flux_per_cell, wrapped_axes, Cylinder,
+    CylinderIbmPlugin, GhostCellIbmPlugin, IsothermalGhostCellIbmPlugin,
+    SolidWallInviscidFluxPlugin,
 };
 use cfd_riemann::Hllc;
 use cfd_solver::{
@@ -50,7 +51,7 @@ use peri_cfd::prelude::*;
 use peri_thermal::boundary::{FixedLayer, RadialFixedLayer, Side};
 use peri_thermal::kernel::Dim;
 use peri_thermal::{PeriThermalAtom, ThermalConfig};
-use soil_core::AtomDataRegistry;
+use soil_core::{AtomDataRegistry, CommResource};
 
 const GAMMA: f64 = 1.4;
 const R_GAS_AIR: f64 = 287.058;
@@ -1312,8 +1313,12 @@ fn run_cylinder_ibm_ref(nx: usize, ny: usize) {
     let mask = reg.expect::<SolidMask>("SolidMask");
     let t_wall = cyl_t_wall();
     let solid_thermal = SolidWallThermal::Isothermal(t_wall);
-    let (q_total, _area_total) =
-        compute_wall_heat_flux(&*mesh, &state, &mask, &gas, visc, pr, &solid_thermal);
+    let bcs = app.get_resource_ref::<BoundaryRegistry>();
+    let wraps = wrapped_axes(&*mesh, bcs.as_deref());
+    let comm = app.get_resource_ref::<CommResource>().unwrap();
+    let (q_total, _area_total) = compute_wall_heat_flux(
+        &*mesh, &state, &mask, &gas, visc, pr, &solid_thermal, wraps, &*comm.0,
+    );
     let q_per_span = q_total / lz;
 
     let mut q_stag_sum = 0.0;
@@ -2355,8 +2360,12 @@ fn run_cylinder_suth_ibm_ref(nx: usize, ny: usize) {
     let mask = reg.expect::<SolidMask>("SolidMask");
     let t_wall = cyl_t_wall();
     let solid_thermal = SolidWallThermal::Isothermal(t_wall);
-    let (q_total, _area_total) =
-        compute_wall_heat_flux(&*mesh, &state, &mask, &gas, visc, pr, &solid_thermal);
+    let bcs = app.get_resource_ref::<BoundaryRegistry>();
+    let wraps = wrapped_axes(&*mesh, bcs.as_deref());
+    let comm = app.get_resource_ref::<CommResource>().unwrap();
+    let (q_total, _area_total) = compute_wall_heat_flux(
+        &*mesh, &state, &mask, &gas, visc, pr, &solid_thermal, wraps, &*comm.0,
+    );
     let q_per_span = q_total / lz;
 
     let mut q_stag_sum = 0.0;
@@ -2987,6 +2996,8 @@ fn run_conjugate_cyl_ibm_ref(nx: usize, ny: usize) {
                 let state = reg.expect::<CfdState>("CfdState");
                 let mask = reg.expect::<SolidMask>("SolidMask");
                 let solid_th = app.get_resource_ref::<SolidWallThermal>().unwrap();
+                let bcs = app.get_resource_ref::<BoundaryRegistry>();
+                let wraps = wrapped_axes(&*mesh, bcs.as_deref());
                 let per_cell = compute_wall_heat_flux_per_cell(
                     &*mesh,
                     &state,
@@ -2995,6 +3006,7 @@ fn run_conjugate_cyl_ibm_ref(nx: usize, ny: usize) {
                     visc,
                     pr,
                     &*solid_th,
+                    wraps,
                 );
                 q_cell.fill(0.0);
                 for (c, q_w, _area) in per_cell {
@@ -3112,8 +3124,12 @@ fn run_conjugate_cyl_ibm_ref(nx: usize, ny: usize) {
     let state = reg.expect::<CfdState>("CfdState");
     let mask = reg.expect::<SolidMask>("SolidMask");
     let solid_th = app.get_resource_ref::<SolidWallThermal>().unwrap();
-    let (q_total, _area_total) =
-        compute_wall_heat_flux(&*mesh, &state, &mask, &gas, visc, pr, &*solid_th);
+    let bcs = app.get_resource_ref::<BoundaryRegistry>();
+    let wraps = wrapped_axes(&*mesh, bcs.as_deref());
+    let comm = app.get_resource_ref::<CommResource>().unwrap();
+    let (q_total, _area_total) = compute_wall_heat_flux(
+        &*mesh, &state, &mask, &gas, visc, pr, &*solid_th, wraps, &*comm.0,
+    );
     let q_per_span = q_total / lz;
 
     let ng = mesh.n_ghost();
