@@ -5,8 +5,8 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use cfd_eos::{HomogeneousReactionNetwork, MultiSpeciesMixtureEos, StiffIntegratorConfig};
-use cfd_solver::SolverState;
+use cfd_eos::{HomogeneousReactionNetwork, IdealGas, MultiSpeciesMixtureEos, StiffIntegratorConfig};
+use cfd_solver::{CflScan, SolverState};
 use cfd_state::{CfdState, ConsVar};
 use field_core::{BoundarySide, FieldRegistry, MeshScheduleSet, StructuredMesh, UniformMesh};
 use grass_app::prelude::*;
@@ -20,6 +20,7 @@ use crate::porous_species::{
     detect_physical_sides, stoichiometry_residual, PorousSpeciesConfig, PorousSpeciesState,
     ReactionInput, SpeciesAdvectionScheme, SpeciesProperties,
 };
+use crate::viscous_porous::set_time_step_from_scan;
 
 const EPS_FLOOR: f64 = 1e-12;
 const MASS_FLOOR: f64 = 1e-30;
@@ -1486,6 +1487,9 @@ pub fn advance_homogeneous_kinetics<M: StructuredMesh>(
 }
 
 /// Compute global explicit stability timestep `dt` (s) for the coupled reacting multi-species solver.
+///
+/// # Panics
+/// On every rank of `comm`, if an owned cell has a non-finite or non-positive state.
 #[allow(clippy::too_many_arguments)]
 pub fn reacting_multispecies_cfl_dt<M: StructuredMesh>(
     mesh: &M,
@@ -1497,11 +1501,34 @@ pub fn reacting_multispecies_cfl_dt<M: StructuredMesh>(
     coupling: &ReactingMultiSpeciesCoupling,
     #[cfg(feature = "mpi-routing")] comm: Option<&dyn CommBackend>,
 ) -> f64 {
+    let mut solver = SolverState::default();
+    #[cfg(not(feature = "mpi-routing"))]
+    let comm = None;
+    set_reacting_time_step(
+        mesh, cfd, sp_state, por, thermo, sp_cfg, coupling, comm, &mut solver,
+    );
+    solver.dt
+}
+
+/// Set `solver.dt` to the stability timestep over all ranks of `comm`.
+#[allow(clippy::too_many_arguments)]
+fn set_reacting_time_step<M: StructuredMesh>(
+    mesh: &M,
+    cfd: &CfdState,
+    sp_state: &PorousSpeciesState,
+    por: &PorosityField,
+    thermo: &MixtureThermodynamicState,
+    sp_cfg: &PorousSpeciesConfig,
+    coupling: &ReactingMultiSpeciesCoupling,
+    comm: Option<&dyn soil_core::CommBackend>,
+    solver: &mut SolverState,
+) {
     let [ni, nj, nk] = mesh.dims();
     let ng = mesh.n_ghost();
     let ns = coupling.eos.num_species();
     let nc = cfd.u.len();
-    let mut lambda_max = 0.0f64;
+    let mut scan = CflScan::default();
+    let mut faulty_gas = IdealGas::air();
     let mut y_buf = vec![0.0; ns];
     let mut omega_buf = vec![0.0; ns];
 
@@ -1567,26 +1594,26 @@ pub fn reacting_multispecies_cfl_dt<M: StructuredMesh>(
                     lam_rxn = lam_rxn.max(rates.omega_solid / (sp_cfg.rho_solid * por.phi[c]));
                 }
 
-                lambda_max = lambda_max.max(lam_euler + lam_diff + lam_rxn);
+                // The mixture state floors hide a non-finite energy or species content.
+                let finite = u_eps.rho_e.is_finite()
+                    && (0..ns).all(|s| sp_state.rho_eps_y[s * nc + c].is_finite());
+                let lambda = if finite {
+                    lam_euler + lam_diff + lam_rxn
+                } else {
+                    f64::NAN
+                };
+                scan.add(&(u_eps * (1.0 / eps)), a, lambda, false, || {
+                    faulty_gas = IdealGas {
+                        gamma: thermo.gamma[c],
+                        r_gas: thermo.r_mix[c],
+                    };
+                    mesh.cell_centroid(c)
+                });
             }
         }
     }
 
-    #[allow(unused_mut)]
-    let mut dt = if lambda_max > 0.0 {
-        coupling.cfl / lambda_max
-    } else {
-        f64::INFINITY
-    };
-
-    #[cfg(feature = "mpi-routing")]
-    if let Some(comm) = comm {
-        if comm.size() > 1 {
-            dt = comm.all_reduce_min_f64(dt);
-        }
-    }
-
-    dt
+    set_time_step_from_scan(scan, coupling.cfl, &faulty_gas, comm, solver);
 }
 
 /// Advance the coupled reacting multi-species Euler + porous species system by one step `dt` (s).
@@ -1851,6 +1878,10 @@ pub fn init_reacting_multispecies_system<M: StructuredMesh>(
 }
 
 /// `MeshScheduleSet::Setup` system computing the coupled reacting multi-species CFL timestep.
+///
+/// # Panics
+/// On every rank, if an owned cell has a non-finite or non-positive state, unless
+/// `cfd_solver::record_unusable_states` was called.
 #[allow(clippy::too_many_arguments)]
 pub fn reacting_multispecies_cfl_system<M: StructuredMesh>(
     mesh: Res<M>,
@@ -1864,20 +1895,13 @@ pub fn reacting_multispecies_cfl_system<M: StructuredMesh>(
 ) {
     let por = reg.expect::<PorosityField>("PorosityField not registered");
     let cfd = reg.expect::<CfdState>("CfdState not registered");
-    let dt = reacting_multispecies_cfl_dt(
-        &*mesh,
-        &cfd,
-        &sp_state,
-        &por,
-        &thermo,
-        &sp_cfg,
-        &coupling,
-        #[cfg(feature = "mpi-routing")]
-        comm.as_deref().map(|c| c.0.as_ref()),
+    #[cfg(feature = "mpi-routing")]
+    let comm_ref = comm.as_deref().map(|c| c.0.as_ref());
+    #[cfg(not(feature = "mpi-routing"))]
+    let comm_ref = None;
+    set_reacting_time_step(
+        &*mesh, &cfd, &sp_state, &por, &thermo, &sp_cfg, &coupling, comm_ref, &mut sstate,
     );
-    if dt.is_finite() && dt > 0.0 {
-        sstate.dt = dt;
-    }
 }
 
 /// `MeshScheduleSet::Update` system advancing the coupled reacting multi-species solver by `SolverState::dt`.

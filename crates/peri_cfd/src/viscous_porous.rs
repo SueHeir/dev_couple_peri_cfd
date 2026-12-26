@@ -65,10 +65,10 @@ use std::marker::PhantomData;
 
 use cfd_eos::{thermal_conductivity_cp, Eos, EosResource, Prandtl, Viscosity};
 use cfd_solver::{
-    axis_centre_coords, inviscid_lambda, viscous_face_flux, RkStage, SolverConfig, SolverState,
-    ViscousCellState, ViscousFaceFlux,
+    axis_centre_coords, inviscid_lambda, viscous_face_flux, CflScan, RkStage, SolverConfig,
+    SolverState, ViscousCellState, ViscousFaceFlux,
 };
-use cfd_state::{CfdState, ConsVar};
+use cfd_state::{CfdState, ConsVar, SolidMask};
 use field_core::{FieldRegistry, MeshScheduleSet, StructuredMesh};
 use grass_app::prelude::*;
 use grass_scheduler::prelude::*;
@@ -911,6 +911,8 @@ pub fn volume_averaged_viscous_system<M: StructuredMesh>(
 /// `vcfg.include_ltne_damping` is `true`, `heat_cfg` is `Some`, and
 /// `φ_c > 1e-12`). At uniform `ε = 1` with no porous damping, this equals
 /// `inviscid_lambda + cfd_solver::diffusive_lambda` identically.
+///
+/// Returns NaN if any owned cell has a non-positive density or sound speed, or a non-finite rate.
 #[allow(clippy::too_many_arguments)]
 pub fn volume_averaged_cfl_lambda_max<M: StructuredMesh, E: Eos + ?Sized>(
     mesh: &M,
@@ -922,9 +924,54 @@ pub fn volume_averaged_cfl_lambda_max<M: StructuredMesh, E: Eos + ?Sized>(
     vcfg: &VolumeAveragedViscousConfig,
     heat_cfg: Option<&HeatExchangeConfig>,
 ) -> f64 {
+    let mut lambda_max = 0.0_f64;
+    let mut usable = true;
+    for_each_volume_averaged_cfl_rate(
+        mesh,
+        state,
+        por,
+        eos,
+        visc,
+        pr,
+        vcfg,
+        heat_cfg,
+        |_, _, _, lam| {
+            usable &= lam.is_finite();
+            lambda_max = lambda_max.max(lam);
+        },
+    );
+    if usable {
+        lambda_max
+    } else {
+        f64::NAN
+    }
+}
+
+/// Larger of zero and `x`, keeping NaN.
+#[inline]
+fn positive_part(x: f64) -> f64 {
+    if x < 0.0 {
+        0.0
+    } else {
+        x
+    }
+}
+
+/// Call `visit(cell, intrinsic state, sound speed, rate)` for every owned cell, with a NaN rate for an unusable state.
+#[allow(clippy::too_many_arguments)]
+fn for_each_volume_averaged_cfl_rate<M: StructuredMesh, E: Eos + ?Sized>(
+    mesh: &M,
+    state: &CfdState,
+    por: &PorosityField,
+    eos: &E,
+    visc: &Viscosity,
+    pr: Prandtl,
+    vcfg: &VolumeAveragedViscousConfig,
+    heat_cfg: Option<&HeatExchangeConfig>,
+    mut visit: impl FnMut(usize, &ConsVar, f64, f64),
+) {
     let [ni, nj, nk] = mesh.dims();
     let ng = mesh.n_ghost();
-    let mut lambda_max = 0.0_f64;
 
     let eps_at = |idx: usize| -> f64 { por.eps.get(idx).copied().unwrap_or(1.0) };
 
@@ -938,16 +985,15 @@ pub fn volume_averaged_cfl_lambda_max<M: StructuredMesh, E: Eos + ?Sized>(
                 let ir = i + ng;
                 let dx = mesh.spacing(0, i);
                 let c = mesh.idx_raw(ir, jr, kr);
-                let u = &state.u[c];
-                if u.rho <= 0.0 {
-                    continue;
-                }
-
                 let eps_c = eps_at(c).max(EPS_FLOOR);
                 let phi_c = (1.0 - eps_c).max(0.0);
-                let u_intr = *u * (1.0 / eps_c);
+                let u_intr = state.u[c] * (1.0 / eps_c);
                 let vel = u_intr.velocity();
                 let a = eos.sound_speed(&u_intr);
+                if !(u_intr.rho > 0.0 && a > 0.0) {
+                    visit(c, &u_intr, a, f64::NAN);
+                    continue;
+                }
                 let h = [dx, dy, dz];
                 let lam_inv = inviscid_lambda(vel, a, h);
 
@@ -997,19 +1043,30 @@ pub fn volume_averaged_cfl_lambda_max<M: StructuredMesh, E: Eos + ?Sized>(
                 };
 
                 let lam_mom_diff =
-                    ((4.0 / 3.0) * nu_intr * eps_ratio * inv_h2 - lam_drag).max(0.0);
+                    positive_part((4.0 / 3.0) * nu_intr * eps_ratio * inv_h2 - lam_drag);
                 let lam_eng_diff =
-                    ((gamma_c / pr.0) * nu_intr * eps_ratio * inv_h2 - lam_ltne).max(0.0);
-                let lam_diff = lam_mom_diff.max(lam_eng_diff);
-                let lam = lam_inv + lam_diff;
-                if lam > lambda_max {
-                    lambda_max = lam;
-                }
+                    positive_part((gamma_c / pr.0) * nu_intr * eps_ratio * inv_h2 - lam_ltne);
+                let lam_diff = if lam_mom_diff > lam_eng_diff || lam_mom_diff.is_nan() {
+                    lam_mom_diff
+                } else {
+                    lam_eng_diff
+                };
+                visit(c, &u_intr, a, lam_inv + lam_diff);
             }
         }
     }
+}
 
-    lambda_max
+/// Set `solver.dt` from `scan` over all ranks of `comm`, or on this rank alone without one.
+pub(crate) fn set_time_step_from_scan(
+    scan: CflScan,
+    cfl: f64,
+    eos: &dyn Eos,
+    comm: Option<&dyn soil_core::CommBackend>,
+    solver: &mut SolverState,
+) {
+    let serial = soil_core::SingleProcessComm::new();
+    scan.set_time_step(cfl, eos, comm.unwrap_or(&serial), solver);
 }
 
 /// `MeshScheduleSet::Setup` system (run after [`cfd_solver::cfl_system`]):
@@ -1020,6 +1077,10 @@ pub fn volume_averaged_cfl_lambda_max<M: StructuredMesh, E: Eos + ?Sized>(
 /// Under `--features mpi-routing`, performs an `all_reduce_min_f64` across all
 /// ranks via `grass_mpi::CommResource` so every rank steps with the identical
 /// global time step.
+///
+/// # Panics
+/// On every rank, if an owned fluid cell has a non-finite or non-positive state,
+/// unless `cfd_solver::record_unusable_states` was called.
 #[allow(clippy::too_many_arguments)]
 pub fn volume_averaged_cfl_system<M: StructuredMesh>(
     mesh: Res<M>,
@@ -1050,7 +1111,9 @@ pub fn volume_averaged_cfl_system<M: StructuredMesh>(
         .or_else(|| solver_cfg.as_deref().map(|c| c.cfl))
         .unwrap_or(0.4);
 
-    let lambda_max = volume_averaged_cfl_lambda_max(
+    let mask = reg.get::<SolidMask>();
+    let mut scan = CflScan::default();
+    for_each_volume_averaged_cfl_rate(
         &*mesh,
         &state,
         &por,
@@ -1059,24 +1122,20 @@ pub fn volume_averaged_cfl_system<M: StructuredMesh>(
         pr,
         &vcfg,
         heat_cfg.as_deref(),
+        |c, u_intr, a, lam| {
+            let solid = mask.as_ref().is_some_and(|m| m.solid[c]);
+            scan.add(u_intr, a, lam, solid, || mesh.cell_centroid(c));
+        },
     );
 
-    #[allow(unused_mut)]
-    let mut dt_new = if lambda_max > 0.0 {
-        cfl / lambda_max
-    } else {
-        f64::INFINITY
-    };
-
+    let previous = sstate.dt;
     #[cfg(feature = "mpi-routing")]
-    if let Some(comm_res) = comm.as_deref() {
-        if comm_res.size() > 1 {
-            dt_new = comm_res.0.all_reduce_min_f64(dt_new);
-        }
-    }
-
-    if dt_new.is_finite() && dt_new > 0.0 && (sstate.dt <= 0.0 || dt_new < sstate.dt) {
-        sstate.dt = dt_new;
+    let comm_ref = comm.as_deref().map(|c| c.0.as_ref());
+    #[cfg(not(feature = "mpi-routing"))]
+    let comm_ref = None;
+    set_time_step_from_scan(scan, cfl, eos.0.as_ref(), comm_ref, &mut sstate);
+    if previous > 0.0 {
+        sstate.dt = sstate.dt.min(previous);
     }
 }
 
@@ -1508,6 +1567,10 @@ pub fn assemble_volume_averaged_viscous_pr<M: StructuredMesh, E: Eos + ?Sized>(
 /// Under `--features mpi-routing`, performs an `all_reduce_min_f64` across all
 /// ranks via `grass_mpi::CommResource` so every rank steps with the identical
 /// global time step.
+///
+/// # Panics
+/// On every rank, if an owned fluid cell has a non-finite or non-positive state,
+/// unless `cfd_solver::record_unusable_states` was called.
 #[allow(clippy::too_many_arguments)]
 pub fn volume_averaged_viscous_cfl_system<M: StructuredMesh>(
     mesh: Res<M>,
@@ -1547,7 +1610,8 @@ pub fn volume_averaged_viscous_cfl_system<M: StructuredMesh>(
     let [ni, nj, nk] = mesh.dims();
     let ng = mesh.n_ghost();
 
-    let mut max_rate = 0.0f64;
+    let mask = reg.get::<SolidMask>();
+    let mut scan = CflScan::default();
 
     for k in 0..nk {
         for j in 0..nj {
@@ -1556,11 +1620,13 @@ pub fn volume_averaged_viscous_cfl_system<M: StructuredMesh>(
                 let c = mesh.idx_raw(raw[0], raw[1], raw[2]);
                 let eps = por.eps[c].max(1e-12);
                 let u_intr = state.u[c] * (1.0 / eps);
-                if u_intr.rho <= 0.0 || !u_intr.rho.is_finite() {
+                let solid = mask.as_ref().is_some_and(|m| m.solid[c]);
+                let a = eos_ref.sound_speed(&u_intr);
+                if !(u_intr.rho > 0.0 && a > 0.0) {
+                    scan.add(&u_intr, a, f64::NAN, solid, || mesh.cell_centroid(c));
                     continue;
                 }
                 let p = eos_ref.cons_to_prim(&u_intr);
-                let a = eos_ref.sound_speed(&u_intr);
                 let hx = mesh.spacing(0, i);
                 let hy = mesh.spacing(1, j);
                 let hz = mesh.spacing(2, k);
@@ -1612,31 +1678,18 @@ pub fn volume_averaged_viscous_cfl_system<M: StructuredMesh>(
                         (nu_max / eps) * geom_diff
                     };
 
-                let rate = inv_rate + diff_rate;
-                if rate > max_rate {
-                    max_rate = rate;
-                }
+                scan.add(&u_intr, a, inv_rate + diff_rate, solid, || {
+                    mesh.cell_centroid(c)
+                });
             }
         }
     }
 
-    #[allow(unused_mut)]
-    let mut dt_new = if max_rate > 0.0 && max_rate.is_finite() {
-        solver_cfg.cfl / max_rate
-    } else {
-        f64::INFINITY
-    };
-
     #[cfg(feature = "mpi-routing")]
-    if let Some(comm_res) = comm.as_deref() {
-        if comm_res.size() > 1 {
-            dt_new = comm_res.0.all_reduce_min_f64(dt_new);
-        }
-    }
-
-    if dt_new.is_finite() && dt_new > 0.0 {
-        solver.dt = dt_new;
-    }
+    let comm_ref = comm.as_deref().map(|c| c.0.as_ref());
+    #[cfg(not(feature = "mpi-routing"))]
+    let comm_ref = None;
+    set_time_step_from_scan(scan, solver_cfg.cfl, eos_ref, comm_ref, &mut solver);
 }
 
 /// `MeshScheduleSet::PreUpdate` system: diagonal point-implicit viscous and
