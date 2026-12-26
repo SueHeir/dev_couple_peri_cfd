@@ -489,10 +489,11 @@ The remaining `1.5%` is lattice error at a horizon of `2.01 dx` plus finite stra
 
 **The 2-D halving study fails since the constants changed.** The `0.16 s` and `0.08 s` runs
 finish. The `0.04 s` run stops at its third exchange: `8,000` substeps end at a residual of
-`2.3e-6`, `1.5e-5` of its starting value, against `1e-8` and `1e-6`. With the 3-D constants
-all four runs finished. More substeps do not help. In a trial with ten times as many, one
-exchange of the `0.04 s` run and one of the `0.02 s` run still end at about `3e-6`, while the
-state changes by less than `2e-11` per substep. Ignoring the refusals, the errors would still
+`4.6e-6`, `3.1e-5` of its starting value, against `1e-8` and `1e-6`. The stalled value depends
+on round-off and lies between `2e-6` and `5e-6`. With the 3-D constants all four runs
+finished. More substeps do not help. In a trial with ten times as many, two exchanges of the
+`0.04 s` run and one of the `0.02 s` run still stall, while the state changes by less than
+`3e-11` per substep. Ignoring the refusals, the errors would still
 decrease (`u_x`: `4.18e-3`, `2.08e-3`, `1.18e-3`; `ΔT_s`: `3.67e-2`, `1.53e-2`, `4.98e-3`) and
 are the same for all three caps tried. These are not accepted results. No tolerance or cap
 is changed.

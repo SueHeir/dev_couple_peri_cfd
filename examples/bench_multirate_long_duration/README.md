@@ -10,8 +10,8 @@
 > current. The 2-D solids of Gate 6 then had 3-D neighbourhoods and 3-D elastic constants,
 > which made them too stiff. In plane strain `max u_x` is `5.939 mm` instead of `2.871 mm`,
 > close to the `6.031 mm` of classical elasticity under the same load, and the 2-D bands
-> still hold. The 2-D halving study of Gate 6 now stops as well: its residual stalls at
-> `2.3e-6` against `1e-8`. Details are in [`VERIFICATION.md`](../VERIFICATION.md).
+> still hold. The 2-D halving study of Gate 6 now stops as well: its residual stalls
+> between `2e-6` and `5e-6`, depending on round-off, against `1e-8`. Details are in [`VERIFICATION.md`](../VERIFICATION.md).
 
 Verification and validation benchmark for the generic multirate coupling
 schedule (`crates/peri_cfd/src/multirate.rs`), which alternates warm-started
