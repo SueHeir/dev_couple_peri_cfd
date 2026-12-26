@@ -35,18 +35,18 @@ on 2026-12-11.
 | `bench_f2_mpi_coupling`, `bench_f3_mpi_ltne` (serial, 1/2/4 ranks) | **PASS** | New versions only. `bench_f2_mpi_coupling --scaling` was not re-measured |
 | `bench_multirate_long_duration` | **PASS** | All seven gates, with the round-off stop below. The committed data and plots are older; see its section |
 | `cargo test -p peri_cfd` (serial) | **PASS** | `313` passed, `0` failed, with `c2decc6` |
-| Two MPI test files, below | **FAIL** | `f2_mpi_quasi_steady_advance` on 1, 2 and 4 ranks, `f3_mpi_real_gas_ltne_sliver` on 4 ranks. The other 33 files pass on 1, 2 and 4 ranks |
+| Two MPI test files, below | **FAIL** | `f2_mpi_quasi_steady_advance` on 2 ranks, `f3_mpi_real_gas_ltne_sliver` on 4 ranks. The other 33 files pass on 1, 2 and 4 ranks |
 
 `f7267f4` and `035b40d` multiply the residual by the solid timestep instead of the
 acoustic one (450 to 785,000 times larger here) and always enforce the absolute
 tolerance. `4984766` enforces the relative tolerance too. The serial tests were given
 looser tolerances in the same commits; these files and the multirate benchmark were
-not. No tolerance is changed here. The table lists what the solves reach at their substep
-cap on one rank.
+not. No tolerance is changed here. The table lists what the solves reach on one rank at the
+substep cap they had then.
 
 | Test (`--features mpi-routing`, 1/2/4 ranks) | Refused since | Final residual | Tolerance (absolute, relative) | Reading | Now |
 |---|---|---|---|---|---|
-| `f2_mpi_quasi_steady_advance` | `f7267f4` | `3.49e-6` | `1e-7`, `1e-5` | Still converging at the cap of `2,000` substeps | **FAIL** |
+| `f2_mpi_quasi_steady_advance` | `f7267f4` | `3.49e-6` | `1e-7`, `1e-5` | Was still converging at its cap of `2,000` substeps; the cap is now `4,000` | PASS on 1 and 4 ranks; **FAIL** on 2: `1,300` substeps against `1,280` on one rank |
 | `f2_mpi_darcy_diff_precond_and_cell_drag` | `035b40d` | `8.06e-10` | `1e-10`, `1e-7` | At round-off: the state changes by `8e-17` per substep | PASS |
 | `f3_mpi_point_implicit_ltne` | `035b40d` | `2.53e-12` | `1e-12`, `1e-12` | At round-off (`1e-16`) | PASS |
 | `f3_mpi_real_gas_ltne_sliver` | `035b40d` | `2.30e-12` | `1e-12`, `1e-12` | At round-off (`8e-16`) | PASS on 1 and 2 ranks; **FAIL** on 4: parity `1.119e-10` against `1e-10` |
@@ -71,6 +71,13 @@ solve (residual `1.9e-2`, error `4e-2`) and one cut short (`1.2e-5`, `1.3e-5`) a
 refused (`weiss_smith_pseudo_cutoff_tests`). Applying the limit before the cap was rejected:
 two solves of `dual_time_porous_mass_conservation_tests` then stopped while still converging,
 with mass errors of `1.0e-10` and `4.0e-10` against `1e-10`.
+
+**`f2_mpi_quasi_steady_advance` on 2 ranks.** The test needs exactly the substep count of one rank. Three of
+its four solves give it on 1, 2 and 4 ranks (`2,780`, `2,360`, `2,160`). The one with Anderson acceleration
+stops one check later on 2 ranks: at step `1,260` its residual is `1.56e-7` against the tolerance `1e-7`,
+where one rank has `3.4e-8`. The states then differ by `6.0e-9` (band `1e-5`). This is amplified round-off:
+on one rank, with the inlet velocity changed by `1` to `8` units of `2.2e-16`, the same solve stops at `1,280`,
+`1,300`, `1,360` or `1,480` substeps, and the states differ by at most `2.4e-8`. The comparison is not loosened.
 
 `1.119e-10` is amplified round-off, not a decomposition error: one rank whose initial
 energy is changed by at most one unit in the last place differs from itself by `1.1e-10`
@@ -875,7 +882,7 @@ transient. Every report now also records:
 | `crates/peri_cfd/tests/qs_physical_convergence_tests.rs`: cold start from rest, 1-D DF channel (`N_x = 40`, inlet plenum + slab), loose residual tolerances (`rel 0.2`) | Regression (`mini-2`, `--release`) | Residual test alone stops at `275` substeps. At that point the face-flux mismatch is `14.0%` and the slab `Δp = 3573 Pa` against the compressible DF integral's `3214 Pa` (`+11%`), so this is **false convergence**. With the criterion: `403` refusals, stop at `10,350`, mismatch `8.1e-4`, `Δp = 2634` against `2601 Pa` (`1.3%`). The warm step 2 converges faster | mismatch `≤ 1e-3`; DF `≤ 2%` | **PASS** |
 | Same file: gas at rest, no inflow | Regression | `Δp`-change check alone converges at `50` substeps (`Δp/p = 1.1e-15`). Adding the first-step guard refuses all `400` substeps (`17` refusals), and step 2 then converges | refuse on step 1; accept on step 2 | **PASS** |
 | Same file: disabled criterion and headroom | Regression | `disabled()` gives the same `substeps` and the same `final_residual_l2` / `final_state_change_l2` bits as no resource. A cap `1.25×` the converged count sets `headroom_exceeded` | bit-identical | **PASS** |
-| `f2_mpi_quasi_steady_advance` with `QS_PHYSICAL=1`, `mpirun -np 1/2/4` | Decomposition invariance | Every rank exits on the same substep as the serial oracle with the criterion active. `quasi_steady_ws` `1300` (`0` refusals). `quasi_steady_ws_aa`: residual test at `900`, `4` refusals, exit `1000` at every `np`. Final mismatch `4.8e-6` (serial) and `4.5e-6`/`4.6e-6` (`np = 2/4`). The existing state-vs-oracle checks pass. `QS_PHYSICAL=0` runs are unchanged | identical exit step; existing state band | PASS then; now **FAIL** without the variable, not re-run with it |
+| `f2_mpi_quasi_steady_advance` with `QS_PHYSICAL=1`, `mpirun -np 1/2/4` | Decomposition invariance | Every rank exits on the same substep as the serial oracle with the criterion active. `quasi_steady_ws` `1300` (`0` refusals). `quasi_steady_ws_aa`: residual test at `900`, `4` refusals, exit `1000` at every `np`. Final mismatch `4.8e-6` (serial) and `4.5e-6`/`4.6e-6` (`np = 2/4`). The existing state-vs-oracle checks pass. `QS_PHYSICAL=0` runs are unchanged | identical exit step; existing state band | PASS then; not re-run. Without the variable: see the status section |
 | Full `cargo test --release -p peri_cfd -- --test-threads=1` (`mini-1`) | Regression | `245` passed, `0` failed | all pass | **PASS** |
 
 **Ladder audit: which rows had passed only through false convergence.** Every

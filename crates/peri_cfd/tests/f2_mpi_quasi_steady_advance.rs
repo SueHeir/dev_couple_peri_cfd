@@ -414,7 +414,7 @@ fn mpi_advance_subapp_quasi_steady_identical_exit_and_state() {
             anderson_depth: 0,
             ..Default::default()
         }),
-        max_substeps: 2_000,
+        max_substeps: 4_000,
         min_substeps: 20,
         check_interval: 20,
         consecutive_checks: 2,
@@ -441,7 +441,7 @@ fn mpi_advance_subapp_quasi_steady_identical_exit_and_state() {
     let qs_aa_cfg = QuasiSteadyConfig {
         mode: PorousFlowAdvanceMode::QuasiSteady,
         preconditioning: LowMachPrecond::WeissSmith(WeissSmithPrecondConfig::default()),
-        max_substeps: 2_000,
+        max_substeps: 4_000,
         min_substeps: 20,
         check_interval: 20,
         consecutive_checks: 2,
@@ -475,7 +475,7 @@ fn mpi_advance_subapp_quasi_steady_identical_exit_and_state() {
             anderson_depth: 0,
             ..Default::default()
         }),
-        max_substeps: 2_000,
+        max_substeps: 4_000,
         min_substeps: 20,
         check_interval: 20,
         consecutive_checks: 2,
