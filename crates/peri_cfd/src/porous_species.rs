@@ -2408,8 +2408,8 @@ pub fn porous_species_step_system<M: StructuredMesh>(
 ///   therefore has an error of first order in the cell size. Do not quote species budgets from such
 ///   runs. [`PorousSpeciesState::mass_gap`] shows the largest gap of the last step. A run warns once
 ///   if the gaps of a cell add up to 3 % of its gas before the flow replaces that gas.
-/// - Gas that the solid releases into `CfdState` gets the composition of its cell, without a message until that warning, unless the app also
-///   adds it to [`PorousSpeciesState::rho_eps_y`] before the species step.
+/// - Gas that the solid releases into `CfdState` gets the composition of its cell, unless the app also
+///   adds it to [`PorousSpeciesState::rho_eps_y`] before the species step. The same warning notices it.
 /// - The transport is Cartesian. On an axisymmetric mesh the radial term of the diffusion is missing,
 ///   and the set-up warns.
 pub struct PorousSpeciesPlugin<M: StructuredMesh = UniformMesh> {
