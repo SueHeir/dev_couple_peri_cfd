@@ -6,11 +6,11 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use cfd_eos::{Eos, EosResource};
-use cfd_solver::{OnUnusableState, SolverConfig, SolverState, UnusableState};
+use cfd_solver::{OnUnusableState, RkStage, SolverConfig, SolverState, UnusableState};
 use cfd_state::CfdState;
 use field_core::{BoundarySide, FieldRegistry, MeshScheduleSet, StructuredMesh, UniformMesh};
 use grass_app::prelude::*;
-use grass_scheduler::{Res, ResMut};
+use grass_scheduler::{Local, Res, ResMut};
 
 #[cfg(feature = "mpi-routing")]
 use grass_mpi::{CommBackend, CommResource, SendRecvOp};
@@ -25,6 +25,8 @@ pub const UNIVERSAL_GAS_CONSTANT: f64 = 8.314_462_618_153_24;
 const EPS_FLOOR: f64 = 1e-12;
 const RHO_FLOOR: f64 = 1e-30;
 const MASS_FLOOR: f64 = 1e-30;
+/// Drift of the species mass from the gas mass of a cell above which a run warns.
+const MASS_DRIFT_WARNING: f64 = 0.03;
 
 /// Per-species transport and molecular properties.
 #[derive(Clone, Debug, PartialEq)]
@@ -767,6 +769,11 @@ pub struct PorousSpeciesState {
     pub pressure: Vec<f64>,
     /// Specific solid surface area `S_v` [m²/m³] per cell (defaults to `0.0`).
     pub specific_surface_area: Vec<f64>,
+    /// Largest relative gap, over all ranks, that the last step of [`PorousSpeciesPlugin`] opened
+    /// between the species mass and the gas mass of a cell, before it set the one to the other.
+    pub mass_gap: f64,
+    /// Sum of these gaps per cell, forgotten as fast as the flow replaces the gas of the cell.
+    mass_drift: Vec<f64>,
     /// Scratch effective diffusivity `D_eff,s` [m²/s], indexed `s * n_cells + c`.
     d_eff: Vec<f64>,
     omega_scratch: Vec<f64>,
@@ -807,6 +814,7 @@ impl PorousSpeciesState {
         self.temp_solid.resize(n_cells, 300.0);
         self.pressure.resize(n_cells, 101_325.0);
         self.specific_surface_area.resize(n_cells, 0.0);
+        self.mass_drift.resize(n_cells, 0.0);
         self.d_eff.resize(ns_nc, 0.0);
         self.omega_scratch.resize(n_species, 0.0);
         self.j_raw_scratch.resize(n_species, 0.0);
@@ -908,7 +916,12 @@ impl PorousSpeciesState {
             let u_intr = cfd.u[c] * (1.0 / eps);
             let prim = eos.cons_to_prim(&u_intr);
             self.rho[c] = prim.rho.max(RHO_FLOOR);
-            self.u_darcy[c] = [eps * prim.u, eps * prim.v, eps * prim.w];
+            // Without pores and gas the velocity is 0/0.
+            self.u_darcy[c] = if por.eps[c] <= EPS_FLOOR && cfd.u[c].rho == 0.0 {
+                [0.0; 3]
+            } else {
+                [eps * prim.u, eps * prim.v, eps * prim.w]
+            };
             self.pressure[c] = prim.p.max(1e-12);
             self.temp[c] = prim.t.max(1.0);
         }
@@ -1768,6 +1781,9 @@ fn scan_species_cfl<M: StructuredMesh>(
             for i in 0..ni {
                 let dx = mesh.spacing(0, i);
                 let c = mesh.idx_raw(i + ng, j + ng, k + ng);
+                if por.eps[c] <= EPS_FLOOR && state.rho[c] <= RHO_FLOOR {
+                    continue;
+                }
                 let eps = por.eps[c].clamp(cfg.eps_min, 1.0);
                 let u = state.u_darcy[c];
                 let mut check = |finite: bool, quantity| {
@@ -2170,25 +2186,31 @@ pub fn init_porous_species_system<M: StructuredMesh>(
     cfg: Res<PorousSpeciesConfig>,
     mut state: ResMut<PorousSpeciesState>,
     eos: Option<Res<EosResource>>,
+    axisym: Option<Res<crate::axisym::AxisymPorousSoaBuffers>>,
     #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
 ) {
+    #[cfg(feature = "mpi-routing")]
+    let comm = comm.as_deref().map(|c| c.0.as_ref());
+    #[cfg(not(feature = "mpi-routing"))]
+    let comm: Option<&dyn soil_core::CommBackend> = None;
+    if axisym.is_some() && comm.is_none_or(|comm| comm.rank() == 0) {
+        eprintln!(
+            "warning: PorousSpeciesPlugin transports species on a Cartesian mesh; the radial term of \
+             their diffusion is missing in this axisymmetric run"
+        );
+    }
     let por = reg.expect::<PorosityField>("PorosityField not registered");
     let nc = mesh.n_cells_total();
     state.resize(cfg.n_species(), nc);
     if let (Some(cfd), Some(eos_res)) = (reg.get::<CfdState>(), eos.as_deref()) {
         state.sync_flow_from_cfd(&cfd, &por, eos_res.0.as_ref());
-        #[cfg(feature = "mpi-routing")]
-        let comm = comm.as_deref().map(|c| c.0.as_ref());
-        #[cfg(not(feature = "mpi-routing"))]
-        let comm = None;
         check_gas_at_start("PorousSpeciesPlugin", &*mesh, &cfd, &por, comm);
         let sum_y: f64 = cfg.initial_y.iter().copied().sum();
         for c in 0..nc {
-            let eps = por.eps[c].clamp(cfg.eps_min, 1.0);
             for (s, &ys) in cfg.initial_y.iter().enumerate() {
                 let yn = ys / sum_y;
                 state.y[s * nc + c] = yn;
-                state.rho_eps_y[s * nc + c] = eps * state.rho[c] * yn;
+                state.rho_eps_y[s * nc + c] = cfd.u[c].rho * yn;
             }
         }
     } else {
@@ -2197,6 +2219,8 @@ pub fn init_porous_species_system<M: StructuredMesh>(
 }
 
 /// `MeshScheduleSet::Setup` system tightening `SolverState::dt` by the species ADR CFL bound.
+///
+/// Like the gas solver's limit it acts only at the first Runge–Kutta stage of a time step.
 ///
 /// # Panics
 /// On every rank, if an owned cell of any rank has a non-finite input or rate, unless
@@ -2213,6 +2237,9 @@ pub fn porous_species_cfl_system<M: StructuredMesh>(
     let Some(sstate) = sstate.as_deref_mut() else {
         return;
     };
+    if sstate.rk_stage != RkStage::First {
+        return;
+    }
     let por = reg.expect::<PorosityField>("PorosityField not registered");
     let mut cfg_eff = cfg.clone();
     if let Some(sc) = solver_cfg.as_deref() {
@@ -2228,7 +2255,77 @@ pub fn porous_species_cfl_system<M: StructuredMesh>(
     }
 }
 
+/// Sets the species masses of the owned cells to the gas mass times their mass fractions.
+///
+/// Returns the largest relative gap between the two masses before, and the largest drift with its cell.
+fn follow_gas_mass<M: StructuredMesh>(
+    mesh: &M,
+    state: &mut PorousSpeciesState,
+    por: &PorosityField,
+    cfd: &CfdState,
+    dt: f64,
+) -> (f64, f64, [usize; 3]) {
+    let ([ni, nj, nk], ng) = (mesh.dims(), mesh.n_ghost());
+    let (ns, nc) = (state.n_species, state.n_cells);
+    let (mut gap, mut drift, mut cell) = (0.0f64, 0.0, [0; 3]);
+    for k in 0..nk {
+        for j in 0..nj {
+            for i in 0..ni {
+                let c = mesh.idx_raw(i + ng, j + ng, k + ng);
+                // The porosity can be newer than this mass, so the mass is not computed from it.
+                let gas = cfd.u[c].rho;
+                // A recording run carries on with unusable gas.
+                if !(0.0..f64::INFINITY).contains(&gas) {
+                    continue;
+                }
+                let mut sum = 0.0;
+                for s in 0..ns {
+                    let idx = s * nc + c;
+                    sum += state.rho_eps_y[idx];
+                    state.rho_eps_y[idx] = gas * state.y[idx];
+                }
+                if gas == 0.0 || por.eps[c] <= EPS_FLOOR {
+                    continue;
+                }
+                let u = state.u_darcy[c];
+                let h = [mesh.spacing(0, i), mesh.spacing(1, j), mesh.spacing(2, k)];
+                let rate = (0..3).map(|a| u[a].abs() / h[a]).sum::<f64>() / por.eps[c];
+                let here = sum / gas - 1.0;
+                state.mass_drift[c] = state.mass_drift[c] * (1.0 - (dt * rate).min(1.0)) + here;
+                gap = gap.max(here.abs());
+                if state.mass_drift[c].abs() > drift {
+                    drift = state.mass_drift[c].abs();
+                    cell = [i, j, k];
+                }
+            }
+        }
+    }
+    (gap, drift, cell)
+}
+
+/// Says that the species do not follow the gas mass by themselves. Collective.
+fn warn_mass_drift(
+    drift: f64,
+    step: u64,
+    cell: Option<[usize; 3]>,
+    comm: &dyn soil_core::CommBackend,
+) {
+    let place = first_fault(cell.map(|cell| (cell, 0)), comm);
+    if let (Some((rank, cell, _)), 0) = (place, comm.rank()) {
+        eprintln!(
+            "warning: until step {step} species mass and gas mass drifted {:.1} % apart on rank {rank}, \
+             cell {cell:?}. The species are set to the gas mass, so the budget of each species is not \
+             conserved. Usual causes: a jump in porosity, or gas released by the solid without a \
+             species source. This is printed once per run; see PorousSpeciesState::mass_gap",
+            100.0 * drift
+        );
+    }
+}
+
 /// `MeshScheduleSet::PostUpdate` system advancing multi-species porous ADR transport by `SolverState::dt`.
+///
+/// It acts once per time step, after the last Runge–Kutta stage of the gas, and then sets the species
+/// masses to the gas mass. [`PorousSpeciesPlugin`] says what that means for species budgets.
 ///
 /// Without a usable `SolverState::dt` it computes the limit of [`porous_species_cfl_system`] itself.
 #[allow(clippy::too_many_arguments)]
@@ -2239,8 +2336,12 @@ pub fn porous_species_step_system<M: StructuredMesh>(
     mut state: ResMut<PorousSpeciesState>,
     mut sstate: Option<ResMut<SolverState>>,
     eos: Option<Res<EosResource>>,
+    mut warned: Local<bool>,
     #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
 ) {
+    if sstate.as_deref().is_some_and(|s| s.rk_stage != RkStage::First) {
+        return;
+    }
     let mut por = reg.expect_mut::<PorosityField>("PorosityField not registered");
     let coupled_cfd = if let (Some(cfd), Some(eos_res)) = (reg.get::<CfdState>(), eos.as_deref()) {
         state.sync_flow_from_cfd(&cfd, &por, eos_res.0.as_ref());
@@ -2274,6 +2375,24 @@ pub fn porous_species_step_system<M: StructuredMesh>(
             #[cfg(feature = "mpi-routing")]
             comm_ref,
         );
+        if coupled_cfd {
+            let cfd = reg.expect::<CfdState>("CfdState not registered");
+            let (gap, drift, cell) = follow_gas_mass(&*mesh, &mut state, &por, &cfd, dt);
+            let serial = soil_core::SingleProcessComm::new();
+            #[cfg(feature = "mpi-routing")]
+            let comm = comm_ref.unwrap_or(&serial);
+            #[cfg(not(feature = "mpi-routing"))]
+            let comm: &dyn soil_core::CommBackend = &serial;
+            state.mass_gap = -comm.all_reduce_min_f64(-gap);
+            if !*warned {
+                let largest = -comm.all_reduce_min_f64(-drift);
+                if largest > MASS_DRIFT_WARNING {
+                    *warned = true;
+                    let step = sstate.as_deref().map_or(0, |s| s.step);
+                    warn_mass_drift(largest, step, (drift == largest).then_some(cell), comm);
+                }
+            }
+        }
     }
 }
 
@@ -2281,7 +2400,18 @@ pub fn porous_species_step_system<M: StructuredMesh>(
 ///
 /// The transport does not treat immersed bodies as walls: species pass through them.
 /// The set-up panics on every rank if a cell with pore space has no gas, also inside a body.
-/// Where porosity and `CfdState` are 0 and no gas solver updates them, the limit stops on a NaN velocity.
+///
+/// # Species mass
+/// The gas mass of `CfdState` leads. The species advance once per time step, after the gas, and then
+/// each cell's species masses are set to its gas mass times the mass fractions.
+/// - Species and gas do not share one mass flux yet. At jumps in porosity the mass of each species
+///   therefore has an error of first order in the cell size. Do not quote species budgets from such
+///   runs. [`PorousSpeciesState::mass_gap`] shows the largest gap of the last step. A run warns once
+///   if the gaps of a cell add up to 3 % of its gas before the flow replaces that gas.
+/// - Gas that the solid releases into `CfdState` gets the composition of its cell, without a message until that warning, unless the app also
+///   adds it to [`PorousSpeciesState::rho_eps_y`] before the species step.
+/// - The transport is Cartesian. On an axisymmetric mesh the radial term of the diffusion is missing,
+///   and the set-up warns.
 pub struct PorousSpeciesPlugin<M: StructuredMesh = UniformMesh> {
     /// Multi-species porous ADR configuration.
     pub config: PorousSpeciesConfig,

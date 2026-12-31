@@ -472,6 +472,36 @@ fn uniform_species_stay_uniform_past_a_body(comm: &CommHandle) {
     }
 }
 
+/// Cells of porosity 0 deep in a body neither stop the run nor set its step, with gas or without.
+fn bodies_may_hold_cells_without_pores(comm: &CommHandle) {
+    let size = comm.size();
+    let everywhere = |flag: bool| comm.all_reduce_sum(f64::from(u8::from(flag))) == f64::from(size);
+    let deep = |x: [f64; 3]| x[0] > 0.06 && x[0] < 0.10 && x[1] > 0.05 && x[1] < 0.07;
+    let body = AxisBox::new([0.05, 0.04, -1.0], [0.11, 0.08, 1.0]);
+    let run = |limit: bool, filled: bool, solid: bool| {
+        let porosity = move |x| if solid && deep(x) { 0.0 } else { 1.0 };
+        let mut app = solver_app(limit, Some(body), false, move |x| !filled && deep(x), porosity);
+        let ran = catch_unwind(AssertUnwindSafe(|| {
+            app.prepare();
+            for _ in 0..50 {
+                app.run();
+            }
+        }));
+        let state = app.get_resource_ref::<PorousSpeciesState>().unwrap();
+        let sound = ran.is_ok() && state.rho_eps_y.iter().all(|m| m.is_finite()) && state.mass_gap < 0.01;
+        let dt = app.get_resource_ref::<SolverState>().unwrap().dt;
+        (sound, dt)
+    };
+    for limit in [false, true] {
+        let (_, expected) = run(limit, true, false);
+        for filled in [false, true] {
+            let (sound, dt) = run(limit, filled, true);
+            assert!(everywhere(sound), "limit {limit}, filled {filled}: unusable species");
+            assert!(everywhere(dt == expected), "limit {limit}, filled {filled}: dt = {dt:e}");
+        }
+    }
+}
+
 #[test]
 fn species_limits_agree_on_every_rank() {
     let comm = CommHandle::new();
@@ -484,6 +514,7 @@ fn species_limits_agree_on_every_rank() {
     empty_bodies_are_refused(&comm);
     one_empty_cell_stops_every_rank(&comm);
     uniform_species_stay_uniform_past_a_body(&comm);
+    bodies_may_hold_cells_without_pores(&comm);
     comm.barrier();
     comm.finalize();
 }
