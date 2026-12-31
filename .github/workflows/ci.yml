@@ -27,6 +27,8 @@ jobs:
       - name: Reject private and sibling-only dependencies
         run: |
           ! grep -R -E '192\.168\.|ssh://git@|path = "\.\./' --include='Cargo.toml' .
+      - name: Example helper unit tests
+        run: python3 examples/test_common.py
       - name: Build peri_cfd tests (serial)
         run: timeout 600 cargo test --locked -p peri_cfd --no-run
       - name: Test peri_cfd (serial)

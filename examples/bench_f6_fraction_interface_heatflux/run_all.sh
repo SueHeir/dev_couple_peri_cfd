@@ -9,7 +9,7 @@ TMP_DIR="$HERE/.run_out"
 mkdir -p "$TMP_DIR"
 rm -f "$TMP_DIR"/*.csv
 
-HOST="${MAC_RUN_HOST:-$(hostname)}"
+HOST="${MAC_RUN_HOST:-$(uname -s | sed 's/Darwin/macos/;s/Linux/linux/')-$(uname -m)}"
 ARCH="$(uname -m)"
 
 run_case() {

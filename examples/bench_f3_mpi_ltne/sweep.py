@@ -10,11 +10,13 @@ against:
 """
 
 import argparse
-import os
 import platform
 import subprocess
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from _common import host_label  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
@@ -96,7 +98,7 @@ def main():
     ap.add_argument("--no-plot", action="store_true", help="Skip plot generation")
     args = ap.parse_args()
 
-    host = os.environ.get("MAC_RUN_HOST", platform.node())
+    host = host_label()
     arch = platform.machine()
 
     if args.from_csv is not None:

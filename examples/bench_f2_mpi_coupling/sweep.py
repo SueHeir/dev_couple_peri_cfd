@@ -2,11 +2,13 @@
 """Rung F2 MPI Decomposition Invariance Gate (1/2/4 ranks vs. serial)."""
 
 import argparse
-import os
 import platform
 import subprocess
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from _common import host_label
 
 import matplotlib
 matplotlib.use("Agg")
@@ -69,7 +71,7 @@ def main():
     ap.add_argument("--from-csv", type=Path, default=None)
     args = ap.parse_args()
 
-    host = os.environ.get("MAC_RUN_HOST", platform.node())
+    host = host_label()
     arch = platform.machine()
 
     if args.from_csv is not None:

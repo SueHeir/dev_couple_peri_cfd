@@ -5,7 +5,7 @@
 OUT=$1; mkdir -p "$OUT"; SUM=$OUT/SUMMARY.txt
 export OMPI_MCA_rmaps_base_oversubscribe=1
 tmo() { perl -e '$t=shift; $SIG{ALRM}=sub{kill 9,$pid; exit 124}; $pid=fork; if(!$pid){exec @ARGV} alarm $t; waitpid $pid,0; exit($?>>8)' "$@"; }
-echo "host=${MAC_RUN_HOST:-$(hostname)} arch=$(uname -m)-$(uname -s)" > $SUM
+echo "host=${MAC_RUN_HOST:-$(uname -s | sed 's/Darwin/macos/;s/Linux/linux/')-$(uname -m)} arch=$(uname -m)-$(uname -s)" > $SUM
 cargo test -p peri_cfd --release --features mpi-routing --tests --no-run --message-format=json 2>$OUT/build_tests.err \
  | python3 -c 'import json,sys
 for l in sys.stdin:

@@ -12,6 +12,20 @@ from typing import Sequence
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
+def host_label() -> str:
+    """The label a record gives the machine it was made on.
+
+    `MAC_RUN_HOST` if it is set and not empty, else `<os>-<arch>`, for example
+    `linux-x86_64` or `macos-arm64`. The machine's own network name is never
+    read, so it cannot end up in a committed record.
+    """
+    label = os.environ.get("MAC_RUN_HOST", "").strip()
+    if label:
+        return label
+    system = platform.system().lower()
+    return f"{'macos' if system == 'darwin' else system}-{platform.machine()}"
+
+
 def run_binary(
     example: str,
     extra_args: Sequence[str] = (),
@@ -41,7 +55,7 @@ def load_or_run_csv(
 
     Returns `(raw_text, host, arch)`.
     """
-    host = os.environ.get("MAC_RUN_HOST", platform.node())
+    host = host_label()
     arch = platform.machine()
     if from_csv is not None:
         raw = from_csv.read_text()

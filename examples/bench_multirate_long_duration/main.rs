@@ -1416,6 +1416,18 @@ thermo = 1000000
     CommHandle::new().finalize();
 }
 
+/// `MAC_RUN_HOST` if set, else `<os>-<arch>`; never the machine's own name.
+/// The same rule as `host_label` in `examples/_common.py`.
+fn host_label() -> String {
+    match std::env::var("MAC_RUN_HOST") {
+        Ok(h) if !h.trim().is_empty() => h.trim().to_string(),
+        _ => match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("macos", "aarch64") => "macos-arm64".to_string(),
+            (os, arch) => format!("{os}-{arch}"),
+        },
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mode = args
@@ -1424,20 +1436,7 @@ fn main() {
         .map(|w| w[1].as_str())
         .unwrap_or("all");
 
-    let host = std::env::var("MAC_RUN_HOST")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            std::process::Command::new("hostname")
-                .arg("-s")
-                .output()
-                .ok()
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| "unknown".to_string());
+    let host = host_label();
 
     if mode == "mpi" {
         #[cfg(feature = "mpi-routing")]

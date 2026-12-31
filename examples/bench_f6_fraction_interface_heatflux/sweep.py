@@ -9,10 +9,12 @@ and analytical solutions (White Couette, Blasius-Pohlhausen flat plate,
 """
 
 import argparse
-import os
 import platform
 import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from _common import host_label  # noqa: E402
 
 import matplotlib
 matplotlib.use("Agg")
@@ -37,7 +39,7 @@ CONJUGATE_CYL_T_CORE = 300.0
 
 
 def parse_csv(text: str):
-    host = os.environ.get("MAC_RUN_HOST", platform.node())
+    host = host_label()
     arch = platform.machine()
     data = {
         "COUETTE_REF": [],

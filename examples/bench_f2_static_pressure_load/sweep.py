@@ -4,14 +4,13 @@ carries the expected load F_total = F_drag + F_pgrad = A * Δp, with negative
 controls omitting -V grad(p)."""
 
 import argparse
-import os
 import platform
 import subprocess
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from _common import run_binary as _run_example_binary
+from _common import host_label, run_binary as _run_example_binary
 
 import matplotlib
 matplotlib.use("Agg")
@@ -34,7 +33,7 @@ def main():
     ap.add_argument("--from-csv", type=Path, default=None)
     args = ap.parse_args()
 
-    host = os.environ.get("MAC_RUN_HOST", platform.node())
+    host = host_label()
     arch = platform.machine()
 
     if args.from_csv is not None:
