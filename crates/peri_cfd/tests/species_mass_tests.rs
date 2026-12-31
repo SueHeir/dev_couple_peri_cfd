@@ -5,6 +5,7 @@
 
 use std::any::TypeId;
 use std::f64::consts::TAU;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
 use cfd_boundary::{BoundaryRegistry, PressureOutlet, SlipWall};
@@ -229,6 +230,62 @@ fn release_gas(app: &App, source: f64) {
     }
 }
 
+/// Releases B at `rate` in every cell, for the species only if `matched`.
+fn release_everywhere(app: &App, rate: f64, matched: bool) {
+    let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+    let n = mesh.n_cells_total();
+    let source = app.resource_cell(TypeId::of::<PointMassEnergySourceField>()).unwrap();
+    let mut source = source.borrow_mut();
+    let source = source.downcast_mut::<PointMassEnergySourceField>().unwrap();
+    source.reset(n);
+    let state = app.resource_cell(TypeId::of::<PorousSpeciesState>()).unwrap();
+    let mut state = state.borrow_mut();
+    let state = state.downcast_mut::<PorousSpeciesState>().unwrap();
+    for c in owned(app) {
+        source.s_rho[c] = rate;
+        source.s_e[c] = rate * 1004.5 * T;
+        if matched {
+            state.rho_eps_y[n + c] += rate * solver(app).dt;
+        }
+    }
+}
+
+/// The share of gas without species is the released share, and only a release has one.
+fn gas_without_species_is_noticed(comm: &CommHandle) {
+    let share = |app: &App| app.get_resource_ref::<PorousSpeciesState>().unwrap().unmatched_gas;
+    for muscl in [false, true] {
+        // A release with its species does not need both schemes.
+        for matched in if muscl { vec![false] } else { vec![false, true] } {
+            let mut app = app(Flow { drop: Some(300.0), muscl, ..FLOW }, |_| 0.8);
+            app.prepare();
+            while solver(&app).time < 0.02 {
+                release_everywhere(&app, 60.0, matched);
+                step(&mut app);
+            }
+            let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
+            let last = *owned(&app).last().unwrap();
+            let at_end = comm.rank() + 1 == comm.size();
+            let outflow = reg.expect::<CfdState>("gas").u[last].rho_u;
+            let outflow = comm.all_reduce_sum(if at_end { outflow } else { 0.0 });
+            let released = 60.0 * LENGTH / outflow;
+            let expected = if matched { 0.0 } else { released };
+            assert!((share(&app) - expected).abs() < 0.02, "{}, not {expected}", share(&app));
+            let state = app.get_resource_ref::<PorousSpeciesState>().unwrap();
+            let y = comm.all_reduce_sum(if at_end { state.y_at(0, last) } else { 0.0 });
+            let right = 0.3 * (1.0 - released);
+            assert_eq!((y - right).abs() < 0.02, matched, "outlet Y {y}, {right} is right");
+        }
+        for (pressure, eps) in [(20_000.0, (|_| 0.8) as fn(f64) -> f64), (3_000.0, front)] {
+            let mut app = app(Flow { drop: Some(pressure), muscl, ..FLOW }, eps);
+            app.prepare();
+            for _ in 0..600 {
+                step(&mut app);
+                assert!(share(&app).abs() < 5e-3, "{pressure} Pa: {}", share(&app));
+            }
+        }
+    }
+}
+
 /// The step of a reacting flow is that of the gas alone, and species and gas mass stay equal.
 fn check_step_and_mass(flow: Flow, source: f64, steps: usize) -> f64 {
     let mut runs = [Flow { species: false, ..flow }, flow].map(|flow| {
@@ -281,9 +338,12 @@ fn uniform_species_stay_uniform_with_moving_pores() {
     }
 }
 
-/// Cells of porosity 0 hold no species and leave their neighbours alone.
-fn cells_without_pores_stay_empty() {
-    let solid = |x: f64| x > 0.04 && x < 0.08;
+fn solid(x: f64) -> bool {
+    x > 0.04 && x < 0.08
+}
+
+/// Gas around cells of porosity 0 that hold the state `inside`, without a gas solver.
+fn solid_app(inside: ConsVar) -> App {
     let gas = IdealGas::air().prim_to_cons(&PrimVar::new(1.2, 0.0, 0.0, 0.0, P, T));
     let mut app = App::new();
     add_comm(&mut app, false);
@@ -299,13 +359,40 @@ fn cells_without_pores_stay_empty() {
         }))
         .add_plugins(PorosityPlugin::prescribed(move |x| if solid(x[0]) { 0.0 } else { 1.0 }))
         .add_plugins(IdealGasPlugin)
-        .add_plugins(CfdStatePlugin::new(move |x| if solid(x[0]) { ConsVar::ZERO } else { gas }))
+        .add_plugins(CfdStatePlugin::new(move |x| if solid(x[0]) { inside } else { gas }))
         .add_plugins(PorousSpeciesPlugin::<UniformMesh>::new(species(0.0)));
     app.add_resource(SolverState::default());
     app.add_setup_system(
         peri_cfd::euler_porous::init_porosity_system::<UniformMesh>,
         ScheduleSetupSet::Setup,
     );
+    app
+}
+
+/// A state without pores that is not exactly zero is not taken for an empty cell.
+fn faulty_gas_without_pores_is_noticed() {
+    let nan = f64::NAN;
+    let faults = [
+        ConsVar::new(nan, 0.0, 0.0, 0.0, 0.0),
+        ConsVar::new(0.0, nan, 0.0, 0.0, 0.0),
+        ConsVar::new(0.0, 0.0, 0.0, 0.0, nan),
+        ConsVar::new(0.0, 0.0, 0.0, 0.0, 1.0),
+    ];
+    for fault in faults {
+        let mut app = solid_app(fault);
+        app.prepare();
+        let stopped = catch_unwind(AssertUnwindSafe(|| {
+            app.run();
+        }));
+        let message = stopped.err().and_then(|p| p.downcast_ref::<String>().cloned());
+        let named = message.as_ref().is_some_and(|m| m.contains("non-finite velocity"));
+        assert!(named, "{fault:?}: {message:?}");
+    }
+}
+
+/// Cells of porosity 0 hold no species and leave their neighbours alone.
+fn cells_without_pores_stay_empty() {
+    let mut app = solid_app(ConsVar::ZERO);
     app.prepare();
     for _ in 0..50 {
         app.run();
@@ -362,6 +449,8 @@ fn species_follow_the_gas_mass() {
     draining_cells_keep_the_gas_mass();
     uniform_species_stay_uniform_with_moving_pores();
     cells_without_pores_stay_empty();
+    faulty_gas_without_pores_is_noticed();
+    gas_without_species_is_noticed(&comm);
     results_do_not_depend_on_the_ranks(&comm);
     comm.barrier();
     comm.finalize();
@@ -375,7 +464,7 @@ fn warning_runs() {
     let flow = |drop| Flow { drop: Some(drop), ..FLOW };
     let mut app = match std::env::var("SPECIES_MASS_RUN").as_deref() {
         Ok("front") => app(flow(300.0), front),
-        Ok("source") => app(flow(0.0), |_| 0.8),
+        Ok("release" | "matched release") => app(flow(300.0), |_| 0.8),
         Ok("uniform") => app(flow(3000.0), |_| 0.8),
         Ok("axisymmetric") => {
             let mut app = app(flow(0.0), |_| 0.8);
@@ -385,10 +474,12 @@ fn warning_runs() {
         other => panic!("{other:?}"),
     };
     app.prepare();
-    if std::env::var("SPECIES_MASS_RUN").as_deref() == Ok("source") {
-        release_gas(&app, 40.0);
-    }
     for _ in 0..2000 {
+        match std::env::var("SPECIES_MASS_RUN").as_deref() {
+            Ok("release") => release_everywhere(&app, 20.0, false),
+            Ok("matched release") => release_everywhere(&app, 20.0, true),
+            _ => {}
+        }
         step(&mut app);
     }
 }
@@ -399,7 +490,8 @@ fn warning_runs() {
 fn runs_warn_once() {
     for (run, warnings, text) in [
         ("front", 1, "on rank 0, cell ["),
-        ("source", 1, "gas released by the solid"),
+        ("release", 1, "came without its species"),
+        ("matched release", 0, ""),
         ("uniform", 0, ""),
         ("axisymmetric", 1, "radial term"),
     ] {

@@ -489,6 +489,7 @@ fn bodies_may_hold_cells_without_pores(comm: &CommHandle) {
         }));
         let state = app.get_resource_ref::<PorousSpeciesState>().unwrap();
         let sound = ran.is_ok() && state.rho_eps_y.iter().all(|m| m.is_finite()) && state.mass_gap < 0.01;
+        let sound = sound && state.unmatched_gas.abs() < 0.01;
         let dt = app.get_resource_ref::<SolverState>().unwrap().dt;
         (sound, dt)
     };
