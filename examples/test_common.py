@@ -5,6 +5,7 @@
 """
 
 import os
+import re
 import subprocess
 import sys
 import unittest
@@ -50,6 +51,27 @@ class TestHostLabel(unittest.TestCase):
             self.assertEqual(got.stdout.strip(), want, script)
             seen += 1
         self.assertGreater(seen, 0)
+
+
+class TestNoMachineName(unittest.TestCase):
+    """Only `host_label` may say where a record was made. See its docstring."""
+
+    READS = re.compile(r"hostname|nodename|getfqdn|platform\.(node|uname)\b|uname\(\)\[1\]"
+                       r"|\buname +(-[a-z]*[an]|--(all|nodename))", re.I)
+    ALLOWED = {"test_common.py"}  # tests that fake or search for a machine name
+
+    def test_no_script_or_program_reads_the_machine_name(self):
+        root = Path(__file__).resolve().parents[1]
+        found, seen = [], 0
+        for path in (p for d in ("examples", "crates") for p in (root / d).rglob("*")):
+            if path.suffix not in (".py", ".rs", ".sh", ".c") or path.name in self.ALLOWED:
+                continue
+            seen += 1
+            for n, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
+                if self.READS.search(line):
+                    found.append(f"{path.relative_to(root)}:{n}: {line.strip()}")
+        self.assertGreater(seen, 0)
+        self.assertEqual(found, [], "use host_label() instead")
 
 
 if __name__ == "__main__":
