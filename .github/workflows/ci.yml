@@ -215,6 +215,18 @@ jobs:
           for np in 1 2 4; do
             timeout 90 mpirun --oversubscribe -np "$np" "$MPI_BIN" --nocapture
           done
+      - name: Test peri_cfd (1/2/4-rank species timestep faults)
+        if: ${{ !cancelled() }}
+        env:
+          OMPI_MCA_rmaps_base_oversubscribe: "1"
+        run: |
+          set -euo pipefail
+          MPI_BIN=$(cargo test -p peri_cfd --features mpi-routing --test species_timestep_fault_tests --no-run --message-format=json \
+            | python3 -c 'import json,sys; [print(m["executable"]) for line in sys.stdin if (m:=json.loads(line)).get("executable") and "species_timestep_fault_tests" in m["executable"]]' | tail -n 1)
+          test -n "$MPI_BIN"
+          for np in 1 2 4; do
+            timeout 90 mpirun --oversubscribe -np "$np" "$MPI_BIN" --nocapture
+          done
       - name: Clippy (workspace, all targets)
         if: ${{ !cancelled() }}
         run: |

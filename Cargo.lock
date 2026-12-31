@@ -480,6 +480,7 @@ dependencies = [
  "field_core",
  "field_efvm_boundary",
  "field_efvm_eos",
+ "field_efvm_ibm",
  "field_efvm_riemann",
  "field_efvm_solver",
  "field_efvm_state",

@@ -697,3 +697,176 @@ fn app_plugin_reacting_multispecies_integration() {
     assert!(sp.y_at(4, mesh.idx_raw(ng + 2, ng, ng)) > 1e-4);
     assert!(thermo.mu[mesh.idx_raw(ng + 2, ng, ng)] > 0.0);
 }
+
+mod nonfinite_cfl {
+    use super::*;
+
+    struct BadRate;
+
+    impl HeterogeneousReactionLaw for BadRate {
+        fn evaluate(&self, _: &ReactionInput<'_>, omega: &mut [f64]) -> ReactionRates {
+            omega.fill(0.0);
+            omega[1] = f64::NAN;
+            ReactionRates::default()
+        }
+    }
+
+    enum Fault {
+        Velocity,
+        AllVelocities,
+        Diffusivity,
+        Reaction,
+        Porosity,
+        SpeciesMass,
+        Temperature,
+        Pressure,
+    }
+
+    fn check(fault: Fault, reacting: bool) {
+        let eos = Arc::new(MultiSpeciesMixtureEos::air_carbon_9_species());
+        let coupling = ReactingMultiSpeciesCoupling::new(Arc::clone(&eos));
+        let y = vec![0.77, 0.23, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        let mut cfg = porous_species_config_from_eos(&eos, y.clone(), 1e-5, 300.0, 101_325.0)
+            .with_diffusivity(PorousDiffusivityModel::DirectReference);
+        let nx = if reacting && matches!(fault, Fault::Diffusivity) {
+            1
+        } else {
+            3
+        };
+        let mesh = make_1d_mesh(nx, 0.03);
+        let nc = mesh.n_cells_total();
+        let ng = mesh.n_ghost();
+        let mut por = PorosityField::default();
+        por.set_prescribed(&mesh, |_| 0.8);
+        let mut cfd = make_cfd(nc);
+        let mut sp = PorousSpeciesState::new(y.len(), nc);
+        let mut thermo = MixtureThermodynamicState::new(y.len(), nc);
+        for c in 0..nc {
+            init_reacting_cell(&mut cfd, &mut sp, &por, &eos, c, 1.0, [1.0; 3], 600.0, &y);
+        }
+        thermo.sync_from_state(&cfd, &mut sp, &por, &coupling);
+        let (i, quantity) = match fault {
+            Fault::Velocity => {
+                sp.u_darcy[mesh.idx_raw(ng + 1, ng, ng)][2] = f64::NAN;
+                (1, "velocity")
+            }
+            Fault::AllVelocities => {
+                sp.u_darcy.fill([f64::NAN; 3]);
+                (0, "velocity")
+            }
+            Fault::Diffusivity if !reacting => {
+                // Overflow the Bosanquet numerator and denominator only in the middle cell.
+                cfg.diffusivity = PorousDiffusivityModel::default();
+                let c = mesh.idx_raw(ng + 1, ng, ng);
+                sp.temp[c] = f64::MAX;
+                let d = cfg.effective_diffusivity_axis(
+                    0,
+                    0,
+                    por.eps[c],
+                    0.0,
+                    sp.temp[c],
+                    sp.pressure[c],
+                );
+                assert!(d.is_nan());
+                (1, "diffusivity")
+            }
+            Fault::Diffusivity => {
+                cfg.species[1].d_ref = f64::NAN;
+                (0, "diffusivity")
+            }
+            Fault::Reaction => {
+                cfg = cfg.with_reaction(BadRate);
+                (0, "reaction rate")
+            }
+            Fault::Porosity => {
+                por.eps[mesh.idx_raw(ng + 2, ng, ng)] = f64::NAN;
+                (2, "porosity")
+            }
+            Fault::SpeciesMass => {
+                sp.rho_eps_y[3 * nc + mesh.idx_raw(ng + 1, ng, ng)] = f64::NAN;
+                (1, "species mass")
+            }
+            Fault::Temperature => {
+                sp.temp[mesh.idx_raw(ng + 2, ng, ng)] = f64::NAN;
+                (2, "temperature")
+            }
+            Fault::Pressure => {
+                sp.pressure[mesh.idx_raw(ng, ng, ng)] = f64::NAN;
+                (0, "pressure")
+            }
+        };
+        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if reacting {
+                reacting_multispecies_cfl_dt(
+                    &mesh,
+                    &cfd,
+                    &sp,
+                    &por,
+                    &thermo,
+                    &cfg,
+                    &coupling,
+                    #[cfg(feature = "mpi-routing")]
+                    None,
+                )
+            } else {
+                species_cfl_dt(
+                    &mesh,
+                    &sp,
+                    &por,
+                    &cfg,
+                    #[cfg(feature = "mpi-routing")]
+                    None,
+                )
+            }
+        }))
+        .expect_err("non-finite CFL input returned dt");
+        let msg = err.downcast_ref::<String>().unwrap();
+        assert!(msg.contains(&format!("cell [{i}, 0, 0]")), "{msg}");
+        assert!(msg.contains(quantity), "{msg}");
+    }
+
+    #[test]
+    fn species_velocity() {
+        check(Fault::Velocity, false);
+    }
+
+    #[test]
+    fn species_diffusivity() {
+        check(Fault::Diffusivity, false);
+    }
+
+    #[test]
+    fn species_all_cells_nan() {
+        check(Fault::AllVelocities, false);
+    }
+
+    #[test]
+    fn species_porosity() {
+        check(Fault::Porosity, false);
+    }
+
+    #[test]
+    fn species_mass() {
+        check(Fault::SpeciesMass, false);
+    }
+
+    #[test]
+    fn species_temperature() {
+        check(Fault::Temperature, false);
+    }
+
+    #[test]
+    fn species_pressure() {
+        check(Fault::Pressure, false);
+    }
+
+    #[test]
+    fn reacting_diffusivity() {
+        check(Fault::Diffusivity, true);
+    }
+
+    #[test]
+    fn reacting_reaction_rate() {
+        check(Fault::Reaction, true);
+    }
+}

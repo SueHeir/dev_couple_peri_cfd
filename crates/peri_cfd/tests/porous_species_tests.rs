@@ -695,8 +695,8 @@ fn coupled_two_way_porosity_permeability_darcy_feedback() {
     assert!(state_p.max_mass_fraction_sum_error(&mesh_p) < 1e-14);
 }
 
-#[test]
-fn porous_species_plugin_couples_to_cfd_app() {
+/// Gas at 1 kg/m³ and 5 m/s in a porosity of 0.75; the species limit is on if the gas state is added first.
+fn species_app(gas_first: bool) -> App {
     let mesh_cfg = UniformMeshConfig {
         nx: 8,
         ny: 2,
@@ -736,8 +736,15 @@ fn porous_species_plugin_couples_to_cfd_app() {
     let mut app = App::new();
     let u_intr = gas.prim_to_cons(&PrimVar::new(1.0, 5.0, 0.0, 0.0, 101_325.0, 300.0));
     app.add_plugins(FieldDefaultPlugins { mesh: mesh_cfg })
-        .add_plugins(IdealGasPlugin)
-        .add_plugins(CfdStatePlugin::new(move |_| u_intr * 0.75))
+        .add_plugins(IdealGasPlugin);
+    let species = PorousSpeciesPlugin::<UniformMesh>::new(sp_cfg).with_cfl(gas_first);
+    let gas = CfdStatePlugin::new(move |_| u_intr * 0.75);
+    if gas_first {
+        app.add_plugins(gas).add_plugins(species);
+    } else {
+        app.add_plugins(species).add_plugins(gas);
+    }
+    app
         .add_plugins(PorosityPlugin::prescribed(|_| 0.75))
         .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(bcs))
         .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
@@ -746,9 +753,13 @@ fn porous_species_plugin_couples_to_cfd_app() {
             cfl: 0.3,
             fixed_dt: None,
             viscous: false,
-        }))
-        .add_plugins(PorousSpeciesPlugin::<UniformMesh>::new(sp_cfg));
+        }));
+    app
+}
 
+#[test]
+fn porous_species_plugin_couples_to_cfd_app() {
+    let mut app = species_app(true);
     app.prepare();
     for _ in 0..5 {
         app.run();
@@ -765,6 +776,45 @@ fn porous_species_plugin_couples_to_cfd_app() {
         (sp_state.u_darcy[c0][0] - 0.75 * 5.0).abs() < 0.1,
         "u_darcy should track eps * u_g from CfdState"
     );
+}
+
+/// The species set-up reads the gas state after it is filled.
+#[test]
+fn species_start_from_the_gas_state() {
+    let mut app = species_app(true);
+    app.prepare();
+    let mass = |app: &App| {
+        let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+        let state = app.get_resource_ref::<PorousSpeciesState>().unwrap();
+        state.owned_total_gas_mass(&*mesh)
+    };
+    {
+        let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+        let state = app.get_resource_ref::<PorousSpeciesState>().unwrap();
+        let nc = mesh.n_cells_total();
+        let c = mesh.idx_raw(mesh.n_ghost(), mesh.n_ghost(), mesh.n_ghost());
+        // The pressure and density fix the temperature.
+        let t = 101_325.0 / IdealGas::air().r_gas;
+        let near = |a: f64, b: f64| (a - b).abs() <= 1e-12 * b.abs().max(1.0);
+        assert!(near(state.rho[c], 1.0), "rho = {}", state.rho[c]);
+        assert!(near(state.u_darcy[c][0], 0.75 * 5.0), "u = {:?}", state.u_darcy[c]);
+        assert!(near(state.temp[c] / t, 1.0), "T = {}", state.temp[c]);
+        assert!(near(state.pressure[c] / 101_325.0, 1.0), "p = {}", state.pressure[c]);
+        for (s, y) in [0.20, 0.0, 0.80].into_iter().enumerate() {
+            let mass = state.rho_eps_y[s * nc + c];
+            assert!(near(mass, 0.75 * y), "species {s}: {mass}");
+        }
+    }
+    let start = mass(&app);
+    app.run();
+    assert!((mass(&app) / start - 1.0).abs() < 1e-3, "{start} -> {}", mass(&app));
+}
+
+/// Without the limit an empty gas state would go unnoticed.
+#[test]
+#[should_panic(expected = "no gas at the start")]
+fn species_set_up_before_the_gas_state_is_refused() {
+    species_app(false).prepare();
 }
 
 #[test]

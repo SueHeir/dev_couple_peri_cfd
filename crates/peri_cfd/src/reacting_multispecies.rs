@@ -6,7 +6,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use cfd_eos::{HomogeneousReactionNetwork, IdealGas, MultiSpeciesMixtureEos, StiffIntegratorConfig};
-use cfd_solver::{CflScan, SolverState};
+use cfd_solver::{CflScan, OnUnusableState, SolverState};
 use cfd_state::{CfdState, ConsVar};
 use field_core::{BoundarySide, FieldRegistry, MeshScheduleSet, StructuredMesh, UniformMesh};
 use grass_app::prelude::*;
@@ -17,8 +17,9 @@ use grass_mpi::{CommBackend, CommResource, SendRecvOp};
 
 use crate::deposit::PorosityField;
 use crate::porous_species::{
-    detect_physical_sides, stoichiometry_residual, PorousSpeciesConfig, PorousSpeciesState,
-    ReactionInput, SpeciesAdvectionScheme, SpeciesProperties,
+    check_gas_at_start, check_species_cfl, detect_physical_sides, stoichiometry_residual, CflFault,
+    CflQuantity, PorousSpeciesConfig, PorousSpeciesState, ReactionInput, SpeciesAdvectionScheme,
+    SpeciesProperties,
 };
 use crate::viscous_porous::set_time_step_from_scan;
 
@@ -1527,6 +1528,7 @@ fn set_reacting_time_step<M: StructuredMesh>(
     let ng = mesh.n_ghost();
     let ns = coupling.eos.num_species();
     let nc = cfd.u.len();
+    let mut fault: CflFault = None;
     let mut scan = CflScan::default();
     let mut faulty_gas = IdealGas::air();
     let mut y_buf = vec![0.0; ns];
@@ -1549,6 +1551,13 @@ fn set_reacting_time_step<M: StructuredMesh>(
 
                 let lam_euler = (vx + a) / dx + (vy + a) / dy + (vz + a) / dz;
 
+                let mut finite = true;
+                let mut check = |value: f64, quantity| {
+                    if !value.is_finite() {
+                        finite = false;
+                        fault.get_or_insert(([i, j, k], quantity));
+                    }
+                };
                 let mut d_max = [0.0f64; 3];
                 let s_v = sp_state.specific_surface_area[c];
                 for s in 0..ns {
@@ -1562,6 +1571,7 @@ fn set_reacting_time_step<M: StructuredMesh>(
                             thermo.temperature[c],
                             thermo.pressure[c],
                         );
+                        check(d, CflQuantity::Diffusivity);
                         *d_ax = d_ax.max(d);
                     }
                 }
@@ -1581,8 +1591,10 @@ fn set_reacting_time_step<M: StructuredMesh>(
                     y_species: &y_buf,
                 };
                 let rates = sp_cfg.reaction.evaluate(&input, &mut omega_buf);
+                check(rates.omega_solid, CflQuantity::ReactionRate);
                 let mut lam_rxn = 0.0f64;
                 for (s, &w) in omega_buf.iter().enumerate() {
+                    check(w, CflQuantity::ReactionRate);
                     if w < 0.0 {
                         let cs = sp_state.rho_eps_y[s * nc + c];
                         if cs > MASS_FLOOR {
@@ -1595,7 +1607,8 @@ fn set_reacting_time_step<M: StructuredMesh>(
                 }
 
                 // The mixture state floors hide a non-finite energy or species content.
-                let finite = u_eps.rho_e.is_finite()
+                let finite = finite
+                    && u_eps.rho_e.is_finite()
                     && (0..ns).all(|s| sp_state.rho_eps_y[s * nc + c].is_finite());
                 let lambda = if finite {
                     lam_euler + lam_diff + lam_rxn
@@ -1613,6 +1626,9 @@ fn set_reacting_time_step<M: StructuredMesh>(
         }
     }
 
+    if let OnUnusableState::Stop = solver.on_unusable {
+        check_species_cfl(fault, comm);
+    }
     set_time_step_from_scan(scan, coupling.cfl, &faulty_gas, comm, solver);
 }
 
@@ -1841,6 +1857,9 @@ pub fn owned_total_gas_energy<M: StructuredMesh>(mesh: &M, cfd: &CfdState) -> f6
 }
 
 /// Setup system initializing [`PorousSpeciesState`] and [`MixtureThermodynamicState`] from `CfdState`.
+///
+/// # Panics
+/// On every rank, if an owned cell with pore space has no gas, also inside an immersed body.
 pub fn init_reacting_multispecies_system<M: StructuredMesh>(
     mesh: Res<M>,
     reg: Res<FieldRegistry>,
@@ -1848,6 +1867,7 @@ pub fn init_reacting_multispecies_system<M: StructuredMesh>(
     coupling: Res<ReactingMultiSpeciesCoupling>,
     mut sp_state: ResMut<PorousSpeciesState>,
     mut thermo: ResMut<MixtureThermodynamicState>,
+    #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
 ) {
     let nc = mesh.n_cells_total();
     let ns = coupling.eos.num_species();
@@ -1858,6 +1878,11 @@ pub fn init_reacting_multispecies_system<M: StructuredMesh>(
     );
     let por = reg.expect::<PorosityField>("PorosityField not registered");
     let cfd = reg.expect::<CfdState>("CfdState not registered");
+    #[cfg(feature = "mpi-routing")]
+    let comm = comm.as_deref().map(|c| c.0.as_ref());
+    #[cfg(not(feature = "mpi-routing"))]
+    let comm = None;
+    check_gas_at_start("ReactingMultiSpeciesPlugin", &*mesh, &cfd, &por, comm);
     sp_state.resize(ns, nc);
     thermo.resize(ns, nc);
 
@@ -1939,6 +1964,9 @@ pub fn reacting_multispecies_step_system<M: StructuredMesh>(
 
 /// Plugin wiring [`ReactingMultiSpeciesCoupling`] into a `grass_app::App` for volume-averaged
 /// compressible reacting multi-species flow with heterogeneous porous reactions.
+///
+/// The transport does not treat immersed bodies as walls: species pass through them.
+/// The set-up panics on every rank if a cell with pore space has no gas, also inside a body.
 pub struct ReactingMultiSpeciesPlugin<M: StructuredMesh = UniformMesh> {
     /// Porous species transport and heterogeneous reaction configuration.
     pub species_config: PorousSpeciesConfig,

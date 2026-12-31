@@ -6,7 +6,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 
 use cfd_eos::{Eos, EosResource};
-use cfd_solver::{SolverConfig, SolverState};
+use cfd_solver::{OnUnusableState, SolverConfig, SolverState, UnusableState};
 use cfd_state::CfdState;
 use field_core::{BoundarySide, FieldRegistry, MeshScheduleSet, StructuredMesh, UniformMesh};
 use grass_app::prelude::*;
@@ -1602,7 +1602,101 @@ pub fn assemble_porous_species_rhs<M: StructuredMesh>(
     }
 }
 
+/// An input of a species timestep limit that can be non-finite.
+#[derive(Clone, Copy)]
+pub(crate) enum CflQuantity {
+    Velocity,
+    Diffusivity,
+    ReactionRate,
+    Porosity,
+    SpeciesMass,
+    Temperature,
+    Pressure,
+    TotalRate,
+}
+
+impl CflQuantity {
+    /// Names in the order of the variants.
+    const NAMES: [&'static str; 8] = [
+        "velocity",
+        "diffusivity",
+        "reaction rate",
+        "porosity",
+        "species mass",
+        "temperature",
+        "pressure",
+        "total rate",
+    ];
+}
+
+/// Owned cell and quantity of the first non-finite input of a rank.
+pub(crate) type CflFault = Option<([usize; 3], CflQuantity)>;
+
+/// Lowest rank with a fault and that rank's cell and value, on every rank. Collective.
+fn first_fault(
+    fault: Option<([usize; 3], usize)>,
+    comm: &dyn soil_core::CommBackend,
+) -> Option<(i32, [usize; 3], usize)> {
+    let rank = f64::from(comm.rank());
+    let owner = comm.all_reduce_min_f64(if fault.is_some() { rank } else { f64::INFINITY });
+    if owner.is_infinite() {
+        return None;
+    }
+    let (cell, value) = fault.filter(|_| rank == owner).unwrap_or_default();
+    let share = |value: usize| comm.all_reduce_sum_f64(value as f64) as usize;
+    Some((owner as i32, cell.map(share), share(value)))
+}
+
+/// Panics on every rank if any rank has a fault.
+pub(crate) fn check_species_cfl(fault: CflFault, comm: Option<&dyn soil_core::CommBackend>) {
+    let serial = soil_core::SingleProcessComm::new();
+    let fault = fault.map(|(cell, quantity)| (cell, quantity as usize));
+    if let Some((rank, cell, quantity)) = first_fault(fault, comm.unwrap_or(&serial)) {
+        let name = CflQuantity::NAMES[quantity];
+        panic!("non-finite {name} in species CFL on rank {rank}, cell {cell:?}");
+    }
+}
+
+/// Records a fault as the first unusable state of a run that records them; true if this run does.
+fn record_species_fault<M: StructuredMesh>(
+    fault: CflFault,
+    mesh: &M,
+    cfd: Option<&CfdState>,
+    comm: Option<&dyn soil_core::CommBackend>,
+    solver: &mut SolverState,
+) -> bool {
+    let (step, time) = (solver.step, solver.time);
+    let OnUnusableState::Record(first) = &mut solver.on_unusable else {
+        return false;
+    };
+    if first.is_some() {
+        return true;
+    }
+    let serial = soil_core::SingleProcessComm::new();
+    let comm = comm.unwrap_or(&serial);
+    let shared = first_fault(fault.map(|(cell, quantity)| (cell, quantity as usize)), comm);
+    if let Some((rank, cell, quantity)) = shared {
+        let mine = fault.zip(cfd).map(|(([i, j, k], _), cfd)| {
+            let ng = mesh.n_ghost();
+            let c = mesh.idx_raw(i + ng, j + ng, k + ng);
+            (mesh.cell_centroid(c), cfd.u[c])
+        });
+        *first = Some(UnusableState { step, time, cell: mine });
+        if comm.rank() == 0 {
+            eprintln!(
+                "unusable species state at step {step}, t = {time:e}: non-finite {} on rank {rank}, \
+                 cell {cell:?}; this run counts as diverged",
+                CflQuantity::NAMES[quantity]
+            );
+        }
+    }
+    true
+}
+
 /// Compute global explicit stability time step `dt` \[s\] for porous species ADR transport.
+///
+/// # Panics
+/// On every rank of `comm`, if an owned cell of any rank has a non-finite input or rate.
 pub fn species_cfl_dt<M: StructuredMesh>(
     mesh: &M,
     state: &PorousSpeciesState,
@@ -1610,10 +1704,59 @@ pub fn species_cfl_dt<M: StructuredMesh>(
     cfg: &PorousSpeciesConfig,
     #[cfg(feature = "mpi-routing")] comm: Option<&dyn CommBackend>,
 ) -> f64 {
+    #[cfg(not(feature = "mpi-routing"))]
+    let comm = None;
+    let (lambda_max, fault) = scan_species_cfl(mesh, state, por, cfg);
+    check_species_cfl(fault, comm);
+    species_time_step(lambda_max, cfg.cfl, comm)
+}
+
+/// [`species_cfl_dt`] of a run: a fault is recorded if the run records them.
+fn species_run_dt<M: StructuredMesh>(
+    mesh: &M,
+    reg: &FieldRegistry,
+    state: &PorousSpeciesState,
+    por: &PorosityField,
+    cfg: &PorousSpeciesConfig,
+    comm: Option<&dyn soil_core::CommBackend>,
+    solver: Option<&mut SolverState>,
+) -> f64 {
+    let (lambda_max, fault) = scan_species_cfl(mesh, state, por, cfg);
+    let recorded = solver.is_some_and(|solver| {
+        record_species_fault(fault, mesh, reg.get::<CfdState>().as_deref(), comm, solver)
+    });
+    if !recorded {
+        check_species_cfl(fault, comm);
+    }
+    species_time_step(lambda_max, cfg.cfl, comm)
+}
+
+/// Time step of the largest rate over all ranks of `comm`.
+fn species_time_step(
+    lambda_max: f64,
+    cfl: f64,
+    comm: Option<&dyn soil_core::CommBackend>,
+) -> f64 {
+    let dt = if lambda_max > 0.0 {
+        cfl / lambda_max
+    } else {
+        f64::INFINITY
+    };
+    comm.map_or(dt, |comm| comm.all_reduce_min_f64(dt))
+}
+
+/// Largest rate over the owned cells, and the first non-finite input.
+fn scan_species_cfl<M: StructuredMesh>(
+    mesh: &M,
+    state: &PorousSpeciesState,
+    por: &PorosityField,
+    cfg: &PorousSpeciesConfig,
+) -> (f64, CflFault) {
     let [ni, nj, nk] = mesh.dims();
     let ng = mesh.n_ghost();
     let ns = cfg.n_species();
     let nc = state.n_cells;
+    let mut fault = None;
     let mut lambda_max = 0.0f64;
     let mut y_buf = vec![0.0; ns];
     let mut omega_buf = vec![0.0; ns];
@@ -1627,6 +1770,23 @@ pub fn species_cfl_dt<M: StructuredMesh>(
                 let c = mesh.idx_raw(i + ng, j + ng, k + ng);
                 let eps = por.eps[c].clamp(cfg.eps_min, 1.0);
                 let u = state.u_darcy[c];
+                let mut check = |finite: bool, quantity| {
+                    if !finite {
+                        fault.get_or_insert(([i, j, k], quantity));
+                    }
+                };
+                // Floors and maxima below hide a non-finite input.
+                check(u.iter().all(|v| v.is_finite()), CflQuantity::Velocity);
+                check(por.eps[c].is_finite() && por.phi[c].is_finite(), CflQuantity::Porosity);
+                check(
+                    (0..ns).all(|s| state.rho_eps_y[s * nc + c].is_finite()),
+                    CflQuantity::SpeciesMass,
+                );
+                check(
+                    state.temp[c].is_finite() && state.temp_solid[c].is_finite(),
+                    CflQuantity::Temperature,
+                );
+                check(state.pressure[c].is_finite(), CflQuantity::Pressure);
                 let mut d_max = [0.0f64; 3];
                 let s_v = state
                     .specific_surface_area
@@ -1644,6 +1804,7 @@ pub fn species_cfl_dt<M: StructuredMesh>(
                             state.temp[c],
                             state.pressure[c],
                         );
+                        check(d.is_finite(), CflQuantity::Diffusivity);
                         *d_ax = d_ax.max(d);
                     }
                 }
@@ -1668,8 +1829,10 @@ pub fn species_cfl_dt<M: StructuredMesh>(
                     y_species: &y_buf,
                 };
                 let rates = cfg.reaction.evaluate(&input, &mut omega_buf);
+                check(rates.omega_solid.is_finite(), CflQuantity::ReactionRate);
                 let mut lam_rxn = 0.0f64;
                 for (s, &w) in omega_buf.iter().enumerate() {
+                    check(w.is_finite(), CflQuantity::ReactionRate);
                     if w < 0.0 {
                         let c_s = state.rho_eps_y[s * nc + c];
                         if c_s > MASS_FLOOR {
@@ -1681,26 +1844,14 @@ pub fn species_cfl_dt<M: StructuredMesh>(
                     lam_rxn = lam_rxn.max(rates.omega_solid / (cfg.rho_solid * por.phi[c]));
                 }
 
-                lambda_max = lambda_max.max(lam_adv + lam_diff + lam_rxn);
+                let lam = lam_adv + lam_diff + lam_rxn;
+                check(lam.is_finite(), CflQuantity::TotalRate);
+                lambda_max = lambda_max.max(lam);
             }
         }
     }
 
-    #[allow(unused_mut)]
-    let mut dt = if lambda_max > 0.0 {
-        cfg.cfl / lambda_max
-    } else {
-        f64::INFINITY
-    };
-
-    #[cfg(feature = "mpi-routing")]
-    if let Some(comm) = comm {
-        if comm.size() > 1 {
-            dt = comm.all_reduce_min_f64(dt);
-        }
-    }
-
-    dt
+    (lambda_max, fault)
 }
 
 /// Apply one forward-Euler stage update to conserved species densities and solid fraction `φ`.
@@ -1982,19 +2133,55 @@ pub fn analytical_adr_profile(x: f64, length: f64, peclet: f64, phi_thiele: f64,
     y0 * (num / den)
 }
 
+/// Panics on every rank if an owned cell with pore space has no gas.
+pub(crate) fn check_gas_at_start<M: StructuredMesh>(
+    plugin: &str,
+    mesh: &M,
+    cfd: &CfdState,
+    por: &PorosityField,
+    comm: Option<&dyn soil_core::CommBackend>,
+) {
+    let [ni, nj, nk] = mesh.dims();
+    let ng = mesh.n_ghost();
+    let mut cells = (0..nk).flat_map(|k| (0..nj).flat_map(move |j| (0..ni).map(move |i| [i, j, k])));
+    let empty = cells.find(|&[i, j, k]| {
+        let c = mesh.idx_raw(i + ng, j + ng, k + ng);
+        // `max` makes a NaN density count as empty.
+        por.eps[c] > EPS_FLOOR && (cfd.u[c].rho / por.eps[c]).max(RHO_FLOOR) <= RHO_FLOOR
+    });
+    let serial = soil_core::SingleProcessComm::new();
+    let empty = first_fault(empty.map(|cell| (cell, 0)), comm.unwrap_or(&serial));
+    if let Some((rank, cell, _)) = empty {
+        panic!(
+            "{plugin} found no gas at the start: the density is zero on rank {rank}, cell {cell:?}. \
+             Add CfdStatePlugin before {plugin}, and start every cell with pore space with gas, also \
+             the cells inside immersed bodies"
+        );
+    }
+}
+
 /// Setup system initializing [`PorousSpeciesState`] from [`PorousSpeciesConfig`] and [`PorosityField`].
+///
+/// # Panics
+/// On every rank, if an owned cell with pore space has no gas, also inside an immersed body.
 pub fn init_porous_species_system<M: StructuredMesh>(
     mesh: Res<M>,
     reg: Res<FieldRegistry>,
     cfg: Res<PorousSpeciesConfig>,
     mut state: ResMut<PorousSpeciesState>,
     eos: Option<Res<EosResource>>,
+    #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
 ) {
     let por = reg.expect::<PorosityField>("PorosityField not registered");
     let nc = mesh.n_cells_total();
     state.resize(cfg.n_species(), nc);
     if let (Some(cfd), Some(eos_res)) = (reg.get::<CfdState>(), eos.as_deref()) {
         state.sync_flow_from_cfd(&cfd, &por, eos_res.0.as_ref());
+        #[cfg(feature = "mpi-routing")]
+        let comm = comm.as_deref().map(|c| c.0.as_ref());
+        #[cfg(not(feature = "mpi-routing"))]
+        let comm = None;
+        check_gas_at_start("PorousSpeciesPlugin", &*mesh, &cfd, &por, comm);
         let sum_y: f64 = cfg.initial_y.iter().copied().sum();
         for c in 0..nc {
             let eps = por.eps[c].clamp(cfg.eps_min, 1.0);
@@ -2010,6 +2197,10 @@ pub fn init_porous_species_system<M: StructuredMesh>(
 }
 
 /// `MeshScheduleSet::Setup` system tightening `SolverState::dt` by the species ADR CFL bound.
+///
+/// # Panics
+/// On every rank, if an owned cell of any rank has a non-finite input or rate, unless
+/// `cfd_solver::record_unusable_states` was called.
 pub fn porous_species_cfl_system<M: StructuredMesh>(
     mesh: Res<M>,
     reg: Res<FieldRegistry>,
@@ -2027,27 +2218,26 @@ pub fn porous_species_cfl_system<M: StructuredMesh>(
     if let Some(sc) = solver_cfg.as_deref() {
         cfg_eff.cfl = cfg.cfl.min(sc.cfl);
     }
-    let dt_sp = species_cfl_dt(
-        &*mesh,
-        &state,
-        &por,
-        &cfg_eff,
-        #[cfg(feature = "mpi-routing")]
-        comm.as_deref().map(|c| c.0.as_ref()),
-    );
+    #[cfg(feature = "mpi-routing")]
+    let comm = comm.as_deref().map(|c| c.0.as_ref());
+    #[cfg(not(feature = "mpi-routing"))]
+    let comm = None;
+    let dt_sp = species_run_dt(&*mesh, &reg, &state, &por, &cfg_eff, comm, Some(&mut *sstate));
     if dt_sp.is_finite() && dt_sp > 0.0 && (sstate.dt <= 0.0 || dt_sp < sstate.dt) {
         sstate.dt = dt_sp;
     }
 }
 
 /// `MeshScheduleSet::PostUpdate` system advancing multi-species porous ADR transport by `SolverState::dt`.
+///
+/// Without a usable `SolverState::dt` it computes the limit of [`porous_species_cfl_system`] itself.
 #[allow(clippy::too_many_arguments)]
 pub fn porous_species_step_system<M: StructuredMesh>(
     mesh: Res<M>,
     reg: Res<FieldRegistry>,
     cfg: Res<PorousSpeciesConfig>,
     mut state: ResMut<PorousSpeciesState>,
-    sstate: Option<Res<SolverState>>,
+    mut sstate: Option<ResMut<SolverState>>,
     eos: Option<Res<EosResource>>,
     #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
 ) {
@@ -2066,14 +2256,11 @@ pub fn porous_species_step_system<M: StructuredMesh>(
         .map(|s| s.dt)
         .filter(|&d| d.is_finite() && d > 0.0)
         .unwrap_or_else(|| {
-            species_cfl_dt(
-                &*mesh,
-                &state,
-                &por,
-                &cfg,
-                #[cfg(feature = "mpi-routing")]
-                comm_ref,
-            )
+            #[cfg(feature = "mpi-routing")]
+            let comm = comm_ref;
+            #[cfg(not(feature = "mpi-routing"))]
+            let comm = None;
+            species_run_dt(&*mesh, &reg, &state, &por, &cfg, comm, sstate.as_deref_mut())
         });
 
     if dt.is_finite() && dt > 0.0 {
@@ -2091,6 +2278,10 @@ pub fn porous_species_step_system<M: StructuredMesh>(
 }
 
 /// Plugin registering [`PorousSpeciesConfig`], [`PorousSpeciesState`], and porous species ADR systems.
+///
+/// The transport does not treat immersed bodies as walls: species pass through them.
+/// The set-up panics on every rank if a cell with pore space has no gas, also inside a body.
+/// Where porosity and `CfdState` are 0 and no gas solver updates them, the limit stops on a NaN velocity.
 pub struct PorousSpeciesPlugin<M: StructuredMesh = UniformMesh> {
     /// Multi-species porous ADR configuration.
     pub config: PorousSpeciesConfig,
@@ -2124,7 +2315,10 @@ impl<M: StructuredMesh> Plugin for PorousSpeciesPlugin<M> {
     fn build(&self, app: &mut App) {
         app.add_resource(self.config.clone());
         app.add_resource(PorousSpeciesState::default());
-        app.add_setup_system(init_porous_species_system::<M>, grass_app::ScheduleSetupSet::Setup);
+        app.add_setup_system(
+            init_porous_species_system::<M>,
+            grass_app::ScheduleSetupSet::PostSetup,
+        );
         if self.install_cfl {
             app.add_update_system(porous_species_cfl_system::<M>, MeshScheduleSet::Setup);
         }
