@@ -212,16 +212,15 @@ fn bare_app(add: impl FnOnce(&mut App)) -> App {
     app
 }
 
-/// The reacting mixture, with a body added before or after it that starts empty or filled.
-fn reacting_app(body_first: Option<bool>, empty: bool) -> App {
+/// The reacting mixture, with a body added before or after it; `empty` cells start without gas.
+fn reacting_app(body_first: Option<bool>, empty: fn([f64; 3]) -> bool) -> App {
     let net = Arc::new(HomogeneousReactionNetwork::air_5_species_park());
     let eos = Arc::new(net.eos().clone());
     let y = vec![0.77, 0.23, 0.0, 0.0, 0.0];
     let state = cons_from_primitive_mixture(&eos, 0.25, [120.0, 0.0, 0.0], 1500.0, &y) * 0.8;
     let species = porous_species_config_from_eos(&eos, y, 2.0e-5, 300.0, 101_325.0);
     let coupling = ReactingMultiSpeciesCoupling::with_network(net).with_cfl(0.35);
-    let inside = |x: [f64; 3]| x[0] > 0.03 && x[0] < 0.05 && x[1] > 0.01 && x[1] < 0.03;
-    let gas = move |x| if empty && inside(x) { ConsVar::ZERO } else { state };
+    let gas = move |x| if empty(x) { ConsVar::ZERO } else { state };
     let add_body = |app: &mut App| {
         let body = AxisBox::new([0.03, 0.01, -1.0], [0.05, 0.03, 1.0]);
         app.add_plugins(IdealGasPlugin)
@@ -243,7 +242,7 @@ fn reacting_app(body_first: Option<bool>, empty: bool) -> App {
 /// An app whose only limit is that of the species, or of the reacting mixture.
 fn app(reacting: bool, limit: bool) -> App {
     if reacting {
-        return reacting_app(None, false);
+        return reacting_app(None, |_| false);
     }
     let gas = IdealGas::air().prim_to_cons(&PrimVar::new(1.2, 10.0, 0.0, 0.0, 1e5, 290.0));
     bare_app(|app| {
@@ -310,6 +309,7 @@ fn solver_app(
     body: Option<AxisBox>,
     body_first: bool,
     empty: impl Fn([f64; 3]) -> bool + Send + Sync + 'static,
+    porosity: impl Fn([f64; 3]) -> f64 + Send + Sync + 'static,
 ) -> App {
     let gas = IdealGas::air().prim_to_cons(&PrimVar::new(1.2, 10.0, 0.0, 0.0, 1e5, 290.0));
     let mut walls = BoundaryRegistry::default();
@@ -338,7 +338,7 @@ fn solver_app(
         .add_plugins(IdealGasPlugin)
         .add_plugins(CfdStatePlugin::new(move |x| if empty(x) { ConsVar::ZERO } else { gas }));
     // The gas solver sets the step, so the species limit comes after it.
-    app.add_plugins(PorosityPlugin::prescribed(|_| 1.0))
+    app.add_plugins(PorosityPlugin::prescribed(porosity))
         .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(walls))
         .add_plugins(VolumeAveragedFluxPlugin::<UniformMesh>::new(Hllc))
         .add_plugins(IntegratorPlugin::euler())
@@ -372,7 +372,7 @@ fn recording_runs_carry_on_without_usable_gas(comm: &CommHandle) {
     for solver in [false, true] {
         for limit in [false, true] {
             for faulty in [0..size, size - 1..size] {
-                let mut app = if solver { solver_app(limit, None, false, |_| false) } else { app(false, limit) };
+                let mut app = if solver { solver_app(limit, None, false, |_| false, |_| 1.0) } else { app(false, limit) };
                 app.prepare();
                 record_unusable_states(&mut app);
                 if faulty.contains(&rank) {
@@ -415,16 +415,32 @@ fn empty_bodies_are_refused(comm: &CommHandle) {
     let body = AxisBox::new([0.05, 0.04, -1.0], [0.11, 0.08, 1.0]);
     for body_first in [false, true] {
         for limit in [false, true] {
-            let message = refusal(&mut solver_app(limit, Some(body), body_first, inside));
+            let message = refusal(&mut solver_app(limit, Some(body), body_first, inside, |_| 1.0));
             let case = format!("body first {body_first}, limit {limit}: {message:?}");
             assert!(everywhere(right(message, "PorousSpeciesPlugin")), "{case}");
         }
         for empty in [false, true] {
-            let message = refusal(&mut reacting_app(Some(body_first), empty));
+            let inside = |x: [f64; 3]| x[0] > 0.03 && x[0] < 0.05 && x[1] > 0.01 && x[1] < 0.03;
+            let cells = if empty { inside } else { |_| false };
+            let message = refusal(&mut reacting_app(Some(body_first), cells));
             let case = format!("reacting, body first {body_first}, empty {empty}: {message:?}");
             let fits = if empty { right(message, "ReactingMultiSpeciesPlugin") } else { message.is_none() };
             assert!(everywhere(fits), "{case}");
         }
+    }
+}
+
+/// Every rank refuses one empty cell that only the last rank holds.
+fn one_empty_cell_stops_every_rank(comm: &CommHandle) {
+    let size = comm.size();
+    let everywhere = |flag: bool| comm.all_reduce_sum(f64::from(u8::from(flag))) == f64::from(size);
+    let place = format!("on rank {}, cell", size - 1);
+    let porous = solver_app(true, None, false, |x| x[0] > 0.15 && x[1] > 0.11, |_| 1.0);
+    let reacting = reacting_app(None, |x| x[0] > 0.07 && x[1] > 0.03);
+    for (mut app, plugin) in [(porous, "Porous"), (reacting, "ReactingMulti")] {
+        let message = refusal(&mut app).unwrap_or_default();
+        let right = message.starts_with(&format!("{plugin}SpeciesPlugin")) && message.contains(&place);
+        assert!(everywhere(right), "{plugin}, rank {}: {message:?}", comm.rank());
     }
 }
 
@@ -433,7 +449,7 @@ fn uniform_species_stay_uniform_past_a_body(comm: &CommHandle) {
     let body = AxisBox::new([0.05, 0.04, -1.0], [0.11, 0.08, 1.0]);
     for body_first in [false, true] {
         for limit in [false, true] {
-            let mut app = solver_app(limit, Some(body), body_first, |_| false);
+            let mut app = solver_app(limit, Some(body), body_first, |_| false, |_| 1.0);
             app.prepare();
             for _ in 0..100 {
                 app.run();
@@ -466,6 +482,7 @@ fn species_limits_agree_on_every_rank() {
     recording_runs_record_and_carry_on(&comm);
     recording_runs_carry_on_without_usable_gas(&comm);
     empty_bodies_are_refused(&comm);
+    one_empty_cell_stops_every_rank(&comm);
     uniform_species_stay_uniform_past_a_body(&comm);
     comm.barrier();
     comm.finalize();
