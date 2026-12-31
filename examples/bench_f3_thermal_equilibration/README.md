@@ -71,7 +71,7 @@ python3 examples/bench_f3_thermal_equilibration/sweep.py --from-csv examples/ben
 
 ![Total energy conservation with active conduction and compressible flow](plots/energy_conservation.png)
 
-## Measured results (`Elizabeths-Mac-Mini`, `arm64-apple-darwin`)
+## Measured results (`macos-arm64-a`, `arm64-apple-darwin`)
 
 - **Temporal convergence order** (`WakaoKaguei` & `Gunn` × `Euler` & `RK3`): min order **`1.0069`** (gate `≥ 0.95`).
 - **Finest-`Δt` relative error** (`Δt = τ_eq / 320`): max **`2.7967e-4`** (gate `≤ 5.0e-3`).

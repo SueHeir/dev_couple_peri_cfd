@@ -1,4 +1,4 @@
-# host=Elizabeths-Mac-Mini arch=arm64-apple-darwin
+# host=macos-arm64-a arch=arm64-apple-darwin
 FREESTREAM,quiescent_block,16,order1,true,1.850372e-16,7.747799e-14,0.000000e0
 FREESTREAM,parallel_slab,16,order1,true,1.850372e-16,7.105427e-15,0.000000e0
 FREESTREAM,quiescent_block,16,muscl2,true,1.850372e-16,9.799086e-14,0.000000e0

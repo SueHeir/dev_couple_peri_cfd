@@ -1,4 +1,4 @@
-Host: Elizabeths-Mac-Mini-2 (arm64)
+Host: macos-arm64-b (arm64)
 Analytic cross-check max diff (Rust vs Python): 5.773e-15 (gate <= 1.0e-12)
 Grid convergence order (ntu2, N=32..256): T_g=1.195, T_s=1.491 (gate >= 0.85)
 Finest (ntu2 N=256): snap L2 T_g=1.6029e-04, T_s=7.2843e-05 (gate <= 5.0e-03)

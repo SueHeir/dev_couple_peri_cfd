@@ -1,4 +1,4 @@
-host=Elizabeths-Mac-Mini arch=arm64-Darwin
+host=macos-arm64-a arch=arm64-Darwin
 MPI_TEST_BUILD rc=0 nbins=      29
 MPITEST f2_mpi_anisotropic_principal_rotation np=1 rc=0    1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s;
 MPITEST f2_mpi_anisotropic_principal_rotation np=2 rc=0    2 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s;

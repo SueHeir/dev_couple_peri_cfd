@@ -2,10 +2,10 @@
 running 1 test
 
 running 1 test
-[elizabeth-hpc][[7231,1],0][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
-[elizabeth-hpc][[7231,1],0][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
-[elizabeth-hpc][[7231,1],1][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
-[elizabeth-hpc][[7231,1],1][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[linux-x86_64][[7231,1],0][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[linux-x86_64][[7231,1],0][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[linux-x86_64][[7231,1],1][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[linux-x86_64][[7231,1],1][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
 GATE2 ranks=2 kernel=NearestCell mode=SubcellSealed faces(ser,mpi)=(32,32) points=217 max_point_rel_diff=0.000e0 non_bitwise_values=0 totals_rel_diff=2.901e-17 face_cond=-3.474691076233e-1 face_conv=0.000000e0 face_work=1.523493e-2 serial_sum_identity=0.000e0 unattributed=[0.0, 0.0, 0.0]
 GATE2 ranks=2 kernel=NearestCell mode=FaceEpsPermeable faces(ser,mpi)=(32,32) points=217 max_point_rel_diff=0.000e0 non_bitwise_values=0 totals_rel_diff=9.427e-17 face_cond=-1.026024520438e-1 face_conv=-7.939621e-1 face_work=5.927463e-3 serial_sum_identity=0.000e0 unattributed=[0.0, 0.0, 0.0]
 GATE2 ranks=2 kernel=Trilinear mode=SubcellSealed faces(ser,mpi)=(32,32) points=217 max_point_rel_diff=1.545e-16 non_bitwise_values=47 totals_rel_diff=3.863e-17 face_cond=-1.928035708678e-1 face_conv=0.000000e0 face_work=1.446952e-2 serial_sum_identity=0.000e0 unattributed=[0.0, 0.0, 0.0]

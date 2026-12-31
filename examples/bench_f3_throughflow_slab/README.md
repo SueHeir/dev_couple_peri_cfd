@@ -79,7 +79,7 @@ python3 examples/bench_f3_throughflow_slab/sweep.py --from-csv examples/bench_f3
 
 ![Grid and horizon convergence for steady LTNE porous slab](plots/throughflow_convergence.png)
 
-## Measured results (`Elizabeths-Mac-Mini`, `arm64-apple-darwin`)
+## Measured results (`macos-arm64-a`, `arm64-apple-darwin`)
 
 - **Grid + horizon convergence (`low_ntu`, `N ∈ {16, 32, 64, 128}`, `δ = 3 Δx`, `FixedLayerMode::Mirror`):**
   - `T_g` L2 order = **`1.379`** (gate `≥ 0.85`), `T_s` L2 order = **`2.081`** (gate `≥ 1.80`; pairwise `T_s` L2 orders `2.098`, `2.099`, `2.040`).

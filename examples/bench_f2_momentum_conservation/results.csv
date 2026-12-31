@@ -1,4 +1,4 @@
-# host=Elizabeths-Mac-Mini-2 arch=arm64
+# host=macos-arm64-b arch=arm64
 NOZZLE_PGRAD,nearest,8.904004e-15,2.955114e-14,9.108397e-17
 NOZZLE_PGRAD,trilinear,3.999432e-14,3.287065e-14,2.147298e-16
 SUMMARY,euler_nearest_varying,euler,nearest,constant_varying,0.000000e0,1.056787e-15

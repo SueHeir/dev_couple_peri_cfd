@@ -42,7 +42,7 @@ OpenMPI runs at `1`, `2`, and `4` ranks (`1×1×1`, `2×1×1`, `2×2×1`) for bo
 
 ## Results & Pass Band
 
-Executed in `--release` mode on **`Elizabeths-Mac-Mini`** (mini-1, `arm64-apple-darwin`, OpenMPI 5.0.11), 2026-12-09, after the stiff-limit deposition change below (log: `examples/parity_ltne_deposition_stiff_limit/logs/f3_mpi_ltne/`):
+Executed in `--release` mode on **`macos-arm64-a`** (`arm64-apple-darwin`, OpenMPI 5.0.11), 2026-12-09, after the stiff-limit deposition change below (log: `examples/parity_ltne_deposition_stiff_limit/logs/f3_mpi_ltne/`):
 
 | Gate & Metric | Measured (`Trilinear` / `B2`, serial & 1/2/4 ranks) | Pass band | Status |
 |---|---|---|---|
@@ -55,7 +55,7 @@ Executed in `--release` mode on **`Elizabeths-Mac-Mini`** (mini-1, `arm64-apple-
 | **Gate 2:** 1/2/4-rank invariance vs. serial (snapshots & breakthrough) | `snap ≤ 5.10e-13`, `bt ≤ 3.90e-13` (`B1` & `B2`, all ranks) | `≤ 1e-11` | **PASS** |
 | **Gate 2:** Interphase heat-pair symmetry & `y`-uniformity | pair `2.22e-16 – 4.42e-16`; `y`-spread `7.20e-14 – 1.71e-13` | pair `≤ 1e-13`; `y` `≤ 1e-11` | **PASS** |
 
-Wall times on **`Elizabeths-Mac-Mini`** (mini-1, `arm64-apple-darwin`; the
+Wall times on **`macos-arm64-a`** (`arm64-apple-darwin`; the
 Mac was shared with other fleet jobs, so these are not clean timings):
 - Gate 1 (40,000 steps): `67.7 s` serial, `69.4 s → 90.7 s → 170.1 s` (`Trilinear`, 1→2→4 ranks); `79.7 s` serial, `90.1 s → 101.3 s → 188.3 s` (`B2`, 1→2→4 ranks).
 - Gate 2 (7,374 steps): `10.7 s` serial, `12.5 s → 15.0 s → 28.6 s` (`Trilinear`, 1→2→4 ranks); `14.4 s` serial, `14.7 s → 16.6 s → 32.4 s` (`B2`, 1→2→4 ranks).
@@ -69,7 +69,7 @@ with a per-cell sliver-guard cap (see `crates/peri_cfd/src/heat.rs` and
 every gate passes. Every `Trilinear` number is identical to the previous run.
 The `B2` values move, as expected, because `B2` stencils span three cells:
 
-| `B2` metric | cell-local (previous run, mini-1) | this change (mini-1) |
+| `B2` metric | cell-local (previous run, macos-arm64-a) | this change (macos-arm64-a) |
 |---|---|---|
 | Gate 1 `T_g` / `T_s` L2 | `0.381% / 0.186%` | `0.384% / 0.187%` |
 | Gate 2 snapshot `Θ_g` / `Θ_s` L2 | `0.335% / 0.276%` | `0.321% / 0.252%` |
@@ -84,7 +84,7 @@ shows that the change keeps the `ΔT_g` accumulation fix: `Q̇_p` is still
 
 Commit `4b5df1f` (cell-local `ΔT` LTNE deposition) made Gate 2's heat-pair
 check fail with `pair = 2.647e-1` (serial `Trilinear`) and up to `1.148`
-under MPI. Bisect on mini-2: `8690a09` (parent) gives `2.22e-16`, `4b5df1f`
+under MPI. Bisect on macos-arm64-b: `8690a09` (parent) gives `2.22e-16`, `4b5df1f`
 gives `2.647e-1`, and `main` at `9436e3f` (after PR #76) still gave `2.647e-1`.
 The deposition built each cell's sink from the exact difference
 `T_{g,c} - T_{s,p}`, but the PD side still used

@@ -1,4 +1,4 @@
-# host=Elizabeths-Mac-Mini arch=arm64
+# host=macos-arm64-a arch=arm64
 # Rung F3 Gate 3: Transient zero-conduction Schumann (1929) step-response validation
 # SUMMARY,name,nx,ntu,re_p,nu,snap_tg_l2_max,snap_ts_l2_max,snap_tg_linf_max,snap_ts_linf_max,bt_tg_l2,bt_ts_l2,steps,wall_s
 # SNAPSHOT,name,nx,z_ref,ntu,tg_l2,ts_l2,tg_linf,ts_linf

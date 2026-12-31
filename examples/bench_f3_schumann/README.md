@@ -87,7 +87,7 @@ uv run --with matplotlib --with numpy python examples/bench_f3_schumann/sweep.py
 
 ![Schumann (1929) spatial grid convergence](plots/schumann_convergence.png)
 
-## Measured results (`Elizabeths-Mac-Mini`, `arm64-apple-darwin`)
+## Measured results (`macos-arm64-a`, `arm64-apple-darwin`)
 
 - **Independent analytical cross-check (Rust Miller recurrence vs. Python Poisson double-sum):** max diff = **`5.551e-15`** (gate `≤ 1.0e-12`).
 - **Spatial grid convergence (`ntu2`, `NTU = 2.0`, `N_x ∈ {32, 64, 128, 256}`):**

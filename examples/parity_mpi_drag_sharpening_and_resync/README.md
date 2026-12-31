@@ -34,7 +34,7 @@ Moved-Point Re-Sync*.
   test rc per tree. Its output is in `logs/<host>/PARITY_REPORT.txt`.
 - `logs/<host>/out_{main,branch}/`: each run's `SUMMARY.txt` and per-sweep logs.
   The `results.csv` files are not committed; only the report is.
-- `redcheck.sh` and `logs/redcheck/`: the red check, run on `elizabeth-hpc`
+- `redcheck.sh` and `logs/redcheck/`: the red check, run on `linux-x86_64`
   (`x86_64-linux`, OpenMPI, `--release`) in a scratch copy of the tree. It runs
   the new test `crates/peri_cfd/tests/mpi_drag_sharpening_and_resync_parity.rs`
   at `np = 1/2/4` three times: on the fix, with the MPI drag system forced back
@@ -57,8 +57,8 @@ Moved-Point Re-Sync*.
 
 - `main`: `da187fe`, exported with `git archive origin/main` into `_baseline_main/`.
 - branch: `493962d` (the pre-rebase code commit; see above).
-- Hosts: `Elizabeths-Mac-Mini` (mini-1, group A) and `Elizabeths-Mac-Mini-2`
-  (mini-2, group B). Both are `aarch64-apple-darwin` with OpenMPI 5.0.11, built
+- Hosts: `macos-arm64-a` (group A) and `macos-arm64-b`
+  (group B). Both are `aarch64-apple-darwin` with OpenMPI 5.0.11, built
   with `--release`. Python (numpy, matplotlib) came from `uv`.
 
 ## Result
@@ -68,7 +68,7 @@ Moved-Point Re-Sync*.
 - `12` of the `14` regenerated `results.csv` files are byte-identical. In
   `bench_f3_mpi_ltne` and `bench_f3_schumann`, the only differing cells are the
   `wall_s` columns. With those columns dropped, the files are identical (see
-  `logs/mini2/PARITY_REPORT.txt`).
+  `logs/macos-arm64-b/PARITY_REPORT.txt`).
 - MPI test binaries pass at `np = 1/2/4`: `main` `27`/`27` and branch `28`/`28`
   (the `27` plus the new test), every run `rc = 0`.
 - Red check: the new test passes on the fix and fails at `np = 1/2/4` when

@@ -1,4 +1,4 @@
-host=elizabeth-hpc arch=x86_64-Linux
+host=linux-x86_64 arch=x86_64-Linux
 MPI_TEST_BUILD rc=0 nbins=30
 MPITEST f3_mpi_ltne_exchange np=1 rc=0       1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s;
 MPITEST f3_mpi_ltne_exchange np=2 rc=0       1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;      1 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s;

@@ -17,7 +17,7 @@ This benchmark implements the **Rung F0 headline test** of `dev_couple_peri_cfd`
 
 ## Animations (Gate-4 Two-Way Coupled Transient → Converged Steady State)
 
-The animations below are rendered directly from the **Gate-4 `highcomp_m013` two-way coupled simulation** ($30\text{ mm} \times 10\text{ mm}$ 2-D channel, $72 \times 24$ CFD cells; $10\text{ mm} \times 10\text{ mm}$ porous PD block, $24 \times 24 \times 8$ periodic-$y,z$ LPS points + 3-layer clamped downstream collar, `QuadraticBSpline` B2 $C^1$ deposition, $u_{\text{in}} = 45\text{ m/s}$, $M_{\text{in}} = 0.13$, executed on `Elizabeths-Mac-Mini`, `arm64-apple-darwin`) at **true scale (`1.0×`, no exaggeration)**:
+The animations below are rendered directly from the **Gate-4 `highcomp_m013` two-way coupled simulation** ($30\text{ mm} \times 10\text{ mm}$ 2-D channel, $72 \times 24$ CFD cells; $10\text{ mm} \times 10\text{ mm}$ porous PD block, $24 \times 24 \times 8$ periodic-$y,z$ LPS points + 3-layer clamped downstream collar, `QuadraticBSpline` B2 $C^1$ deposition, $u_{\text{in}} = 45\text{ m/s}$, $M_{\text{in}} = 0.13$, executed on `macos-arm64-a`, `arm64-apple-darwin`) at **true scale (`1.0×`, no exaggeration)**:
 
 ![Two-way 2-D coupled animation poster frame](plots/poster_frame.png)
 
@@ -33,7 +33,7 @@ The animations below are rendered directly from the **Gate-4 `highcomp_m013` two
 
 ## Summary of All Four Gates
 
-All release simulations were executed on **`Elizabeths-Mac-Mini`** and **`Elizabeths-Mac-Mini-2`** (`arm64-apple-darwin`) and verified with [`sweep.py`](sweep.py).
+All release simulations were executed on **`macos-arm64-a`** and **`macos-arm64-b`** (`arm64-apple-darwin`) and verified with [`sweep.py`](sweep.py).
 
 | Gate | Evidence tier | Measured result | Pass band | Status |
 |---|---|---|---|---|

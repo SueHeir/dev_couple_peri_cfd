@@ -2,10 +2,10 @@
 running 1 test
 
 running 1 test
-[elizabeth-hpc][[46114,1],1][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] [elizabeth-hpc][[46114,1],0][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[linux-x86_64][[46114,1],1][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] [linux-x86_64][[46114,1],0][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
 Unable to find reachable pairing between local and remote interfaces
-[elizabeth-hpc][[46114,1],0][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
-[elizabeth-hpc][[46114,1],1][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[linux-x86_64][[46114,1],0][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
+[linux-x86_64][[46114,1],1][../../../../../../opal/mca/btl/tcp/btl_tcp_proc.c:266:mca_btl_tcp_proc_create_interface_graph] Unable to find reachable pairing between local and remote interfaces
 HEAT_SHARPEN np=2 NearestCell/disabled: per-point max rel=0.000e0, per-cell max rel=1.697e-16
 HEAT_SHARPEN np=2 NearestCell/impermeable: per-point max rel=0.000e0, per-cell max rel=1.697e-16
 HEAT_SHARPEN np=2 NearestCell/conjugate: deep-interior points=61, interface solid points exchanging=9, per-point max rel=0.000e0, per-cell max rel=1.697e-16

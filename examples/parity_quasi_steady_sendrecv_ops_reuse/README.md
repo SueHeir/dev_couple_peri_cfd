@@ -6,7 +6,7 @@ Quasi-Steady Halo Batches*.
 
 - Trees: branch `348db4e` vs `main` `9695587` (exported with `git archive` into `_baseline_main/`, with a
   `REV` file in each tree).
-- Host: `Elizabeths-Mac-Mini-2` (mini-2), `aarch64-apple-darwin`, OpenMPI 5.0.11,
+- Host: `macos-arm64-b`, `aarch64-apple-darwin`, OpenMPI 5.0.11,
   `--release`. One `mac-run` job ran `run.sh main _baseline_main` and
   `run.sh branch .` concurrently, so both trees shared the host and its load.
 - `run.sh <label> <tree>`:
@@ -26,7 +26,7 @@ Quasi-Steady Halo Batches*.
 - `compare.py <host dir>` diffs the bench stdout, the digests and the rc table.
   Its output is `logs/<host>/PARITY_REPORT.txt`.
 
-Result (mini-2): both bench stdouts are byte-identical to `main` (89 lines each,
+Result (macos-arm64-b): both bench stdouts are byte-identical to `main` (89 lines each,
 default and `mpi-routing` builds); `28`/`28` state digests are bitwise identical
 at `np = 1/2/4`; every test run has `rc = 0` on both trees. The branch's
 `bench_qs_default.out` fed to `sweep.py --from-csv` prints

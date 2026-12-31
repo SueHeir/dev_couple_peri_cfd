@@ -59,11 +59,11 @@ This directory holds evidence, not a benchmark. It backs the section
 
 | Run | Host | Result |
 |---|---|---|
-| `alloc.sh` | mini-1 | `np = 1, 2, 4` all `rc = 0`. Sections 1–8 report `0` `peri_cfd`-side allocations after warm-up. The sharpened-vs-unsharpened explicit drag differs by `3.896e-2`, so the fixture does sharpen. The routed set changes `10` (np 2) and `24` (np 4) times over the counted motion cycles, so moving points really re-route |
-| `guard.sh` | mini-2 | debug: `4/4` pass, including the `debug_assert` `should_panic` on a decomposed `ng = 0` subdomain. release: `3/3` pass, because the debug-only test is compiled out. The build-time check and the multirate panic fire in both profiles |
-| `redcheck.sh` | mini-2 | fix: `rc = 0` at `np = 1, 2, 4`. `red1` (rebuilds the drag `1/W_s` column as a fresh `Vec` every call): `rc = 101` at `np = 1, 2, 4`, `allocated 5 times in 5 warm steps`. `red2` (the staleness check compares cloned `Vec`s): `rc = 101` at `np = 1, 2, 4`, `allocated 10 times in 5 calls` |
-| `run_mpi.sh` | mini-1 | `30` binaries (the `29` before this change plus `mpi_surface_only_ghost_guard`) × `np = 1, 2, 4`: `90`/`90` runs `rc = 0` |
-| `check_ws.sh` | mini-1 | `cargo test --workspace --release`: `245` passed, `0` failed. clippy workspace, clippy `peri_cfd --features mpi-routing --all-targets`, rustdoc workspace and rustdoc `peri_cfd --features mpi-routing`, all at `-D warnings`: all `rc = 0` |
+| `alloc.sh` | macos-arm64-a | `np = 1, 2, 4` all `rc = 0`. Sections 1–8 report `0` `peri_cfd`-side allocations after warm-up. The sharpened-vs-unsharpened explicit drag differs by `3.896e-2`, so the fixture does sharpen. The routed set changes `10` (np 2) and `24` (np 4) times over the counted motion cycles, so moving points really re-route |
+| `guard.sh` | macos-arm64-b | debug: `4/4` pass, including the `debug_assert` `should_panic` on a decomposed `ng = 0` subdomain. release: `3/3` pass, because the debug-only test is compiled out. The build-time check and the multirate panic fire in both profiles |
+| `redcheck.sh` | macos-arm64-b | fix: `rc = 0` at `np = 1, 2, 4`. `red1` (rebuilds the drag `1/W_s` column as a fresh `Vec` every call): `rc = 101` at `np = 1, 2, 4`, `allocated 5 times in 5 warm steps`. `red2` (the staleness check compares cloned `Vec`s): `rc = 101` at `np = 1, 2, 4`, `allocated 10 times in 5 calls` |
+| `run_mpi.sh` | macos-arm64-a | `30` binaries (the `29` before this change plus `mpi_surface_only_ghost_guard`) × `np = 1, 2, 4`: `90`/`90` runs `rc = 0` |
+| `check_ws.sh` | macos-arm64-a | `cargo test --workspace --release`: `245` passed, `0` failed. clippy workspace, clippy `peri_cfd --features mpi-routing --all-targets`, rustdoc workspace and rustdoc `peri_cfd --features mpi-routing`, all at `-D warnings`: all `rc = 0` |
 
 ## Where this is weak
 

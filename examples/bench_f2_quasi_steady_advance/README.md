@@ -109,7 +109,7 @@ QS_PHYSICAL=1 cargo run --release --example bench_f2_quasi_steady_advance \
 uv run --with matplotlib --with numpy python sweep.py --from-csv audit/<run>.csv
 ```
 
-Legacy: `mini-1`, 151 s. Physical: `mini-2`, 281 s. Both use `--release`. The
+Legacy: `macos-arm64-a`, 151 s. Physical: `macos-arm64-b`, 281 s. Both use `--release`. The
 `AUDIT` lines are in `audit/*.audit.txt`.
 
 | Row | Residual-only stop vs physical stop | Gate values, legacy → physical | Verdict |

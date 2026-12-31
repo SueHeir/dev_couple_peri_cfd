@@ -25,7 +25,7 @@ Verifies two generic numerical capabilities in `crates/peri_cfd`:
 
 Numerical verification + analytical ODE/MMS + negative controls.
 
-## Results (`Elizabeths-Mac-Mini-2`, `arm64-apple-darwin`, `--release`)
+## Results (`macos-arm64-b`, `arm64-apple-darwin`, `--release`)
 
 | Check | Measured result | Pass band | Status |
 |---|---|---|---|
@@ -40,9 +40,9 @@ Numerical verification + analytical ODE/MMS + negative controls.
 **Round-off variation in the deform volume error.** The B2 deforming-solid max
 relative volume error is a sum of ~1e-16 terms, so its last bits are not
 reproducible between runs and hosts. The table above (and the committed
-`results.csv`) shows `5.163e-16` from an earlier run on `mini-2`. `mini-1`
+`results.csv`) shows `5.163e-16` from an earlier run on `macos-arm64-b`. `macos-arm64-a`
 reported `3.442e-16`. On 2026-12-09, `sweep.py` (which rebuilds and runs the
-bench) gave `3.442e-16` on **both** `mini-1` and `mini-2`. So the value is not
+bench) gave `3.442e-16` on **both** `macos-arm64-a` and `macos-arm64-b`. So the value is not
 fixed per host: it varies at round-off level (≈1.7e-16 steps, i.e. one or two
 ulp-scale terms), and builds on the same host have produced both values. Both
 are more than 190× below the `1e-13` band. No other row changed between these

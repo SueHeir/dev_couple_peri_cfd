@@ -1,4 +1,4 @@
-Host: Elizabeths-Mac-Mini (arm64)
+Host: macos-arm64-a (arm64)
 === Gate 1: Steady 2-D LTNE Throughflow Slab (PeriThermalPlugin + Mirror) ===
   serial   trilinear  decomp=(1, 1, 1)  Tg_L2=0.381%  Ts_L2=0.190%  flux_err=0.030%  pair=2.21e-16  y_spr=6.31e-14  res=3.38e-09  t=67.7s
   mpi1     trilinear  decomp=(1, 1, 1)  Tg_inv=3.41e-15  Ts_inv=5.68e-16  q_cond_inv=0.00e+00  Q_int_inv=0.00e+00  pair=2.22e-16  y_spr=6.93e-14  t=69.4s

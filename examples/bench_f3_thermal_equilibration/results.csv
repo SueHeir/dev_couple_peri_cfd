@@ -1,4 +1,4 @@
-# host=Elizabeths-Mac-Mini arch=arm64-apple-darwin
+# host=macos-arm64-a arch=arm64-apple-darwin
 # bench_f3_thermal_equilibration
 EQUIL,wakao_kaguei,euler,20,3.465352e-5,4.564361e-3,2.414579e-3,2.693659e-16
 EQUIL,wakao_kaguei,euler,40,1.732676e-5,2.258003e-3,1.194499e-3,4.040488e-16

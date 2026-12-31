@@ -1,4 +1,4 @@
-# host=Elizabeths-Mac-Mini arch=arm64-apple-darwin
+# host=macos-arm64-a arch=arm64-apple-darwin
 DEFORM,8,nearest,1.720956e-16,0.201600,0.798400,0
 DEFORM,8,trilinear,1.720956e-16,0.170530,0.829470,0
 DEFORM,16,nearest,1.720956e-16,0.252000,0.748000,0

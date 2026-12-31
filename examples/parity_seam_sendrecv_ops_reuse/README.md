@@ -6,7 +6,7 @@ behind the "F1/F2/F3 gates + MPI tests" row in `examples/VERIFICATION.md`
 
 - Trees: branch `7e3994c` (`.`) vs `main` `73312a5` (exported with
   `git archive origin/main` into `_baseline_main/`, with a `REV` file in each tree).
-- Hosts: `Elizabeths-Mac-Mini` (mini-1) and `Elizabeths-Mac-Mini-2` (mini-2),
+- Hosts: `macos-arm64-a` and `macos-arm64-b`,
   `aarch64-apple-darwin`, OpenMPI 5.0.11, `--release`. One `mac-run` job per
   host ran `run.sh main _baseline_main` and `run.sh branch .` concurrently, so
   both trees shared the host and its load.

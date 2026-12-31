@@ -39,7 +39,7 @@ heat exchange, and point mass/energy sources) on 1, 2, and 4 ranks (`1×1×1`,
 
 ## Results & Pass Band
 
-Executed in `--release` mode on **`Elizabeths-Mac-Mini`** / **`Elizabeths-Mac-Mini-2`** (`arm64-apple-darwin`, OpenMPI 5.0.11):
+Executed in `--release` mode on **`macos-arm64-a`** / **`macos-arm64-b`** (`arm64-apple-darwin`, OpenMPI 5.0.11):
 
 | Metric | Measured (`Trilinear` / `B2`, 1/2/4 ranks) | Pass band | Status |
 |---|---|---|---|
@@ -51,7 +51,7 @@ Executed in `--release` mode on **`Elizabeths-Mac-Mini`** / **`Elizabeths-Mac-Mi
 
 ### 1/2/4/8-Rank Neighborhood Halo Scaling Check (`--scaling`)
 
-Measured on **`Elizabeths-Mac-Mini-2`** (`arm64-apple-darwin`, Apple M6: 2 Super + 4 Performance + 6 Efficiency cores, OpenMPI 5.0.11) on a `64×32×32` uniform mesh with `N_global = 65,536` spatially co-located PD points (`QuadraticBSpline` B2 kernel, `PointImplicit` drag, 50 full `deposit + drag + interpolate` steps after 5 warmup steps):
+Measured on **`macos-arm64-b`** (`arm64-apple-darwin`, Apple M6: 2 Super + 4 Performance + 6 Efficiency cores, OpenMPI 5.0.11) on a `64×32×32` uniform mesh with `N_global = 65,536` spatially co-located PD points (`QuadraticBSpline` B2 kernel, `PointImplicit` drag, 50 full `deposit + drag + interpolate` steps after 5 warmup steps):
 
 | Ranks | Decomposition | Max routed pts / rank | Remote halo pts / rank | Routed / `N_global` | Wall time / step [ms] | Speedup | `vol_err` | `pair_err` |
 |---:|---|---:|---:|---:|---:|---:|---:|---:|

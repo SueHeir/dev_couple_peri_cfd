@@ -53,8 +53,8 @@ they are now in plane strain. See the status section of
 
 ## Summary ledger (Rung F2)
 
-All Rung F2 sweeps were executed in `--release` mode on **`Elizabeths-Mac-Mini`**
-/ **`Elizabeths-Mac-Mini-2`** (`arm64-apple-darwin`) and verified with their
+All Rung F2 sweeps were executed in `--release` mode on **`macos-arm64-a`**
+/ **`macos-arm64-b`** (`arm64-apple-darwin`) and verified with their
 `sweep.py` scripts.
 
 | Benchmark | Evidence tier | Measured result | Pass band | Status |
@@ -118,7 +118,7 @@ deformation under this load belong to Rung F4.
 ## Rung F3 — Two-Temperature (LTNE) Heat Exchange & `peri_thermal` Solid Conduction
 
 All Rung F3 sweeps were executed in `--release` mode on
-**`Elizabeths-Mac-Mini`** (`arm64-apple-darwin`) and verified with their
+**`macos-arm64-a`** (`arm64-apple-darwin`) and verified with their
 `sweep.py` scripts.
 
 | Benchmark | Evidence tier | Measured result | Pass band | Status |
@@ -145,7 +145,7 @@ pressure drop, and deforming solids belong to later rungs (Rung F4+).
 
 ## Rung F0 — First Headline Test: Compressible Gas Flow Through a Deforming Compressible Porous PD Block
 
-[`bench_f0_deformed_porous_block`](bench_f0_deformed_porous_block/README.md) couples the full volume-averaged compressible Euler solver (`dev_field_efvm` + `peri_cfd::euler_porous`) with a compressible ordinary state-based linear peridynamic solid (`dev_soil_peri::peri_state`, $\phi_0 = 0.14$, $\nu = 0.20 < 0.5$, finite bulk modulus) and Davies (1952/1953) + Ward (1964) fibrous-medium permeability evaluated at the local deformed solid volume fraction $\phi = 1 - \varepsilon$. All sweeps ran in `--release` mode on **`Elizabeths-Mac-Mini`** / **`Elizabeths-Mac-Mini-2`** (`arm64-apple-darwin`).
+[`bench_f0_deformed_porous_block`](bench_f0_deformed_porous_block/README.md) couples the full volume-averaged compressible Euler solver (`dev_field_efvm` + `peri_cfd::euler_porous`) with a compressible ordinary state-based linear peridynamic solid (`dev_soil_peri::peri_state`, $\phi_0 = 0.14$, $\nu = 0.20 < 0.5$, finite bulk modulus) and Davies (1952/1953) + Ward (1964) fibrous-medium permeability evaluated at the local deformed solid volume fraction $\phi = 1 - \varepsilon$. All sweeps ran in `--release` mode on **`macos-arm64-a`** / **`macos-arm64-b`** (`arm64-apple-darwin`).
 
 | Gate | Evidence tier | Measured result | Pass band | Status |
 |---|---|---|---|---|
@@ -172,7 +172,7 @@ advective–interphase heat exchange with zero solid conduction (`k_s = 0`)
 coupled through `couple_peri_cfd_thermal` (`VolumeAveragedMusclPlugin` + HLLC +
 TVD-RK3 + `peri_thermal`) against the exact Bessel-series step-response
 solution of Schumann (1929, *J. Franklin Inst.* 208(3), 405–416). All runs
-executed in `--release` mode on **`Elizabeths-Mac-Mini`** (`arm64-apple-darwin`)
+executed in `--release` mode on **`macos-arm64-a`** (`arm64-apple-darwin`)
 and were gated with `bench_f3_schumann/sweep.py`.
 
 | Benchmark | Evidence tier | Measured result | Pass band | Status |
@@ -278,8 +278,8 @@ at `144×72`), global energy conservation (`≤ 9.96e-16` constant-property;
 cylinder `C1–C3` (`C3` `+5.80%` `q_stag` / `+5.05%` `Q_span`), variable-property
 Sutherland Couette (`-0.028%` at `Ny = 32`) & Mach 5 cylinder (`C3` `+4.32%`
 `q_stag` / `+3.87%` `Q_span`), and conjugate `peri_thermal` 1-D Sutherland
-Couette (`Ny = 32`, `mini-2`: `+1.18%` / `+1.11%` `q_w`, `-3.18%` / `-3.34%` `dT_w`) &
-2-D Mach 5 cylinder with `RadialFixedLayer::mirror` on `r = R_core` (`C3`, `mini-1`:
+Couette (`Ny = 32`, `macos-arm64-b`: `+1.18%` / `+1.11%` `q_w`, `-3.18%` / `-3.34%` `dT_w`) &
+2-D Mach 5 cylinder with `RadialFixedLayer::mirror` on `r = R_core` (`C3`, `macos-arm64-a`:
 `+5.60%` `q_stag` / `+3.97%` `Q_span` / `-4.35%` `dT_w,stag`, `solid_bal = 1.72%`,
 `cons_err = 0.000e0`). Remaining honest weaknesses: `NearestCell` has higher
 curved-surface staircase error (`+13.5%` `Q_span` on `C2`) than smooth
