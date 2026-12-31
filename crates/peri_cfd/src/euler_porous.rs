@@ -491,6 +491,9 @@ pub struct PorousEulerSoaBuffers {
     ref_grad_y: Vec<f64>,
     ref_grad_z: Vec<f64>,
     low_mach_flux: LowMachFluxMode,
+    /// Mass flux of the last stage through the high face of each cell along x, y, z [kg/(m²·s)], if
+    /// something asked for it.
+    mass_flux: Option<[Vec<f64>; 3]>,
     #[cfg(feature = "mpi-routing")]
     halo_send_buf: Vec<f64>,
     #[cfg(feature = "mpi-routing")]
@@ -519,8 +522,22 @@ impl PorousEulerSoaBuffers {
     pub fn set_low_mach_flux(&mut self, mode: LowMachFluxMode) {
         self.low_mach_flux = mode;
     }
+
+    /// Keep the mass flux of each stage from now on.
+    pub(crate) fn keep_mass_flux(&mut self) {
+        self.mass_flux.get_or_insert_default();
+    }
+
+    /// Mass flux of the last stage, if a flux system of this module has stored one.
+    pub(crate) fn mass_flux_mut(&mut self) -> Option<&mut [Vec<f64>; 3]> {
+        self.mass_flux.as_mut().filter(|flux| !flux[0].is_empty())
+    }
+
     #[inline]
     fn prepare(&mut self, n_total: usize, need_ref_grad: bool) {
+        for flux in self.mass_flux.iter_mut().flatten() {
+            flux.resize(n_total, 0.0);
+        }
         if self.grad_eps_x.len() != n_total {
             self.grad_eps_x.resize(n_total, 0.0);
             self.grad_eps_y.resize(n_total, 0.0);
@@ -638,6 +655,28 @@ impl PorousEulerSoaBuffers {
     }
 }
 
+/// Stores the mass flux `rho_flux` along `nhat` at the cell on the low side of the face.
+#[inline(always)]
+fn store_mass_flux(
+    mass_flux: &mut Option<[Vec<f64>; 3]>,
+    face: &field_core::Face,
+    nhat: [f64; 3],
+    rho_flux: f64,
+) {
+    if let Some(mass_flux) = mass_flux {
+        let axis = if nhat[0] != 0.0 {
+            0
+        } else if nhat[1] != 0.0 {
+            1
+        } else {
+            2
+        };
+        let forward = nhat[axis] > 0.0;
+        let low = if forward { face.owner } else { face.other };
+        mass_flux[axis][low] = if forward { rho_flux } else { -rho_flux };
+    }
+}
+
 /// `Flux` system: 1st-order volume-averaged Euler flux divergence plus the
 /// consistent well-balanced `p ∇ε` nozzle source term.
 ///
@@ -688,6 +727,7 @@ pub fn volume_averaged_flux_system<M: FvMesh>(
     let ref_gx = &b.ref_grad_x;
     let ref_gy = &b.ref_grad_y;
     let ref_gz = &b.ref_grad_z;
+    let mass_flux = &mut b.mass_flux;
 
     mesh.for_each_face(&mut |f| {
         let an = f.area_normal;
@@ -720,6 +760,7 @@ pub fn volume_averaged_flux_system<M: FvMesh>(
                         let fn_gas =
                             projected_impermeable_gas_flux(u_l, eps_l, eos, flux, nhat, mhat, true);
                         state.rhs[f.owner] -= fn_gas * inv_vo;
+                        store_mass_flux(mass_flux, f, nhat, 0.0);
                         grad_eps_x[f.owner] += eps_l * inv_vo * nhat[0];
                         grad_eps_y[f.owner] += eps_l * inv_vo * nhat[1];
                         grad_eps_z[f.owner] += eps_l * inv_vo * nhat[2];
@@ -749,6 +790,7 @@ pub fn volume_averaged_flux_system<M: FvMesh>(
                             0.0,
                         );
                         state.rhs[f.owner] -= fn_sol * inv_vo;
+                        store_mass_flux(mass_flux, f, nhat, 0.0);
                         grad_eps_x[f.owner] += eps_l * inv_vo * nhat[0];
                         grad_eps_y[f.owner] += eps_l * inv_vo * nhat[1];
                         grad_eps_z[f.owner] += eps_l * inv_vo * nhat[2];
@@ -785,6 +827,7 @@ pub fn volume_averaged_flux_system<M: FvMesh>(
                     0.0,
                 );
                 state.rhs[f.owner] -= fn_sol * inv_vo;
+                store_mass_flux(mass_flux, f, nhat, 0.0);
                 grad_eps_x[f.owner] += eps_l * inv_vo * nhat[0];
                 grad_eps_y[f.owner] += eps_l * inv_vo * nhat[1];
                 grad_eps_z[f.owner] += eps_l * inv_vo * nhat[2];
@@ -796,6 +839,7 @@ pub fn volume_averaged_flux_system<M: FvMesh>(
         let fn_ = flux.flux_normal(&u_l, &u_r, eos, nhat) * eps_f;
 
         state.rhs[f.owner] -= fn_ * inv_vo;
+        store_mass_flux(mass_flux, f, nhat, fn_.rho);
         grad_eps_x[f.owner] += eps_f * inv_vo * nhat[0];
         grad_eps_y[f.owner] += eps_f * inv_vo * nhat[1];
         grad_eps_z[f.owner] += eps_f * inv_vo * nhat[2];
@@ -1298,6 +1342,7 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
     let ref_gx = &b.ref_grad_x;
     let ref_gy = &b.ref_grad_y;
     let ref_gz = &b.ref_grad_z;
+    let mass_flux = &mut b.mass_flux;
 
     mesh.for_each_face(&mut |f| {
         let an = f.area_normal;
@@ -1338,6 +1383,7 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
                             true,
                         );
                         state.rhs[f.owner] -= fn_gas * inv_vo;
+                        store_mass_flux(mass_flux, f, nhat, 0.0);
                         grad_eps_x[f.owner] += eps_l * inv_vo * nhat[0];
                         grad_eps_y[f.owner] += eps_l * inv_vo * nhat[1];
                         grad_eps_z[f.owner] += eps_l * inv_vo * nhat[2];
@@ -1366,6 +1412,7 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
                             0.0,
                         );
                         state.rhs[f.owner] -= fn_sol * inv_vo;
+                        store_mass_flux(mass_flux, f, nhat, 0.0);
                         grad_eps_x[f.owner] += eps_l * inv_vo * nhat[0];
                         grad_eps_y[f.owner] += eps_l * inv_vo * nhat[1];
                         grad_eps_z[f.owner] += eps_l * inv_vo * nhat[2];
@@ -1409,6 +1456,7 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
                     0.0,
                 );
                 state.rhs[f.owner] -= fn_sol * inv_vo;
+                store_mass_flux(mass_flux, f, nhat, 0.0);
                 grad_eps_x[f.owner] += eps_l * inv_vo * nhat[0];
                 grad_eps_y[f.owner] += eps_l * inv_vo * nhat[1];
                 grad_eps_z[f.owner] += eps_l * inv_vo * nhat[2];
@@ -1450,6 +1498,7 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
         };
 
         state.rhs[f.owner] -= fn_ * inv_vo;
+        store_mass_flux(mass_flux, f, nhat, fn_.rho);
         grad_eps_x[f.owner] += eps_f * inv_vo * nhat[0];
         grad_eps_y[f.owner] += eps_f * inv_vo * nhat[1];
         grad_eps_z[f.owner] += eps_f * inv_vo * nhat[2];

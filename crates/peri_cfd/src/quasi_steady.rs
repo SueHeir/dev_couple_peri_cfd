@@ -96,6 +96,7 @@ use crate::heat::{
 };
 use crate::interp::InterpolatedGasField;
 use crate::mpi_util::CommHandle;
+use crate::porous_species::SpeciesInTimeSteps;
 use crate::redeposit::rescale_conserved_preserve_intrinsic;
 #[cfg(feature = "mpi-routing")]
 use crate::seam::{
@@ -3244,6 +3245,12 @@ fn advance_host<H: CfdAdvanceHost>(
         assert!(
             has_bufs,
             "PorousFlowAdvanceMode::DualTime requires QuasiSteadyAdvancePlugin::<UniformMesh> on the CFD App"
+        );
+        assert!(
+            host.with_res::<SpeciesInTimeSteps, ()>(|_| ()).is_none(),
+            "PorousFlowAdvanceMode::DualTime cannot advance species: PorousSpeciesPlugin would move them \
+             by the pseudo time instead of dt_solid. Advance the gas in time steps, or use \
+             PorousFlowAdvanceMode::QuasiSteady for the steady state"
         );
     }
     if matches!(cfg.preconditioning, LowMachPrecond::WeissSmith(_)) {

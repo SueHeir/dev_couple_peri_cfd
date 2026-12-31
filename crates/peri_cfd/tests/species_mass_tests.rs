@@ -253,28 +253,27 @@ fn release_everywhere(app: &App, rate: f64, matched: bool) {
 /// The share of gas without species is the released share, and only a release has one.
 fn gas_without_species_is_noticed(comm: &CommHandle) {
     let share = |app: &App| app.get_resource_ref::<PorousSpeciesState>().unwrap().unmatched_gas;
-    for muscl in [false, true] {
-        // A release with its species does not need both schemes.
-        for matched in if muscl { vec![false] } else { vec![false, true] } {
-            let mut app = app(Flow { drop: Some(300.0), muscl, ..FLOW }, |_| 0.8);
-            app.prepare();
-            while solver(&app).time < 0.02 {
-                release_everywhere(&app, 60.0, matched);
-                step(&mut app);
-            }
-            let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
-            let last = *owned(&app).last().unwrap();
-            let at_end = comm.rank() + 1 == comm.size();
-            let outflow = reg.expect::<CfdState>("gas").u[last].rho_u;
-            let outflow = comm.all_reduce_sum(if at_end { outflow } else { 0.0 });
-            let released = 60.0 * LENGTH / outflow;
-            let expected = if matched { 0.0 } else { released };
-            assert!((share(&app) - expected).abs() < 0.02, "{}, not {expected}", share(&app));
-            let state = app.get_resource_ref::<PorousSpeciesState>().unwrap();
-            let y = comm.all_reduce_sum(if at_end { state.y_at(0, last) } else { 0.0 });
-            let right = 0.3 * (1.0 - released);
-            assert_eq!((y - right).abs() < 0.02, matched, "outlet Y {y}, {right} is right");
+    for matched in [false, true] {
+        let mut app = app(Flow { drop: Some(300.0), ..FLOW }, |_| 0.8);
+        app.prepare();
+        while solver(&app).time < 0.02 {
+            release_everywhere(&app, 60.0, matched);
+            step(&mut app);
         }
+        let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
+        let last = *owned(&app).last().unwrap();
+        let at_end = comm.rank() + 1 == comm.size();
+        let outflow = reg.expect::<CfdState>("gas").u[last].rho_u;
+        let outflow = comm.all_reduce_sum(if at_end { outflow } else { 0.0 });
+        let released = 60.0 * LENGTH / outflow;
+        let expected = if matched { 0.0 } else { released };
+        assert!((share(&app) - expected).abs() < 0.02, "{}, not {expected}", share(&app));
+        let state = app.get_resource_ref::<PorousSpeciesState>().unwrap();
+        let y = comm.all_reduce_sum(if at_end { state.y_at(0, last) } else { 0.0 });
+        let right = 0.3 * (1.0 - released);
+        assert_eq!((y - right).abs() < 0.02, matched, "outlet Y {y}, {right} is right");
+    }
+    for muscl in [false, true] {
         for (pressure, eps) in [(20_000.0, (|_| 0.8) as fn(f64) -> f64), (3_000.0, front)] {
             let mut app = app(Flow { drop: Some(pressure), muscl, ..FLOW }, eps);
             app.prepare();
@@ -314,7 +313,7 @@ fn draining_cells_keep_the_gas_mass() {
     for muscl in [false, true] {
         let flow = Flow { drop: Some(300.0), rate: 1e4, muscl, ..FLOW };
         let gap = check_step_and_mass(flow, 0.0, if muscl { 1000 } else { 2000 });
-        assert!(gap > 1e-4, "muscl {muscl}: the front opened a gap of only {gap:e}");
+        assert!(gap < 1e-13, "muscl {muscl}: the front opened a gap of {gap:e}");
     }
 }
 
@@ -464,6 +463,7 @@ fn warning_runs() {
     let flow = |drop| Flow { drop: Some(drop), ..FLOW };
     let mut app = match std::env::var("SPECIES_MASS_RUN").as_deref() {
         Ok("front") => app(flow(300.0), front),
+        Ok("one cell") => app(flow(300.0), |_| 0.8),
         Ok("release" | "matched release") => app(flow(300.0), |_| 0.8),
         Ok("uniform") => app(flow(3000.0), |_| 0.8),
         Ok("axisymmetric") => {
@@ -474,6 +474,9 @@ fn warning_runs() {
         other => panic!("{other:?}"),
     };
     app.prepare();
+    if std::env::var("SPECIES_MASS_RUN").as_deref() == Ok("one cell") {
+        release_gas(&app, 40.0);
+    }
     for _ in 0..2000 {
         match std::env::var("SPECIES_MASS_RUN").as_deref() {
             Ok("release") => release_everywhere(&app, 20.0, false),
@@ -484,12 +487,13 @@ fn warning_runs() {
     }
 }
 
-/// Fronts, released gas and axisymmetric set-ups print one warning each, uniform pores none.
+/// Released gas and axisymmetric set-ups print one warning each, fronts and uniform pores none.
 #[cfg(not(feature = "mpi-routing"))]
 #[test]
 fn runs_warn_once() {
     for (run, warnings, text) in [
-        ("front", 1, "on rank 0, cell ["),
+        ("front", 0, ""),
+        ("one cell", 1, "on rank 0, cell [30, 0, 0]"),
         ("release", 1, "came without its species"),
         ("matched release", 0, ""),
         ("uniform", 0, ""),
