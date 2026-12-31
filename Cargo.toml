@@ -44,8 +44,8 @@ cfd_solver   = { package = "field_efvm_solver", git = "https://github.com/SueHei
 cfd_state    = { package = "field_efvm_state", git = "https://github.com/SueHeir/dev_field_efvm.git", branch = "main" }
 cfd_ibm      = { package = "field_efvm_ibm", git = "https://github.com/SueHeir/dev_field_efvm.git", branch = "main" }
 # Shared substrates + framework (single source, matching dev_soil_peri & dev_field_efvm).
-soil_core       = { git = "https://github.com/SueHeir/soil.git", rev = "f3809d908ea98fe3439163694150df7ecba78f37", default-features = false, features = ["precision-double"] }
-soil_verlet     = { git = "https://github.com/SueHeir/soil.git", rev = "f3809d908ea98fe3439163694150df7ecba78f37", default-features = false, features = ["precision-double"] }
+soil_core       = { git = "https://github.com/SueHeir/soil.git", rev = "b07b3dd4b9bdb8c1394e6f1e5048654dcce4f197", default-features = false, features = ["precision-double"] }
+soil_verlet     = { git = "https://github.com/SueHeir/soil.git", rev = "b07b3dd4b9bdb8c1394e6f1e5048654dcce4f197", default-features = false, features = ["precision-double"] }
 field_core      = { git = "https://github.com/SueHeir/field.git", rev = "67b8701707512c13a473ba93da6be22fee02d2bb" }
 grass_app       = { git = "https://github.com/SueHeir/grass.git", rev = "3e00781a357a0793c17dcadc61d418b4c849785e" }
 grass_io        = { git = "https://github.com/SueHeir/grass.git", rev = "3e00781a357a0793c17dcadc61d418b4c849785e" }
