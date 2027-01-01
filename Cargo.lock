@@ -108,6 +108,7 @@ version = "0.1.0"
 dependencies = [
  "field_core",
  "field_efvm_boundary",
+ "field_efvm_diag",
  "field_efvm_eos",
  "field_efvm_ibm",
  "field_efvm_riemann",
@@ -168,6 +169,17 @@ dependencies = [
  "field_efvm_state",
  "grass_app",
  "grass_scheduler",
+]
+
+[[package]]
+name = "field_efvm_diag"
+version = "0.1.0"
+source = "git+https://github.com/SueHeir/dev_field_efvm.git?branch=main#d06e3d8c684c87a6f3bfff0e3ca567e0f8ca938a"
+dependencies = [
+ "field_core",
+ "field_efvm_eos",
+ "field_efvm_solver",
+ "field_efvm_state",
 ]
 
 [[package]]

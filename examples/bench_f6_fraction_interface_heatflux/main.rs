@@ -28,6 +28,7 @@ use cfd_boundary::{
     BoundaryRegistry, IsothermalWall, NoSlipWall, Periodic, StructuredBoundaryPlugin,
     SupersonicInflow, SupersonicOutflow, Symmetry,
 };
+use cfd_diag::wall_flux::WallFluxCache;
 use cfd_eos::{sutherland_viscosity, thermal_conductivity_pr, Eos, IdealGas, Prandtl, Viscosity};
 use cfd_ibm::{
     compute_wall_heat_flux, compute_wall_heat_flux_per_cell, wrapped_axes, Cylinder,
@@ -36,10 +37,10 @@ use cfd_ibm::{
 };
 use cfd_riemann::Hllc;
 use cfd_solver::{
-    viscous_cell_states_pr, viscous_face_flux, CfdStatePlugin, FluxPlugin, IdealGasPlugin,
+    viscous_cell_states_pr, CfdStatePlugin, ViscousFaceFlux, FluxPlugin, IdealGasPlugin,
     IntegratorPlugin, SolverConfig, SolverPlugin, SolverState,
 };
-use cfd_state::{CfdState, PrimVar, SolidMask, SolidWallThermal};
+use cfd_state::{CfdState, PrimVar, SolidMask, SolidWallThermal, WallFaceTemperatures};
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, MeshScheduleSet, StructuredMesh,
     UniformMesh, UniformMeshConfig,
@@ -499,6 +500,19 @@ fn cyl_eps_grid(
         .collect()
 }
 
+/// Viscous flux that the last step applied at the low `y` wall, for each cell along `x`.
+fn ylo_wall_flux(app: &App, visc: Viscosity, pr: Prandtl) -> Vec<ViscousFaceFlux> {
+    let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+    let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
+    let state = reg.expect::<CfdState>("CfdState");
+    let walls = app.get_resource_ref::<WallFaceTemperatures>().unwrap();
+    let air = IdealGas::air();
+    let cache = WallFluxCache::new(&*mesh, &state.u, None, &air, &visc, pr, Some(&walls));
+    (0..mesh.dims()[0])
+        .map(|i| cache.boundary_face(&*mesh, BoundarySide::YLo, i, 0).flux)
+        .collect()
+}
+
 // ═════════════════════════════════════════════════════════════════════════════
 // CASE 1: Compressible Couette flow with viscous heating (White §3-2.1)
 // ═════════════════════════════════════════════════════════════════════════════
@@ -565,18 +579,8 @@ fn run_couette_sharp_impl(
     app.prepare();
 
     let steps = run_to_steady_temp(&mut app, &gas, false, max_steps, tol, 2000, 0.0);
-    let (q_lo, tau_lo) = {
-        let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
-        let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
-        let state = reg.expect::<CfdState>("CfdState");
-        let cells = viscous_cell_states_pr(&*mesh, &state.u, None, &gas, &visc, pr);
-        let ng = mesh.n_ghost();
-        let c_lo_ghost = mesh.idx_raw(ng + 1, ng - 1, ng);
-        let c_lo_int = mesh.idx_raw(ng + 1, ng, ng);
-        let f_lo = viscous_face_flux(1, &cells[c_lo_ghost], &cells[c_lo_int], dy);
-        (-f_lo.heat, f_lo.stress[0])
-    };
-    (app, q_lo, tau_lo, steps)
+    let wall = ylo_wall_flux(&app, visc, pr)[1];
+    (app, -wall.heat, wall.stress[0], steps)
 }
 
 fn run_couette_sharp_ref(ny: usize) {
@@ -973,9 +977,6 @@ fn run_flat_plate_sharp_ref(nx: usize, ny_gas: usize) {
     }
 
     let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
-    let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
-    let state = reg.expect::<CfdState>("CfdState");
-    let cells = viscous_cell_states_pr(&*mesh, &state.u, None, &gas, &visc, pr);
     let ng = mesh.n_ghost();
 
     let mut l2_num = 0.0;
@@ -984,12 +985,9 @@ fn run_flat_plate_sharp_ref(nx: usize, ny_gas: usize) {
     let mut q_ex_win = 0.0;
     let mut n_win = 0usize;
 
-    for i in 0..nx {
-        let c_g = mesh.idx_raw(i + ng, ng - 1, ng);
-        let c_i = mesh.idx_raw(i + ng, ng, ng);
-        let x = mesh.cell_centroid(c_i)[0];
-        let f_lo = viscous_face_flux(1, &cells[c_g], &cells[c_i], dy);
-        let q_w = f_lo.heat;
+    for (i, wall) in ylo_wall_flux(&app, visc, pr).iter().enumerate() {
+        let x = mesh.cell_centroid(mesh.idx_raw(i + ng, ng, ng))[0];
+        let q_w = wall.heat;
         let re_x = rho_inf * u_inf * x / mu;
         let nu_num = q_w * x / (k_g * (FP_T_WALL - FP_T_INF));
         let nu_bp = POHLHAUSEN_THETA_PRIME_0 * re_x.sqrt();
@@ -2596,11 +2594,11 @@ fn run_conjugate_couette_ref(ny_gas: usize) {
                 let state = reg.expect::<CfdState>("CfdState");
                 let cells = viscous_cell_states_pr(&*mesh, &state.u, None, &gas, &visc, pr);
                 let ng = mesh.n_ghost();
-                let c_lo_ghost = mesh.idx_raw(ng + 1, ng - 1, ng);
-                let c_lo_int = mesh.idx_raw(ng + 1, ng, ng);
-                let f_lo = viscous_face_flux(1, &cells[c_lo_ghost], &cells[c_lo_int], dy);
-                let k_f = 0.5 * (cells[c_lo_ghost].kappa + cells[c_lo_int].kappa);
-                (-f_lo.heat, cells[c_lo_int].t, k_f)
+                let gas_cell = cells[mesh.idx_raw(ng + 1, ng, ng)];
+                let k_wall = thermal_conductivity_pr(visc.mu(t_wall), GAMMA, R_GAS_AIR, pr);
+                // The solver conducts through the wall face with the mean of both.
+                let k_f = 0.5 * (k_wall + gas_cell.kappa);
+                (-ylo_wall_flux(&app, visc, pr)[1].heat, gas_cell.t, k_f)
             };
 
             let n_sub = (dt_acc / dt_fvm_max).ceil().max(1.0) as usize;
@@ -2649,14 +2647,7 @@ fn run_conjugate_couette_ref(ny_gas: usize) {
         }
     }
 
-    let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
-    let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
-    let state = reg.expect::<CfdState>("CfdState");
-    let cells = viscous_cell_states_pr(&*mesh, &state.u, None, &gas, &visc, pr);
-    let ng = mesh.n_ghost();
-    let c_lo_ghost = mesh.idx_raw(ng + 1, ng - 1, ng);
-    let c_lo_int = mesh.idx_raw(ng + 1, ng, ng);
-    let q_lo = -viscous_face_flux(1, &cells[c_lo_ghost], &cells[c_lo_int], dy).heat;
+    let q_lo = -ylo_wall_flux(&app, visc, pr)[1].heat;
     let q_err = (q_lo - q_ex) / q_ex;
     let tw_err = (t_wall - tw_ex) / (tw_ex - SUTH_COUETTE_T0);
 
