@@ -61,17 +61,21 @@ fn state_from_p_t_vel(eos: &dyn Eos, p: f64, t: f64, vel: [f64; 3]) -> (PrimVar,
     (prim, cons)
 }
 
+/// Largest difference of the components. Momenta are measured against `sqrt(ρ · ρE)`, of the
+/// order of `ρ` times the speed of sound: the transverse momentum is zero but for the
+/// round-off of the pressure, which has no scale of its own.
 fn max_cons_rel_diff(a: ConsVar, b: ConsVar) -> f64 {
+    let momentum = (b.rho * b.rho_e).sqrt();
     let comps = [
-        (a.rho, b.rho),
-        (a.rho_u, b.rho_u),
-        (a.rho_v, b.rho_v),
-        (a.rho_w, b.rho_w),
-        (a.rho_e, b.rho_e),
+        (a.rho, b.rho, 1.0),
+        (a.rho_u, b.rho_u, momentum),
+        (a.rho_v, b.rho_v, momentum),
+        (a.rho_w, b.rho_w, momentum),
+        (a.rho_e, b.rho_e, 1.0),
     ];
     comps
         .into_iter()
-        .map(|(va, vb)| (va - vb).abs() / vb.abs().max(1.0))
+        .map(|(va, vb, scale)| (va - vb).abs() / vb.abs().max(scale))
         .fold(0.0_f64, f64::max)
 }
 
