@@ -76,6 +76,7 @@ use grass_scheduler::{Res, ResMut};
 #[cfg(feature = "mpi-routing")]
 use grass_mpi::{CommBackend, CommResource, SendRecvOp};
 
+use crate::axisym::AxisymLtsConfig;
 use crate::deposit::{
     deposit_solid_fraction_global, DepositionStats, GlobalUniformGrid, PeriPointSet,
     PorosityConfig, PorosityField,
@@ -229,7 +230,7 @@ pub enum LowMachPrecond {
     #[default]
     None,
     /// Weiss–Smith (1995) low-Mach preconditioning with optional cell-local
-    /// pseudo-time stepping.
+    /// pseudo-time stepping. Refuses runs with [`AxisymLtsConfig`], which has its own time step.
     WeissSmith(WeissSmithPrecondConfig),
 }
 
@@ -3408,6 +3409,13 @@ fn advance_host<H: CfdAdvanceHost>(
         assert!(
             has_bufs,
             "LowMachPrecond::WeissSmith requires QuasiSteadyAdvancePlugin::<UniformMesh> on the CFD App"
+        );
+        assert!(
+            host.with_res::<AxisymLtsConfig, ()>(|_| ()).is_none(),
+            "LowMachPrecond::WeissSmith cannot run with the local time steps of AxisymPorousPlugin::with_lts: \
+             they replace the preconditioned time step by the much shorter one of the sound waves. Use \
+             AxisymPorousPlugin::with_cfl_config and WeissSmithPrecondConfig::local_time_stepping, or \
+             LowMachPrecond::None"
         );
     }
 

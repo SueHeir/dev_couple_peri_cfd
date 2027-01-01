@@ -1059,7 +1059,8 @@ impl<M: StructuredMesh> AxisymPorousPlugin<M> {
     /// Opt in to cell-local pseudo-time stepping (LTS) steady-state
     /// acceleration by registering [`AxisymLtsConfig`],
     /// [`axisym_lts_cfl_system`] in `MeshScheduleSet::PreFlux`, and
-    /// [`axisym_lts_pre_update_system`] in `MeshScheduleSet::PreUpdate`.
+    /// [`axisym_lts_pre_update_system`] in `MeshScheduleSet::PreUpdate`. Not for runs with
+    /// [`LowMachPrecond::WeissSmith`](crate::quasi_steady::LowMachPrecond::WeissSmith), which has its own local steps.
     pub fn with_lts(mut self, lts_config: AxisymLtsConfig) -> Self {
         self.lts = Some(lts_config);
         self
