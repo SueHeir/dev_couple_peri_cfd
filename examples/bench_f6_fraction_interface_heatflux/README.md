@@ -60,6 +60,25 @@ places in the cylinder kernel plot are these missing runs, not zero errors. Stat
 uncorrected cylinder diverges refer to the earlier record. The text above and below this
 section quotes that record too, except for this table.
 
+### Sharp Couette references, 2027-01-01
+
+Measured again with dev_soil_peri `c47f03e` and dev_field_efvm `d06e3d8c`. At a sharp
+`IsothermalWall` the solver used to take the heat flux and the gas properties from the
+ghost cell. It now takes them from the wall temperature, and the references report this
+flux. With Sutherland gas the conductivity at the wall changes, and the references come
+closer to the exact solution. The volume-fraction rows were not run again.
+
+| Sharp reference | 2026-12-26 | 2027-01-01 |
+|---|---|---|
+| Sutherland Couette, `Ny = 16`: `q` / `τ` | `-0.231%` / `-0.172%` | `-0.051%` / `+0.001%` |
+| Sutherland Couette, `Ny = 32`: `q` / `τ` | `-0.058%` / `-0.045%` | `-0.014%` / `-0.002%` |
+| Conjugate Couette, `Ny = 16`: `dT_w` / `q` | `-0.020%` / `-0.020%` | `-0.007%` / `-0.007%` |
+| Conjugate Couette, `Ny = 32`: `dT_w` / `q` | `-0.029%` / `-0.011%` | `-0.025%` / `-0.008%` |
+
+The Couette reference and the coarse flat plate (`48×24`) change in the last printed digits
+only. The sharp flat plates `96×48` and `144×72` were not run again: their rows are those of
+2026-12-26, with dev_field_efvm `ddccf51b`. All other rows are of that date too.
+
 | Gate / Case | Measured Result | Pass Band | Status |
 |---|---|---|---|
 | **Global energy conservation** (closed box, explicit, all 3 kernels × baseline & remedy) | `≤ 9.97e-16` | `≤ 1e-13` | **PASS** |
@@ -70,9 +89,9 @@ section quotes that record too, except for this table.
 | **Flat plate `L1`, `L2`, `L3`** ($\delta_T/\Delta y = 7.1, 14.2, 21.3$, `Trilinear` remedy) | `L1`: `+0.36%` vs BP / `+1.80%` vs sharp (`Nu_x` L2 `1.72%`); `L2`: `-0.79%` vs BP / `+1.00%` vs sharp (`Nu_x` L2 `2.26%`); `L3`: **`-1.27%` vs BP / `+0.50%` vs sharp** (`Nu_x` L2 `2.52%`, `360k` steps). The error against Pohlhausen grows with refinement | `≤ 10%` | **PASS** |
 | **Mach 5 cylinder stagnation** ($R/\Delta x = 10, 16, 24$, `Tw/T0 = 0.25`, sealed `SolidWallInviscidFluxPlugin` IBM ref) | `C1` (`60k`): `q_stag = 3.01e6` vs IBM `3.03e6` (`-0.47%`), `Q_span = 2.24e5` vs `2.39e5` (`-6.06%`); `C2` (`220k`): `Trilinear` `q_stag` `+9.27%`, `Q_span` `+1.87%`, `QuadraticBSpline` `+9.07%` / `+1.10%`; **`C3` (`500k`, `120×72`): `q_stag = 3.55e6` vs IBM `3.36e6` (`+5.81%`), `Q_span = 2.51e5` vs `2.39e5` (`+5.12%`)** | `≤ 10%` vs IBM | **PASS** |
 | **Sutherland + `peri_thermal` global energy conservation** (closed box, explicit, all 3 kernels × remedy) | `NearestCell`: `1.34e-15`; `Trilinear`: `1.17e-15`; `QuadraticBSpline`: `1.67e-15` | `≤ 1e-13` | **PASS** |
-| **Sutherland Couette (`300–900 K`, `μ` ratio `2.15×`)** | Sharp ref `Ny=16/32`: `-0.231%` / `-0.058%`; `remedy_subcell`: `Ny=16` `Trilinear` `-0.073%` (`τ`: `-0.020%`), `Ny=32` `Trilinear` **`-0.028%`** (`τ`: `-0.015%`), `QuadraticBSpline` **`-0.028%`** | `≤ 5%` (`≤ 2%` fine) | **PASS** |
+| **Sutherland Couette (`300–900 K`, `μ` ratio `2.15×`)** | Sharp ref `Ny=16/32`: `-0.051%` / `-0.014%`; `remedy_subcell`: `Ny=16` `Trilinear` `-0.073%` (`τ`: `-0.020%`), `Ny=32` `Trilinear` **`-0.028%`** (`τ`: `-0.015%`), `QuadraticBSpline` **`-0.028%`** | `≤ 5%` (`≤ 2%` fine) | **PASS** |
 | **Sutherland Mach 5 cylinder** (`Re_D = 200`, `μ` ratio `3.56×`, `C1–C3`) | `C1` (`50×30`): `q_stag` `+1.64%`, `Q_span` `-3.29%`; `C2` (`80×48`): `QuadraticBSpline` `+4.95%` / `-2.31%`, `Trilinear` `+9.78%` / `+2.79%`; **`C3` (`120×72`, `500k`): `Trilinear` `q_stag = 6.31e3` vs IBM `6.10e3` (`+3.53%`), `Q_span = 4.19e2` vs `4.06e2` (`+3.20%`), `cons_err = 0.000e0`** | `≤ 10%` vs IBM | **PASS** |
-| **1-D Conjugate Sutherland Couette + `peri_thermal`** (`L_s = 0.5 mm`, `k_s = 0.03`, `T_w^* = 691.07 K`) | Sharp+FVM `Ny=16/32`: `dT_w` `-0.020%` / `-0.029%`, `q` `-0.020%` / `-0.011%`; `CONJUGATE_IMPERMEABLE` + `peri_thermal` (`SolidPointImplicitLtnePlugin`): `Ny=16` `Trilinear` `T_w = 678.90 K` (`-3.11%` of `dT_w`), `q` `+4.56%`; **`Ny=32` `Trilinear` `T_w = 684.35 K` (`-1.72%`), `q` `+2.25%`**; **`Ny=32` `QuadraticBSpline` `T_w = 684.35 K` (`-1.72%`), `q` `+2.25%`** | `≤ 5%` | **PASS** |
+| **1-D Conjugate Sutherland Couette + `peri_thermal`** (`L_s = 0.5 mm`, `k_s = 0.03`, `T_w^* = 691.07 K`) | Sharp+FVM `Ny=16/32`: `dT_w` `-0.007%` / `-0.025%`, `q` `-0.007%` / `-0.008%`; `CONJUGATE_IMPERMEABLE` + `peri_thermal` (`SolidPointImplicitLtnePlugin`): `Ny=16` `Trilinear` `T_w = 678.90 K` (`-3.11%` of `dT_w`), `q` `+4.56%`; **`Ny=32` `Trilinear` `T_w = 684.35 K` (`-1.72%`), `q` `+2.25%`**; **`Ny=32` `QuadraticBSpline` `T_w = 684.35 K` (`-1.72%`), `q` `+2.25%`** | `≤ 5%` | **PASS** |
 | **2-D Conjugate Mach 5 cylinder + `peri_thermal`** (`R_core = 0.5 R`, `k_s = 0.25`, `T_core = 300 K`, `RadialFixedLayer::mirror` on `r = R_core`, `C1–C3`) | `C1` (`50×30`, `Trilinear`): `q_stag` `+12.74%`, `Q_span` `+2.73%`, `dT_w,stag` `-13.77%`, `solid_bal = 0.34%`; `C2` (`80×48`): `Trilinear` `+13.67%` / `+6.00%` / `-2.67%`, `solid_bal = 3.40%`; `QuadraticBSpline` `+10.44%` / `+2.16%` / `-7.38%`, `solid_bal = 1.81%`; **`C3` (`120×72`, `Trilinear`): `q_stag = 3.487e3` vs IBM `3.302e3` (`+5.61%`), `Q_span = 287.30` vs `275.24` (`+4.38%`), `T_w,stag = 744.42 K` vs `759.94 K` (`-3.37%` of `dT_w`), `solid_bal = 3.44%`, `cons_err = 0.000e0`** | `≤ 10%` vs IBM CHT at the finest grid | **PASS** |
 
 ## Plots
