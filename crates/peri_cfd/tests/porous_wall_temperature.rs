@@ -2,10 +2,10 @@
 //! the gas is much hotter than the wall and the ghost temperature is limited.
 
 use cfd_boundary::{
-    boundary_system, periodic_wrap_system, BoundaryRegistry, IsothermalWall, Periodic, SlipWall,
-    StructuredBoundaryPlugin,
+    boundary_system, periodic_wrap_system, BoundaryCondition, BoundaryRegistry, IsothermalWall, Periodic,
+    RadiativeEquilibriumWall, SlipWall, StructuredBoundaryPlugin,
 };
-use cfd_eos::{thermal_conductivity_cp, Eos, IdealGas, Prandtl, Viscosity};
+use cfd_eos::{thermal_conductivity_cp, Eos, IdealGas, Prandtl, Viscosity, STEFAN_BOLTZMANN};
 use cfd_solver::{CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin};
 use cfd_state::{CfdState, ConsVar, PrimVar, WallFaceTemperatures};
 use field_core::{
@@ -29,7 +29,10 @@ enum Operator {
     WrappedWall,
 }
 
-fn app(op: Operator, visc: Viscosity, t: f64, v: f64) -> App {
+fn app<B>(op: Operator, wall: B, visc: Viscosity, t: f64, v: f64) -> App
+where
+    B: BoundaryCondition + Copy + 'static,
+{
     let gas = IdealGas::air();
     let eps = if op == Operator::AxisymmetricGas { 1.0 } else { EPS };
     let u = gas.prim_to_cons(&PrimVar::new(1.0, 0.0, 0.0, v, gas.r_gas * t, t)) * eps;
@@ -58,7 +61,6 @@ fn app(op: Operator, visc: Viscosity, t: f64, v: f64) -> App {
     })
     .build(&mut app);
     app.add_resource(visc);
-    let wall = IsothermalWall::stationary(T_WALL);
     let mut bcs = BoundaryRegistry::default();
     for side in [BoundarySide::XLo, BoundarySide::XHi, BoundarySide::YHi] {
         if op == Operator::WrappedWall {
@@ -133,7 +135,7 @@ fn heat_flux_at_a_cold_wall_follows_the_wall_temperature() {
             (3000.0, constant, 0.0),
             (900.0, Viscosity::Sutherland, 2.0),
         ] {
-            let mut app = app(op, visc, t, v);
+            let mut app = app(op, IsothermalWall::stationary(T_WALL), visc, t, v);
             app.run();
             let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
             let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
@@ -165,4 +167,42 @@ fn heat_flux_at_a_cold_wall_follows_the_wall_temperature() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+const EMISSIVITY: f64 = 0.8;
+const T_GAS: f64 = 900.0;
+
+fn run_radiative(op: Operator, wall: RadiativeEquilibriumWall) -> App {
+    let mut app = app(op, wall, Viscosity::Constant(1e-5), T_GAS, 0.0);
+    app.run();
+    app
+}
+
+#[test]
+#[should_panic(expected = "with_fallback_geometry")]
+fn a_radiative_wall_without_its_distance_is_refused() {
+    run_radiative(Operator::Scaled, RadiativeEquilibriumWall::new(EMISSIVITY));
+}
+
+#[test]
+#[should_panic(expected = "with_fallback_geometry")]
+fn a_wrapped_radiative_wall_without_its_distance_is_refused() {
+    run_radiative(Operator::WrappedWall, RadiativeEquilibriumWall::new(EMISSIVITY));
+}
+
+#[test]
+fn a_radiative_wall_with_its_distance_takes_the_heat_that_it_radiates() {
+    let gas = IdealGas::air();
+    let kappa = thermal_conductivity_cp(1e-5, gas.cp(T_GAS), Prandtl::AIR);
+    for op in [Operator::Scaled, Operator::WrappedWall] {
+        // All three walls get the distance of the cells at the low end.
+        let wall = RadiativeEquilibriumWall::new(EMISSIVITY).with_fallback_geometry(kappa, 0.5);
+        let app = run_radiative(op, wall);
+        let t_wall = wall.surface_temperature(T_GAS, kappa, 0.5);
+        let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+        let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
+        let got = -reg.expect::<CfdState>("CfdState").rhs[mesh.idx(0, 1, 0)].rho_e;
+        let want = EPS * STEFAN_BOLTZMANN * EMISSIVITY * t_wall.powi(4);
+        assert!((got - want).abs() < 1e-6 * want, "{op:?}: {got:e}, expected {want:e}");
+    }
 }
