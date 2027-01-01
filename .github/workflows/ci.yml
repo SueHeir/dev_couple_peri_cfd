@@ -251,6 +251,18 @@ jobs:
           for np in 1 2 4; do
             timeout 180 mpirun --oversubscribe -np "$np" "$MPI_BIN" --nocapture
           done
+      - name: Test peri_cfd (1/2/4-rank slopes under any plugin order)
+        if: ${{ !cancelled() }}
+        env:
+          OMPI_MCA_rmaps_base_oversubscribe: "1"
+        run: |
+          set -euo pipefail
+          MPI_BIN=$(cargo test -p peri_cfd --features mpi-routing --test porous_slope_order --no-run --message-format=json \
+            | python3 -c 'import json,sys; [print(m["executable"]) for line in sys.stdin if (m:=json.loads(line)).get("executable") and "porous_slope_order" in m["executable"]]' | tail -n 1)
+          test -n "$MPI_BIN"
+          for np in 1 2 4; do
+            timeout 90 mpirun --oversubscribe -np "$np" "$MPI_BIN" --nocapture
+          done
       # The test starts mpirun itself on 1, 2 and 4 ranks.
       - name: Test peri_cfd (1/2/4-rank through-flow balance with sources)
         if: ${{ !cancelled() }}

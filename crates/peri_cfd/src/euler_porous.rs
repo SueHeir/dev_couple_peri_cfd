@@ -325,16 +325,29 @@ pub fn impermeable_straddling_flux(
 pub struct MmsSourceFn(pub Arc<dyn Fn(Vec3, f64) -> ConsVar + Send + Sync>);
 
 /// Per-cell limited slopes of **intrinsic** conserved variables `U_intr = U_ε / ε`.
+///
+/// They are computed in `Flux`, directly before the flux. To change them, use
+/// [`VolumeAveragedMusclPlugin::with_slope_edit`]; a system in an earlier set would change those of
+/// the stage before.
 #[derive(Default)]
-pub struct IntrinsicMusclSlopes(pub Vec<[ConsVar; 3]>);
+pub struct IntrinsicMusclSlopes(Vec<[ConsVar; 3]>);
+
+impl IntrinsicMusclSlopes {
+    /// The slopes along each axis by cell index, ghosts included, for a system of
+    /// [`VolumeAveragedMusclPlugin::with_slope_edit`].
+    pub fn cells_mut(&mut self) -> &mut [[ConsVar; 3]] {
+        &mut self.0
+    }
+}
 
 #[cfg(feature = "mpi-routing")]
 impl IntrinsicMusclSlopes {
     /// Copy each owner's limited slopes into its ghosts.
     pub fn exchange(&mut self, plan: &HaloPlan, comm: &dyn CommBackend) {
-        let mut slopes = MusclSlopes(std::mem::take(&mut self.0));
+        let mut slopes = MusclSlopes::default();
+        std::mem::swap(&mut slopes.0, &mut self.0);
         slopes.exchange(plan, comm);
-        self.0 = slopes.0;
+        std::mem::swap(&mut slopes.0, &mut self.0);
     }
 }
 
@@ -1136,9 +1149,10 @@ fn reconstruct_intrinsic(
     }
 }
 
-/// Compute limited MUSCL slopes on **intrinsic** conserved states `U_intr = U_ε / ε`,
-/// and fill the first ghost layer on periodic axes and rank seams so both sides of
-/// a seam face compute the same flux.
+/// `Flux`, before [`volume_averaged_muscl_flux_system`] and after every wall and ghost cell is
+/// written: compute limited MUSCL slopes on **intrinsic** conserved states `U_intr = U_ε / ε`,
+/// and fill the first ghost layer on periodic axes and rank seams so both sides of a seam face
+/// compute the same flux.
 pub fn compute_intrinsic_slopes_system<M: StructuredMesh + CartesianMesh>(
     mesh: Res<M>,
     reg: Res<FieldRegistry>,
@@ -1532,8 +1546,13 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
     }
 }
 
+type SlopeEdit = Arc<dyn Fn(&mut App) + Send + Sync>;
+
 /// Plugin registering 2nd-order MUSCL volume-averaged Euler flux assembly and
 /// its Riemann flux resource. Drop-in replacement for `cfd_solver::MusclPlugin`.
+///
+/// Slopes and flux both run in `Flux`, one after the other, so the slopes see the cells of immersed
+/// walls and other ghosts that are written in `PreFlux`, whatever the order of the plugins.
 pub struct VolumeAveragedMusclPlugin<M: StructuredMesh + CartesianMesh> {
     flux: Arc<dyn RiemannFlux>,
     /// Slope limiter applied to intrinsic conserved variables.
@@ -1541,6 +1560,7 @@ pub struct VolumeAveragedMusclPlugin<M: StructuredMesh + CartesianMesh> {
     /// Opt-in low-Mach preconditioned Riemann flux mode (default:
     /// [`LowMachFluxMode::Standard`]).
     pub low_mach_flux: LowMachFluxMode,
+    slope_edits: Vec<SlopeEdit>,
     _marker: PhantomData<M>,
 }
 
@@ -1552,8 +1572,16 @@ impl<M: StructuredMesh + CartesianMesh> VolumeAveragedMusclPlugin<M> {
             flux: Arc::new(flux),
             limiter,
             low_mach_flux: LowMachFluxMode::Standard,
+            slope_edits: Vec::new(),
             _marker: PhantomData,
         }
+    }
+
+    /// Add a system that changes the [`IntrinsicMusclSlopes`] between slopes and flux. `add` must
+    /// register it in `MeshScheduleSet::Flux`.
+    pub fn with_slope_edit(mut self, add: impl Fn(&mut App) + Send + Sync + 'static) -> Self {
+        self.slope_edits.push(Arc::new(add));
+        self
     }
 
     /// Configure the opt-in low-Mach preconditioned Riemann flux mode.
@@ -1588,8 +1616,9 @@ impl<M: StructuredMesh + CartesianMesh> Plugin for VolumeAveragedMusclPlugin<M> 
         app.add_update_system(porosity_boundary_system::<M>, MeshScheduleSet::Boundary);
         app.add_update_system(
             compute_intrinsic_slopes_system::<M>,
-            MeshScheduleSet::PreFlux,
+            MeshScheduleSet::Flux,
         );
+        self.slope_edits.iter().for_each(|add| add(app));
         app.add_update_system(
             volume_averaged_muscl_flux_system::<M>,
             MeshScheduleSet::Flux,
