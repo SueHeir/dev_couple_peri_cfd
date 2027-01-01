@@ -15,6 +15,7 @@ use grass_scheduler::{Local, Res, ResMut};
 #[cfg(feature = "mpi-routing")]
 use grass_mpi::{CommBackend, CommResource, SendRecvOp};
 
+use crate::axisym::AxisymPorousSoaBuffers;
 use crate::closure_2d::PorousClosureBundle2D;
 use crate::deposit::{effective_cylinder_diameter, PorosityField};
 use crate::drag::PermeabilityLaw;
@@ -759,6 +760,11 @@ struct GasMotion {
     body: Vec<bool>,
     /// Solid fraction from which on the gas solver seals the faces to other cells.
     sealed_from: Option<f64>,
+    /// Whether y is the radius of an axisymmetric mesh.
+    axisymmetric: bool,
+    /// Mass that the gas solver adds to each cell for the radial flow [kg/(m³·s)], averaged over the
+    /// stages; empty without.
+    radial: Vec<f64>,
     /// Species that sources add with the gas [kg/(m³·s)], indexed `s * n_cells + c`; empty without.
     added: Vec<f64>,
 }
@@ -1377,6 +1383,7 @@ pub fn assemble_porous_species_rhs<M: StructuredMesh>(
 
     let phys_sides = detect_physical_sides(mesh);
     let shared = state.gas.active && state.gas.known;
+    let axisymmetric = state.gas.active && state.gas.axisymmetric;
 
     exchange_species_halos(
         mesh,
@@ -1469,6 +1476,20 @@ pub fn assemble_porous_species_rhs<M: StructuredMesh>(
                         0.0
                     };
 
+                    // Radius of the face over that of the cells: the gas solver adds the rest of the radial
+                    // advection as a source, but diffusion has none.
+                    let (wide_lo, wide_hi) = if axisymmetric && axis == 1 {
+                        let radius = |c: usize| mesh.cell_centroid(c)[1];
+                        let face = if hi_owned {
+                            radius(c_hi) - 0.5 * mesh.spacing(1, ia)
+                        } else {
+                            radius(c_lo) + 0.5 * mesh.spacing(1, ia - 1)
+                        };
+                        (face / radius(c_lo), face / radius(c_hi))
+                    } else {
+                        (1.0, 1.0)
+                    };
+
                     if is_phys_lo {
                         if matches!(bc_lo, SpeciesBoundaryCondition::Impermeable)
                             || state.gas.sealed(por, c_hi)
@@ -1490,7 +1511,7 @@ pub fn assemble_porous_species_rhs<M: StructuredMesh>(
                                     &state.d_eff,
                                     [c_hi, nc],
                                     y_bc,
-                                    [-m_dot, rho_f / dx_half, area * inv_v_hi],
+                                    [-m_dot, rho_f / dx_half * wide_hi, area * inv_v_hi],
                                     cfg.diffusive_mass_correction,
                                 ) {
                                     continue;
@@ -1498,7 +1519,7 @@ pub fn assemble_porous_species_rhs<M: StructuredMesh>(
                                 for s in 0..ns {
                                     let d_f = state.d_eff[s * nc + c_hi];
                                     let j_raw =
-                                        -rho_f * d_f * (state.y[s * nc + c_hi] - y_bc[s]) / dx_half;
+                                        -rho_f * d_f * (state.y[s * nc + c_hi] - y_bc[s]) / dx_half * wide_hi;
                                     state.j_raw_scratch[s] = j_raw;
                                     j_sum += j_raw;
                                 }
@@ -1547,7 +1568,7 @@ pub fn assemble_porous_species_rhs<M: StructuredMesh>(
                                     &state.d_eff,
                                     [c_lo, nc],
                                     y_bc,
-                                    [m_dot, rho_f / dx_half, area * inv_v_lo],
+                                    [m_dot, rho_f / dx_half * wide_lo, area * inv_v_lo],
                                     cfg.diffusive_mass_correction,
                                 ) {
                                     continue;
@@ -1555,7 +1576,7 @@ pub fn assemble_porous_species_rhs<M: StructuredMesh>(
                                 for s in 0..ns {
                                     let d_f = state.d_eff[s * nc + c_lo];
                                     let j_raw =
-                                        -rho_f * d_f * (y_bc[s] - state.y[s * nc + c_lo]) / dx_half;
+                                        -rho_f * d_f * (y_bc[s] - state.y[s * nc + c_lo]) / dx_half * wide_lo;
                                     state.j_raw_scratch[s] = j_raw;
                                     j_sum += j_raw;
                                 }
@@ -1701,12 +1722,15 @@ pub fn assemble_porous_species_rhs<M: StructuredMesh>(
                             state.y_r_scratch[s]
                         };
                         let y_mid = 0.5 * (state.y[s * nc + c_lo] + state.y[s * nc + c_hi]);
-                        let f_s = m_dot * y_adv + state.j_raw_scratch[s] + y_mid * j_corr;
+                        let f_s = |wide: f64| {
+                            m_dot * y_adv + state.j_raw_scratch[s] * wide + y_mid * (j_corr * wide)
+                        };
+                        let (f_lo, f_hi) = (f_s(wide_lo), f_s(wide_hi));
                         if lo_owned {
-                            state.rhs[s * nc + c_lo] -= f_s * area * inv_v_lo;
+                            state.rhs[s * nc + c_lo] -= f_lo * area * inv_v_lo;
                         }
                         if hi_owned {
-                            state.rhs[s * nc + c_hi] += f_s * area * inv_v_hi;
+                            state.rhs[s * nc + c_hi] += f_hi * area * inv_v_hi;
                         }
                     }
                 }
@@ -1760,6 +1784,9 @@ pub fn assemble_porous_species_rhs<M: StructuredMesh>(
                 state.q_chem[c] = rates.q_chem;
                 for s in 0..ns {
                     state.rhs[s * nc + c] += state.omega_scratch[s];
+                    if let (true, Some(rate)) = (state.gas.active, state.gas.radial.get(c)) {
+                        state.rhs[s * nc + c] += rate * state.y[s * nc + c];
+                    }
                     if state.gas.active {
                         state.rhs[s * nc + c] += state.gas.added.get(s * nc + c).unwrap_or(&0.0);
                     }
@@ -2341,7 +2368,6 @@ pub fn init_porous_species_system<M: StructuredMesh>(
     cfg: Res<PorousSpeciesConfig>,
     mut state: ResMut<PorousSpeciesState>,
     eos: Option<Res<EosResource>>,
-    axisym: Option<Res<crate::axisym::AxisymPorousSoaBuffers>>,
     mut buffers: Option<ResMut<PorousEulerSoaBuffers>>,
     #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
 ) {
@@ -2352,12 +2378,6 @@ pub fn init_porous_species_system<M: StructuredMesh>(
     let comm = comm.as_deref().map(|c| c.0.as_ref());
     #[cfg(not(feature = "mpi-routing"))]
     let comm: Option<&dyn soil_core::CommBackend> = None;
-    if axisym.is_some() && comm.is_none_or(|comm| comm.rank() == 0) {
-        eprintln!(
-            "warning: PorousSpeciesPlugin transports species on a Cartesian mesh; the radial term of \
-             their diffusion is missing in this axisymmetric run"
-        );
-    }
     let por = reg.expect::<PorosityField>("PorosityField not registered");
     let nc = mesh.n_cells_total();
     state.resize(cfg.n_species(), nc);
@@ -2451,6 +2471,7 @@ fn follow_gas_stages<M: StructuredMesh>(
     mut buffers: Option<ResMut<PorousEulerSoaBuffers>>,
     solver: Option<Res<SolverState>>,
     sources: Option<Res<PointMassEnergySourceField>>,
+    axisym: Option<Res<AxisymPorousSoaBuffers>>,
     #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
 ) {
     let stage = solver.map_or(RkStage::First, |solver| solver.rk_stage);
@@ -2466,6 +2487,21 @@ fn follow_gas_stages<M: StructuredMesh>(
         }
     }
     let gas = &mut state.gas;
+    let weight = match stage {
+        RkStage::First => 1.0,
+        RkStage::Second => 0.25,
+        RkStage::Third => 2.0 / 3.0,
+    };
+    gas.axisymmetric = axisym.is_some();
+    if stage == RkStage::First {
+        gas.radial.clear();
+    }
+    if let Some(axisym) = axisym {
+        gas.radial.resize(axisym.mass_source.len(), 0.0);
+        for (mean, rate) in gas.radial.iter_mut().zip(&axisym.mass_source) {
+            *mean = weight * (*mean + rate);
+        }
+    }
     let Some(flux) = buffers.as_deref_mut().and_then(PorousEulerSoaBuffers::mass_flux_mut) else {
         gas.known = false;
         return;
@@ -2479,7 +2515,6 @@ fn follow_gas_stages<M: StructuredMesh>(
         }
         return;
     }
-    let weight = if stage == RkStage::Second { 0.25 } else { 2.0 / 3.0 };
     for (mean, flux) in gas.flux.iter_mut().zip(flux) {
         for (mean, flux) in mean.iter_mut().zip(flux) {
             *mean = weight * (*mean + *flux);
@@ -2764,7 +2799,7 @@ pub fn porous_species_step_system<M: StructuredMesh>(
                          species (negative: species without gas), so the mass fractions are wrong. \
                          An app that adds gas mass must say what it consists of, see \
                          PointMassEnergySourceField::add_gas. Other causes: differences between the \
-                         sides of gas and species, a moving body, or an axisymmetric gas. This is \
+                         sides of gas and species, or a moving body. This is \
                          printed once per run; see PorousSpeciesState::unmatched_gas",
                         100.0 * state.unmatched_gas
                     );
@@ -2810,8 +2845,10 @@ pub fn porous_species_step_system<M: StructuredMesh>(
 ///   cells.
 /// - Mass that the reaction law takes from the solid is in the species already. An app that names its
 ///   other gas adds it with [`PointMassEnergySourceField::add_reaction_gas`].
-/// - The transport is Cartesian. On an axisymmetric mesh the radial term of the diffusion is missing,
-///   and the set-up warns.
+/// - With [`AxisymPorousPlugin`](crate::axisym::AxisymPorousPlugin) y is the radius. Species diffuse
+///   through the true face areas and take part in the radial source of the gas solver, so both masses
+///   agree. That source does not conserve the gas exactly in the volume of revolution, so the radial
+///   budget of a flowing gas and its species has an error of the size of the cells.
 pub struct PorousSpeciesPlugin<M: StructuredMesh = UniformMesh> {
     /// Multi-species porous ADR configuration.
     pub config: PorousSpeciesConfig,

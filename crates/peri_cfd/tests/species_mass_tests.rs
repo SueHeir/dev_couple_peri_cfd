@@ -487,7 +487,7 @@ fn warning_runs() {
     }
 }
 
-/// Released gas and axisymmetric set-ups print one warning each, fronts and uniform pores none.
+/// Released gas prints one warning, fronts, uniform pores and axisymmetric set-ups none.
 #[cfg(not(feature = "mpi-routing"))]
 #[test]
 fn runs_warn_once() {
@@ -497,7 +497,7 @@ fn runs_warn_once() {
         ("release", 1, "came without its species"),
         ("matched release", 0, ""),
         ("uniform", 0, ""),
-        ("axisymmetric", 1, "radial term"),
+        ("axisymmetric", 0, ""),
     ] {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["warning_runs", "--exact", "--ignored", "--nocapture"])
