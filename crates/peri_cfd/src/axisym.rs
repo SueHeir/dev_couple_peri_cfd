@@ -1320,6 +1320,9 @@ pub fn fill_axisym_corner_ghost_bcs_system<M: StructuredMesh>(
 ///
 /// Allocation-free and atomic-free (each cell writes only to `state.rhs[c]`).
 /// Vanishes identically when `u_r == 0`.
+///
+/// Species of [`PorousSpeciesPlugin`](crate::porous_species::PorousSpeciesPlugin) do not take part in
+/// a source that an app adds with this function.
 pub fn assemble_axisym_inviscid_source<M: StructuredMesh>(
     mesh: &M,
     state: &mut CfdState,
@@ -1378,6 +1381,9 @@ fn add_inviscid_source<M: StructuredMesh>(
 /// Vanishes identically for uniform axial free streams (`u_r = 0`). Respects
 /// optional [`PorosityField`] (defaulting to `ε = 1`) and optional
 /// [`SolidMask`] (skipping solid cells).
+///
+/// Species of [`PorousSpeciesPlugin`](crate::porous_species::PorousSpeciesPlugin) take part in this source
+/// and diffuse radially only if [`AxisymPorousPlugin`] is in the app.
 pub fn axisym_inviscid_source_system<M: StructuredMesh>(
     mesh: Res<M>,
     reg: Res<FieldRegistry>,

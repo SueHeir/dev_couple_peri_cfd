@@ -2669,8 +2669,9 @@ fn warn_mass_drift(
         eprintln!(
             "warning: until step {step} species mass and gas mass drifted {:.1} % apart on rank {rank}, \
              cell {cell:?}. The species are set to the gas mass, so the budget of each species is not \
-             conserved. Usual causes: gas added to a few cells without its species, a moving body, or a gas \
-             flux that the species do not share. This is printed once per run; see \
+             conserved. Usual causes: gas added to a few cells without its species, a moving body, an \
+             axisymmetric gas whose radial source the app adds itself, or a gas flux that the species do \
+             not share. This is printed once per run; see \
              PorousSpeciesState::mass_gap",
             100.0 * drift
         );
@@ -2799,8 +2800,9 @@ pub fn porous_species_step_system<M: StructuredMesh>(
                          species (negative: species without gas), so the mass fractions are wrong. \
                          An app that adds gas mass must say what it consists of, see \
                          PointMassEnergySourceField::add_gas. Other causes: differences between the \
-                         sides of gas and species, or a moving body. This is \
-                         printed once per run; see PorousSpeciesState::unmatched_gas",
+                         sides of gas and species, a moving body, or an axisymmetric gas \
+                         whose radial source the app adds itself. This is printed once per run; \
+                         see PorousSpeciesState::unmatched_gas",
                         100.0 * state.unmatched_gas
                     );
                 }
