@@ -467,9 +467,9 @@ fn porous_positivity_recovers_from_aggressive_stage2_stress() {
         .get_resource_ref::<PorousPositivityStats>()
         .unwrap();
     assert!(
-        stats.global_min_alpha > 0.0 && stats.global_min_alpha <= 1.0,
-        "expected valid global_min_alpha in (0, 1], got {}",
-        stats.global_min_alpha
+        stats.run_min_alpha > 0.0 && stats.run_min_alpha <= 1.0,
+        "expected valid run_min_alpha in (0, 1], got {}",
+        stats.run_min_alpha
     );
 }
 
@@ -564,7 +564,7 @@ fn porous_positivity_preserves_freestream_and_steady_fixed_point() {
 
     let stats = *app.get_resource_ref::<PorousPositivityStats>().unwrap();
     assert_eq!(stats.total_limited_cell_stages, 0);
-    assert_eq!(stats.global_min_alpha, 1.0);
+    assert_eq!(stats.run_min_alpha, 1.0);
 
     let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
     let reg = app.get_resource_ref::<FieldRegistry>().unwrap();
