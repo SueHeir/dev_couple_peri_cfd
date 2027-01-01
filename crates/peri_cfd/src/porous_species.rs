@@ -2425,7 +2425,7 @@ fn named_gas<M: StructuredMesh>(
     if comm.all_reduce_sum_f64(f64::from(u8::from(sources.has_species()))) == 0.0 {
         return Vec::new();
     }
-    let rates = sources.species_rates(ns, |c| mesh.is_local_cell(c));
+    let rates = sources.species_rates(ns, mesh.n_cells_total(), |c| mesh.is_local_cell(c));
     let fault = rates.as_ref().err().map(|&(c, fault)| {
         let size = mesh.dims().map(|n| n + 2 * mesh.n_ghost());
         let cells = (0..size[0] * size[1] * size[2])

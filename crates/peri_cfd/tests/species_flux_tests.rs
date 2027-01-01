@@ -797,6 +797,66 @@ fn sources_must_add_up(comm: &CommHandle) {
             comm.rank()
         );
     }
+    // A field for another mesh on the last rank, too short and too long.
+    for change in [-3, 3] {
+        let mut app = with_source(|field, _, _| {
+            let n = field.s_rho.len() as i64 + if here { change } else { 0 };
+            field.reset(n as usize);
+            field.s_rho.fill(10.0);
+            field.set_composition(&[0.1, 0.9]);
+        });
+        let run = catch_unwind(AssertUnwindSafe(|| {
+            app.run();
+        }));
+        let message = run
+            .err()
+            .and_then(|p| p.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        let right = message.contains("one entry for each cell of the mesh");
+        let ranks = comm.all_reduce_sum(f64::from(u8::from(right)));
+        assert_eq!(
+            ranks,
+            f64::from(comm.size()),
+            "{change}, rank {}: {message:?}",
+            comm.rank()
+        );
+    }
+    // Release and uptake that cancel but for round-off are right, also with reaction gas and again after
+    // a reset. So is a field that nobody has filled yet.
+    let calls: [&[[f64; 2]]; 3] = [
+        &[[0.1, 0.7], [0.2, 0.1], [-0.3, -0.8]],
+        &[[60.1, 600.3], [-60.099, -600.291]],
+        &[[1e-3, 1e5], [3.3, -1e5], [-3.3, 1e-9]],
+    ];
+    for reaction in [None, Some(0.7)] {
+        for calls in calls {
+            let mut app = with_source(|field, cells, _| {
+                let fill = |field: &mut PointMassEnergySourceField| {
+                    for &c in cells {
+                        for (n, rates) in calls.iter().enumerate() {
+                            field.add_gas(c, rates, 0.0);
+                            if let Some(rate) = reaction {
+                                field.add_reaction_gas(
+                                    c,
+                                    if n == 0 { rate } else { -rate / 2.1 },
+                                    0.0,
+                                );
+                            }
+                        }
+                    }
+                };
+                fill(field);
+                field.reset(field.s_rho.len());
+                fill(field);
+            });
+            step(&mut app);
+        }
+    }
+    let mut app = with_source(|field, _, _| {
+        field.reset(0);
+        field.set_composition(&[0.1, 0.9]);
+    });
+    step(&mut app);
     // Released gas, gas from the reaction law, and a sink in the same cell are all told apart.
     let mut app = with_source(|field, cells, _| {
         for &c in cells {

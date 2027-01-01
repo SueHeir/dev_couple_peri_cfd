@@ -86,8 +86,9 @@ pub struct PointMassEnergySourceField {
     pub total_e_watts: f64,
     /// Part of `s_rho` from [`Self::add_gas`] per species [kg/(m³·s)], at `s * n_cells + c`, or empty.
     s_species: Vec<f64>,
-    /// Part of `s_rho` from [`Self::add_reaction_gas`] per cell [kg/(m³·s)], or empty.
-    s_reaction: Vec<f64>,
+    /// Part of `s_rho` from [`Self::add_gas`] and [`Self::add_reaction_gas`] per cell [kg/(m³·s)], or
+    /// empty. It sums up in the same order as `s_rho`, so both have the same round-off.
+    s_named: Vec<f64>,
     /// Mass fractions of the rest of `s_rho`, or empty if nothing is known about them.
     composition: Vec<f64>,
 }
@@ -98,14 +99,17 @@ pub(crate) enum SourceFault {
     Halo,
     NotFinite,
     Mismatch,
+    Size,
 }
 
 impl SourceFault {
-    pub(crate) const MESSAGES: [&'static str; 3] = [
+    pub(crate) const MESSAGES: [&'static str; 4] = [
         "add_gas or add_reaction_gas was called for a halo cell, whose gas would be lost",
         "a source rate is not finite",
         "s_rho is not the sum of what add_gas and add_reaction_gas added. Use them for all gas, or \
          give the rest mass fractions with set_composition",
+        "the field does not have one entry for each cell of the mesh, halo cells included. Call reset \
+         with n_cells_total of the mesh",
     ];
 }
 
@@ -118,7 +122,7 @@ impl PointMassEnergySourceField {
             total_mdot_kg_s: 0.0,
             total_e_watts: 0.0,
             s_species: Vec::new(),
-            s_reaction: Vec::new(),
+            s_named: Vec::new(),
             composition: Vec::new(),
         }
     }
@@ -134,7 +138,7 @@ impl PointMassEnergySourceField {
         self.total_mdot_kg_s = 0.0;
         self.total_e_watts = 0.0;
         self.s_species.clear();
-        self.s_reaction.clear();
+        self.s_named.clear();
     }
 
     /// Add gas to the owned cell `c`: `rates` of each species [kg/(m³·s)] and `energy` [W/m³]. Negative
@@ -152,8 +156,10 @@ impl PointMassEnergySourceField {
             self.s_species.resize(rates.len() * n, 0.0);
         }
         assert_eq!(self.s_species.len(), rates.len() * n, "the number of species changed");
+        self.s_named.resize(n, 0.0);
         for (s, rate) in rates.iter().enumerate() {
             self.s_species[s * n + c] += rate;
+            self.s_named[c] += rate;
             self.s_rho[c] += rate;
         }
         self.s_e[c] += energy;
@@ -169,8 +175,8 @@ impl PointMassEnergySourceField {
             rate.is_finite() && energy.is_finite(),
             "add_reaction_gas needs finite rates in cell {c}, not {rate} and {energy}"
         );
-        self.s_reaction.resize(self.s_rho.len(), 0.0);
-        self.s_reaction[c] += rate;
+        self.s_named.resize(self.s_rho.len(), 0.0);
+        self.s_named[c] += rate;
         self.s_rho[c] += rate;
         self.s_e[c] += energy;
     }
@@ -178,6 +184,13 @@ impl PointMassEnergySourceField {
     /// Give the mass fractions `y` to all gas in `s_rho` that [`Self::add_gas`] and
     /// [`Self::add_reaction_gas`] did not add. They hold for every later deposition, until they are set
     /// again.
+    ///
+    /// With this, all gas has a composition, so the run cannot notice mistakes:
+    /// - A wrong `s_rho` passes, and the difference gets these fractions.
+    /// - Gas of the reaction law that is not added with [`Self::add_reaction_gas`] gets these fractions
+    ///   too, although the species hold its mass already.
+    /// - Gas that the coupled driver deposits from `PeriPointMassSource` cannot be marked. Send only
+    ///   released gas that way, or only gas of the reaction law and then set no composition.
     ///
     /// # Panics
     /// If a fraction is outside 0 to 1 or they do not sum to 1.
@@ -192,19 +205,27 @@ impl PointMassEnergySourceField {
 
     /// Whether anything says what the gas of this rank consists of.
     pub(crate) fn has_species(&self) -> bool {
-        !(self.s_species.is_empty() && self.s_reaction.is_empty() && self.composition.is_empty())
+        !(self.s_named.is_empty() && self.composition.is_empty())
     }
 
-    /// Rates of the `ns` species in all cells, at `s * n_cells + c`, or the first faulty cell.
+    /// Rates of the `ns` species in the `n` cells of the mesh, at `s * n + c`, or the first faulty cell.
+    /// Nothing at all if the field is still empty.
     ///
     /// # Panics
     /// If the rates or mass fractions are for another number of species.
     pub(crate) fn species_rates(
         &self,
         ns: usize,
+        n: usize,
         owned: impl Fn(usize) -> bool,
     ) -> Result<Vec<f64>, (usize, SourceFault)> {
-        let n = self.s_rho.len();
+        if self.s_rho.is_empty() && self.s_named.is_empty() {
+            return Ok(Vec::new());
+        }
+        let named = self.s_named.len();
+        if self.s_rho.len() != n || ![0, n].contains(&named) {
+            return Err((0, SourceFault::Size));
+        }
         assert!(
             [0, ns * n].contains(&self.s_species.len()) && [0, ns].contains(&self.composition.len()),
             "PointMassEnergySourceField must name the {ns} species of PorousSpeciesPlugin"
@@ -212,20 +233,18 @@ impl PointMassEnergySourceField {
         let mut rates = self.s_species.clone();
         rates.resize(ns * n, 0.0);
         for c in 0..n {
-            let reaction = self.s_reaction.get(c).copied().unwrap_or(0.0);
-            let named: f64 = (0..ns).map(|s| rates[s * n + c]).sum();
-            let size: f64 = (0..ns).map(|s| rates[s * n + c].abs()).sum::<f64>() + reaction.abs();
+            let named = self.s_named.get(c).copied().unwrap_or(0.0);
             if !owned(c) {
-                if size > 0.0 {
+                if named != 0.0 || (0..ns).any(|s| rates[s * n + c] != 0.0) {
                     return Err((c, SourceFault::Halo));
                 }
                 continue;
             }
-            let rest = self.s_rho[c] - named - reaction;
+            let rest = self.s_rho[c] - named;
             if !rest.is_finite() {
                 return Err((c, SourceFault::NotFinite));
             }
-            if rest.abs() <= 1e-12 * (size + self.s_rho[c].abs()) {
+            if rest.abs() <= 1e-12 * (named.abs() + self.s_rho[c].abs()) {
                 continue;
             }
             if self.composition.is_empty() {
