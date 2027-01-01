@@ -997,6 +997,9 @@ impl<M: StructuredMesh> Default for AxisymPorousPlugin<M> {
 
 impl<M: StructuredMesh> AxisymPorousPlugin<M> {
     /// Construct the plugin with an explicit [`AxisymPorousViscousConfig`].
+    ///
+    /// Viscosity and conduction do not limit the time step then, also not with preconditioning. Add
+    /// [`Self::with_cfl_config`] or [`Self::with_lts`] if they can: such a run becomes unstable.
     pub fn new(config: AxisymPorousViscousConfig) -> Self {
         Self {
             config,

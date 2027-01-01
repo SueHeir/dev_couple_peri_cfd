@@ -2758,7 +2758,8 @@ pub fn darcy_pressure_smoother_pre_update_system<M: StructuredMesh>(
 ///
 /// Preconditioned steps stay within the viscous and conductive limit that
 /// [`VolumeAveragedViscousPlugin`](crate::viscous_porous::VolumeAveragedViscousPlugin) or
-/// [`AxisymPorousPlugin`](crate::axisym::AxisymPorousPlugin) install. An app with another viscous operator,
+/// [`AxisymPorousPlugin`](crate::axisym::AxisymPorousPlugin) install. `AxisymPorousPlugin::new` alone
+/// installs none. An app with another viscous operator,
 /// also that of `SolverConfig::viscous`, must limit the step itself in `MeshScheduleSet::PreFlux`.
 pub struct QuasiSteadyAdvancePlugin<M: FvMesh> {
     _marker: PhantomData<M>,
