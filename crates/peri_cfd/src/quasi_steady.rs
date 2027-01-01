@@ -87,6 +87,7 @@ use crate::drag::{
     PointPermeability,
 };
 use crate::euler_porous::IntrinsicLimiter;
+use crate::fixed_sum::{larger_or_infinite, FixedSum};
 #[cfg(not(feature = "mpi-routing"))]
 use crate::heat::compute_heat_exchange_system;
 use crate::heat::{
@@ -180,6 +181,10 @@ pub struct WeissSmithPrecondConfig {
     /// History depth `m` (`0..=8`) for allocation-free SoA Type-II Anderson
     /// acceleration applied every `anderson_interval` pseudo-steps (`0`
     /// disables Anderson acceleration; default `8`).
+    ///
+    /// It amplifies round-off: while the gas still moves, a change in the last digit of the input can
+    /// change the state by 1e-3 and the number of steps by 10 %, or more. The steady state is the same.
+    /// The acceleration itself gives the same bits on any number of ranks.
     pub anderson_depth: usize,
     /// Number of pseudo-time steps between Anderson acceleration updates
     /// (default `10`).
@@ -999,6 +1004,12 @@ pub struct QuasiSteadySoaBuffers {
 }
 
 impl QuasiSteadySoaBuffers {
+    /// Weights of the five conserved variables in the least-squares problem of the Anderson acceleration.
+    fn anderson_weights(&self) -> [f64; 5] {
+        let [rho, momentum, energy] = self.ref_scales.map(|scale| 1.0 / scale.max(1e-30));
+        [rho, momentum, momentum, momentum, energy]
+    }
+
     /// Whether the driver preconditions the present step.
     pub(crate) fn preconditioned(&self) -> bool {
         matches!(self.active_precond, LowMachPrecond::WeissSmith(_))
@@ -1250,23 +1261,15 @@ impl QuasiSteadySoaBuffers {
         self.active_alpha = [0.0; 3];
     }
 
-    /// Compute raw local sums `(rho_sum, c_sum, e_sum, v_min, n_local)` for
-    /// reference scaling so MPI callers can all-reduce before calling
-    /// [`Self::set_ref_scales_from_totals`].
-    pub fn ref_scale_local_totals<M: FvMesh>(
+    /// Density, speed of sound, energy and volume of each local cell, as [`Self::ref_scales`] averages them.
+    fn for_each_ref_value<M: FvMesh>(
         mesh: &M,
         state: &CfdState,
         por: &PorosityField,
         eos: &dyn Eos,
-    ) -> (f64, f64, f64, f64, usize) {
-        let n_total = mesh.n_cells_total();
-        let mut rho_sum = 0.0;
-        let mut c_sum = 0.0;
-        let mut e_sum = 0.0;
-        let mut v_min = f64::INFINITY;
-        let mut n_local = 0usize;
-
-        for (c, &u_c) in state.u.iter().enumerate().take(n_total) {
+        mut visit: impl FnMut([f64; 3], f64),
+    ) {
+        for (c, &u_c) in state.u.iter().enumerate().take(mesh.n_cells_total()) {
             if !mesh.is_local_cell(c) {
                 continue;
             }
@@ -1275,14 +1278,8 @@ impl QuasiSteadySoaBuffers {
             let rho = u_intr.rho.abs().max(1e-12);
             let c_snd = eos.sound_speed(&u_intr).abs().max(1.0);
             let e = u_intr.rho_e.abs().max(1.0);
-            rho_sum += rho;
-            c_sum += c_snd;
-            e_sum += e;
-            v_min = v_min.min(mesh.cell_volume(c));
-            n_local += 1;
+            visit([rho, c_snd, e], mesh.cell_volume(c));
         }
-
-        (rho_sum, c_sum, e_sum, v_min, n_local)
     }
 
     /// Finalize `ref_scales` and `ref_timescale` from (possibly MPI-reduced)
@@ -1313,11 +1310,7 @@ impl QuasiSteadySoaBuffers {
     /// acoustic timescale `ref_timescale = Δx_min / c_ref` from the current
     /// CFD state.
     ///
-    /// When compiled with `mpi-routing` and given a multi-rank communicator,
-    /// reduces `(rho_sum, c_sum, e_sum, n_local)` via `all_reduce_sum_f64` and
-    /// `v_min` via `all_reduce_min_f64` so `ref_scales` and `ref_timescale` are
-    /// globally identical across CFD MPI ranks (allocation-free, no `f64`
-    /// atomics).
+    /// The sums are exact, in fixed point, so the scales have the same bits on any number of ranks.
     pub fn update_ref_scales<M: FvMesh>(
         &mut self,
         mesh: &M,
@@ -1326,19 +1319,31 @@ impl QuasiSteadySoaBuffers {
         eos: &dyn Eos,
         #[cfg(feature = "mpi-routing")] comm: Option<&dyn CommBackend>,
     ) {
-        #[allow(unused_mut)]
-        let (mut rho_sum, mut c_sum, mut e_sum, mut v_min, mut n_local) =
-            Self::ref_scale_local_totals(mesh, state, por, eos);
+        let (mut largest, mut v_min, mut n_local) = ([0.0f64; 3], f64::INFINITY, 0usize);
+        Self::for_each_ref_value(mesh, state, por, eos, |values, volume| {
+            for (largest, value) in largest.iter_mut().zip(values) {
+                *largest = larger_or_infinite(*largest, value);
+            }
+            v_min = v_min.min(volume);
+            n_local += 1;
+        });
+        #[cfg(feature = "mpi-routing")]
+        if let Some(c) = comm.filter(|c| c.size() > 1) {
+            largest = largest.map(|value| -c.all_reduce_min_f64(-value));
+            v_min = c.all_reduce_min_f64(v_min);
+            n_local = c.all_reduce_sum_f64(n_local as f64).round() as usize;
+        }
+        let mut sums = largest.map(FixedSum::new);
+        Self::for_each_ref_value(mesh, state, por, eos, |values, _| {
+            for (sum, value) in sums.iter_mut().zip(values) {
+                sum.add(value);
+            }
+        });
         #[cfg(feature = "mpi-routing")]
         if let Some(c) = comm {
-            if c.size() > 1 {
-                rho_sum = c.all_reduce_sum_f64(rho_sum);
-                c_sum = c.all_reduce_sum_f64(c_sum);
-                e_sum = c.all_reduce_sum_f64(e_sum);
-                v_min = c.all_reduce_min_f64(v_min);
-                n_local = c.all_reduce_sum_f64(n_local as f64).round() as usize;
-            }
+            sums.iter_mut().for_each(|sum| sum.reduce(c));
         }
+        let [rho_sum, c_sum, e_sum] = sums.map(|sum| sum.value());
         self.set_ref_scales_from_totals(rho_sum, c_sum, e_sum, v_min, n_local);
     }
 
@@ -2920,18 +2925,19 @@ fn apply_anderson_step<H: CfdAdvanceHost>(host: &mut H, reg_rel: f64) -> bool {
         return false;
     }
 
-    // Phase 1: compute f_curr = g_k - x_k, update ring buffer, and assemble
-    // local normal matrix H and RHS b on stack arrays.
-    let (m_cur, h_local, b_local) = host
-        .with_res::<UniformMesh, (usize, [[f64; 8]; 8], [f64; 8])>(|mesh| {
-            host.with_res::<FieldRegistry, (usize, [[f64; 8]; 8], [f64; 8])>(|reg| {
+    // Phase 1: compute f_curr = g_k - x_k and update the ring buffer. Also find the largest weighted
+    // entry of each difference and of f_curr, which bounds the terms of the sums below.
+    #[allow(unused_mut)]
+    let (m_cur, mut largest) = host
+        .with_res::<UniformMesh, (usize, [f64; 9])>(|mesh| {
+            host.with_res::<FieldRegistry, (usize, [f64; 9])>(|reg| {
                 let state = reg.expect::<CfdState>("CfdState");
-                host.with_res_mut::<QuasiSteadySoaBuffers, (usize, [[f64; 8]; 8], [f64; 8])>(
+                host.with_res_mut::<QuasiSteadySoaBuffers, (usize, [f64; 9])>(
                     |bufs| {
                         let m_max = bufs.aa_max_depth.min(8);
                         let vec_len = 5 * n_total;
                         if m_max == 0 || bufs.aa_x_prev.len() < vec_len {
-                            return (0, [[0.0; 8]; 8], [0.0; 8]);
+                            return (0, [0.0; 9]);
                         }
                         // Compute f_curr = g_k - x_k (stored in aa_f_curr) and copy g_k into aa_cand.
                         for (c, &u) in state.u.iter().enumerate().take(n_total) {
@@ -2952,7 +2958,7 @@ fn apply_anderson_step<H: CfdAdvanceHost>(host: &mut H, reg_rel: f64) -> bool {
                             bufs.aa_g_prev[..vec_len].copy_from_slice(&bufs.aa_cand[..vec_len]);
                             bufs.aa_x_prev[..vec_len].copy_from_slice(&bufs.aa_cand[..vec_len]);
                             bufs.aa_has_prev = true;
-                            return (0, [[0.0; 8]; 8], [0.0; 8]);
+                            return (0, [0.0; 9]);
                         }
 
                         // Push Δf = f_k - f_{k-1} and Δg = g_k - g_{k-1} into ring slot.
@@ -2968,50 +2974,20 @@ fn apply_anderson_step<H: CfdAdvanceHost>(host: &mut H, reg_rel: f64) -> bool {
                         }
                         let m_cur = bufs.aa_count;
 
-                        let w = [
-                            1.0 / bufs.ref_scales[0].max(1e-30),
-                            1.0 / bufs.ref_scales[1].max(1e-30),
-                            1.0 / bufs.ref_scales[1].max(1e-30),
-                            1.0 / bufs.ref_scales[1].max(1e-30),
-                            1.0 / bufs.ref_scales[2].max(1e-30),
-                        ];
-                        let w2 = [w[0] * w[0], w[1] * w[1], w[2] * w[2], w[3] * w[3], w[4] * w[4]];
-
-                        let mut h_mat = [[0.0f64; 8]; 8];
-                        let mut b_vec = [0.0f64; 8];
-                        for c in 0..n_total {
-                            if !mesh.is_local_cell(c) {
-                                continue;
-                            }
-                            let base = 5 * c;
-                            for i in 0..m_cur {
-                                let off_i = i * vec_len + base;
-                                let mut bi = 0.0;
-                                for (k, &w2_k) in w2.iter().enumerate() {
-                                    bi += w2_k * bufs.aa_df[off_i + k] * bufs.aa_f_curr[base + k];
+                        let w = bufs.anderson_weights();
+                        let mut largest = [0.0f64; 9];
+                        for c in (0..n_total).filter(|&c| mesh.is_local_cell(c)) {
+                            for (k, w_k) in w.iter().enumerate() {
+                                let at = 5 * c + k;
+                                for (i, largest) in largest.iter_mut().enumerate().take(m_cur) {
+                                    let df = bufs.aa_df[i * vec_len + at];
+                                    *largest = larger_or_infinite(*largest, (w_k * df).abs());
                                 }
-                                b_vec[i] += bi;
-                                for (j, hij_slot) in
-                                    h_mat[i].iter_mut().enumerate().take(m_cur).skip(i)
-                                {
-                                    let off_j = j * vec_len + base;
-                                    let mut hij = 0.0;
-                                    for (k, &w2_k) in w2.iter().enumerate() {
-                                        hij += w2_k
-                                            * bufs.aa_df[off_i + k]
-                                            * bufs.aa_df[off_j + k];
-                                    }
-                                    *hij_slot += hij;
-                                }
+                                let f = bufs.aa_f_curr[at];
+                                largest[8] = larger_or_infinite(largest[8], (w_k * f).abs());
                             }
                         }
-                        for i in 0..m_cur {
-                            let (upper, lower) = h_mat.split_at_mut(i);
-                            for (j, row_j) in upper.iter().enumerate() {
-                                lower[0][j] = row_j[i];
-                            }
-                        }
-                        (m_cur, h_mat, b_vec)
+                        (m_cur, largest)
                     },
                 )
                 .unwrap()
@@ -3024,31 +3000,55 @@ fn apply_anderson_step<H: CfdAdvanceHost>(host: &mut H, reg_rel: f64) -> bool {
         return false;
     }
 
-    // Phase 2: MPI all-reduce of the tiny m_cur × m_cur normal matrix and RHS.
-    #[allow(unused_mut)]
-    let mut h_mat = h_local;
-    #[allow(unused_mut)]
-    let mut b_vec = b_local;
+    // Phase 2: the m_cur x m_cur normal matrix and the right-hand side over the cells of all ranks.
+    // The matrix is nearly singular, so that the last bit of an entry can change the state by many
+    // orders of magnitude more. Exact sums give every number of ranks the same bits.
     #[cfg(feature = "mpi-routing")]
-    {
-        let _ = host.with_res::<CommResource, ()>(|comm_res| {
-            if comm_res.size() > 1 {
+    let _ = host.with_res::<CommResource, ()>(|comm| {
+        if comm.size() > 1 {
+            largest = largest.map(|value| -comm.0.all_reduce_min_f64(-value));
+        }
+    });
+    // Five terms per cell, each at most the product of the two largest entries, and room for rounding.
+    let bound = |i: usize, j: usize| FixedSum::new(8.0 * largest[i] * largest[j]);
+    let mut h_sum: [[FixedSum; 8]; 8] =
+        std::array::from_fn(|i| std::array::from_fn(|j| bound(i, j)));
+    let mut b_sum: [FixedSum; 8] = std::array::from_fn(|i| bound(i, 8));
+    host.with_res::<UniformMesh, ()>(|mesh| {
+        host.with_res::<QuasiSteadySoaBuffers, ()>(|bufs| {
+            let vec_len = 5 * n_total;
+            let w2 = bufs.anderson_weights().map(|w| w * w);
+            for c in (0..n_total).filter(|&c| mesh.is_local_cell(c)) {
+                let base = 5 * c;
                 for i in 0..m_cur {
-                    b_vec[i] = comm_res.0.all_reduce_sum_f64(b_vec[i]);
-                    let g_ii = comm_res.0.all_reduce_sum_f64(h_mat[i][i]);
-                    h_mat[i][i] = g_ii;
-                    let (top, bot) = h_mat.split_at_mut(i + 1);
-                    let row_i = &mut top[i];
-                    for (j_off, row_j) in bot.iter_mut().enumerate().take(m_cur - (i + 1)) {
-                        let j = i + 1 + j_off;
-                        let g = comm_res.0.all_reduce_sum_f64(row_i[j]);
-                        row_i[j] = g;
-                        row_j[i] = g;
+                    let off_i = i * vec_len + base;
+                    let mut bi = 0.0;
+                    for (k, &w2_k) in w2.iter().enumerate() {
+                        bi += w2_k * bufs.aa_df[off_i + k] * bufs.aa_f_curr[base + k];
+                    }
+                    b_sum[i].add(bi);
+                    for (j, h_ij) in h_sum[i].iter_mut().enumerate().take(m_cur).skip(i) {
+                        let off_j = j * vec_len + base;
+                        let mut hij = 0.0;
+                        for (k, &w2_k) in w2.iter().enumerate() {
+                            hij += w2_k * bufs.aa_df[off_i + k] * bufs.aa_df[off_j + k];
+                        }
+                        h_ij.add(hij);
                     }
                 }
             }
         });
-    }
+    });
+    #[cfg(feature = "mpi-routing")]
+    let _ = host.with_res::<CommResource, ()>(|comm| {
+        for i in 0..m_cur {
+            b_sum[i].reduce(&*comm.0);
+            h_sum[i][i..m_cur].iter_mut().for_each(|sum| sum.reduce(&*comm.0));
+        }
+    });
+    let b_vec = b_sum.map(|sum| sum.value());
+    let mut h_mat: [[f64; 8]; 8] =
+        std::array::from_fn(|i| std::array::from_fn(|j| h_sum[i.min(j)][i.max(j)].value()));
 
     // Add relative Tikhonov regularization and solve for weights γ.
     let mut trace = 0.0;

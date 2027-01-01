@@ -24,6 +24,7 @@ pub mod closure_2d;
 pub mod deposit;
 pub mod drag;
 pub mod euler_porous;
+mod fixed_sum;
 pub mod heat;
 pub mod interface_flux;
 pub mod interp;
