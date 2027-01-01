@@ -212,6 +212,17 @@ fn thiele_pure_diffusion_regimes_i_ii_iii_second_order() {
     }
 }
 
+/// Against a slow outflow diffusion holds the fixed fractions at the side; a fast one sweeps them away.
+#[test]
+fn outflow_at_a_side_with_fixed_fractions() {
+    let muscl = SpeciesAdvectionScheme::Muscl(SpeciesLimiter::VanAlbada);
+    let (l2, ..) = solve_1d_adr_case(64, 1.0, -10.0, 4.0, muscl);
+    assert!(l2 < 2.2e-4, "slow outflow: {l2:.2e}");
+    // Here the exact layer is a small part of one cell.
+    let (l2, _, _, sum_error) = solve_1d_adr_case(32, 1.0, -1000.0, 4.0, muscl);
+    assert!(l2 < 1e-6 && sum_error < 1e-14, "fast outflow: {l2:.1e}, {sum_error:.1e}");
+}
+
 #[test]
 fn nonzero_peclet_adr_inward_and_outward_second_order_and_penetration_depth() {
     // Inward percolation (Pe = +8, +25) and outward blowing (Pe = -3, -10) with Phi = 6.0.

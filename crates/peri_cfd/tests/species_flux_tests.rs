@@ -619,6 +619,134 @@ fn uncovered_cells_take_the_gas_around_them(comm: &CommHandle) {
     }
 }
 
+/// Mass of each species on all ranks.
+fn masses(app: &App, comm: &CommHandle) -> [f64; 2] {
+    let cells = owned(app);
+    [0, 1].map(|s| {
+        comm.all_reduce_sum(with::<PorousSpeciesState, _>(app, |state| {
+            cells.iter().map(|&(c, _)| state.rho_eps_y_at(s, c)).sum()
+        }))
+    })
+}
+
+fn unmatched_gas(app: &App) -> f64 {
+    app.get_resource_ref::<PorousSpeciesState>()
+        .unwrap()
+        .unmatched_gas
+}
+
+/// Released gas brings its own composition, everywhere or in a part of one row at the rank seam.
+fn released_gas_brings_its_species(comm: &CommHandle) {
+    let (rate, energy) = (60.0, 60.0 * 1004.5 * T);
+    for flux in FLUXES {
+        for (local, by_cell) in [(false, false), (false, true), (true, true)] {
+            let case = Case {
+                cells: [48, 12],
+                flux,
+                ends: Ends::Walls,
+                ..CASE
+            };
+            let mut app = app(
+                case,
+                |_| 0.8,
+                |_| state(P, T, 0.0),
+                |app| {
+                    app.add_plugins(PointMassEnergySourcePlugin::<UniformMesh>::new());
+                },
+            );
+            app.prepare();
+            check_seam(&app, comm);
+            let (h, row) = (LENGTH / 48.0, LENGTH / 4.0 / 12.0);
+            let hit = |x: [f64; 3]| {
+                let middle = (x[0] - 0.5 * LENGTH).abs() < 3.0 * h;
+                !local || (middle && x[1] > 5.0 * row && x[1] < 6.0 * row)
+            };
+            let cells = owned(&app);
+            let n = app
+                .get_resource_ref::<UniformMesh>()
+                .unwrap()
+                .n_cells_total();
+            with::<PointMassEnergySourceField, _>(&app, |field| {
+                field.reset(n);
+                for &(c, _) in cells.iter().filter(|(_, x)| hit(*x)) {
+                    if by_cell {
+                        field.add_gas(c, &[0.1 * rate, 0.9 * rate], energy);
+                    } else {
+                        field.s_rho[c] = rate;
+                        field.s_e[c] = energy;
+                    }
+                }
+                if !by_cell {
+                    field.set_composition(&[0.1, 0.9]);
+                }
+            });
+            let count = comm.all_reduce_sum(cells.iter().filter(|(_, x)| hit(*x)).count() as f64);
+            let start = masses(&app, comm);
+            let mut gap = 0.0f64;
+            for _ in 0..200 {
+                step(&mut app);
+                gap = gap.max(mass_gap(&app));
+            }
+            let name = format!("{flux:?}, local {local}, by cell {by_cell}");
+            let added = count * rate * time(&app);
+            assert!(
+                added / (start[0] + start[1]) > 1e-4,
+                "{name}: hardly any gas released"
+            );
+            for (s, (mass, share)) in masses(&app, comm).into_iter().zip([0.1, 0.9]).enumerate() {
+                let error = mass / (start[s] + share * added) - 1.0;
+                assert!(
+                    error.abs() < 1e-12,
+                    "{name}: mass of species {s} is off by {error:e}"
+                );
+            }
+            assert!(gap < 1e-13, "{name}: gap {gap:e}");
+            assert!(
+                unmatched_gas(&app).abs() < 1e-12,
+                "{name}: {:e}",
+                unmatched_gas(&app)
+            );
+        }
+    }
+}
+
+/// Gas that leaves fast through a side with fixed fractions takes the composition of the cell with it.
+fn outflow_ignores_fixed_fractions(comm: &CommHandle) {
+    for flux in FLUXES {
+        // Through the low side, then through the high one.
+        for drop in [-3_000.0, 3_000.0] {
+            let case = Case {
+                flux,
+                ends: Ends::Fixed(drop),
+                diffusivity: 1e-9,
+                ..CASE
+            };
+            let mut app = app(case, |_| 0.8, move |_| state(P, T, 0.02 * drop), |_| {});
+            app.prepare();
+            set_fraction(&app, |_| 0.05);
+            for _ in 0..400 {
+                step(&mut app);
+            }
+            // The gas that came in with 0.3 has not reached the outflow half yet.
+            let cells = owned(&app);
+            let out = |c: usize| {
+                let x = cells.iter().find(|(i, _)| *i == c).unwrap().1[0];
+                (x < 0.5 * LENGTH) == (drop < 0.0)
+            };
+            let error = fraction_error(&app, comm, 0.05, out);
+            assert!(
+                error < 1e-3,
+                "{flux:?}, {drop} Pa: fractions near the outflow off by {error:e}"
+            );
+            let unmatched = unmatched_gas(&app);
+            assert!(
+                unmatched.abs() < 1e-12,
+                "{flux:?}, {drop} Pa: {unmatched:e} unmatched"
+            );
+        }
+    }
+}
+
 /// Where the positivity limiter cuts the change of a cell, uniform fractions stay uniform.
 fn limited_cells_keep_their_composition(comm: &CommHandle) {
     for flux in [Flux::First, Flux::Muscl] {
@@ -811,6 +939,8 @@ fn species_move_with_the_gas() {
     bodies_at_a_side_take_no_species(&comm);
     uncovered_cells_take_the_gas_around_them(&comm);
     large_openings_are_filled_from_the_edge(&comm);
+    released_gas_brings_its_species(&comm);
+    outflow_ignores_fixed_fractions(&comm);
     limited_cells_keep_their_composition(&comm);
     local_time_steps_end_without_a_gap(&comm);
     dual_time_refuses_species(&comm);

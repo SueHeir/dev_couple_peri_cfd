@@ -84,6 +84,9 @@ pub struct PointMassEnergySourceField {
     pub total_mdot_kg_s: f64,
     /// Compensated total local energy injection rate `Σ_{c local} V_c S_{E,c}` \[W\].
     pub total_e_watts: f64,
+    /// Part of `s_rho` that each species `s` of cell `c` brings [kg/(m³·s)], at `s * n_cells + c`; empty
+    /// if no composition is given. `PorousSpeciesPlugin` adds it to the species.
+    pub s_species: Vec<f64>,
 }
 
 impl PointMassEnergySourceField {
@@ -94,6 +97,7 @@ impl PointMassEnergySourceField {
             s_e: vec![0.0; n_cells],
             total_mdot_kg_s: 0.0,
             total_e_watts: 0.0,
+            s_species: Vec::new(),
         }
     }
 
@@ -106,6 +110,33 @@ impl PointMassEnergySourceField {
         self.s_e.fill(0.0);
         self.total_mdot_kg_s = 0.0;
         self.total_e_watts = 0.0;
+        self.s_species.clear();
+    }
+
+    /// Add gas to cell `c`: `rates` of each species [kg/(m³·s)] and `energy` [W/m³].
+    ///
+    /// The gas source is the sum of `rates`. The totals of the field are not updated.
+    pub fn add_gas(&mut self, c: usize, rates: &[f64], energy: f64) {
+        let n = self.s_rho.len();
+        if self.s_species.is_empty() {
+            self.s_species.resize(rates.len() * n, 0.0);
+        }
+        assert_eq!(self.s_species.len(), rates.len() * n, "the number of species changed");
+        for (s, rate) in rates.iter().enumerate() {
+            self.s_species[s * n + c] += rate;
+            self.s_rho[c] += rate;
+        }
+        self.s_e[c] += energy;
+    }
+
+    /// Give all gas that the field adds now the mass fractions `y`, as after a deposition.
+    pub fn set_composition(&mut self, y: &[f64]) {
+        let sum: f64 = y.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-9, "the mass fractions must sum to 1, not {sum}");
+        self.s_species.clear();
+        for y in y {
+            self.s_species.extend(self.s_rho.iter().map(|rate| rate * y));
+        }
     }
 
     /// Number of cell entries currently sized in the source buffers.
