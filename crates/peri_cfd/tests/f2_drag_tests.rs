@@ -14,7 +14,8 @@ use cfd_boundary::{
 use cfd_eos::{Eos, IdealGas};
 use cfd_riemann::Hllc;
 use cfd_solver::{
-    CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin,
+    record_unusable_states, CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig,
+    SolverPlugin,
 };
 use cfd_state::{CfdState, PrimVar};
 use field_core::{
@@ -613,6 +614,11 @@ fn run_uniform_relaxation(
             Hllc,
             IntrinsicLimiter::MonotonizedCentral,
         ));
+
+    // The explicit control case is expected to blow up.
+    if integration == DragIntegration::Explicit {
+        record_unusable_states(&mut cfd);
+    }
 
     let porosity_cfg = PorosityConfig {
         kernel,

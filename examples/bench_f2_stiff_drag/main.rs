@@ -137,6 +137,11 @@ fn run_relaxation(
             IntrinsicLimiter::MonotonizedCentral,
         ));
 
+    // The explicit control case is expected to blow up.
+    if integration == DragIntegration::Explicit {
+        record_unusable_states(&mut cfd);
+    }
+
     let porosity_cfg = PorosityConfig {
         kernel: DepositionKernel::Trilinear,
         wrap: BoundaryWrap {
