@@ -96,6 +96,7 @@ use crate::heat::{
 };
 use crate::interp::InterpolatedGasField;
 use crate::mpi_util::CommHandle;
+use crate::point_source::PointMassEnergySourceField;
 use crate::porous_species::SpeciesInTimeSteps;
 use crate::redeposit::rescale_conserved_preserve_intrinsic;
 #[cfg(feature = "mpi-routing")]
@@ -287,9 +288,9 @@ impl Default for QuasiSteadyConfig {
 
 // ─── Physical convergence criterion (opt-in CFD-App resource) ───────────────
 
-/// Through-flow part of [`QuasiSteadyPhysicalConvergence`]: the integrated
-/// axial mass flux entering the control volume at `spec.i_up` must match the
-/// flux leaving at `spec.i_dn`, and both must have stopped changing.
+/// Through-flow part of [`QuasiSteadyPhysicalConvergence`]: what enters the control volume at
+/// `spec.i_up`, plus the gas that [`PointMassEnergySourceField`] releases inside it, must leave at
+/// `spec.i_dn`, and both fluxes must have stopped changing. Other mass sources are not counted.
 ///
 /// Choose the two sampling planes so the control volume encloses every gas
 /// reservoir that can fill or drain (for example one cell inside the inlet
@@ -305,13 +306,12 @@ impl Default for QuasiSteadyConfig {
 /// domain. Otherwise the cell-centred physical fluxes `ε ρ u_n` on planes
 /// `i_up` and `i_dn` are used; these differ from the face fluxes by the
 /// discretisation error, so a steady state can show a small residual mismatch.
-/// Fluxes are all-reduced over ranks.
+/// Fluxes and the source inside `[i_up, i_dn)` are summed over all ranks.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ThroughFlowCriterion {
     /// Control volume whose upstream/downstream planes are sampled.
     pub spec: OpenChannelCvSpec,
-    /// Upper bound on [`OpenChannelCvFluxes::steady_mass_rel_imbalance`],
-    /// `|F_dn - F_up| / max(|F_up|, |F_dn|)`.
+    /// Upper bound on `|F_up - F_dn + S| / max(|F_up|, |F_dn|, flux_floor)` for integrated mass source `S`.
     pub mass_imbalance_tol: f64,
     /// Upper bound on the change of the fluxes between two consecutive
     /// convergence checks, `(|ΔF_up| + |ΔF_dn|) / max(|F_up|, |F_dn|)`.
@@ -435,6 +435,7 @@ fn local_pressure_extrema<M: FvMesh>(
 /// Values of the physical criterion measured at one convergence check.
 #[derive(Clone, Copy, Debug)]
 struct PhysicalSample {
+    mass_source: f64,
     mass_flux_up: f64,
     mass_flux_dn: f64,
     dp: f64,
@@ -790,8 +791,7 @@ pub struct QuasiSteadyReport {
     /// Number of convergence checks at which the residual/state-change test
     /// passed but the physical criterion refused convergence.
     pub physical_refusals: usize,
-    /// `|F_dn - F_up| / max(|F_up|, |F_dn|)` at the last check (`NaN` when the
-    /// through-flow criterion is not configured).
+    /// Source-adjusted relative mass imbalance at the last check (`NaN` without a through-flow criterion).
     pub mass_flux_rel_imbalance: f64,
     /// `(|ΔF_up| + |ΔF_dn|) / max(|F_up|, |F_dn|)` between the last two checks
     /// (`NaN` when not configured or fewer than two checks ran).
@@ -3658,8 +3658,8 @@ fn advance_host<H: CfdAdvanceHost>(
                             .max(sample.mass_flux_dn.abs())
                             .max(tf.flux_floor)
                             .max(1.0e-30);
-                        mass_flux_rel_imbalance =
-                            (sample.mass_flux_dn - sample.mass_flux_up).abs() / scale;
+                        let net_out = sample.mass_flux_dn - sample.mass_flux_up;
+                        mass_flux_rel_imbalance = (net_out - sample.mass_source).abs() / scale;
                         ok &= mass_flux_rel_imbalance.is_finite()
                             && mass_flux_rel_imbalance <= tf.mass_imbalance_tol;
                         match prev_sample {
@@ -3877,6 +3877,32 @@ fn advance_host<H: CfdAdvanceHost>(
     }
 }
 
+fn for_each_cv_cell(
+    mesh: &UniformMesh,
+    spec: &OpenChannelCvSpec,
+    g_lo: usize,
+    mut visit: impl FnMut(usize, f64),
+) {
+    let ng = mesh.n_ghost();
+    let ldims = mesh.dims();
+    let l_start = spec.i_up.saturating_sub(g_lo).min(ldims[spec.axis]);
+    let l_end = spec.i_dn.saturating_sub(g_lo).min(ldims[spec.axis]);
+
+    if l_start < l_end {
+        let mut ranges = [0..ldims[0], 0..ldims[1], 0..ldims[2]];
+        ranges[spec.axis] = l_start..l_end;
+        for lk in ranges[2].clone() {
+            for lj in ranges[1].clone() {
+                for li in ranges[0].clone() {
+                    let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
+                    let vol = mesh.cell_volume(c);
+                    visit(c, vol);
+                }
+            }
+        }
+    }
+}
+
 /// Measure the global pressure spread and (if `spec` is given) the
 /// up/downstream integrated mass fluxes, all-reduced over ranks.
 fn measure_physical_sample<H: CfdAdvanceHost>(
@@ -3884,6 +3910,7 @@ fn measure_physical_sample<H: CfdAdvanceHost>(
     spec: Option<&OpenChannelCvSpec>,
     grid: Option<&GlobalUniformGrid>,
 ) -> PhysicalSample {
+    let mut mass_source = 0.0;
     let (p_min_l, p_max_l, f_up_l, f_dn_l) = host
         .with_res::<UniformMesh, (f64, f64, f64, f64)>(|mesh| {
             host.with_res::<FieldRegistry, (f64, f64, f64, f64)>(|reg| {
@@ -3913,6 +3940,16 @@ fn measure_physical_sample<H: CfdAdvanceHost>(
                                     mesh, &state, &por, &*eos.0, grid, spec,
                                 ),
                             };
+                            host.with_res::<PointMassEnergySourceField, _>(|src| {
+                                let mut comp = 0.0;
+                                let offset = grid.local_offset(mesh)[spec.axis];
+                                for_each_cv_cell(mesh, spec, offset, |c, vol| {
+                                    if c < src.len() {
+                                        neumaier_add(&mut mass_source, &mut comp, src.s_rho[c] * vol);
+                                    }
+                                });
+                                mass_source += comp;
+                            });
                             (f.mass_flux_up, f.mass_flux_dn)
                         }
                         _ => (0.0, 0.0),
@@ -3931,6 +3968,10 @@ fn measure_physical_sample<H: CfdAdvanceHost>(
     if let Some(g) = host.with_res::<CommResource, (f64, f64, f64, f64)>(|comm_res| {
         if comm_res.size() > 1 {
             let c = &comm_res.0;
+            // Ranks without a local source still contribute zero.
+            if spec.is_some() {
+                mass_source = c.all_reduce_sum_f64(mass_source);
+            }
             (
                 c.all_reduce_min_f64(p_min_l),
                 -c.all_reduce_min_f64(-p_max_l),
@@ -3944,6 +3985,7 @@ fn measure_physical_sample<H: CfdAdvanceHost>(
         (p_min, p_max, f_up, f_dn) = g;
     }
     PhysicalSample {
+        mass_source,
         mass_flux_up: f_up,
         mass_flux_dn: f_dn,
         dp: p_max - p_min,
@@ -4812,29 +4854,16 @@ pub fn measure_open_channel_cv_fluxes_with_sampling_local(
     let g_hi = g_lo + ldims[spec.axis];
 
     // 1. Control-volume mass and total-energy inventory over [i_up, i_dn).
-    let l_start = spec.i_up.saturating_sub(g_lo).min(ldims[spec.axis]);
-    let l_end = spec.i_dn.saturating_sub(g_lo).min(ldims[spec.axis]);
-
     let mut m_sum = 0.0_f64;
     let mut m_comp = 0.0_f64;
     let mut e_sum = 0.0_f64;
     let mut e_comp = 0.0_f64;
 
-    if l_start < l_end {
-        let mut ranges = [0..ldims[0], 0..ldims[1], 0..ldims[2]];
-        ranges[spec.axis] = l_start..l_end;
-        for lk in ranges[2].clone() {
-            for lj in ranges[1].clone() {
-                for li in ranges[0].clone() {
-                    let c = mesh.idx_raw(li + ng, lj + ng, lk + ng);
-                    let vol = mesh.cell_volume(c);
-                    let u_cell = u_col[c];
-                    neumaier_add(&mut m_sum, &mut m_comp, u_cell.rho * vol);
-                    neumaier_add(&mut e_sum, &mut e_comp, u_cell.rho_e * vol);
-                }
-            }
-        }
-    }
+    for_each_cv_cell(mesh, spec, g_lo, |c, vol| {
+        let u_cell = u_col[c];
+        neumaier_add(&mut m_sum, &mut m_comp, u_cell.rho * vol);
+        neumaier_add(&mut e_sum, &mut e_comp, u_cell.rho_e * vol);
+    });
 
     // 2. Axial boundary fluxes at upstream and downstream planes/faces.
     let (mass_flux_up, energy_flux_up, area_up, mass_flux_dn, energy_flux_dn, area_dn) =
