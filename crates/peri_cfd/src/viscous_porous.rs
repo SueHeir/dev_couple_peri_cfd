@@ -65,8 +65,8 @@ use std::marker::PhantomData;
 
 use cfd_eos::{thermal_conductivity_cp, Eos, EosResource, Prandtl, Viscosity};
 use cfd_solver::{
-    apply_wall_temperature, axis_centre_coords, inviscid_lambda, viscous_face_flux, CflScan, RkStage, SolverConfig,
-    SolverState, ViscousCellState, ViscousFaceFlux,
+    apply_wall_temperature, axis_centre_coords, inviscid_lambda, viscous_face_flux, CflScan,
+    RkStage, SolverConfig, SolverState, ViscousCellState, ViscousFaceFlux,
 };
 use cfd_state::{CfdState, ConsVar, SolidMask, WallFaceTemperatures};
 use field_core::{FieldRegistry, MeshScheduleSet, StructuredMesh};

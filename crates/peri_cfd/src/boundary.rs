@@ -46,8 +46,8 @@ use crate::deposit::PorosityField;
 ///
 /// # Panics
 ///
-/// If `bc` needs the conductivity and the distance of the wall and has neither. The porous
-/// boundaries do not give them, and the wall would be insulated.
+/// If `bc` needs the conductivity and the distance of the wall, and neither `ctx` nor the wall
+/// itself has them. The wall would be insulated.
 fn ghost_and_wall_temperature_of<B: BoundaryCondition + ?Sized>(
     bc: &B,
     interior: &ConsVar,
@@ -59,8 +59,8 @@ fn ghost_and_wall_temperature_of<B: BoundaryCondition + ?Sized>(
     assert!(
         found.1.is_some() || !bc.needs_face_context(),
         "{} on side {side:?} needs the gas conductivity and the distance from the first cell \
-         centre to the wall, which a porous boundary does not provide. Without them it would \
-         be an insulated wall. Give them with with_fallback_geometry(kappa, dn_wall)",
+         centre to the wall, which it does not get here. Without them it would be an insulated \
+         wall. Give them with with_fallback_geometry(kappa, dn_wall)",
         bc.name()
     );
     found
@@ -75,8 +75,10 @@ fn ghost_and_wall_temperature_of<B: BoundaryCondition + ?Sized>(
 /// interior state `U_intr = U_ε / eps`, delegates to `inner.ghost(&U_intr, ...)`,
 /// and rescales the returned ghost state by `eps`.
 ///
-/// A `RadiativeEquilibriumWall` needs its fallback conductivity and distance here; without
-/// them the first boundary step panics.
+/// The boundary step of the flow solver gives each face its distance and the conductivity of an
+/// ideal gas to `inner`, for example to a `RadiativeEquilibriumWall`. It takes the conductivity
+/// at the temperature of `U_ε`, which a real gas does not have for `ε < 1`: such a wall then
+/// needs its fallback conductivity, and without it the first boundary step panics.
 #[derive(Clone, Copy, Debug)]
 pub struct VolumeAveragedBc<B> {
     /// Void fraction `ε` (`0 < ε <= 1`) at the physical boundary face.
@@ -107,7 +109,14 @@ impl<B> VolumeAveragedBc<B> {
 
 impl<B: BoundaryCondition> BoundaryCondition for VolumeAveragedBc<B> {
     fn ghost(&self, interior: &ConsVar, side: BoundarySide, eos: &dyn Eos) -> ConsVar {
-        self.ghost_and_wall_temperature(interior, side, eos, None).0
+        if self.inner.is_periodic() {
+            return *interior;
+        }
+        self.inner.ghost(&(*interior * (1.0 / self.eps)), side, eos) * self.eps
+    }
+
+    fn needs_face_context(&self) -> bool {
+        self.inner.needs_face_context()
     }
 
     fn ghost_and_wall_temperature(
@@ -121,7 +130,13 @@ impl<B: BoundaryCondition> BoundaryCondition for VolumeAveragedBc<B> {
             return (*interior, None);
         }
         let u_intr = *interior * (1.0 / self.eps);
-        let (ghost, t_wall) = ghost_and_wall_temperature_of(&self.inner, &u_intr, side, eos, ctx);
+        let ctx = ctx.map(|ctx| {
+            let (t_scaled, t_gas) = (eos.cons_to_prim(interior).t, eos.cons_to_prim(&u_intr).t);
+            let at_gas = (t_scaled - t_gas).abs() <= 1e-9 * t_gas;
+            BoundaryFaceContext { kappa: ctx.kappa.filter(|_| at_gas), ..*ctx }
+        });
+        let (ghost, t_wall) =
+            ghost_and_wall_temperature_of(&self.inner, &u_intr, side, eos, ctx.as_ref());
         (ghost * self.eps, t_wall)
     }
 
