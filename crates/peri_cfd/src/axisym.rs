@@ -706,6 +706,9 @@ pub struct AxisymPorousSoaBuffers {
     pub grad_eps_r: Vec<f64>,
     /// Solid-adjacent fluid-cell flag (`1` if `φ < φ_th` and an orthogonal neighbor has `φ >= φ_th`).
     pub adj_solid: Vec<u8>,
+    /// Mass source `-ε ρ u_r / r` [kg/(m³·s)] per cell that [`axisym_inviscid_source_system`] added in
+    /// the latest stage; empty before.
+    pub mass_source: Vec<f64>,
     /// Per-cell local pseudo-timestep multiplier
     /// `s_c = clamp(Δτ_c / Δτ_min, 1.0, max_dt_ratio)` populated by
     /// [`axisym_lts_cfl_system`] (resized once, zero per-step allocations).
@@ -1324,6 +1327,18 @@ pub fn assemble_axisym_inviscid_source<M: StructuredMesh>(
     mask: Option<&SolidMask>,
     eos: &dyn Eos,
 ) {
+    add_inviscid_source(mesh, state, por, mask, eos, |_, _| ());
+}
+
+/// [`assemble_axisym_inviscid_source`], which also tells `store` the mass source of each cell.
+fn add_inviscid_source<M: StructuredMesh>(
+    mesh: &M,
+    state: &mut CfdState,
+    por: Option<&PorosityField>,
+    mask: Option<&SolidMask>,
+    eos: &dyn Eos,
+    mut store: impl FnMut(usize, f64),
+) {
     let [ni, nj, nk] = mesh.dims();
     for k in 0..nk {
         for j in 0..nj {
@@ -1346,6 +1361,7 @@ pub fn assemble_axisym_inviscid_source<M: StructuredMesh>(
                 let inv_r = 1.0 / r;
                 let vr = u.rho_v / u.rho;
                 state.rhs[c].rho -= u.rho_v * inv_r;
+                store(c, -u.rho_v * inv_r);
                 state.rhs[c].rho_u -= u.rho_u * vr * inv_r;
                 state.rhs[c].rho_v -= u.rho_v * vr * inv_r;
                 state.rhs[c].rho_e -= (u.rho_e + eps * p) * vr * inv_r;
@@ -1366,16 +1382,27 @@ pub fn axisym_inviscid_source_system<M: StructuredMesh>(
     mesh: Res<M>,
     reg: Res<FieldRegistry>,
     eos: Res<EosResource>,
+    mut bufs: Option<ResMut<AxisymPorousSoaBuffers>>,
 ) {
     let mut state = reg.expect_mut::<CfdState>("CfdState not registered");
     let por = reg.get::<PorosityField>();
     let mask = reg.get::<SolidMask>();
-    assemble_axisym_inviscid_source(
+    let mut mass_source = bufs.as_deref_mut().map(|bufs| &mut bufs.mass_source);
+    if let Some(mass_source) = &mut mass_source {
+        mass_source.clear();
+        mass_source.resize(mesh.n_cells_total(), 0.0);
+    }
+    add_inviscid_source(
         &*mesh,
         &mut state,
         por.as_deref(),
         mask.as_deref(),
         eos.0.as_ref(),
+        |c, rate| {
+            if let Some(mass_source) = &mut mass_source {
+                mass_source[c] = rate;
+            }
+        },
     );
 }
 
