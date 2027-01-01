@@ -90,8 +90,9 @@ use grass_mpi::CommResource;
 
 use crate::deposit::PorosityField;
 use crate::drag::PermeabilityLaw;
+use crate::quasi_steady::QuasiSteadySoaBuffers;
 use crate::viscous_porous::{
-    face_viscous_factor, volume_averaged_cfl_system, wall_transport, InterfaceDiffusiveClosure,
+    add_volume_averaged_cfl, face_viscous_factor, wall_transport, InterfaceDiffusiveClosure,
     ViscousPorosityScaling, VolumeAveragedViscousConfig,
 };
 
@@ -110,6 +111,9 @@ const RHO_FLOOR_CFL: f64 = 1e-12;
 /// Schedule label for [`fill_axisym_corner_ghost_bcs_system`] in
 /// `MeshScheduleSet::PreFlux`.
 pub const AXISYM_CORNER_GHOST_BCS_LABEL: &str = "peri_cfd::axisym_corner_ghost_bcs";
+
+/// Schedule label for [`axisym_lts_cfl_system`] in `MeshScheduleSet::PreFlux`.
+pub const AXISYM_LTS_CFL_LABEL: &str = "peri_cfd::axisym_lts_cfl";
 
 /// Schedule label for [`axisym_lts_clamp_porous_system`] in
 /// `MeshScheduleSet::PreUpdate` (registered strictly before
@@ -953,7 +957,7 @@ impl AxisymPorousSoaBuffers {
 ///
 /// - **Porous / general-EOS mode** (default): [`AxisymPorousViscousConfig`]
 ///   and [`axisym_porous_viscous_system`] in `MeshScheduleSet::Flux` (using
-///   [`EosResource`]), plus optional [`volume_averaged_cfl_system`] when
+///   [`EosResource`]), plus optional [`volume_averaged_cfl_system`](crate::viscous_porous::volume_averaged_cfl_system) when
 ///   [`Self::with_cfl_config`] is set; or
 /// - **Thermally-perfect viscous + diffusive CFL mode**
 ///   ([`Self::thermally_perfect`] or [`Self::with_tp_viscous`]):
@@ -970,7 +974,7 @@ pub struct AxisymPorousPlugin<M: StructuredMesh = UniformMesh> {
     pub config: AxisymPorousViscousConfig,
     /// Optional diffusive CFL configuration; when `Some` (and `tp_viscous` is
     /// `None`), registers [`VolumeAveragedViscousConfig`] and
-    /// [`volume_averaged_cfl_system`].
+    /// [`volume_averaged_cfl_system`](crate::viscous_porous::volume_averaged_cfl_system).
     pub cfl_config: Option<VolumeAveragedViscousConfig>,
     /// Optional thermally-perfect viscous & diffusive CFL configuration. When
     /// `Some`, registers [`AxisymViscousConfig`], [`axisym_tp_viscous_system`],
@@ -1038,7 +1042,7 @@ impl<M: StructuredMesh> AxisymPorousPlugin<M> {
     }
 
     /// Also register [`VolumeAveragedViscousConfig`] and
-    /// [`volume_averaged_cfl_system`] in `MeshScheduleSet::Setup`.
+    /// [`volume_averaged_cfl_system`](crate::viscous_porous::volume_averaged_cfl_system) in `MeshScheduleSet::Setup`.
     pub fn with_cfl_config(mut self, cfl_config: VolumeAveragedViscousConfig) -> Self {
         self.cfl_config = Some(cfl_config);
         self
@@ -1086,7 +1090,7 @@ impl<M: StructuredMesh> Plugin for AxisymPorousPlugin<M> {
             if self.lts.is_none() {
                 if let Some(vcfg) = &self.cfl_config {
                     app.add_resource(vcfg.clone());
-                    app.add_update_system(volume_averaged_cfl_system::<M>, MeshScheduleSet::Setup);
+                    add_volume_averaged_cfl::<M>(app);
                 }
             }
         }
@@ -1112,7 +1116,9 @@ impl<M: StructuredMesh> Plugin for AxisymPorousPlugin<M> {
             }
             app.add_resource(lts_cfg);
             app.add_update_system(
-                axisym_lts_cfl_system::<M>.after(AXISYM_CORNER_GHOST_BCS_LABEL),
+                axisym_lts_cfl_system::<M>
+                    .label(AXISYM_LTS_CFL_LABEL)
+                    .after(AXISYM_CORNER_GHOST_BCS_LABEL),
                 MeshScheduleSet::PreFlux,
             );
             app.add_update_system(
@@ -2240,6 +2246,22 @@ pub fn axisym_tp_viscous_cfl_dt<M: StructuredMesh>(
     pr: Prandtl,
     cfg: &AxisymViscousConfig,
 ) -> f64 {
+    smallest_viscous_dt(mesh, state, por, mask, eos, visc, pr, cfg, |_, _| ())
+}
+
+/// [`axisym_tp_viscous_cfl_dt`], which also tells `store` the limit of each cell.
+#[allow(clippy::too_many_arguments)]
+fn smallest_viscous_dt<M: StructuredMesh>(
+    mesh: &M,
+    state: &CfdState,
+    por: Option<&PorosityField>,
+    mask: Option<&SolidMask>,
+    eos: &dyn Eos,
+    visc: &Viscosity,
+    pr: Prandtl,
+    cfg: &AxisymViscousConfig,
+    mut store: impl FnMut(usize, f64),
+) -> f64 {
     let [ni, nj, nk] = mesh.dims();
     let ng = mesh.n_ghost();
     let mut dt_diff = f64::MAX;
@@ -2314,6 +2336,7 @@ pub fn axisym_tp_viscous_cfl_dt<M: StructuredMesh>(
                     };
                     let diff_rate = (nu_base / e) * (g_x + g_r);
                     if diff_rate > 1e-30 && diff_rate.is_finite() {
+                        store(c, cfg.cfl / diff_rate);
                         dt_diff = dt_diff.min(cfg.cfl / diff_rate);
                     }
                 } else {
@@ -2324,6 +2347,7 @@ pub fn axisym_tp_viscous_cfl_dt<M: StructuredMesh>(
                     let nu_eff = scale_e * nu_base;
                     if nu_eff > 1e-30 {
                         let h2 = dx_i.min(dy_j).powi(2);
+                        store(c, cfg.cfl * 0.25 * h2 / nu_eff);
                         dt_diff = dt_diff.min(cfg.cfl * 0.25 * h2 / nu_eff);
                     }
                 }
@@ -2349,6 +2373,7 @@ pub fn axisym_tp_viscous_cfl_system<M: StructuredMesh>(
     prandtl: Option<Res<Prandtl>>,
     solver_cfg: Option<Res<SolverConfig>>,
     cfg: Res<AxisymViscousConfig>,
+    mut precond: Option<ResMut<QuasiSteadySoaBuffers>>,
     #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
     mut solver: ResMut<SolverState>,
 ) {
@@ -2367,7 +2392,7 @@ pub fn axisym_tp_viscous_cfl_system<M: StructuredMesh>(
     let pr = prandtl.as_deref().copied().unwrap_or(Prandtl::AIR);
 
     #[allow(unused_mut)]
-    let mut dt_diff = axisym_tp_viscous_cfl_dt(
+    let mut dt_diff = smallest_viscous_dt(
         &*mesh,
         &state,
         por.as_deref(),
@@ -2376,6 +2401,11 @@ pub fn axisym_tp_viscous_cfl_system<M: StructuredMesh>(
         &visc,
         pr,
         &cfg,
+        |c, dt| {
+            if let Some(precond) = precond.as_deref_mut() {
+                precond.limit_diffusion(c, dt);
+            }
+        },
     );
 
     #[cfg(feature = "mpi-routing")]

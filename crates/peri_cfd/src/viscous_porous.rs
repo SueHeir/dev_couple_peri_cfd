@@ -81,6 +81,7 @@ use crate::deposit::PorosityField;
 use crate::drag::PermeabilityLaw;
 use crate::euler_porous::VolumeAveragedConfig;
 use crate::heat::{HeatExchangeConfig, POINT_IMPLICIT_LTNE_PRE_UPDATE_LABEL};
+use crate::quasi_steady::{QuasiSteadySoaBuffers, HOLD_GAS_DIFFUSION_LIMIT_LABEL};
 
 /// Floor applied to cell void fraction `ε` when computing intrinsic states and
 /// porosity ratios in the CFL bound.
@@ -296,6 +297,8 @@ pub struct ViscousPorousSoaBuffers {
     coord_x: Vec<f64>,
     coord_y: Vec<f64>,
     coord_z: Vec<f64>,
+    /// Largest stable step of viscosity and conduction \[s\] per cell, from [`volume_averaged_viscous_cfl_system`].
+    diffusion_dt: Vec<f64>,
     #[cfg(feature = "mpi-routing")]
     halo_send_buf: Vec<f64>,
     #[cfg(feature = "mpi-routing")]
@@ -700,6 +703,10 @@ impl<M: StructuredMesh> Plugin for VolumeAveragedViscousPlugin<M> {
                     volume_averaged_viscous_cfl_system::<M>,
                     MeshScheduleSet::PreHalo,
                 );
+                app.add_update_system(
+                    limit_preconditioned_interfaces_system.before(HOLD_GAS_DIFFUSION_LIMIT_LABEL),
+                    MeshScheduleSet::PreFlux,
+                );
             }
             if self.config.enable_solid_cell_precond {
                 app.add_update_system(
@@ -710,7 +717,7 @@ impl<M: StructuredMesh> Plugin for VolumeAveragedViscousPlugin<M> {
                 );
             }
         } else if self.install_cfl {
-            app.add_update_system(volume_averaged_cfl_system::<M>, MeshScheduleSet::Setup);
+            add_volume_averaged_cfl::<M>(app);
         }
     }
 }
@@ -971,7 +978,7 @@ pub fn volume_averaged_cfl_lambda_max<M: StructuredMesh, E: Eos + ?Sized>(
         pr,
         vcfg,
         heat_cfg,
-        |_, _, _, lam| {
+        |_, _, _, lam, _| {
             usable &= lam.is_finite();
             lambda_max = lambda_max.max(lam);
         },
@@ -993,7 +1000,8 @@ fn positive_part(x: f64) -> f64 {
     }
 }
 
-/// Call `visit(cell, intrinsic state, sound speed, rate)` for every owned cell, with a NaN rate for an unusable state.
+/// Call `visit(cell, intrinsic state, sound speed, rate, diffusive rate)` for every owned cell, with NaN rates for an
+/// unusable state. The first rate contains the second.
 #[allow(clippy::too_many_arguments)]
 fn for_each_volume_averaged_cfl_rate<M: StructuredMesh, E: Eos + ?Sized>(
     mesh: &M,
@@ -1004,7 +1012,7 @@ fn for_each_volume_averaged_cfl_rate<M: StructuredMesh, E: Eos + ?Sized>(
     pr: Prandtl,
     vcfg: &VolumeAveragedViscousConfig,
     heat_cfg: Option<&HeatExchangeConfig>,
-    mut visit: impl FnMut(usize, &ConsVar, f64, f64),
+    mut visit: impl FnMut(usize, &ConsVar, f64, f64, f64),
 ) {
     let [ni, nj, nk] = mesh.dims();
     let ng = mesh.n_ghost();
@@ -1027,7 +1035,7 @@ fn for_each_volume_averaged_cfl_rate<M: StructuredMesh, E: Eos + ?Sized>(
                 let vel = u_intr.velocity();
                 let a = eos.sound_speed(&u_intr);
                 if !(u_intr.rho > 0.0 && a > 0.0) {
-                    visit(c, &u_intr, a, f64::NAN);
+                    visit(c, &u_intr, a, f64::NAN, f64::NAN);
                     continue;
                 }
                 let h = [dx, dy, dz];
@@ -1087,7 +1095,7 @@ fn for_each_volume_averaged_cfl_rate<M: StructuredMesh, E: Eos + ?Sized>(
                 } else {
                     lam_eng_diff
                 };
-                visit(c, &u_intr, a, lam_inv + lam_diff);
+                visit(c, &u_intr, a, lam_inv + lam_diff, lam_diff);
             }
         }
     }
@@ -1158,7 +1166,7 @@ pub fn volume_averaged_cfl_system<M: StructuredMesh>(
         pr,
         &vcfg,
         heat_cfg.as_deref(),
-        |c, u_intr, a, lam| {
+        |c, u_intr, a, lam, _| {
             let solid = mask.as_ref().is_some_and(|m| m.solid[c]);
             scan.add(u_intr, a, lam, solid, || mesh.cell_centroid(c));
         },
@@ -1175,6 +1183,61 @@ pub fn volume_averaged_cfl_system<M: StructuredMesh>(
     }
 }
 
+
+/// Registers [`volume_averaged_cfl_system`] and hands its viscous and conductive part to preconditioned steps.
+pub(crate) fn add_volume_averaged_cfl<M: StructuredMesh>(app: &mut App) {
+    app.add_update_system(volume_averaged_cfl_system::<M>, MeshScheduleSet::Setup);
+    app.add_update_system(
+        limit_preconditioned_diffusion_system::<M>.before(HOLD_GAS_DIFFUSION_LIMIT_LABEL),
+        MeshScheduleSet::PreFlux,
+    );
+}
+
+/// `MeshScheduleSet::PreFlux` system that tells preconditioning the viscous and conductive limit of each cell,
+/// as [`volume_averaged_cfl_system`] has it.
+#[allow(clippy::too_many_arguments)]
+fn limit_preconditioned_diffusion_system<M: StructuredMesh>(
+    mesh: Res<M>,
+    reg: Res<FieldRegistry>,
+    eos: Res<EosResource>,
+    visc: Res<Viscosity>,
+    prandtl: Option<Res<Prandtl>>,
+    solver_cfg: Option<Res<SolverConfig>>,
+    solver: Res<SolverState>,
+    vcfg: Res<VolumeAveragedViscousConfig>,
+    heat_cfg: Option<Res<HeatExchangeConfig>>,
+    bufs: Option<ResMut<QuasiSteadySoaBuffers>>,
+) {
+    let Some(mut bufs) = bufs.filter(|bufs| bufs.preconditioned() && solver.rk_stage == RkStage::First) else {
+        return;
+    };
+    let state = reg.expect::<CfdState>("CfdState not registered");
+    let por = reg.expect::<PorosityField>("PorosityField not registered");
+    let mask = reg.get::<SolidMask>();
+    let pr = prandtl.as_deref().copied().unwrap_or(Prandtl::AIR);
+    let cfl = vcfg.cfl.or_else(|| solver_cfg.as_deref().map(|c| c.cfl)).unwrap_or(0.4);
+    let eos = eos.0.as_ref();
+    let heat_cfg = heat_cfg.as_deref();
+    for_each_volume_averaged_cfl_rate(&*mesh, &state, &por, eos, &visc, pr, &vcfg, heat_cfg, |c, _, _, _, rate| {
+        if !mask.as_ref().is_some_and(|mask| mask.solid[c]) {
+            bufs.limit_diffusion(c, cfl / rate);
+        }
+    });
+}
+
+/// The same for the limit of [`volume_averaged_viscous_cfl_system`].
+fn limit_preconditioned_interfaces_system(
+    solver: Res<SolverState>,
+    viscous: Res<ViscousPorousSoaBuffers>,
+    bufs: Option<ResMut<QuasiSteadySoaBuffers>>,
+) {
+    let Some(mut bufs) = bufs.filter(|bufs| bufs.preconditioned() && solver.rk_stage == RkStage::First) else {
+        return;
+    };
+    for (c, &dt) in viscous.diffusion_dt.iter().enumerate() {
+        bufs.limit_diffusion(c, dt);
+    }
+}
 
 /// Diffusive face-weighting closure `χ_f` for volume-averaged viscous stress
 /// and Fourier heat conduction.
@@ -1657,6 +1720,7 @@ pub fn volume_averaged_viscous_cfl_system<M: StructuredMesh>(
         #[cfg(feature = "mpi-routing")]
         comm.as_deref().map(|c| c.0.as_ref()),
     );
+    b.diffusion_dt.resize(mesh.n_cells_total(), f64::INFINITY);
     let pr = prandtl.as_deref().copied().unwrap_or(Prandtl::AIR);
     let eos_ref: &dyn Eos = eos.0.as_ref();
     let [ni, nj, nk] = mesh.dims();
@@ -1730,6 +1794,7 @@ pub fn volume_averaged_viscous_cfl_system<M: StructuredMesh>(
                         (nu_max / eps) * geom_diff
                     };
 
+                b.diffusion_dt[c] = if solid { f64::INFINITY } else { solver_cfg.cfl / diff_rate };
                 scan.add(&u_intr, a, inv_rate + diff_rate, solid, || {
                     mesh.cell_centroid(c)
                 });
