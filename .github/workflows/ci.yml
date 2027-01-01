@@ -251,6 +251,10 @@ jobs:
           for np in 1 2 4; do
             timeout 180 mpirun --oversubscribe -np "$np" "$MPI_BIN" --nocapture
           done
+      # The test starts mpirun itself on 1, 2 and 4 ranks.
+      - name: Test peri_cfd (1/2/4-rank through-flow balance with sources)
+        if: ${{ !cancelled() }}
+        run: timeout 300 cargo test --locked -p peri_cfd --features mpi-routing --test through_flow_sources -- --nocapture
       - name: Clippy (workspace, all targets)
         if: ${{ !cancelled() }}
         run: |
