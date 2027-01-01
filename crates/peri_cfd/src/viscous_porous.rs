@@ -65,10 +65,10 @@ use std::marker::PhantomData;
 
 use cfd_eos::{thermal_conductivity_cp, Eos, EosResource, Prandtl, Viscosity};
 use cfd_solver::{
-    axis_centre_coords, inviscid_lambda, viscous_face_flux, CflScan, RkStage, SolverConfig,
+    apply_wall_temperature, axis_centre_coords, inviscid_lambda, viscous_face_flux, CflScan, RkStage, SolverConfig,
     SolverState, ViscousCellState, ViscousFaceFlux,
 };
-use cfd_state::{CfdState, ConsVar, SolidMask};
+use cfd_state::{CfdState, ConsVar, SolidMask, WallFaceTemperatures};
 use field_core::{FieldRegistry, MeshScheduleSet, StructuredMesh};
 use grass_app::prelude::*;
 use grass_scheduler::prelude::*;
@@ -715,6 +715,17 @@ impl<M: StructuredMesh> Plugin for VolumeAveragedViscousPlugin<M> {
     }
 }
 
+/// Molecular viscosity and conductivity of the gas at the temperature of a wall.
+pub(crate) fn wall_transport<E: Eos + ?Sized>(
+    eos: &E,
+    visc: &Viscosity,
+    pr: Prandtl,
+    t_wall: f64,
+) -> (f64, f64) {
+    let mu = visc.mu(t_wall);
+    (mu, thermal_conductivity_cp(mu, eos.cp(t_wall), pr))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn assemble_volume_averaged_viscous_core<M: StructuredMesh, E: Eos + ?Sized>(
     mesh: &M,
@@ -725,6 +736,7 @@ fn assemble_volume_averaged_viscous_core<M: StructuredMesh, E: Eos + ?Sized>(
     pr: Prandtl,
     scaling: ViscousPorosityScaling,
     bufs: &mut ViscousPorousSoaBuffers,
+    walls: Option<&WallFaceTemperatures>,
     #[cfg(feature = "mpi-routing")] comm: Option<&dyn CommBackend>,
 ) {
     bufs.populate_cell_states(mesh, &state.u, por, eos, visc, pr, None);
@@ -733,7 +745,8 @@ fn assemble_volume_averaged_viscous_core<M: StructuredMesh, E: Eos + ?Sized>(
         #[cfg(feature = "mpi-routing")]
         comm,
     );
-    let [ni, nj, nk] = mesh.dims();
+    let dims = mesh.dims();
+    let [ni, nj, nk] = dims;
     let ng = mesh.n_ghost();
 
     for k in 0..nk {
@@ -758,15 +771,28 @@ fn assemble_volume_averaged_viscous_core<M: StructuredMesh, E: Eos + ?Sized>(
                     let coord = bufs.axis_coord(axis);
                     let h_lo = coord[r] - coord[r - 1];
                     let h_hi = coord[r + 1] - coord[r];
-                    let s_lo = bufs.cell_state(c_lo);
-                    let s_hi = bufs.cell_state(c_hi);
+                    let mut s_lo = bufs.cell_state(c_lo);
+                    let mut s_hi = bufs.cell_state(c_hi);
+                    let width = mesh.spacing(axis, interior[axis]);
+                    if interior[axis] == 0 {
+                        if let Some(tw) = walls.and_then(|w| w.get(c, c_lo, &state.u[c_lo])) {
+                            let transport = wall_transport(eos, visc, pr, tw);
+                            apply_wall_temperature(&mut s_lo, sc.t, tw, h_lo, width, transport);
+                        }
+                    }
+                    if interior[axis] + 1 == dims[axis] {
+                        if let Some(tw) = walls.and_then(|w| w.get(c, c_hi, &state.u[c_hi])) {
+                            let transport = wall_transport(eos, visc, pr, tw);
+                            apply_wall_temperature(&mut s_hi, sc.t, tw, h_hi, width, transport);
+                        }
+                    }
                     let f_lo = viscous_face_flux(axis, &s_lo, &sc, h_lo);
                     let f_hi = viscous_face_flux(axis, &sc, &s_hi, h_hi);
 
                     let ef_lo = face_viscous_factor(por.eps[c_lo], eps_c, scaling);
                     let ef_hi = face_viscous_factor(eps_c, por.eps[c_hi], scaling);
 
-                    let inv_w = 1.0 / mesh.spacing(axis, interior[axis]);
+                    let inv_w = 1.0 / width;
                     d.rho_u += (ef_hi * f_hi.stress[0] - ef_lo * f_lo.stress[0]) * inv_w;
                     d.rho_v += (ef_hi * f_hi.stress[1] - ef_lo * f_lo.stress[1]) * inv_w;
                     d.rho_w += (ef_hi * f_hi.stress[2] - ef_lo * f_lo.stress[2]) * inv_w;
@@ -803,6 +829,7 @@ pub fn assemble_volume_averaged_viscous_with_buffers<M: StructuredMesh, E: Eos +
         pr,
         scaling,
         bufs,
+        None,
         #[cfg(feature = "mpi-routing")]
         None,
     );
@@ -836,6 +863,9 @@ pub fn assemble_volume_averaged_viscous<M: StructuredMesh, E: Eos + ?Sized>(
 /// optional [`Prandtl`] (defaulting to [`Prandtl::AIR`]), and scaling/closure
 /// mode from [`VolumeAveragedViscousConfig`]. Reuses [`ViscousPorousSoaBuffers`]
 /// when registered (allocation-free hot loop).
+///
+/// The flux at a wall with a temperature in [`WallFaceTemperatures`] follows from that
+/// temperature instead of the ghost cell.
 #[allow(clippy::too_many_arguments)]
 pub fn volume_averaged_viscous_system<M: StructuredMesh>(
     mesh: Res<M>,
@@ -845,10 +875,14 @@ pub fn volume_averaged_viscous_system<M: StructuredMesh>(
     prandtl: Option<Res<Prandtl>>,
     vcfg: Res<VolumeAveragedViscousConfig>,
     mut bufs: Option<ResMut<ViscousPorousSoaBuffers>>,
+    mut walls: Option<ResMut<WallFaceTemperatures>>,
     #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
 ) {
     let por = reg.expect::<PorosityField>("PorosityField not registered");
     let mut state = reg.expect_mut::<CfdState>("CfdState not registered");
+    if let Some(walls) = walls.as_deref_mut() {
+        walls.apply(&state.u);
+    }
     let pr = prandtl.as_deref().copied().unwrap_or(Prandtl::AIR);
     let eos_ref: &dyn Eos = eos.0.as_ref();
     #[cfg(feature = "mpi-routing")]
@@ -871,6 +905,7 @@ pub fn volume_averaged_viscous_system<M: StructuredMesh>(
             pr,
             closure,
             b,
+            walls.as_deref(),
             #[cfg(feature = "mpi-routing")]
             comm_ref,
         );
@@ -884,6 +919,7 @@ pub fn volume_averaged_viscous_system<M: StructuredMesh>(
             pr,
             vcfg.scaling,
             b,
+            walls.as_deref(),
             #[cfg(feature = "mpi-routing")]
             comm_ref,
         );
@@ -1424,6 +1460,7 @@ fn assemble_volume_averaged_viscous_pr_core<M: StructuredMesh, E: Eos + ?Sized>(
     pr: Prandtl,
     closure: InterfaceDiffusiveClosure,
     bufs: &mut ViscousPorousSoaBuffers,
+    walls: Option<&WallFaceTemperatures>,
     #[cfg(feature = "mpi-routing")] comm: Option<&dyn CommBackend>,
 ) {
     bufs.populate_cell_states(mesh, &state.u, por, eos, visc, pr, closure.phi_threshold());
@@ -1438,7 +1475,8 @@ fn assemble_volume_averaged_viscous_pr_core<M: StructuredMesh, E: Eos + ?Sized>(
         #[cfg(feature = "mpi-routing")]
         comm,
     );
-    let [ni, nj, nk] = mesh.dims();
+    let dims = mesh.dims();
+    let [ni, nj, nk] = dims;
     let ng = mesh.n_ghost();
 
     for k in 0..nk {
@@ -1485,8 +1523,21 @@ fn assemble_volume_averaged_viscous_pr_core<M: StructuredMesh, E: Eos + ?Sized>(
                         closure,
                     );
 
-                    let s_lo = bufs.cell_state(c_lo);
-                    let s_hi = bufs.cell_state(c_hi);
+                    let mut s_lo = bufs.cell_state(c_lo);
+                    let mut s_hi = bufs.cell_state(c_hi);
+                    let width = mesh.spacing(axis, interior[axis]);
+                    if interior[axis] == 0 {
+                        if let Some(tw) = walls.and_then(|w| w.get(c, c_lo, &state.u[c_lo])) {
+                            let transport = wall_transport(eos, visc, pr, tw);
+                            apply_wall_temperature(&mut s_lo, sc.t, tw, h_lo, width, transport);
+                        }
+                    }
+                    if interior[axis] + 1 == dims[axis] {
+                        if let Some(tw) = walls.and_then(|w| w.get(c, c_hi, &state.u[c_hi])) {
+                            let transport = wall_transport(eos, visc, pr, tw);
+                            apply_wall_temperature(&mut s_hi, sc.t, tw, h_hi, width, transport);
+                        }
+                    }
                     let f_lo = volume_averaged_viscous_face_flux(
                         axis, &s_lo, &sc, h_lo, chi_lo, solid_lo,
                     );
@@ -1494,7 +1545,7 @@ fn assemble_volume_averaged_viscous_pr_core<M: StructuredMesh, E: Eos + ?Sized>(
                         axis, &sc, &s_hi, h_hi, chi_hi, solid_hi,
                     );
 
-                    let inv_w = 1.0 / mesh.spacing(axis, interior[axis]);
+                    let inv_w = 1.0 / width;
                     d.rho_u += (f_hi.stress[0] - f_lo.stress[0]) * inv_w;
                     d.rho_v += (f_hi.stress[1] - f_lo.stress[1]) * inv_w;
                     d.rho_w += (f_hi.stress[2] - f_lo.stress[2]) * inv_w;
@@ -1530,6 +1581,7 @@ pub fn assemble_volume_averaged_viscous_pr_with_buffers<M: StructuredMesh, E: Eo
         pr,
         closure,
         bufs,
+        None,
         #[cfg(feature = "mpi-routing")]
         None,
     );

@@ -29,14 +29,16 @@
 
 use std::marker::PhantomData;
 
-use cfd_boundary::{periodic_wrap_system, BoundaryCondition, BoundaryRegistry};
+use cfd_boundary::{
+    periodic_wrap_system, BoundaryCondition, BoundaryFaceContext, BoundaryRegistry,
+};
 use cfd_eos::{Eos, EosResource};
-use cfd_state::{CfdState, ConsVar, PrimVar};
+use cfd_state::{CfdState, ConsVar, PrimVar, WallFaceTemperatures};
 use field_core::{
     BoundarySide, FieldRegistry, FvMesh, MeshScheduleSet, StructuredMesh, UniformMesh, Vec3,
 };
 use grass_app::prelude::*;
-use grass_scheduler::Res;
+use grass_scheduler::{Res, ResMut};
 
 use crate::deposit::PorosityField;
 
@@ -83,6 +85,21 @@ impl<B: BoundaryCondition> BoundaryCondition for VolumeAveragedBc<B> {
         }
         let u_intr = *interior * (1.0 / self.eps);
         self.inner.ghost(&u_intr, side, eos) * self.eps
+    }
+
+    fn ghost_and_wall_temperature(
+        &self,
+        interior: &ConsVar,
+        side: BoundarySide,
+        eos: &dyn Eos,
+        ctx: Option<&BoundaryFaceContext>,
+    ) -> (ConsVar, Option<f64>) {
+        if self.inner.is_periodic() {
+            return (*interior, None);
+        }
+        let u_intr = *interior * (1.0 / self.eps);
+        let (ghost, t_wall) = self.inner.ghost_and_wall_temperature(&u_intr, side, eos, ctx);
+        (ghost * self.eps, t_wall)
     }
 
     fn is_periodic(&self) -> bool {
@@ -821,12 +838,20 @@ impl BoundaryCondition for PorousPressureOutlet {
 /// on non-periodic boundary faces so the ghost void fraction and ghost gas
 /// state are always consistent regardless of system ordering within
 /// `MeshScheduleSet::Boundary`.
+///
+/// The temperature of every isothermal wall face goes into [`WallFaceTemperatures`] when that
+/// resource is registered. The viscous operators take the heat flux from it, because the
+/// ghost temperature is limited to stay positive.
 pub fn volume_averaged_boundary_system<M: FvMesh>(
     mesh: Res<M>,
     reg: Res<FieldRegistry>,
     bcs: Res<BoundaryRegistry>,
     eos: Res<EosResource>,
+    mut walls: Option<ResMut<WallFaceTemperatures>>,
 ) {
+    if let Some(walls) = walls.as_deref_mut() {
+        walls.clear();
+    }
     let mut state = reg.expect_mut::<CfdState>("CfdState not registered");
     let mut por = reg.expect_mut::<PorosityField>("PorosityField not registered");
     let eos: &dyn Eos = &*eos.0;
@@ -842,8 +867,13 @@ pub fn volume_averaged_boundary_system<M: FvMesh>(
             por.phi[f.other] = por.phi[f.owner];
 
             let u_intr = state.u[f.owner] * (1.0 / eps);
-            let ghost_intr = bcs.get(side).ghost(&u_intr, side, eos);
-            state.u[f.other] = ghost_intr * eps;
+            let (ghost_intr, t_wall) =
+                bcs.get(side).ghost_and_wall_temperature(&u_intr, side, eos, None);
+            let ghost = ghost_intr * eps;
+            state.u[f.other] = ghost;
+            if let (Some(walls), Some(t)) = (walls.as_deref_mut(), t_wall) {
+                walls.insert(f.owner, f.other, ghost, t);
+            }
         }
     });
 }
@@ -887,6 +917,7 @@ impl<M: StructuredMesh> Plugin for VolumeAveragedBoundaryPlugin<M> {
                 panic!("invalid periodic boundary configuration: {message}")
             });
         app.add_resource(self.registry.clone());
+        app.add_resource(WallFaceTemperatures::default());
         app.add_update_system(periodic_wrap_system::<M>, MeshScheduleSet::Boundary);
         app.add_update_system(volume_averaged_boundary_system::<M>, MeshScheduleSet::Boundary);
     }
