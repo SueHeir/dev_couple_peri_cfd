@@ -111,6 +111,9 @@ const RHO_FLOOR_CFL: f64 = 1e-12;
 /// `MeshScheduleSet::PreFlux`.
 pub const AXISYM_CORNER_GHOST_BCS_LABEL: &str = "peri_cfd::axisym_corner_ghost_bcs";
 
+/// Schedule label for [`axisym_lts_cfl_system`] in `MeshScheduleSet::PreFlux`.
+pub const AXISYM_LTS_CFL_LABEL: &str = "peri_cfd::axisym_lts_cfl";
+
 /// Schedule label for [`axisym_lts_clamp_porous_system`] in
 /// `MeshScheduleSet::PreUpdate` (registered strictly before
 /// [`AXISYM_LTS_PRE_UPDATE_LABEL`]).
@@ -1112,7 +1115,9 @@ impl<M: StructuredMesh> Plugin for AxisymPorousPlugin<M> {
             }
             app.add_resource(lts_cfg);
             app.add_update_system(
-                axisym_lts_cfl_system::<M>.after(AXISYM_CORNER_GHOST_BCS_LABEL),
+                axisym_lts_cfl_system::<M>
+                    .label(AXISYM_LTS_CFL_LABEL)
+                    .after(AXISYM_CORNER_GHOST_BCS_LABEL),
                 MeshScheduleSet::PreFlux,
             );
             app.add_update_system(

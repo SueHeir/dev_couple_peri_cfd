@@ -97,7 +97,7 @@ use crate::heat::{
 use crate::interp::InterpolatedGasField;
 use crate::mpi_util::CommHandle;
 use crate::point_source::PointMassEnergySourceField;
-use crate::porous_species::SpeciesInTimeSteps;
+use crate::porous_species::{PorousSpeciesState, SpeciesInTimeSteps};
 use crate::redeposit::rescale_conserved_preserve_intrinsic;
 #[cfg(feature = "mpi-routing")]
 use crate::seam::{
@@ -750,6 +750,11 @@ pub fn weiss_smith_preconditioned_flux_normal(
 pub struct QuasiSteadyReport {
     /// Whether both residual and state-change tolerances were satisfied by
     /// `max_substeps`, or the solve ended at round-off (`accepted_at_round_off`).
+    ///
+    /// With [`PorousSpeciesPlugin`](crate::porous_species::PorousSpeciesPlugin) and preconditioning the
+    /// mass fractions must be steady too: `species_change` at most `rel_residual_tol`, and their change
+    /// per pseudo-step at most `state_change_tol`. Without preconditioning this only describes the gas,
+    /// and the species can still move: see `species_change`.
     pub converged: bool,
     /// Whether the solve reached `max_substeps` before its tolerances held for `consecutive_checks` checks and counts as converged only because its residual is at round-off.
     pub accepted_at_round_off: bool,
@@ -773,6 +778,10 @@ pub struct QuasiSteadyReport {
     pub residual_ratio: f64,
     /// Dimensionless per-step L2 state change at exit.
     pub final_state_change_l2: f64,
+    /// Root mean square change that the species mass fractions would make over `dt_solid` at their rate
+    /// of change at the last check. `NaN` without
+    /// [`PorousSpeciesPlugin`](crate::porous_species::PorousSpeciesPlugin).
+    pub species_change: f64,
     /// Minimum intrinsic cell pressure (Pa) over local cells at exit.
     pub min_pressure: f64,
     /// Minimum intrinsic cell density (kg/m³) over local cells at exit.
@@ -3226,6 +3235,79 @@ fn redeposit_host_saving_old_eps<H: CfdAdvanceHost>(
     Some(por_cfg.eps_min.max(1e-12))
 }
 
+/// How far the species of [`PorousSpeciesPlugin`](crate::porous_species::PorousSpeciesPlugin) are from
+/// a steady state.
+struct SpeciesSteadiness {
+    /// Mass fractions of the owned cells at the last check.
+    before: Vec<f64>,
+    /// Pseudo-time and pseudo-steps since then.
+    time: f64,
+    steps: usize,
+    /// Root mean square change over `dt_solid` at the present rate.
+    change: f64,
+    steady: bool,
+}
+
+impl SpeciesSteadiness {
+    /// Starts from the present mass fractions; `None` if no plugin advances species.
+    fn of<H: CfdAdvanceHost>(host: &H) -> Option<Self> {
+        host.with_res::<SpeciesInTimeSteps, ()>(|_| ())?;
+        let before = Self::fractions(host);
+        Some(Self { before, time: 0.0, steps: 0, change: f64::NAN, steady: false })
+    }
+
+    fn fractions<H: CfdAdvanceHost>(host: &H) -> Vec<f64> {
+        host.with_res::<UniformMesh, _>(|mesh| {
+            host.with_res::<PorousSpeciesState, _>(|state| {
+                let n = state.n_cells();
+                let owned = (0..n).filter(|&c| mesh.is_local_cell(c));
+                owned.flat_map(|c| (0..state.n_species()).map(move |s| state.y[s * n + c])).collect()
+            })
+        })
+        .flatten()
+        .unwrap_or_default()
+    }
+
+    /// Compares the mass fractions with those of the last check. Collective.
+    fn measure<H: CfdAdvanceHost>(&mut self, host: &H, dt_solid: f64, cfg: &QuasiSteadyConfig) {
+        let now = Self::fractions(host);
+        let sum: f64 = now.iter().zip(&self.before).map(|(a, b)| (a - b).powi(2)).sum();
+        let total = [sum, now.len() as f64];
+        #[cfg(feature = "mpi-routing")]
+        let total = host
+            .with_res::<CommResource, _>(|comm| total.map(|x| comm.0.all_reduce_sum_f64(x)))
+            .unwrap_or(total);
+        let moved = (total[0] / total[1].max(1.0)).sqrt();
+        self.change = moved / self.time * dt_solid;
+        // NaN is not steady.
+        self.steady = self.change <= cfg.rel_residual_tol
+            && moved / self.steps.max(1) as f64 <= cfg.state_change_tol;
+        (self.before, self.time, self.steps) = (now, 0.0, 0);
+    }
+
+    /// Says once per run that only the gas is steady.
+    fn warn_once<H: CfdAdvanceHost>(&self, host: &H, substeps: usize, dt_solid: f64) {
+        let told = host.with_res_mut::<SpeciesInTimeSteps, bool>(|run| {
+            std::mem::replace(&mut run.told_unsteady, true)
+        });
+        #[allow(unused_mut)]
+        let mut is_root = true;
+        #[cfg(feature = "mpi-routing")]
+        if let Some(rank) = host.with_res::<CommResource, i32>(|comm| comm.0.rank()) {
+            is_root = rank == 0;
+        }
+        if is_root && told == Some(false) {
+            eprintln!(
+                "warning: after {substeps} pseudo-steps the gas is steady, but the species are not: their mass \
+                 fractions change at a rate of {:.1e} per second. \
+                 QuasiSteadyReport::converged only describes the gas in runs without preconditioning. This \
+                 is printed once per run; see QuasiSteadyReport::species_change",
+                self.change / dt_solid
+            );
+        }
+    }
+}
+
 fn advance_host<H: CfdAdvanceHost>(
     host: &mut H,
     dt_solid: f64,
@@ -3486,6 +3568,7 @@ fn advance_host<H: CfdAdvanceHost>(
     let mut initial_residual_l2 = f64::NAN;
     let mut final_residual_l2 = f64::NAN;
     let mut final_state_change_l2 = f64::NAN;
+    let mut species = SpeciesSteadiness::of(host);
     let mut converged = false;
     let mut accepted_at_round_off = false;
     let mut diverged = false;
@@ -3512,6 +3595,10 @@ fn advance_host<H: CfdAdvanceHost>(
             .unwrap_or(dt_pseudo);
         pseudo_time_elapsed += dt_pseudo;
         acoustic_time_elapsed += dt_ac;
+        if let Some(species) = &mut species {
+            species.time += dt_pseudo;
+            species.steps += 1;
+        }
 
         if cfg.zero_porosity_rate && step == 1 {
             // Ensure deps_dt stays zero if deposit_points_system updated tracker on step 1.
@@ -3628,7 +3715,12 @@ fn advance_host<H: CfdAdvanceHost>(
             final_residual_l2 = res_l2;
 
             let res_ok = residual_criteria_met(res_l2, initial_residual_l2, cfg);
-            let du_ok = du_per_step.is_finite() && du_per_step <= cfg.state_change_tol;
+            let mut du_ok = du_per_step.is_finite() && du_per_step <= cfg.state_change_tol;
+            if let Some(species) = &mut species {
+                species.measure(host, dt_solid, cfg);
+                // Runs without preconditioning stop as before, see `QuasiSteadyReport::converged`.
+                du_ok &= species.steady || matches!(cfg.preconditioning, LowMachPrecond::None);
+            }
 
             let legacy_ok = step >= cfg.min_substeps && res_ok && du_ok;
             if legacy_ok {
@@ -3740,6 +3832,10 @@ fn advance_host<H: CfdAdvanceHost>(
                 }
             }
         }
+    }
+
+    if let Some(species) = species.as_ref().filter(|species| converged && !species.steady) {
+        species.warn_once(host, substeps, dt_solid);
     }
 
     if !cfg.zero_porosity_rate && dt_solid > 0.0 {
@@ -3863,6 +3959,7 @@ fn advance_host<H: CfdAdvanceHost>(
         final_residual_l2,
         residual_ratio,
         final_state_change_l2,
+        species_change: species.map_or(f64::NAN, |species| species.change),
         min_pressure,
         min_density,
         max_eps_change_rescaled,

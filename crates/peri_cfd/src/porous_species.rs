@@ -10,12 +10,12 @@ use cfd_solver::{OnUnusableState, RkStage, SolverConfig, SolverState, UnusableSt
 use cfd_state::{CfdState, ConsVar, SolidMask};
 use field_core::{BoundarySide, FieldRegistry, MeshScheduleSet, StructuredMesh, UniformMesh};
 use grass_app::prelude::*;
-use grass_scheduler::{Local, Res, ResMut};
+use grass_scheduler::{Local, Res, ResMut, SystemExt};
 
 #[cfg(feature = "mpi-routing")]
 use grass_mpi::{CommBackend, CommResource, SendRecvOp};
 
-use crate::axisym::AxisymPorousSoaBuffers;
+use crate::axisym::{AxisymPorousSoaBuffers, AXISYM_LTS_CFL_LABEL};
 use crate::closure_2d::PorousClosureBundle2D;
 use crate::deposit::{effective_cylinder_diameter, PorosityField};
 use crate::drag::PermeabilityLaw;
@@ -745,7 +745,11 @@ impl PorousSpeciesConfig {
 }
 
 /// Marks an app in which [`PorousSpeciesPlugin`] advances the species.
-pub(crate) struct SpeciesInTimeSteps;
+#[derive(Default)]
+pub(crate) struct SpeciesInTimeSteps {
+    /// Whether a run was told that the gas is steady and the species are not.
+    pub(crate) told_unsteady: bool,
+}
 
 /// What the gas solver tells [`PorousSpeciesPlugin`] about a time step.
 #[derive(Clone, Debug, Default)]
@@ -767,6 +771,8 @@ struct GasMotion {
     radial: Vec<f64>,
     /// Species that sources add with the gas [kg/(m³·s)], indexed `s * n_cells + c`; empty without.
     added: Vec<f64>,
+    /// Largest time step of the species that [`porous_species_cfl_system`] found; zero without.
+    largest_dt: f64,
 }
 
 impl GasMotion {
@@ -2400,6 +2406,7 @@ pub fn init_porous_species_system<M: StructuredMesh>(
 /// `MeshScheduleSet::Setup` system tightening `SolverState::dt` by the species ADR CFL bound.
 ///
 /// Like the gas solver's limit it acts only at the first Runge–Kutta stage of a time step.
+/// [`PorousSpeciesPlugin`] holds the limit against systems that set a new time step later.
 ///
 /// # Panics
 /// On every rank, if an owned cell of any rank has a non-finite input or rate, unless
@@ -2408,7 +2415,7 @@ pub fn porous_species_cfl_system<M: StructuredMesh>(
     mesh: Res<M>,
     reg: Res<FieldRegistry>,
     cfg: Res<PorousSpeciesConfig>,
-    state: Res<PorousSpeciesState>,
+    mut state: ResMut<PorousSpeciesState>,
     solver_cfg: Option<Res<SolverConfig>>,
     mut sstate: Option<ResMut<SolverState>>,
     #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
@@ -2429,8 +2436,24 @@ pub fn porous_species_cfl_system<M: StructuredMesh>(
     #[cfg(not(feature = "mpi-routing"))]
     let comm = None;
     let dt_sp = species_run_dt(&*mesh, &reg, &state, &por, &cfg_eff, comm, Some(&mut *sstate));
-    if dt_sp.is_finite() && dt_sp > 0.0 && (sstate.dt <= 0.0 || dt_sp < sstate.dt) {
-        sstate.dt = dt_sp;
+    state.gas.largest_dt = 0.0;
+    if dt_sp.is_finite() && dt_sp > 0.0 {
+        state.gas.largest_dt = dt_sp;
+        if sstate.dt <= 0.0 || dt_sp < sstate.dt {
+            sstate.dt = dt_sp;
+        }
+    }
+}
+
+/// `MeshScheduleSet::PreFlux` system that applies the limit of [`porous_species_cfl_system`] again.
+///
+/// Preconditioning, local time steps and the viscous limit at interfaces set a new time step after it.
+fn hold_species_limit_system(state: Res<PorousSpeciesState>, solver: Option<ResMut<SolverState>>) {
+    let limit = state.gas.largest_dt;
+    if let Some(mut solver) = solver {
+        if solver.rk_stage == RkStage::First && limit > 0.0 && solver.dt > limit {
+            solver.dt = limit;
+        }
     }
 }
 
@@ -2662,13 +2685,23 @@ fn warn_mass_drift(
     drift: f64,
     step: u64,
     cell: Option<[usize; 3]>,
+    [dt, stable_dt]: [f64; 2],
     comm: &dyn soil_core::CommBackend,
 ) {
     let place = first_fault(cell.map(|cell| (cell, 0)), comm);
     if let (Some((rank, cell, _)), 0) = (place, comm.rank()) {
+        let unstable = if dt > stable_dt {
+            format!(
+                "The time step of {dt:.1e} s is too long for the species, they are stable up to \
+                 {stable_dt:.1e} s: PorousSpeciesPlugin::with_cfl(false) switched their limit off, or the \
+                 app sets the time step itself. "
+            )
+        } else {
+            String::new()
+        };
         eprintln!(
             "warning: until step {step} species mass and gas mass drifted {:.1} % apart on rank {rank}, \
-             cell {cell:?}. The species are set to the gas mass, so the budget of each species is not \
+             cell {cell:?}. {unstable}The species are set to the gas mass, so the budget of each species is not \
              conserved. Usual causes: gas added to a few cells without its species, a moving body, an \
              axisymmetric gas whose radial source the app adds itself, or a gas flux that the species do \
              not share. This is printed once per run; see \
@@ -2776,7 +2809,9 @@ pub fn porous_species_step_system<M: StructuredMesh>(
                 if largest > MASS_DRIFT_WARNING {
                     warned[0] = true;
                     let here = (found.drift == largest).then_some(found.cell);
-                    warn_mass_drift(largest, step, here, comm);
+                    let (rate, _) = scan_species_cfl(&*mesh, &state, &por, &cfg);
+                    let stable_dt = species_time_step(rate, 1.0, Some(comm));
+                    warn_mass_drift(largest, step, here, [dt, stable_dt], comm);
                 }
             }
             if let (Some(limiter), false) = (positivity, warned[2]) {
@@ -2834,6 +2869,9 @@ pub fn porous_species_step_system<M: StructuredMesh>(
 ///   (`solid_cell_diffusive_precond_system`) and the Darcy pressure smoother. The difference gets the
 ///   composition of the cell, so there is no species budget. With local time steps and with
 ///   `PorousFlowAdvanceMode::QuasiSteady` only the steady state counts; dual time is refused.
+///   `QuasiSteadyReport::species_change` says how far the species are from it.
+/// - The time step stays within the limit of the species ([`porous_species_cfl_system`]), also with
+///   preconditioning and local time steps of the gas. Fast diffusion then sets the pace of both.
 /// - Where the positivity limiter acts, the fractions are not usable. A run says so once.
 /// - [`PorousSpeciesState::mass_gap`] shows the largest gap of the last step. A run warns once if the
 ///   gaps of a cell add up to 3 % of its gas before the flow replaces that gas.
@@ -2870,6 +2908,8 @@ impl<M: StructuredMesh> PorousSpeciesPlugin<M> {
     }
 
     /// Control whether [`porous_species_cfl_system`] is installed.
+    ///
+    /// Without it the time step can exceed the limit of the species, and their fractions become wrong.
     pub fn with_cfl(mut self, install_cfl: bool) -> Self {
         self.install_cfl = install_cfl;
         self
@@ -2884,7 +2924,7 @@ impl<M: StructuredMesh> Plugin for PorousSpeciesPlugin<M> {
     fn build(&self, app: &mut App) {
         app.add_resource(self.config.clone());
         app.add_resource(PorousSpeciesState::default());
-        app.add_resource(SpeciesInTimeSteps);
+        app.add_resource(SpeciesInTimeSteps::default());
         app.add_update_system(follow_gas_stages::<M>, MeshScheduleSet::PostFlux);
         app.add_setup_system(
             init_porous_species_system::<M>,
@@ -2892,6 +2932,10 @@ impl<M: StructuredMesh> Plugin for PorousSpeciesPlugin<M> {
         );
         if self.install_cfl {
             app.add_update_system(porous_species_cfl_system::<M>, MeshScheduleSet::Setup);
+            app.add_update_system(
+                hold_species_limit_system.after(AXISYM_LTS_CFL_LABEL),
+                MeshScheduleSet::PreFlux,
+            );
         }
         app.add_update_system(porous_species_step_system::<M>, MeshScheduleSet::PostUpdate);
     }
