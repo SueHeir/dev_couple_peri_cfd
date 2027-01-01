@@ -1676,6 +1676,9 @@ impl Default for PorousPositivityConfig {
 
 /// Per-stage and cumulative diagnostics recorded by
 /// [`porous_positivity_pre_update_system`].
+///
+/// All values are those of the owned cells of this rank. For the whole mesh, sum the counts over the
+/// ranks and take the minimum of the factors.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PorousPositivityStats {
     /// Number of owned cells limited (`α_c < 1.0`) on the most recent RK stage.
@@ -1685,7 +1688,7 @@ pub struct PorousPositivityStats {
     /// Cumulative number of `(cell, stage)` limit events since startup.
     pub total_limited_cell_stages: u64,
     /// Minimum scaling factor `α_c` observed across all stages since startup.
-    pub global_min_alpha: f64,
+    pub run_min_alpha: f64,
 }
 
 impl Default for PorousPositivityStats {
@@ -1694,7 +1697,7 @@ impl Default for PorousPositivityStats {
             stage_limited_cells: 0,
             stage_min_alpha: 1.0,
             total_limited_cell_stages: 0,
-            global_min_alpha: 1.0,
+            run_min_alpha: 1.0,
         }
     }
 }
@@ -1780,8 +1783,8 @@ pub fn porous_positivity_pre_update_system<M: FvMesh>(
         st.stage_limited_cells = stage_limited;
         st.stage_min_alpha = stage_min_alpha;
         st.total_limited_cell_stages += stage_limited as u64;
-        if stage_min_alpha < st.global_min_alpha {
-            st.global_min_alpha = stage_min_alpha;
+        if stage_min_alpha < st.run_min_alpha {
+            st.run_min_alpha = stage_min_alpha;
         }
     }
 }
