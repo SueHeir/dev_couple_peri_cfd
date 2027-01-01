@@ -21,6 +21,7 @@ use crate::deposit::{effective_cylinder_diameter, PorosityField};
 use crate::drag::PermeabilityLaw;
 use crate::euler_porous::{PorousEulerSoaBuffers, PorousPositivityStats, VolumeAveragedConfig};
 use crate::point_source::{PointMassEnergySourceField, SourceFault};
+use crate::quasi_steady::HOLD_GAS_DIFFUSION_LIMIT_LABEL;
 
 /// Universal gas constant `R_u` [J/(mol·K)] (CODATA 2018 exact).
 pub const UNIVERSAL_GAS_CONSTANT: f64 = 8.314_462_618_153_24;
@@ -2933,7 +2934,9 @@ impl<M: StructuredMesh> Plugin for PorousSpeciesPlugin<M> {
         if self.install_cfl {
             app.add_update_system(porous_species_cfl_system::<M>, MeshScheduleSet::Setup);
             app.add_update_system(
-                hold_species_limit_system.after(AXISYM_LTS_CFL_LABEL),
+                hold_species_limit_system
+                    .after(AXISYM_LTS_CFL_LABEL)
+                    .after(HOLD_GAS_DIFFUSION_LIMIT_LABEL),
                 MeshScheduleSet::PreFlux,
             );
         }

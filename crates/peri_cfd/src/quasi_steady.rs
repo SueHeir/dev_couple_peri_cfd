@@ -898,6 +898,9 @@ pub struct QuasiSteadySoaBuffers {
     /// before preconditioned CFL override (used for invariant residual scaling
     /// and `QuasiSteadyReport::dt_acoustic_mean`).
     pub last_dt_acoustic: f64,
+    /// Largest stable step of viscosity and conduction \[s\] per cell, filled in each preconditioned step by
+    /// the systems that know it; empty without.
+    pub diffusion_dt: Vec<f64>,
     /// Last pseudo-timestep `Δτ` (s) used to advance the step.
     pub last_dt_pseudo: f64,
 
@@ -996,6 +999,20 @@ pub struct QuasiSteadySoaBuffers {
 }
 
 impl QuasiSteadySoaBuffers {
+    /// Whether the driver preconditions the present step.
+    pub(crate) fn preconditioned(&self) -> bool {
+        matches!(self.active_precond, LowMachPrecond::WeissSmith(_))
+    }
+
+    /// Keeps the next preconditioned step of cell `c` at or below `dt`, the limit of viscosity and conduction.
+    pub(crate) fn limit_diffusion(&mut self, c: usize, dt: f64) {
+        if self.preconditioned() {
+            let cells = self.local_dt_scale.len();
+            self.diffusion_dt.resize(cells, f64::INFINITY);
+            self.diffusion_dt[c] = self.diffusion_dt[c].min(dt);
+        }
+    }
+
     /// Pre-allocate all SoA columns for `n_cells` cells.
     pub fn with_capacity(n_cells: usize) -> Self {
         let mut b = Self::default();
@@ -1673,6 +1690,49 @@ pub fn precond_cfl_system<M: FvMesh>(
     } else {
         bufs.local_dt_scale[..n_total].fill(1.0);
     }
+}
+
+/// Schedule label for [`hold_gas_diffusion_limit_system`] in `MeshScheduleSet::PreFlux`.
+pub(crate) const HOLD_GAS_DIFFUSION_LIMIT_LABEL: &str = "peri_cfd_hold_gas_diffusion_limit";
+
+/// `MeshScheduleSet::PreFlux` system that keeps the preconditioned step of each cell within the limit of
+/// viscosity and conduction.
+///
+/// Preconditioning slows the sound waves only, but [`precond_cfl_system`] replaces the whole step. A run in
+/// which no cell passes its limit is unchanged.
+fn hold_gas_diffusion_limit_system<M: FvMesh>(
+    mesh: Res<M>,
+    mut solver: ResMut<SolverState>,
+    mut bufs: ResMut<QuasiSteadySoaBuffers>,
+    #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
+) {
+    if solver.rk_stage != RkStage::First {
+        return;
+    }
+    let bufs = &mut *bufs;
+    let limits = &mut bufs.diffusion_dt;
+    let LowMachPrecond::WeissSmith(ws) = bufs.active_precond else {
+        return;
+    };
+    let before = solver.dt;
+    #[allow(unused_mut)]
+    let mut dt = limits.iter().copied().fold(before, f64::min);
+    #[cfg(feature = "mpi-routing")]
+    if let Some(comm) = comm.as_deref() {
+        dt = comm.0.all_reduce_min_f64(dt);
+    }
+    solver.dt = dt;
+    bufs.last_dt_pseudo = dt;
+    if ws.local_time_stepping {
+        let largest_ratio = ws.max_local_dt_ratio.max(1.0);
+        for (c, (scale, &limit)) in bufs.local_dt_scale.iter_mut().zip(&*limits).enumerate() {
+            let step = before * *scale;
+            if mesh.is_local_cell(c) && (dt < before || step > limit) {
+                *scale = (step.min(limit) / dt).clamp(1.0, largest_ratio);
+            }
+        }
+    }
+    limits.fill(f64::INFINITY);
 }
 
 // ─── PreUpdate dual-time source & residual-monitoring system ─────────────────
@@ -2690,6 +2750,11 @@ pub fn darcy_pressure_smoother_pre_update_system<M: StructuredMesh>(
 /// [`LowMachPrecond::WeissSmith`], and recommended for
 /// [`PorousFlowAdvanceMode::QuasiSteady`] (enables exact `RkStage::First`
 /// discrete PDE residual monitoring with zero heap allocations).
+///
+/// Preconditioned steps stay within the viscous and conductive limit that
+/// [`VolumeAveragedViscousPlugin`](crate::viscous_porous::VolumeAveragedViscousPlugin) or
+/// [`AxisymPorousPlugin`](crate::axisym::AxisymPorousPlugin) install. An app with another viscous operator,
+/// also that of `SolverConfig::viscous`, must limit the step itself in `MeshScheduleSet::PreFlux`.
 pub struct QuasiSteadyAdvancePlugin<M: FvMesh> {
     _marker: PhantomData<M>,
 }
@@ -2715,6 +2780,10 @@ impl<M: FvMesh> Plugin for QuasiSteadyAdvancePlugin<M> {
             app.add_resource(QuasiSteadySoaBuffers::default());
         }
         app.add_update_system(precond_cfl_system::<M>, MeshScheduleSet::PreHalo);
+        app.add_update_system(
+            hold_gas_diffusion_limit_system::<M>.label(HOLD_GAS_DIFFUSION_LIMIT_LABEL),
+            MeshScheduleSet::PreFlux,
+        );
         app.add_update_system(
             dual_time_pre_update_system::<M>.label(DUAL_TIME_PRE_UPDATE_LABEL),
             MeshScheduleSet::PreUpdate,
