@@ -29,16 +29,42 @@
 
 use std::marker::PhantomData;
 
-use cfd_boundary::{periodic_wrap_system, BoundaryCondition, BoundaryRegistry};
+use cfd_boundary::{
+    periodic_wrap_system, BoundaryCondition, BoundaryFaceContext, BoundaryRegistry,
+};
 use cfd_eos::{Eos, EosResource};
-use cfd_state::{CfdState, ConsVar, PrimVar};
+use cfd_state::{CfdState, ConsVar, PrimVar, WallFaceTemperatures};
 use field_core::{
     BoundarySide, FieldRegistry, FvMesh, MeshScheduleSet, StructuredMesh, UniformMesh, Vec3,
 };
 use grass_app::prelude::*;
-use grass_scheduler::Res;
+use grass_scheduler::{Res, ResMut};
 
 use crate::deposit::PorosityField;
+
+/// Ghost and wall temperature of `bc` from the intrinsic state `interior`.
+///
+/// # Panics
+///
+/// If `bc` needs the conductivity and the distance of the wall and has neither. The porous
+/// boundaries do not give them, and the wall would be insulated.
+fn ghost_and_wall_temperature_of<B: BoundaryCondition + ?Sized>(
+    bc: &B,
+    interior: &ConsVar,
+    side: BoundarySide,
+    eos: &dyn Eos,
+    ctx: Option<&BoundaryFaceContext>,
+) -> (ConsVar, Option<f64>) {
+    let found = bc.ghost_and_wall_temperature(interior, side, eos, ctx);
+    assert!(
+        found.1.is_some() || !bc.needs_face_context(),
+        "{} on side {side:?} needs the gas conductivity and the distance from the first cell \
+         centre to the wall, which a porous boundary does not provide. Without them it would \
+         be an insulated wall. Give them with with_fallback_geometry(kappa, dn_wall)",
+        bc.name()
+    );
+    found
+}
 
 // ─── Generic volume-averaged BC wrapper ──────────────────────────────────────
 
@@ -48,6 +74,9 @@ use crate::deposit::PorosityField;
 /// On non-periodic faces, [`ghost`](BoundaryCondition::ghost) unscales the
 /// interior state `U_intr = U_ε / eps`, delegates to `inner.ghost(&U_intr, ...)`,
 /// and rescales the returned ghost state by `eps`.
+///
+/// A `RadiativeEquilibriumWall` needs its fallback conductivity and distance here; without
+/// them the first boundary step panics.
 #[derive(Clone, Copy, Debug)]
 pub struct VolumeAveragedBc<B> {
     /// Void fraction `ε` (`0 < ε <= 1`) at the physical boundary face.
@@ -78,11 +107,22 @@ impl<B> VolumeAveragedBc<B> {
 
 impl<B: BoundaryCondition> BoundaryCondition for VolumeAveragedBc<B> {
     fn ghost(&self, interior: &ConsVar, side: BoundarySide, eos: &dyn Eos) -> ConsVar {
+        self.ghost_and_wall_temperature(interior, side, eos, None).0
+    }
+
+    fn ghost_and_wall_temperature(
+        &self,
+        interior: &ConsVar,
+        side: BoundarySide,
+        eos: &dyn Eos,
+        ctx: Option<&BoundaryFaceContext>,
+    ) -> (ConsVar, Option<f64>) {
         if self.inner.is_periodic() {
-            return *interior;
+            return (*interior, None);
         }
         let u_intr = *interior * (1.0 / self.eps);
-        self.inner.ghost(&u_intr, side, eos) * self.eps
+        let (ghost, t_wall) = ghost_and_wall_temperature_of(&self.inner, &u_intr, side, eos, ctx);
+        (ghost * self.eps, t_wall)
     }
 
     fn is_periodic(&self) -> bool {
@@ -821,15 +861,37 @@ impl BoundaryCondition for PorousPressureOutlet {
 /// on non-periodic boundary faces so the ghost void fraction and ghost gas
 /// state are always consistent regardless of system ordering within
 /// `MeshScheduleSet::Boundary`.
+///
+/// The temperature of every isothermal wall face goes into [`WallFaceTemperatures`] when that
+/// resource is registered. The viscous operators take the heat flux from it, because the
+/// ghost temperature is limited to stay positive.
+///
+/// # Panics
+///
+/// On every rank, if a side has a `RadiativeEquilibriumWall` without its fallback conductivity
+/// and distance.
 pub fn volume_averaged_boundary_system<M: FvMesh>(
     mesh: Res<M>,
     reg: Res<FieldRegistry>,
     bcs: Res<BoundaryRegistry>,
     eos: Res<EosResource>,
+    mut walls: Option<ResMut<WallFaceTemperatures>>,
 ) {
+    if let Some(walls) = walls.as_deref_mut() {
+        walls.clear();
+    }
     let mut state = reg.expect_mut::<CfdState>("CfdState not registered");
     let mut por = reg.expect_mut::<PorosityField>("PorosityField not registered");
     let eos: &dyn Eos = &*eos.0;
+
+    // For every side, also those without a face on this rank, so that all ranks stop together.
+    let probe = eos.prim_to_cons(&PrimVar::new(1.0, 0.0, 0.0, 0.0, 1.0e5, 300.0));
+    for side in (0..6).filter_map(BoundarySide::from_index) {
+        let bc = bcs.get(side);
+        if bc.needs_face_context() {
+            ghost_and_wall_temperature_of(bc, &probe, side, eos, None);
+        }
+    }
 
     mesh.for_each_face(&mut |f| {
         if let Some(p) = f.patch {
@@ -842,8 +904,13 @@ pub fn volume_averaged_boundary_system<M: FvMesh>(
             por.phi[f.other] = por.phi[f.owner];
 
             let u_intr = state.u[f.owner] * (1.0 / eps);
-            let ghost_intr = bcs.get(side).ghost(&u_intr, side, eos);
-            state.u[f.other] = ghost_intr * eps;
+            let (ghost_intr, t_wall) =
+                bcs.get(side).ghost_and_wall_temperature(&u_intr, side, eos, None);
+            let ghost = ghost_intr * eps;
+            state.u[f.other] = ghost;
+            if let (Some(walls), Some(t)) = (walls.as_deref_mut(), t_wall) {
+                walls.insert(f.owner, f.other, ghost, t);
+            }
         }
     });
 }
@@ -887,6 +954,7 @@ impl<M: StructuredMesh> Plugin for VolumeAveragedBoundaryPlugin<M> {
                 panic!("invalid periodic boundary configuration: {message}")
             });
         app.add_resource(self.registry.clone());
+        app.add_resource(WallFaceTemperatures::default());
         app.add_update_system(periodic_wrap_system::<M>, MeshScheduleSet::Boundary);
         app.add_update_system(volume_averaged_boundary_system::<M>, MeshScheduleSet::Boundary);
     }
