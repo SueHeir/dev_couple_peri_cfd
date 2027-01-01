@@ -413,6 +413,18 @@ fn multirate_coupled_slab_exchanges_fraction_drag_heat_and_mass_sources() {
 }
 
 fn build_test_coupled_slab(nx: usize, slab_i0: usize, slab_i1: usize, qs_cfg: QuasiSteadyConfig) -> App {
+    build_releasing_slab(nx, slab_i0, slab_i1, qs_cfg, None)
+}
+
+/// The same slab; with `release` [kg/s] each point releases gas, and the gas has two species: 0.3 of A
+/// enters, and the released gas holds 0.1 of A.
+fn build_releasing_slab(
+    nx: usize,
+    slab_i0: usize,
+    slab_i1: usize,
+    qs_cfg: QuasiSteadyConfig,
+    release: Option<f64>,
+) -> App {
     let lx = 0.24;
     let dx = lx / nx as f64;
     let phi = 0.14;
@@ -459,7 +471,13 @@ fn build_test_coupled_slab(nx: usize, slab_i0: usize, slab_i1: usize, qs_cfg: Qu
         fixed_layers: Vec::new(),
         ..Default::default()
     };
-    let peri = build_peri_thermal_subapp(&points, 1200.0, 0.05, th_cfg, 2.01 * dx, domain);
+    let mut peri = build_peri_thermal_subapp(&points, 1200.0, 0.05, th_cfg, 2.01 * dx, domain);
+    if let Some(rate) = release {
+        let n = points.len();
+        let mut source = PeriPointMassSource::with_capacity(n);
+        source.set_mass_and_specific_energy(&vec![rate; n], &vec![c_p * t_in; n]);
+        peri.add_resource(source);
+    }
 
     let mesh_cfg = UniformMeshConfig {
         nx,
@@ -510,6 +528,19 @@ fn build_test_coupled_slab(nx: usize, slab_i0: usize, slab_i1: usize, qs_cfg: Qu
             Hllc,
             IntrinsicLimiter::VanAlbada,
         ));
+    if release.is_some() {
+        let kind = |name| SpeciesProperties::constant_diffusivity(name, 0.030, 1e-5);
+        let mut species = PorousSpeciesConfig::new(vec![kind("A"), kind("B")], vec![0.3, 0.7])
+            .with_diffusivity(PorousDiffusivityModel::DirectReference)
+            .with_solid_evolution(1200.0, false)
+            .with_boundary(BoundarySide::XLo, SpeciesBoundaryCondition::Dirichlet(vec![0.3, 0.7]))
+            .with_boundary(BoundarySide::XHi, SpeciesBoundaryCondition::ZeroGradient);
+        species.boundaries[2..].fill(SpeciesBoundaryCondition::Periodic);
+        let mut source = PointMassEnergySourceField::default();
+        source.set_composition(&[0.1, 0.9]);
+        cfd.add_resource(source);
+        cfd.add_plugins(PorousSpeciesPlugin::<UniformMesh>::new(species));
+    }
 
     let spec = MultirateExchangeSpec {
         porosity: PorosityConfig {
@@ -532,7 +563,7 @@ fn build_test_coupled_slab(nx: usize, slab_i0: usize, slab_i1: usize, qs_cfg: Qu
             a_s: 200.0,
         }),
         point_implicit_ltne: true,
-        mass_source: false,
+        mass_source: release.is_some(),
     };
     let perm = PointPermeability::uniform(PermeabilityLaw::Constant {
         permeability: 1.0e-7,
@@ -540,6 +571,41 @@ fn build_test_coupled_slab(nx: usize, slab_i0: usize, slab_i1: usize, qs_cfg: Qu
     });
 
     couple_peri_cfd_multirate(peri, cfd, spec, Some(perm), qs_cfg)
+}
+
+/// The driver deposits the released gas anew in every step; its composition holds all the same.
+#[test]
+fn released_gas_keeps_its_composition_in_the_driver() {
+    let (nx, rate) = (24, 2.0e-2);
+    let relax = QuasiSteadyConfig {
+        mode: PorousFlowAdvanceMode::QuasiSteady,
+        max_substeps: 40_000,
+        min_substeps: 40_000,
+        ..Default::default()
+    };
+    let mut parent = build_releasing_slab(nx, 6, 18, relax, Some(rate));
+    let mut driver = MultirateDriver::new(MultirateConfig {
+        policy: ExchangeIntervalPolicy::Fixed { dt_exch: 0.05 },
+        dt_solid_max: 0.05,
+        quasi_steady: relax,
+    });
+    for _ in 0..2 {
+        driver.step(&mut parent, 0.05);
+    }
+    let last = inspect_subapp_resource::<UniformMesh, usize>(&parent, "cfd", |mesh| {
+        let ng = mesh.n_ghost();
+        mesh.idx_raw(nx - 1 + ng, ng, ng)
+    });
+    let outflow = inspect_subapp_resource::<FieldRegistry, f64>(&parent, "cfd", |reg| {
+        reg.expect::<CfdState>("CfdState").u[last].rho_u
+    });
+    let released = 12.0 * rate / outflow;
+    assert!(released > 0.05 && released < 0.9, "{released} of the outflow is released gas");
+    inspect_subapp_resource::<PorousSpeciesState, ()>(&parent, "cfd", |state| {
+        let (y, mixed) = (state.y_at(0, last), 0.3 - 0.2 * released);
+        assert!((y - mixed).abs() < 2e-3, "outflow with {y} of A, not {mixed}");
+        assert!(state.unmatched_gas.abs() < 1e-9, "{:e} without species", state.unmatched_gas);
+    });
 }
 
 #[test]

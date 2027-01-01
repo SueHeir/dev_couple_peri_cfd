@@ -19,7 +19,7 @@ use crate::closure_2d::PorousClosureBundle2D;
 use crate::deposit::{effective_cylinder_diameter, PorosityField};
 use crate::drag::PermeabilityLaw;
 use crate::euler_porous::{PorousEulerSoaBuffers, PorousPositivityStats, VolumeAveragedConfig};
-use crate::point_source::PointMassEnergySourceField;
+use crate::point_source::{PointMassEnergySourceField, SourceFault};
 
 /// Universal gas constant `R_u` [J/(mol·K)] (CODATA 2018 exact).
 pub const UNIVERSAL_GAS_CONSTANT: f64 = 8.314_462_618_153_24;
@@ -1315,11 +1315,14 @@ fn normalize_mass_fractions_in_place(y: &mut [f64]) {
     }
 }
 
-/// Takes gas that leaves through a side with the fixed fractions `y_bc` out of cell `c`, and returns
-/// true, if it leaves faster than diffusion across the half cell can hold them for some species.
+/// Takes gas out of cell `c` through a side with the fixed fractions `y_bc`, and returns true, if the
+/// gas moves faster than diffusion across the half cell can hold them for some species.
 ///
-/// Such a species has the fraction of the cell at the face. `m_out` is the mass flux out of the cell,
-/// `conductance` times the diffusivity the diffusive one, and `scale` the face area over the volume.
+/// All species move with a common flux `m`, and diffuse with the conductance `g` of each. A species has
+/// the fixed fraction at the side while `g >= m`, and that of the cell beyond; both give the same flux
+/// at `g = m`, and neither takes out a species that the cell does not have. `m` is the mass flux `m_out`
+/// of the gas plus the correction that makes the species fluxes add up to it (without the correction,
+/// `m_out` itself). `conductance` times the diffusivity is `g`, `scale` the face area over the volume.
 fn fast_outflow(
     rhs: &mut [f64],
     y: &[f64],
@@ -1327,23 +1330,31 @@ fn fast_outflow(
     [c, nc]: [usize; 2],
     y_bc: &[f64],
     [m_out, conductance, scale]: [f64; 3],
+    correct: bool,
 ) -> bool {
-    let held = |s: usize| conductance * d_eff[s * nc + c] >= m_out;
-    if (0..y_bc.len()).all(held) {
+    let species = || (0..y_bc.len()).map(|s| (conductance * d_eff[s * nc + c], y[s * nc + c], y_bc[s]));
+    let flux = |m: f64, (g, y, fixed): (f64, f64, f64)| {
+        if g >= m { m * fixed + g * (y - fixed) } else { m * y }
+    };
+    let total = |m: f64| species().map(|one| flux(m, one)).sum::<f64>();
+    // The total grows with `m` and is linear between the conductances.
+    let m = if correct {
+        let below = species().map(|(g, ..)| g).filter(|&g| total(g) <= m_out);
+        let start = below.fold(f64::NEG_INFINITY, f64::max);
+        if start == f64::NEG_INFINITY {
+            return false;
+        }
+        let slope: f64 = species().map(|(g, y, fixed)| if g > start { fixed } else { y }).sum();
+        let rest = m_out - total(start);
+        if rest > 0.0 && slope > 0.0 { start + rest / slope } else { start }
+    } else {
+        m_out
+    };
+    if species().all(|(g, ..)| g >= m) {
         return false;
     }
-    let flux = |s: usize| {
-        let (y, fixed) = (y[s * nc + c], y_bc[s]);
-        if held(s) {
-            m_out * fixed + conductance * d_eff[s * nc + c] * (y - fixed)
-        } else {
-            m_out * y
-        }
-    };
-    // The fluxes of the species add up to that of the gas.
-    let rest = m_out - (0..y_bc.len()).map(flux).sum::<f64>();
-    for s in 0..y_bc.len() {
-        rhs[s * nc + c] -= (flux(s) + rest * y[s * nc + c]) * scale;
+    for (s, one) in species().enumerate() {
+        rhs[s * nc + c] -= flux(m, one) * scale;
     }
     true
 }
@@ -1480,6 +1491,7 @@ pub fn assemble_porous_species_rhs<M: StructuredMesh>(
                                     [c_hi, nc],
                                     y_bc,
                                     [-m_dot, rho_f / dx_half, area * inv_v_hi],
+                                    cfg.diffusive_mass_correction,
                                 ) {
                                     continue;
                                 }
@@ -1536,6 +1548,7 @@ pub fn assemble_porous_species_rhs<M: StructuredMesh>(
                                     [c_lo, nc],
                                     y_bc,
                                     [m_dot, rho_f / dx_half, area * inv_v_lo],
+                                    cfg.diffusive_mass_correction,
                                 ) {
                                     continue;
                                 }
@@ -2401,26 +2414,55 @@ pub fn porous_species_cfl_system<M: StructuredMesh>(
     }
 }
 
+/// Rates of the species that `sources` add, at `s * n_cells + c`; empty if no rank says anything about
+/// them. Panics on every rank, and names the cell, if they do not add up to the gas. Collective.
+fn named_gas<M: StructuredMesh>(
+    mesh: &M,
+    sources: &PointMassEnergySourceField,
+    ns: usize,
+    comm: &dyn soil_core::CommBackend,
+) -> Vec<f64> {
+    if comm.all_reduce_sum_f64(f64::from(u8::from(sources.has_species()))) == 0.0 {
+        return Vec::new();
+    }
+    let rates = sources.species_rates(ns, |c| mesh.is_local_cell(c));
+    let fault = rates.as_ref().err().map(|&(c, fault)| {
+        let size = mesh.dims().map(|n| n + 2 * mesh.n_ghost());
+        let cells = (0..size[0] * size[1] * size[2])
+            .map(|n| [n % size[0], n / size[0] % size[1], n / size[0] / size[1]]);
+        let raw = cells.into_iter().find(|at| mesh.idx_raw(at[0], at[1], at[2]) == c);
+        (raw.unwrap_or_default(), fault as usize)
+    });
+    if let Some((rank, raw, fault)) = first_fault(fault, comm) {
+        let cell = raw.map(|i| i as i64 - mesh.n_ghost() as i64);
+        let message = SourceFault::MESSAGES[fault];
+        panic!("gas source of PointMassEnergySourceField on rank {rank}, cell {cell:?}: {message}");
+    }
+    rates.unwrap_or_default()
+}
+
 /// `MeshScheduleSet::PostFlux` system averaging the mass flux of the gas over the stages of a time step
 /// and taking the species that sources add in it.
 ///
 /// The weights are those of the Shu–Osher TVD-RK3, and one for the single stage of forward Euler.
-fn follow_gas_stages(
+fn follow_gas_stages<M: StructuredMesh>(
+    mesh: Res<M>,
     mut state: ResMut<PorousSpeciesState>,
     mut buffers: Option<ResMut<PorousEulerSoaBuffers>>,
     solver: Option<Res<SolverState>>,
     sources: Option<Res<PointMassEnergySourceField>>,
+    #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
 ) {
     let stage = solver.map_or(RkStage::First, |solver| solver.rk_stage);
     if stage == RkStage::First {
         state.gas.added.clear();
         if let Some(sources) = sources {
-            assert!(
-                [0, state.rho_eps_y.len()].contains(&sources.s_species.len()),
-                "PointMassEnergySourceField::s_species needs a rate for each of the {} species and each cell",
-                state.n_species
-            );
-            state.gas.added.extend_from_slice(&sources.s_species);
+            let serial = soil_core::SingleProcessComm::new();
+            #[cfg(feature = "mpi-routing")]
+            let comm = comm.as_deref().map_or(&serial as _, |comm| comm.0.as_ref());
+            #[cfg(not(feature = "mpi-routing"))]
+            let comm: &dyn soil_core::CommBackend = &serial;
+            state.gas.added = named_gas(&*mesh, &sources, state.n_species, comm);
         }
     }
     let gas = &mut state.gas;
@@ -2593,7 +2635,8 @@ fn warn_mass_drift(
             "warning: until step {step} species mass and gas mass drifted {:.1} % apart on rank {rank}, \
              cell {cell:?}. The species are set to the gas mass, so the budget of each species is not \
              conserved. Usual causes: gas added to a few cells without its species, a moving body, or a gas \
-             flux that the species do not share. This is printed once per run; see PorousSpeciesState::mass_gap",
+             flux that the species do not share. This is printed once per run; see \
+             PorousSpeciesState::mass_gap",
             100.0 * drift
         );
     }
@@ -2721,7 +2764,8 @@ pub fn porous_species_step_system<M: StructuredMesh>(
                          species (negative: species without gas), so the mass fractions are wrong. \
                          An app that adds gas mass must say what it consists of, see \
                          PointMassEnergySourceField::add_gas. Other causes: differences between the \
-                         sides of gas and species, a moving body, or an axisymmetric gas. This is printed once per run; see PorousSpeciesState::unmatched_gas",
+                         sides of gas and species, a moving body, or an axisymmetric gas. This is \
+                         printed once per run; see PorousSpeciesState::unmatched_gas",
                         100.0 * state.unmatched_gas
                     );
                 }
@@ -2757,14 +2801,15 @@ pub fn porous_species_step_system<M: StructuredMesh>(
 /// - [`PorousSpeciesState::mass_gap`] shows the largest gap of the last step. A run warns once if the
 ///   gaps of a cell add up to 3 % of its gas before the flow replaces that gas.
 /// - An app that adds gas mass must say what it consists of, with
-///   [`PointMassEnergySourceField::add_gas`] or [`PointMassEnergySourceField::set_composition`].
-///   Otherwise that gas gets the composition of its cell, which is wrong. A run warns once if such gas
-///   makes up 2 % of the gas in the domain ([`PorousSpeciesState::unmatched_gas`]). This check does not
-///   notice less, as for a release in a small part of a large flow, however wrong the fractions there
-///   are, nor a release that an equal sink cancels. The drift warning notices such a release only if it
-///   is strong in single cells.
-/// - Mass that the reaction law takes from the solid is in the species already. Add it to `s_rho`, not
-///   to `s_species`.
+///   [`PointMassEnergySourceField::add_gas`] or [`PointMassEnergySourceField::set_composition`]. If it
+///   does so for some gas only, the run stops and names the cell. If it does not at all, that gas gets
+///   the composition of its cell, which is wrong. A run warns once if such gas makes up 2 % of the gas
+///   in the domain ([`PorousSpeciesState::unmatched_gas`]). This check does not notice less, as for a
+///   release in a small part of a large flow, however wrong the fractions there are, nor a release that
+///   an equal sink cancels. The drift warning notices such a release only if it is strong in single
+///   cells.
+/// - Mass that the reaction law takes from the solid is in the species already. An app that names its
+///   other gas adds it with [`PointMassEnergySourceField::add_reaction_gas`].
 /// - The transport is Cartesian. On an axisymmetric mesh the radial term of the diffusion is missing,
 ///   and the set-up warns.
 pub struct PorousSpeciesPlugin<M: StructuredMesh = UniformMesh> {
@@ -2801,7 +2846,7 @@ impl<M: StructuredMesh> Plugin for PorousSpeciesPlugin<M> {
         app.add_resource(self.config.clone());
         app.add_resource(PorousSpeciesState::default());
         app.add_resource(SpeciesInTimeSteps);
-        app.add_update_system(follow_gas_stages, MeshScheduleSet::PostFlux);
+        app.add_update_system(follow_gas_stages::<M>, MeshScheduleSet::PostFlux);
         app.add_setup_system(
             init_porous_species_system::<M>,
             grass_app::ScheduleSetupSet::PostSetup,

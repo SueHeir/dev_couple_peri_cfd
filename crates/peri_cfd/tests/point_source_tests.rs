@@ -526,3 +526,41 @@ fn deposit_rates_rejects_mismatched_edot_len() {
         &mut src,
     );
 }
+
+/// Rates and mass fractions that cannot be right are refused where they are given.
+#[test]
+fn impossible_source_input_is_refused() {
+    let refused = |fill: fn(&mut PointMassEnergySourceField)| {
+        let run = std::panic::catch_unwind(|| fill(&mut PointMassEnergySourceField::with_capacity(4)));
+        run.err().and_then(|p| p.downcast_ref::<String>().cloned()).unwrap_or_default()
+    };
+    let fractions: [fn(&mut PointMassEnergySourceField); 4] = [
+        |field| field.set_composition(&[1.5, -0.5]),
+        |field| field.set_composition(&[0.5, 0.4]),
+        |field| field.set_composition(&[0.5, 0.5 + 1e-9]),
+        |field| field.set_composition(&[f64::NAN, 1.0]),
+    ];
+    for fill in fractions {
+        let message = refused(fill);
+        assert!(message.contains("between 0 and 1 and sum to 1"), "{message:?}");
+    }
+    let rates: [fn(&mut PointMassEnergySourceField); 4] = [
+        |field| field.add_gas(1, &[1.0, f64::NAN], 0.0),
+        |field| field.add_gas(1, &[1.0, 2.0], f64::INFINITY),
+        |field| field.add_reaction_gas(1, f64::NAN, 0.0),
+        |field| field.add_reaction_gas(1, 1.0, f64::NAN),
+    ];
+    for fill in rates {
+        let message = refused(fill);
+        assert!(message.contains("needs finite rates in cell 1"), "{message:?}");
+    }
+    let message = refused(|field| {
+        field.add_gas(1, &[1.0, 2.0], 0.0);
+        field.add_gas(1, &[1.0, 2.0, 3.0], 0.0);
+    });
+    assert!(message.contains("number of species"), "{message:?}");
+    let mut field = PointMassEnergySourceField::with_capacity(4);
+    field.add_gas(1, &[1.0, -3.0], 5.0);
+    field.set_composition(&[1.0 / 3.0, 2.0 / 3.0]);
+    assert_eq!((field.s_rho[1], field.s_e[1]), (-2.0, 5.0));
+}

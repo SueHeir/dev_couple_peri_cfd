@@ -84,9 +84,29 @@ pub struct PointMassEnergySourceField {
     pub total_mdot_kg_s: f64,
     /// Compensated total local energy injection rate `Σ_{c local} V_c S_{E,c}` \[W\].
     pub total_e_watts: f64,
-    /// Part of `s_rho` that each species `s` of cell `c` brings [kg/(m³·s)], at `s * n_cells + c`; empty
-    /// if no composition is given. `PorousSpeciesPlugin` adds it to the species.
-    pub s_species: Vec<f64>,
+    /// Part of `s_rho` from [`Self::add_gas`] per species [kg/(m³·s)], at `s * n_cells + c`, or empty.
+    s_species: Vec<f64>,
+    /// Part of `s_rho` from [`Self::add_reaction_gas`] per cell [kg/(m³·s)], or empty.
+    s_reaction: Vec<f64>,
+    /// Mass fractions of the rest of `s_rho`, or empty if nothing is known about them.
+    composition: Vec<f64>,
+}
+
+/// Why a [`PointMassEnergySourceField`] does not say what its gas consists of.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum SourceFault {
+    Halo,
+    NotFinite,
+    Mismatch,
+}
+
+impl SourceFault {
+    pub(crate) const MESSAGES: [&'static str; 3] = [
+        "add_gas or add_reaction_gas was called for a halo cell, whose gas would be lost",
+        "a source rate is not finite",
+        "s_rho is not the sum of what add_gas and add_reaction_gas added. Use them for all gas, or \
+         give the rest mass fractions with set_composition",
+    ];
 }
 
 impl PointMassEnergySourceField {
@@ -98,11 +118,14 @@ impl PointMassEnergySourceField {
             total_mdot_kg_s: 0.0,
             total_e_watts: 0.0,
             s_species: Vec::new(),
+            s_reaction: Vec::new(),
+            composition: Vec::new(),
         }
     }
 
     /// Resize buffers to `n_cells` (without reallocating if capacity is already
-    /// sufficient) and zero all entries and totals.
+    /// sufficient) and zero all entries and totals. The mass fractions of
+    /// [`Self::set_composition`] stay.
     pub fn reset(&mut self, n_cells: usize) {
         self.s_rho.resize(n_cells, 0.0);
         self.s_rho.fill(0.0);
@@ -111,12 +134,19 @@ impl PointMassEnergySourceField {
         self.total_mdot_kg_s = 0.0;
         self.total_e_watts = 0.0;
         self.s_species.clear();
+        self.s_reaction.clear();
     }
 
-    /// Add gas to cell `c`: `rates` of each species [kg/(m³·s)] and `energy` [W/m³].
+    /// Add gas to the owned cell `c`: `rates` of each species [kg/(m³·s)] and `energy` [W/m³]. Negative
+    /// rates take gas out. The gas source is the sum of `rates`. The totals of the field do not change.
     ///
-    /// The gas source is the sum of `rates`. The totals of the field are not updated.
+    /// # Panics
+    /// If a rate is not finite, or the number of species changes before [`Self::reset`].
     pub fn add_gas(&mut self, c: usize, rates: &[f64], energy: f64) {
+        assert!(
+            rates.iter().chain([&energy]).all(|rate| rate.is_finite()),
+            "add_gas needs finite rates in cell {c}, not {rates:?} and {energy}"
+        );
         let n = self.s_rho.len();
         if self.s_species.is_empty() {
             self.s_species.resize(rates.len() * n, 0.0);
@@ -129,14 +159,83 @@ impl PointMassEnergySourceField {
         self.s_e[c] += energy;
     }
 
-    /// Give all gas that the field adds now the mass fractions `y`, as after a deposition.
+    /// Add gas that the reaction law of the species takes from the solid to the owned cell `c`: `rate`
+    /// [kg/(m³·s)] and `energy` [W/m³]. The species have this mass already, from the law.
+    ///
+    /// # Panics
+    /// If a rate is not finite.
+    pub fn add_reaction_gas(&mut self, c: usize, rate: f64, energy: f64) {
+        assert!(
+            rate.is_finite() && energy.is_finite(),
+            "add_reaction_gas needs finite rates in cell {c}, not {rate} and {energy}"
+        );
+        self.s_reaction.resize(self.s_rho.len(), 0.0);
+        self.s_reaction[c] += rate;
+        self.s_rho[c] += rate;
+        self.s_e[c] += energy;
+    }
+
+    /// Give the mass fractions `y` to all gas in `s_rho` that [`Self::add_gas`] and
+    /// [`Self::add_reaction_gas`] did not add. They hold for every later deposition, until they are set
+    /// again.
+    ///
+    /// # Panics
+    /// If a fraction is outside 0 to 1 or they do not sum to 1.
     pub fn set_composition(&mut self, y: &[f64]) {
         let sum: f64 = y.iter().sum();
-        assert!((sum - 1.0).abs() < 1e-9, "the mass fractions must sum to 1, not {sum}");
-        self.s_species.clear();
-        for y in y {
-            self.s_species.extend(self.s_rho.iter().map(|rate| rate * y));
+        assert!(
+            y.iter().all(|y| (0.0..=1.0).contains(y)) && (sum - 1.0).abs() < 1e-12,
+            "the mass fractions must lie between 0 and 1 and sum to 1, not {y:?} with the sum {sum}"
+        );
+        self.composition = y.to_vec();
+    }
+
+    /// Whether anything says what the gas of this rank consists of.
+    pub(crate) fn has_species(&self) -> bool {
+        !(self.s_species.is_empty() && self.s_reaction.is_empty() && self.composition.is_empty())
+    }
+
+    /// Rates of the `ns` species in all cells, at `s * n_cells + c`, or the first faulty cell.
+    ///
+    /// # Panics
+    /// If the rates or mass fractions are for another number of species.
+    pub(crate) fn species_rates(
+        &self,
+        ns: usize,
+        owned: impl Fn(usize) -> bool,
+    ) -> Result<Vec<f64>, (usize, SourceFault)> {
+        let n = self.s_rho.len();
+        assert!(
+            [0, ns * n].contains(&self.s_species.len()) && [0, ns].contains(&self.composition.len()),
+            "PointMassEnergySourceField must name the {ns} species of PorousSpeciesPlugin"
+        );
+        let mut rates = self.s_species.clone();
+        rates.resize(ns * n, 0.0);
+        for c in 0..n {
+            let reaction = self.s_reaction.get(c).copied().unwrap_or(0.0);
+            let named: f64 = (0..ns).map(|s| rates[s * n + c]).sum();
+            let size: f64 = (0..ns).map(|s| rates[s * n + c].abs()).sum::<f64>() + reaction.abs();
+            if !owned(c) {
+                if size > 0.0 {
+                    return Err((c, SourceFault::Halo));
+                }
+                continue;
+            }
+            let rest = self.s_rho[c] - named - reaction;
+            if !rest.is_finite() {
+                return Err((c, SourceFault::NotFinite));
+            }
+            if rest.abs() <= 1e-12 * (size + self.s_rho[c].abs()) {
+                continue;
+            }
+            if self.composition.is_empty() {
+                return Err((c, SourceFault::Mismatch));
+            }
+            for (s, y) in self.composition.iter().enumerate() {
+                rates[s * n + c] += rest * y;
+            }
         }
+        Ok(rates)
     }
 
     /// Number of cell entries currently sized in the source buffers.
@@ -416,7 +515,10 @@ impl<M: FvMesh> PointMassEnergySourcePlugin<M> {
 
 impl<M: FvMesh> Plugin for PointMassEnergySourcePlugin<M> {
     fn build(&self, app: &mut App) {
-        app.add_resource(PointMassEnergySourceField::default());
+        // A field that is there already can hold the mass fractions of the gas.
+        if app.get_resource_ref::<PointMassEnergySourceField>().is_none() {
+            app.add_resource(PointMassEnergySourceField::default());
+        }
         app.add_update_system(
             point_mass_energy_source_system::<M>,
             MeshScheduleSet::PostFlux,

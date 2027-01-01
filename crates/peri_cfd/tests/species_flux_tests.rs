@@ -710,6 +710,116 @@ fn released_gas_brings_its_species(comm: &CommHandle) {
     }
 }
 
+/// Gas at rest in walls, and its source field filled by `fill` with the owned cells and a halo cell.
+fn with_source(fill: impl FnOnce(&mut PointMassEnergySourceField, &[usize], usize)) -> App {
+    let case = Case {
+        ends: Ends::Walls,
+        ..CASE
+    };
+    let mut app = app(
+        case,
+        |_| 0.8,
+        |_| state(P, T, 0.0),
+        |app| {
+            app.add_plugins(PointMassEnergySourcePlugin::<UniformMesh>::new());
+        },
+    );
+    app.prepare();
+    let cells: Vec<usize> = owned(&app).into_iter().map(|(c, _)| c).collect();
+    let n = app
+        .get_resource_ref::<UniformMesh>()
+        .unwrap()
+        .n_cells_total();
+    with::<PointMassEnergySourceField, _>(&app, |field| {
+        field.reset(n);
+        fill(field, &cells, 0);
+    });
+    app
+}
+
+/// A source that names its gas wrongly in one cell, which only the last rank holds, stops every rank.
+fn sources_must_add_up(comm: &CommHandle) {
+    type Fill = fn(&mut PointMassEnergySourceField, &[usize], usize, bool);
+    let here = comm.rank() + 1 == comm.size();
+    let faults: [(&str, &str, Fill); 5] = [
+        ("gas twice", "is not the sum", |field, cells, _, here| {
+            cells
+                .iter()
+                .for_each(|&c| field.add_gas(c, &[1.0, 9.0], 0.0));
+            field.s_rho[cells[2]] *= if here { 2.0 } else { 1.0 };
+        }),
+        (
+            "gas in another cell",
+            "is not the sum",
+            |field, cells, _, here| {
+                if here {
+                    field.add_gas(cells[1], &[1.0, 9.0], 0.0);
+                    field.s_rho.swap(cells[1], cells[2]);
+                }
+            },
+        ),
+        (
+            "unmarked reaction gas",
+            "is not the sum",
+            |field, cells, _, here| {
+                cells
+                    .iter()
+                    .for_each(|&c| field.add_gas(c, &[1.0, 9.0], 0.0));
+                field.s_rho[cells[2]] += if here { 3.0 } else { 0.0 };
+            },
+        ),
+        ("NaN", "is not finite", |field, cells, _, here| {
+            field.set_composition(&[0.1, 0.9]);
+            field.s_rho[cells[2]] = if here { f64::NAN } else { 1.0 };
+        }),
+        ("halo cell", "halo cell", |field, _, halo, here| {
+            if here {
+                field.add_gas(halo, &[1.0, 9.0], 0.0);
+            }
+        }),
+    ];
+    for (name, text, fill) in faults {
+        let mut app = with_source(|field, cells, halo| fill(field, cells, halo, here));
+        let run = catch_unwind(AssertUnwindSafe(|| {
+            app.run();
+        }));
+        let message = run
+            .err()
+            .and_then(|p| p.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        let place = format!("on rank {}, cell [", comm.size() - 1);
+        let right = message.contains(text) && message.contains(&place);
+        let ranks = comm.all_reduce_sum(f64::from(u8::from(right)));
+        assert_eq!(
+            ranks,
+            f64::from(comm.size()),
+            "{name}, rank {}: {message:?}",
+            comm.rank()
+        );
+    }
+    // Released gas, gas from the reaction law, and a sink in the same cell are all told apart.
+    let mut app = with_source(|field, cells, _| {
+        for &c in cells {
+            field.add_gas(c, &[2.0, 8.0], 0.0);
+            field.add_reaction_gas(c, 3.0, 0.0);
+            field.add_gas(c, &[-1.0, -1.0], 0.0);
+        }
+    });
+    let start = masses(&app, comm);
+    for _ in 0..50 {
+        step(&mut app);
+    }
+    // No reaction law puts the 3 kg/(m³·s) into the species here, so the gas exceeds them by that.
+    let added = 48.0 * time(&app);
+    let total = start[0] + start[1];
+    let expected = 3.0 * added / (total + 11.0 * added);
+    assert!(
+        (unmatched_gas(&app) / expected - 1.0).abs() < 1e-2,
+        "{:e}",
+        unmatched_gas(&app)
+    );
+}
+
 /// Gas that leaves fast through a side with fixed fractions takes the composition of the cell with it.
 fn outflow_ignores_fixed_fractions(comm: &CommHandle) {
     for flux in FLUXES {
@@ -940,6 +1050,7 @@ fn species_move_with_the_gas() {
     uncovered_cells_take_the_gas_around_them(&comm);
     large_openings_are_filled_from_the_edge(&comm);
     released_gas_brings_its_species(&comm);
+    sources_must_add_up(&comm);
     outflow_ignores_fixed_fractions(&comm);
     limited_cells_keep_their_composition(&comm);
     local_time_steps_end_without_a_gap(&comm);

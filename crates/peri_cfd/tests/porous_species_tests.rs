@@ -212,15 +212,95 @@ fn thiele_pure_diffusion_regimes_i_ii_iii_second_order() {
     }
 }
 
-/// Against a slow outflow diffusion holds the fixed fractions at the side; a fast one sweeps them away.
+/// Species fluxes out of a single cell of size 1 through a side with the fractions `side`, for a gas
+/// flux `m` out of it and the diffusivities `d`. The conductance across the half cell is `2 d`.
+fn flux_out(m: f64, d: [f64; 3], cell: [f64; 3], side: [f64; 3], high: bool, correct: bool) -> [f64; 3] {
+    let mesh = UniformMesh::from_config(&UniformMeshConfig {
+        nx: 1,
+        ny: 1,
+        nz: 1,
+        bounds_lo: [0.0; 3],
+        bounds_hi: [1.0; 3],
+        ng: 2,
+        ..Default::default()
+    });
+    let mut por = PorosityField::default();
+    por.set_prescribed(&mesh, |_| 0.8);
+    let species = d.map(|d| SpeciesProperties::constant_diffusivity("X", 0.03, d)).to_vec();
+    let mut cfg = PorousSpeciesConfig::new(species, cell.to_vec())
+        .with_diffusivity(PorousDiffusivityModel::DirectReference)
+        .with_solid_evolution(1500.0, false);
+    cfg.boundaries.fill(SpeciesBoundaryCondition::Impermeable);
+    let open = if high { BoundarySide::XHi } else { BoundarySide::XLo };
+    cfg = cfg.with_boundary(open, SpeciesBoundaryCondition::Dirichlet(side.to_vec()));
+    cfg.diffusive_mass_correction = correct;
+    let n = mesh.n_cells_total();
+    let mut state = PorousSpeciesState::new(3, n);
+    let u = if high { m } else { -m };
+    state.init_uniform(&por, 1.0, [u, 0.0, 0.0], 300.0, 101_325.0, &cell);
+    assemble_porous_species_rhs(
+        &mesh,
+        &mut state,
+        &mut por,
+        &cfg,
+        #[cfg(feature = "mpi-routing")]
+        None,
+    );
+    let c = mesh.idx_raw(2, 2, 2);
+    [0, 1, 2].map(|s| -state.rhs[s * n + c])
+}
+
+/// The flux through a side with fixed fractions follows the gas flux without a jump, adds up to it, and
+/// takes out no species that the cell does not have.
 #[test]
-fn outflow_at_a_side_with_fixed_fractions() {
+fn flux_at_a_side_with_fixed_fractions() {
+    for d in [[1.0, 0.25, 0.5], [0.05, 2.0, 0.4], [0.5; 3]] {
+        for (cell, side) in [
+            ([0.1, 0.6, 0.3], [0.5, 0.2, 0.3]),
+            ([0.0, 0.7, 0.3], [0.5, 0.2, 0.3]),
+            ([0.3, 0.7, 0.0], [0.2, 0.0, 0.8]),
+            // The slow species is not in the cell, and a fast one enters.
+            ([0.3, 0.0, 0.7], [0.6, 0.2, 0.2]),
+        ] {
+            for high in [false, true] {
+                let flux = |m: f64| flux_out(m, d, cell, side, high, true);
+                let step = 1e-3;
+                for n in 0..6000 {
+                    let m = n as f64 * step;
+                    let (a, b) = (flux(m), flux(m + step));
+                    let name = format!("m {m}, d {d:?}, cell {cell:?}, high {high}: {a:?}");
+                    assert!((a.iter().sum::<f64>() - m).abs() < 1e-13 * (1.0 + m), "{name}");
+                    for s in 0..3 {
+                        // No species changes faster than a few times the gas flux itself.
+                        assert!((b[s] - a[s]).abs() < 20.0 * step, "{name}, then {b:?}");
+                        assert!(cell[s] > 0.0 || a[s] < 1e-14, "{name}");
+                    }
+                }
+                // A fast outflow has the fractions of the cell.
+                let fast = flux(100.0);
+                assert!((0..3).all(|s| (fast[s] - 100.0 * cell[s]).abs() < 1e-11), "{fast:?}");
+            }
+        }
+    }
+    // At rest, into the cell, and slowly out of it, diffusion holds the fixed fractions.
+    for (m, correct) in [(0.0, true), (-3.0, true), (0.4, true), (0.4, false)] {
+        let (d, cell, side) = ([1.0, 0.6, 0.8], [0.1, 0.6, 0.3], [0.5, 0.2, 0.3]);
+        let raw = [0, 1, 2].map(|s| m * side[s] + 2.0 * d[s] * (cell[s] - side[s]));
+        let rest = if correct { m - raw.iter().sum::<f64>() } else { 0.0 };
+        let flux = flux_out(m, d, cell, side, true, correct);
+        for s in 0..3 {
+            let expected = raw[s] + rest * side[s];
+            assert!((flux[s] - expected).abs() < 1e-14, "m {m}: {flux:?}, {s}: {expected}");
+        }
+    }
+}
+
+/// A slow outflow keeps the accuracy of a layer that diffusion holds at the side.
+#[test]
+fn slow_outflow_resolves_the_layer_at_the_side() {
     let muscl = SpeciesAdvectionScheme::Muscl(SpeciesLimiter::VanAlbada);
     let (l2, ..) = solve_1d_adr_case(64, 1.0, -10.0, 4.0, muscl);
-    assert!(l2 < 2.2e-4, "slow outflow: {l2:.2e}");
-    // Here the exact layer is a small part of one cell.
-    let (l2, _, _, sum_error) = solve_1d_adr_case(32, 1.0, -1000.0, 4.0, muscl);
-    assert!(l2 < 1e-6 && sum_error < 1e-14, "fast outflow: {l2:.1e}, {sum_error:.1e}");
+    assert!(l2 < 2.2e-4, "{l2:.2e}");
 }
 
 #[test]
