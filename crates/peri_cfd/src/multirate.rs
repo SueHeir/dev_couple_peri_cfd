@@ -12,7 +12,7 @@
 //!
 //! This module builds on [`crate::quasi_steady`] (low-Mach Weiss–Smith
 //! preconditioning, Anderson acceleration, Jameson dual-time stepping) and
-//! [`crate::boundary`] (non-reflecting characteristic inflow/outlet BCs) to
+//! [`crate::boundary`] (characteristic inflow/outlet BCs) to
 //! alternate:
 //!
 //! 1. **Solid → CFD export** of solid volume fraction `φ`, solid temperature

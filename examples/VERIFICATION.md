@@ -33,7 +33,7 @@ on 2026-12-11.
 | `bench_f0_deformed_porous_block` | **PASS** | Committed data kept. Old and new versions agree in every case run with both. Gate 4 compaction passes by `4e-5` percentage points; see its README |
 | `bench_f6_fraction_interface_heatflux` | **PASS** | Data replaced; three uncorrected cylinder cases were not re-measured. Old and new versions agree in every case run with both |
 | `bench_f2_mpi_coupling`, `bench_f3_mpi_ltne` (serial, 1/2/4 ranks) | **PASS** | New versions only. `bench_f2_mpi_coupling --scaling` was not re-measured |
-| `bench_multirate_long_duration` | **PASS** | Data, plots and audit logs replaced. Six solves over all runs are accepted at round-off; see its section |
+| `bench_multirate_long_duration` | **PASS** | Data, plots and audit logs replaced. Six solves over all runs are accepted at round-off; see its section. Run again on 2027-01-02 with a corrected inflow: still PASS, now 17 such solves, see its README |
 | `cargo test -p peri_cfd` (serial) | **PASS** | `314` passed, `0` failed, with `c2decc6` |
 | One MPI test file, below | **FAIL** | `f3_mpi_real_gas_ltne_sliver` on 4 ranks. The other 34 files pass on 1, 2 and 4 ranks |
 
