@@ -1527,12 +1527,12 @@ pub fn compute_intrinsic_slopes_system<M: StructuredMesh + CartesianMesh>(
         limited_slope_cons(u_hi - at_face(c, c_hi, axis, 1.0), at_face(c, c_lo, axis, -1.0) - u_lo, lim)
     };
 
-    for c in 0..n_total {
+    for (c, of_cell) in slopes.0.iter_mut().enumerate() {
         if !mesh.is_local_cell(c) {
-            slopes.0[c] = [ConsVar::ZERO; 3];
+            *of_cell = [ConsVar::ZERO; 3];
             continue;
         }
-        for (axis, slope_axis) in slopes.0[c].iter_mut().enumerate() {
+        for (axis, slope_axis) in of_cell.iter_mut().enumerate() {
             let (c_hi, c_lo) = (mesh.axis_neighbors(c, axis, true), mesh.axis_neighbors(c, axis, false));
             // The neighbours and this cell, both at their common face.
             let across = |cells: &[usize], side: f64| {
