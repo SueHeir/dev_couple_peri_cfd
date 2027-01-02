@@ -1,12 +1,29 @@
 # `bench_multirate_long_duration` — Generic Multirate Long-Duration Porous-Slab Heating
 
-> **Status: PASS (2026-12-26).** All seven gates pass. `results.csv`, `results_mpi.csv`,
-> `audit/` and the plots are from this version (x86_64 Linux). Six solves over all runs
-> reach their substep cap and are accepted at round-off: three serial ones, and the first exchange
-> of Gate 7 on 1, 2 and 4 ranks. The audit logs list them (`accepted_at_round_off=true`). This is why
-> the `2 s` exchange interval costs more substeps than the `1 s` one. The 2-D and 3-D cases of
-> Gate 6 are uniform across the flow, so they do not test transverse flow. How these values
+> **Status: PASS (2027-01-02).** All seven gates pass. `results.csv`, `results_mpi.csv`,
+> `audit/` and the plots are from this version (x86_64 Linux). In 17 solves over all runs the first
+> exchange reaches its substep cap and is accepted at round-off: 14 serial ones, and Gate 7 on 1, 2 and 4
+> ranks. The audit logs list them (`accepted_at_round_off=true`). The 2-D and 3-D cases of
+> Gate 6 are uniform across the flow, so they do not test transverse flow. How the values of 2026-12-26
 > differ from the run of 2026-12-07 is in [`VERIFICATION.md`](../VERIFICATION.md).
+>
+> **Inflow corrected (2027-01-02).** The gas inside the channel starts with a slightly other entropy than the
+> inflow. `CharacteristicSubsonicInflow::isentropic` took it as equal, and so gave a wrong speed until inflow
+> gas had filled the first cells. No gate verdict changes:
+>
+> | | 2026-12-26 | 2027-01-02 |
+> |---|---|---|
+> | Temperatures, compaction, pressure drop | | the same to `2e-7` or better |
+> | Errors in Gates 1 and 2, rows of the halving study | | the same to `4e-6` or better |
+> | Rate of porosity and compaction work at one exchange of the 3-D case | `6.6099e-4 1/s`, `4.2296e-5 W` | `6.6097e-4 1/s`, `4.2293e-5 W` |
+> | Mass balance over `50 s` (limit `1e-4`) | `3.02e-11` | `3.11e-11` |
+> | Solves accepted at round-off | 6 | 17 |
+> | Substeps, `50 s` run / adaptive `10 s` run | `40,220` / `28,620` | `47,080` / `36,600` |
+> | Substeps, 2-D / 3-D deforming | `16,440` / `17,800` | `24,020` / `14,920` |
+> | Gate 7, largest difference of substeps between ranks (limit 2 %) | `1.3 %` | `1.7 %` |
+>
+> Why more substeps: the gas now settles further before the first exchange. That exchange then starts with a smaller
+> residual, and the relative tolerance lies below round-off. It then runs to its cap and ends at round-off.
 
 Verification and validation benchmark for the generic multirate coupling
 schedule (`crates/peri_cfd/src/multirate.rs`), which alternates warm-started
@@ -131,7 +148,7 @@ python3 examples/bench_multirate_long_duration/sweep.py \
   characteristic BCs; proves equivalence to fully time-accurate explicit RK3
   on a short window; verifies monotone exchange-interval halving convergence;
   closes global mass and coupled gas+solid energy conservation to `3e-11`
-  (solid energy to `1.4e-15`) over a `50 s` transient with `147×` projected
+  (solid energy to `4e-16`) over a `50 s` transient with `171×` projected
   wall-clock speed-up while other jobs were running; extends to 2-D and
   3-D deforming thermo-mechanical porous skeletons (`peri_state` +
   `peri_thermal`) with live `∂ε/∂t ≠ 0` and `-p ∂ε/∂t` compaction-work

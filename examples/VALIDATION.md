@@ -208,11 +208,11 @@ thermo-mechanical porous skeletons (`peri_state` + `peri_thermal` with live
 `∂ε/∂t ≠ 0` and `-p ∂ε/∂t` compaction work), and (3) 1/2/4-rank MPI
 (`--features mpi-routing`) adaptive multirate invariance (`1×1×1`, `2×1×1`,
 `2×2×1` with misaligned SOIL/CFD x-cuts). Sweeps ran in `--release` mode on
-x86_64 Linux on 2026-12-26:
+x86_64 Linux on 2027-01-02, after a correction of the inflow:
 
 | Benchmark | Evidence tier | Measured result | Pass band | Status |
 |---|---|---|---|---|
-| [`bench_multirate_long_duration`](bench_multirate_long_duration/README.md) | Short-window RK3 equivalence + halving convergence + 50 s global conservation + 2-D/3-D deforming (`deps_dt != 0`) + 1/2/4-rank MPI invariance | 1-D `50 s` adaptive (`117` exch, `14.7 s` wall, **`147×`** proj. speed-up, other jobs running): mass `3.02e-11`, coupled E `2.03e-11`, solid E `1.36e-15`; 2-D/3-D deforming (`live ∂ε/∂t ≠ 0`): `u_x = 5.94 / 5.77 mm`, `peak |∂ε/∂t| = 3.19 / 1.66 s⁻¹`, mass `2.82e-11 / 3.20e-10`, coupled E `2.24e-7 / 2.93e-7`, solid E `1.59e-15` / below `1e-16`, monotone 2-D halving; 1/2/4-rank MPI (`49` exch, exact `Δt_exch` match): `ΔT_s`, `ΔT_g` below `1e-9 K`, `ddp = 4.19e-13`, `y`-spread `9.55e-12 K`, mass `≤ 2.82e-12`, coupled E `≤ 1.37e-12` | Short `≤ 2% / 0.5% / 1%`; order `≥ 0.85`; `t_end ≥ 40 s`; deforming `u_x ≥ 1 mm`, `|∂ε/∂t| ≥ 1e-3`, coupled E `≤ 1e-3`; MPI `|ΔT| ≤ 1e-6 K`, `ddp ≤ 1e-7`, `y`-spread `≤ 1e-5 K`, mass `≤ 1e-4`, solid E `≤ 1e-12` | **PASS** |
+| [`bench_multirate_long_duration`](bench_multirate_long_duration/README.md) | Short-window RK3 equivalence + halving convergence + 50 s global conservation + 2-D/3-D deforming (`deps_dt != 0`) + 1/2/4-rank MPI invariance | 1-D `50 s` adaptive (`117` exch, `11.3 s` wall, **`171×`** proj. speed-up, other jobs running): mass `3.11e-11`, coupled E `2.10e-11`, solid E `3.70e-16`; 2-D/3-D deforming (`live ∂ε/∂t ≠ 0`): `u_x = 5.94 / 5.77 mm`, `peak |∂ε/∂t| = 3.19 / 1.66 s⁻¹`, mass `3.01e-11 / 3.06e-10`, coupled E `2.24e-7 / 2.93e-7`, solid E `1.15e-15 / 1.50e-15`, monotone 2-D halving; 1/2/4-rank MPI (`49` exch, exact `Δt_exch` match): `ΔT_s`, `ΔT_g` below `1e-9 K`, `ddp` below `1e-12`, `y`-spread `8.87e-12 K`, mass `≤ 2.86e-12`, coupled E `≤ 1.39e-12` | Short `≤ 2% / 0.5% / 1%`; order `≥ 0.85`; `t_end ≥ 40 s`; deforming `u_x ≥ 1 mm`, `|∂ε/∂t| ≥ 1e-3`, coupled E `≤ 1e-3`; MPI `|ΔT| ≤ 1e-6 K`, `ddp ≤ 1e-7`, `y`-spread `≤ 1e-5 K`, mass `≤ 1e-4`, solid E `≤ 1e-12` | **PASS** |
 
 ![Generic 50 s multirate porous-slab heating](bench_multirate_long_duration/plots/long_duration_heating_50s.png)
 
