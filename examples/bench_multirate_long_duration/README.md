@@ -22,8 +22,14 @@
 > | Substeps, 2-D / 3-D deforming | `16,440` / `17,800` | `24,020` / `14,920` |
 > | Gate 7, largest difference of substeps between ranks (limit 2 %) | `1.3 %` | `1.7 %` |
 >
-> Why more substeps: the gas now settles further before the first exchange. That exchange then starts with a smaller
-> residual, and the relative tolerance lies below round-off. It then runs to its cap and ends at round-off.
+> Why more substeps: almost all of them come from the first exchange, which now starts with another residual.
+> The solver asks for `1e-6` of that residual, unless it is below the absolute tolerance of `1e-8` from the start.
+> - 1-D: with a first exchange of `0.25 s`, as in the `50 s` run, it was `1.6e-9`, so the relative tolerance was
+>   waived and the solve passed after 20 substeps. Now it is **larger**, `3.6e-8`, and the relative tolerance applies.
+> - 2-D: it is smaller, `8.4e-7` instead of `5.0e-6`.
+>
+> In both cases `1e-6` of it lies below round-off. The solve then runs to its cap and is accepted at round-off.
+> Where the relaxation before the first exchange happens to stop decides this, not the inflow.
 
 Verification and validation benchmark for the generic multirate coupling
 schedule (`crates/peri_cfd/src/multirate.rs`), which alternates warm-started
@@ -39,7 +45,7 @@ physical solid time while exchanging:
 - per-point gas mass and energy release (`PeriPointMassSource` →
   `PointMassEnergySourcePlugin`),
 
-with non-reflecting characteristic inflow/outlet BCs
+with characteristic inflow/outlet BCs
 (`CharacteristicSubsonicInflow::isentropic` and
 `CharacteristicPressureOutlet`) and an adaptive exchange-interval controller
 driven by solid-state change rates (`|ΔT_s|`, `|Δφ|`, `|Δṁ|`).
@@ -144,7 +150,7 @@ python3 examples/bench_multirate_long_duration/sweep.py \
 - **Strengths:** Exercises all four interphase exchange channels (fraction,
   Darcy–Forchheimer drag + pressure gradient, LTNE heat transfer with
   `PointImplicitLtnePlugin` + `peri_thermal` conduction, and
-  temperature-dependent point gas mass & energy sources) with non-reflecting
+  temperature-dependent point gas mass & energy sources) with
   characteristic BCs; proves equivalence to fully time-accurate explicit RK3
   on a short window; verifies monotone exchange-interval halving convergence;
   closes global mass and coupled gas+solid energy conservation to `3e-11`

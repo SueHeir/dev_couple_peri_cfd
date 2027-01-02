@@ -222,7 +222,7 @@ impl BoundaryCondition for BackPressureOutlet {
     }
 }
 
-// ─── Intrinsic 1-D characteristic non-reflecting BCs ─────────────────────────
+// ─── Intrinsic 1-D characteristic BCs ─────────────────────────
 
 /// Extract `(axis_index, outward_sign)` for a [`BoundarySide`].
 ///
@@ -248,11 +248,18 @@ pub enum CharacteristicInflowSpec {
     /// prescribed tangential velocity components.
     ///
     /// Preserves uniform subsonic flow and its total pressure `p0` to floating-point
-    /// round-off while transmitting outgoing acoustic waves without reflection.
+    /// round-off. It reflects sound: a pulse that arrives at Mach number `M` through gas of
+    /// the inflow's temperature comes back with `-(1 - M) / (1 + M)` of its pressure.
     ///
     /// Gas of another temperature inside meets the inflow in a contact: both have the same pressure and
     /// normal velocity there, and the gas inside keeps its entropy. So gas at rest at `p0` stays at rest,
-    /// cold or hot. Behind a strong shock into the gas inside the speed is somewhat too low.
+    /// cold or hot. Behind a strong shock into the gas inside the speed is too low: with a tenth of `p0`
+    /// inside by up to 4 % for gas at rest down to a quarter of `t0`, by 10 % for very cold gas, and by more
+    /// against strong backflow.
+    ///
+    /// Gas at higher pressure than `p0` flows out backwards. If the gas inside asks for more than the speed
+    /// of sound, the face has just that; if its pressure is far above `p0`, the face has gas at rest. There is
+    /// no warning in either case.
     IsentropicStagnation {
         /// Total (stagnation) pressure `p_0` \[Pa\].
         p0: f64,
