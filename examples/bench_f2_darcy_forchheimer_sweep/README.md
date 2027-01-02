@@ -71,6 +71,8 @@ python3 examples/bench_f2_darcy_forchheimer_sweep/sweep.py --from-csv examples/b
 
 ## Honest read
 
+**Range.** Plain faces hold the drag of a porous cell only while `S = ε h μ / (2 K ρ c)`, the pressure held in the cell over that of a sound wave with the gas velocity, is well below one. Here `S` is at most about 0.04, so the agreement does not carry over to thin gas, tight bodies or coarse cells. See `drag_loss_number` and `with_drag_balanced_faces` in `peri_cfd`.
+
 Validates 1-D steady compressible flow through a stationary porous slab with
 uniform cell-centered PD points using 2nd-order MUSCL + HLLC. Sub-cell point
 jitter at sharp slab boundaries, multi-dimensional porous obstacles, and

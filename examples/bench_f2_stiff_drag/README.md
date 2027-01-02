@@ -58,6 +58,8 @@ python3 examples/bench_f2_stiff_drag/sweep.py --from-csv examples/bench_f2_stiff
 
 ## Honest read
 
+**Range.** Plain faces hold the drag of a porous cell only while `S = ε h μ / (2 K ρ c)`, the pressure held in the cell over that of a sound wave with the gas velocity, is well below one. The stiff slab here has `S` of 2 to 9, and most of its error of 7.4, 2.9 and 1.2 % on 40, 80 and 160 cells comes from this: with balanced faces it is 1.6, 1.1 and 0.7 %. Coarser cells in the slab lose much more. See `drag_loss_number` and `with_drag_balanced_faces` in `peri_cfd`.
+
 Verifies point-implicit stability, non-stiff agreement with explicit RK3,
 exact steady-state preservation, and round-off momentum conservation for
 stationary and uniformly translating porous media on uniform Cartesian meshes.

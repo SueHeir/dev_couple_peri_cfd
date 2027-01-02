@@ -3783,6 +3783,26 @@ pub fn assemble_darcy_forchheimer_exchange_global_with_dt(
     )
 }
 
+/// Part of the drag coefficient of a point that answers to the velocity of one cell alone, for the weight `w` of
+/// that cell in the coupled multi-cell solve. A spread point feels a mean velocity: its drag follows no single
+/// cell and damps none.
+#[inline]
+pub(crate) fn coupled_rate_share(w: f64) -> f64 {
+    if w > 0.999 {
+        w
+    } else {
+        0.0
+    }
+}
+
+/// Drag on the gas of each cell \[N/m³\] as `at_rest + rate * velocity`, tangent at the last evaluation.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct GasDrag {
+    pub(crate) at_rest: Vec<Vec3>,
+    /// \[kg/(m³ s)\]
+    pub(crate) rate: Vec<Vec3>,
+}
+
 /// Reusable flat Structure-of-Arrays (SoA) scratch buffers for allocation-free
 /// Darcy–Forchheimer drag assembly on CPU and future GPU device paths.
 ///
@@ -3823,8 +3843,11 @@ pub struct DragScratchBuffers {
     pub gamma_cell_valid: bool,
     /// Reusable per-stage point-force buffer for [`darcy_forchheimer_source_system`].
     pub stage_forces: Vec<PointForce>,
-    /// Momentum \[N/m³\] that the last stage took from the gas of each cell, if something asked for it.
-    pub(crate) gas_drag: Option<Vec<Vec3>>,
+    /// Drag of each cell as a function of its velocity, if something asked for it.
+    pub(crate) gas_drag: Option<GasDrag>,
+    /// Drag coefficient of each cell \[kg/(m³ s)\] along x, y, z from the coupled multi-cell solve, if
+    /// something asked for it.
+    pub(crate) coupled_rate: Option<Vec<Vec3>>,
 
     // ── Coupled multi-cell PointImplicit flat SoA scratch (allocation-free) ──
     pub(crate) cell_touched: Vec<u8>,
@@ -3904,17 +3927,56 @@ pub struct DragScratchBuffers {
 impl DragScratchBuffers {
     /// Before the drag: remember the momentum balance of each cell, if the drag is asked for.
     pub(crate) fn before_gas_drag(&mut self, rhs: &[ConsVar]) {
+        if self.gas_drag.is_none() {
+            self.coupled_rate = None;
+        }
         if let Some(drag) = &mut self.gas_drag {
-            drag.clear();
-            drag.extend(rhs.iter().map(|r| [r.rho_u, r.rho_v, r.rho_w]));
+            drag.at_rest.clear();
+            drag.at_rest.extend(rhs.iter().map(|r| [r.rho_u, r.rho_v, r.rho_w]));
+            let rate = self.coupled_rate.get_or_insert_default();
+            rate.clear();
+            rate.resize(rhs.len(), [0.0; 3]);
         }
     }
 
-    /// After the drag: what is left of it is the drag.
-    pub(crate) fn after_gas_drag(&mut self, rhs: &[ConsVar]) {
-        for (drag, r) in self.gas_drag.iter_mut().flatten().zip(rhs) {
-            *drag = [drag[0] - r.rho_u, drag[1] - r.rho_v, drag[2] - r.rho_w];
+    /// After the drag: what is left of the balance is the drag, at the velocity where it was evaluated.
+    pub(crate) fn after_gas_drag(&mut self, state: &CfdState, dt: f64, integration: DragIntegration) {
+        let Some(drag) = &mut self.gas_drag else {
+            return;
+        };
+        drag.rate.resize(state.rhs.len(), [0.0; 3]);
+        for (c, (u, r)) in state.u.iter().zip(&state.rhs).enumerate() {
+            let force = &mut drag.at_rest[c];
+            *force = [force[0] - r.rho_u, force[1] - r.rho_v, force[2] - r.rho_w];
+            let velocity = if dt > 0.0 && integration != DragIntegration::Explicit {
+                safe_predictor_mass_and_vel(u, r, dt).1
+            } else {
+                [u.rho_u / u.rho, u.rho_v / u.rho, u.rho_w / u.rho]
+            };
+            let rate = if self.gamma_cell_valid {
+                [self.gamma_cell[c], self.gamma_cell_y[c], self.gamma_cell_z[c]]
+            } else {
+                self.coupled_rate.as_ref().map_or([0.0; 3], |rate| rate[c])
+            };
+            drag.rate[c] = rate;
+            for axis in 0..3 {
+                force[axis] -= rate[axis] * velocity[axis];
+            }
         }
+    }
+
+    /// Drag coefficient of point `p` \[kg/s\] along x, y, z from the coupled multi-cell solve.
+    pub(crate) fn coupled_point_rate(&self, p: usize) -> Vec3 {
+        let rate = [self.pt_beta_sec_x[p], self.pt_beta_sec_y[p], self.pt_beta_sec_z[p]];
+        if self.pt_rotated[p] == 0 {
+            return rate;
+        }
+        [
+            [self.pt_r00[p], self.pt_r01[p], self.pt_r02[p]],
+            [self.pt_r10[p], self.pt_r11[p], self.pt_r12[p]],
+            [self.pt_r20[p], self.pt_r21[p], self.pt_r22[p]],
+        ]
+        .map(|r| (0..3).map(|d| r[d] * r[d] * rate[d]).sum())
     }
 
     /// Ensure all SoA cell columns have length `n_cells` and are zeroed without
@@ -5487,6 +5549,19 @@ fn assemble_coupled_point_implicit_drag(
             totals.cfd_drag_sink[2] -= w * fz;
         }
     }
+    if let Some(mut cell_rate) = scratch.coupled_rate.take() {
+        for p in 0..n_pts {
+            let rate = scratch.coupled_point_rate(p);
+            for s in scratch.stencil_offsets[p]..scratch.stencil_offsets[p + 1] {
+                let c = scratch.stencil_cells[s];
+                let share = coupled_rate_share(scratch.stencil_weights[s]) / mesh.cell_volume(c);
+                for axis in 0..3 {
+                    cell_rate[c][axis] += share * rate[axis];
+                }
+            }
+        }
+        scratch.coupled_rate = Some(cell_rate);
+    }
     for &c in &scratch.active_cells {
         state.rhs[c].rho_u -= scratch.drag_rhs_u[c];
         state.rhs[c].rho_v -= scratch.drag_rhs_v[c];
@@ -5550,7 +5625,7 @@ pub fn darcy_forchheimer_source_system(
         &mut forces.scratch,
         &mut stage_forces,
     );
-    forces.scratch.after_gas_drag(&state.rhs);
+    forces.scratch.after_gas_drag(&state, solver.dt, drag_cfg.integration);
 
     let (w_stage, reset) = drag_cfg.stage_weights.weight_and_reset(solver.rk_stage);
     if reset || forces.step_forces.len() != stage_forces.len() {

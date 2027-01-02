@@ -84,6 +84,8 @@ python3 examples/bench_f2_mpi_coupling/sweep.py --from-csv examples/bench_f2_mpi
 
 ## Honest read
 
+**Range.** Plain faces hold the drag of a porous cell only while `S = ε h μ / (2 K ρ c)`, the pressure held in the cell over that of a sound wave with the gas velocity, is well below one. Here `S` is about 0.03, so the agreement does not carry over to thin gas, tight bodies or coarse cells. See `drag_loss_number` and `with_drag_balanced_faces` in `peri_cfd`.
+
 Verifies exact multi-rank decomposition invariance, interphase force symmetry,
 and `O(N_global / P + N_halo)` bounding-box-filtered neighborhood halo routing
 on uniform Cartesian meshes under SPMD `grass_multi` coupling with OpenMPI

@@ -728,7 +728,7 @@ mod mpi_routing {
         PorosityConfig, PorosityField,
     };
     use crate::drag::{
-        anisotropic_beta_sec, anisotropic_forchheimer_b, eval_cell_drag_mu,
+        anisotropic_beta_sec, anisotropic_forchheimer_b, coupled_rate_share, eval_cell_drag_mu,
         point_implicit_darcy_forchheimer_at_pressure, safe_predictor_mass_and_vel, solve_spd_3x3,
         sym3_matvec, AnisotropicPermeability, DragConfig, DragExchangeTotals, DragIntegration,
         DragScratchBuffers, DragViscosity, InterphaseForceField, KlinkenbergSlip, PermeabilityLaw,
@@ -4337,6 +4337,23 @@ mod mpi_routing {
             pi.drag_rhs_e[c] = 0.0;
             pi.cell_touched[c] = 0;
         }
+        if let Some(mut cell_rate) = pi.coupled_rate.take() {
+            bufs.owned_closure_flat.resize(n_owned * 3, 0.0);
+            for (k, to) in bufs.owned_closure_flat.chunks_exact_mut(3).enumerate().take(n_owned) {
+                to.copy_from_slice(&pi.coupled_point_rate(k));
+            }
+            bufs.forward_exchange_closure_internal(comm, 3);
+            for (idx, rate) in bufs.routed_closure_flat.chunks_exact(3).enumerate().take(n_routed) {
+                for s in pi.stencil_offsets[idx]..pi.stencil_offsets[idx + 1] {
+                    let c = pi.stencil_cells[s];
+                    let share = coupled_rate_share(pi.stencil_weights[s]) / mesh.cell_volume(c);
+                    for axis in 0..3 {
+                        cell_rate[c][axis] += share * rate[axis];
+                    }
+                }
+            }
+            pi.coupled_rate = Some(cell_rate);
+        }
         bufs.pi_scratch = pi;
 
         let (cfd_drag_sink, pd_drag_force, pd_pgrad_force) = if multi_rank {
@@ -4504,6 +4521,7 @@ mod mpi_routing {
         let phi_threshold = mpi_bufs.drag_phi_threshold;
         let visc_law = mpi_bufs.drag_viscosity_law;
         forces.scratch.before_gas_drag(&state.rhs);
+        mpi_bufs.pi_scratch.coupled_rate = forces.scratch.coupled_rate.take();
         let totals = assemble_darcy_forchheimer_exchange_mpi_sharpened_with_viscosity(
             &mesh,
             &global,
@@ -4520,7 +4538,7 @@ mod mpi_routing {
             &mut mpi_bufs,
             &mut stage_forces,
         );
-        forces.scratch.after_gas_drag(&state.rhs);
+        forces.scratch.coupled_rate = mpi_bufs.pi_scratch.coupled_rate.take();
 
         let (w_stage, reset) = drag_cfg.stage_weights.weight_and_reset(solver.rk_stage);
         if reset || forces.step_forces.len() != stage_forces.len() {
@@ -4552,6 +4570,7 @@ mod mpi_routing {
         } else {
             forces.scratch.gamma_cell_valid = false;
         }
+        forces.scratch.after_gas_drag(&state, solver.dt, drag_cfg.integration);
 
         forces.total_cfd_drag_sink = totals.cfd_drag_sink;
         forces.total_pd_drag_force = totals.pd_drag_force;
