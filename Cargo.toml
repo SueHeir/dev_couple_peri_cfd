@@ -45,14 +45,14 @@ cfd_state    = { package = "field_efvm_state", git = "https://github.com/SueHeir
 cfd_ibm      = { package = "field_efvm_ibm", git = "https://github.com/SueHeir/dev_field_efvm.git", branch = "main" }
 cfd_diag     = { package = "field_efvm_diag", git = "https://github.com/SueHeir/dev_field_efvm.git", branch = "main" }
 # Shared substrates + framework (single source, matching dev_soil_peri & dev_field_efvm).
-soil_core       = { git = "https://github.com/SueHeir/soil.git", rev = "b07b3dd4b9bdb8c1394e6f1e5048654dcce4f197", default-features = false, features = ["precision-double"] }
-soil_verlet     = { git = "https://github.com/SueHeir/soil.git", rev = "b07b3dd4b9bdb8c1394e6f1e5048654dcce4f197", default-features = false, features = ["precision-double"] }
-field_core      = { git = "https://github.com/SueHeir/field.git", rev = "67b8701707512c13a473ba93da6be22fee02d2bb" }
-grass_app       = { git = "https://github.com/SueHeir/grass.git", rev = "3e00781a357a0793c17dcadc61d418b4c849785e" }
-grass_io        = { git = "https://github.com/SueHeir/grass.git", rev = "3e00781a357a0793c17dcadc61d418b4c849785e" }
-grass_multi     = { git = "https://github.com/SueHeir/grass.git", rev = "3e00781a357a0793c17dcadc61d418b4c849785e" }
-grass_mpi       = { git = "https://github.com/SueHeir/grass.git", rev = "3e00781a357a0793c17dcadc61d418b4c849785e" }
-grass_scheduler = { git = "https://github.com/SueHeir/grass.git", rev = "3e00781a357a0793c17dcadc61d418b4c849785e" }
+soil_core       = { git = "https://github.com/SueHeir/soil.git", rev = "7ce42c564eeb315ddb4abd98dc9768b2e7d30c20", default-features = false, features = ["precision-double"] }
+soil_verlet     = { git = "https://github.com/SueHeir/soil.git", rev = "7ce42c564eeb315ddb4abd98dc9768b2e7d30c20", default-features = false, features = ["precision-double"] }
+field_core      = { git = "https://github.com/SueHeir/field.git", rev = "0a4681a8d751316e66a6da1260246f599b74ac95" }
+grass_app       = { git = "https://github.com/SueHeir/grass.git", rev = "ecd8dac41dda228f98b0930ad24347c30cf6a7d5" }
+grass_io        = { git = "https://github.com/SueHeir/grass.git", rev = "ecd8dac41dda228f98b0930ad24347c30cf6a7d5" }
+grass_multi     = { git = "https://github.com/SueHeir/grass.git", rev = "ecd8dac41dda228f98b0930ad24347c30cf6a7d5" }
+grass_mpi       = { git = "https://github.com/SueHeir/grass.git", rev = "ecd8dac41dda228f98b0930ad24347c30cf6a7d5" }
+grass_scheduler = { git = "https://github.com/SueHeir/grass.git", rev = "ecd8dac41dda228f98b0930ad24347c30cf6a7d5" }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
 
