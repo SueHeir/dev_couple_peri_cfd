@@ -3,6 +3,8 @@
 //! porous Euler, viscous, axisymmetric, LTNE, boundary-condition, and
 //! quasi-steady operators.
 
+mod common;
+
 use std::sync::Arc;
 
 use cfd_boundary::{BoundaryRegistry, Periodic, SlipWall};
@@ -15,6 +17,7 @@ use cfd_solver::{
     ThermallyPerfectGasPlugin,
 };
 use cfd_state::{CfdState, ConsVar, PrimVar};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, MeshScheduleSet, StructuredMesh,
     UniformMesh, UniformMeshConfig,
@@ -59,6 +62,7 @@ fn all_periodic_bcs() -> BoundaryRegistry {
 ///    spatially varying smooth and discontinuous porosity fields.
 #[test]
 fn freestream_preservation_thermally_perfect_and_equilibrium_air() {
+    let _mpi = mpi_test_guard();
     let run_case = |use_eq_air: bool, use_muscl: bool, discontinuous_eps: bool| {
         let eos_arc: Arc<dyn Eos> = if use_eq_air {
             Arc::new(EquilibriumAir::air())
@@ -201,6 +205,7 @@ fn freestream_preservation_thermally_perfect_and_equilibrium_air() {
 ///    both `ThermallyPerfectGasPlugin::air()` and `EquilibriumAirPlugin::air()`.
 #[test]
 fn axisym_porous_freestream_preservation_real_gas() {
+    let _mpi = mpi_test_guard();
     for &use_eq_air in &[false, true] {
         let eos_arc: Arc<dyn Eos> = if use_eq_air {
             Arc::new(EquilibriumAir::air())
@@ -296,6 +301,7 @@ fn axisym_porous_freestream_preservation_real_gas() {
 ///    `EquilibriumAir`) and reuses `ViscousPorousSoaBuffers` allocation-free.
 #[test]
 fn porous_viscous_conduction_matches_real_gas_cp_and_unscales_intrinsic_density() {
+    let _mpi = mpi_test_guard();
     let mesh = UniformMesh::from_config(&UniformMeshConfig {
         nx: 8,
         ny: 2,
@@ -412,6 +418,7 @@ fn porous_viscous_conduction_matches_real_gas_cp_and_unscales_intrinsic_density(
 ///    `EquilibriumAir` from 300 K to 7000 K.
 #[test]
 fn weiss_smith_and_point_implicit_ltne_exact_identities_real_gas() {
+    let _mpi = mpi_test_guard();
     let ideal = IdealGas::air();
     let tp = ThermallyPerfectGas::air();
     let eq = EquilibriumAir::air();
@@ -500,6 +507,7 @@ fn weiss_smith_and_point_implicit_ltne_exact_identities_real_gas() {
 ///    `ε ρ [e(T_{g,0}) - e(T_eq)] = (1 - ε) ρ_s c_s (T_eq - T_{s,0})`.
 #[test]
 fn high_enthalpy_ltne_equilibration_thermally_perfect_and_equilibrium_air() {
+    let _mpi = mpi_test_guard();
     for &use_eq_air in &[false, true] {
         let eos_arc: Arc<dyn Eos> = if use_eq_air {
             Arc::new(EquilibriumAir::air())
@@ -694,6 +702,7 @@ fn high_enthalpy_ltne_equilibration_thermally_perfect_and_equilibrium_air() {
 ///    `ThermallyPerfectGasPlugin::air()` and `EquilibriumAirPlugin::air()`.
 #[test]
 fn high_enthalpy_quasi_steady_porous_throughflow_real_gas() {
+    let _mpi = mpi_test_guard();
     for &use_eq_air in &[false, true] {
         let eos_arc: Arc<dyn Eos> = if use_eq_air {
             Arc::new(EquilibriumAir::air())

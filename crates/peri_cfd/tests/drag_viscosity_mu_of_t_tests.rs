@@ -1,6 +1,8 @@
 //! Analytical 1-D Darcy pressure-drop tests for constant and temperature-dependent
 //! `μ(T_gas)` via [`cfd_eos::Viscosity`] and [`DragViscosity`].
 
+mod common;
+
 use std::sync::Arc;
 
 use cfd_boundary::{
@@ -13,6 +15,7 @@ use cfd_solver::{
     ThermallyPerfectGasPlugin,
 };
 use cfd_state::{CfdState, ConsVar, PrimVar};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, MeshScheduleSet, StructuredMesh,
     UniformMesh, UniformMeshConfig, Vec3,
@@ -54,6 +57,7 @@ fn empty_cfd_state(n: usize) -> CfdState {
 
 #[test]
 fn drag_config_and_drag_viscosity_unit_contract() {
+    let _mpi = mpi_test_guard();
     let cfg = DragConfig::default();
     assert_eq!(cfg.mu_at(None, 300.0), 1.85e-5);
     assert_eq!(cfg.mu_at(None, 2000.0), 1.85e-5);
@@ -78,6 +82,7 @@ fn drag_config_and_drag_viscosity_unit_contract() {
 
 #[test]
 fn darcy_1d_nonisothermal_local_force_and_integral_dp_exact() {
+    let _mpi = mpi_test_guard();
     let nx = 40usize;
     let length = 0.04;
     let dx = length / nx as f64;
@@ -375,6 +380,7 @@ fn run_1d_steady_darcy_slab(
 
 #[test]
 fn darcy_1d_steady_slab_constant_vs_sutherland_hot_char_ideal_and_real_gas() {
+    let _mpi = mpi_test_guard();
     let t_hot = 2000.0;
     let mu_const = 1.85e-5;
 
@@ -412,6 +418,7 @@ fn darcy_1d_steady_slab_constant_vs_sutherland_hot_char_ideal_and_real_gas() {
 
 #[test]
 fn res_viscosity_does_not_override_constant_drag_config() {
+    let _mpi = mpi_test_guard();
     let nx = 8usize;
     let dx = 1.0e-3;
     let eps = 0.85;
@@ -516,6 +523,7 @@ fn res_viscosity_does_not_override_constant_drag_config() {
 
 #[test]
 fn point_implicit_drag_precond_honors_drag_viscosity() {
+    let _mpi = mpi_test_guard();
     let dx = 1.0e-3;
     let eps = 0.85;
     let k_perm = 1.0e-10;

@@ -4,6 +4,8 @@
 //! mass fractions are linear in y. Along y 2 and 4 ranks cut the mesh:
 //! `mpirun -np 4 cargo test -p peri_cfd --features mpi-routing --test species_time_step_tests`
 
+mod common;
+
 use cfd_boundary::{BoundaryRegistry, PressureOutlet, SlipWall, SupersonicInflow};
 use cfd_eos::{Eos, IdealGas, Viscosity};
 use cfd_riemann::Hllc;
@@ -12,6 +14,7 @@ use cfd_solver::{
     SolverState,
 };
 use cfd_state::PrimVar;
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, CommPlugin, FieldRegistry, FieldRegistryPlugin, FvMesh, StructuredMesh,
     UniformMesh, UniformMeshConfig, UniformMeshPlugin,
@@ -194,6 +197,7 @@ fn the_report_tells_steady_gas_from_moving_species() {
 #[test]
 #[ignore = "started by runs_say_what_is_wrong"]
 fn warning_runs() {
+    let _mpi = mpi_test_guard();
     match std::env::var("SPECIES_STEP_RUN").as_deref() {
         Ok("moving species") => {
             let mut app = app(Steps::Plain, 1e-2, true);
@@ -214,6 +218,7 @@ fn warning_runs() {
 #[cfg(not(feature = "mpi-routing"))]
 #[test]
 fn runs_say_what_is_wrong() {
+    let _mpi = mpi_test_guard();
     for (run, text) in [
         ("moving species", "the gas is steady, but the species are not"),
         ("no limit", "is too long for the species"),
@@ -231,6 +236,7 @@ fn runs_say_what_is_wrong() {
 
 #[test]
 fn species_time_steps() {
+    let _mpi = mpi_test_guard();
     let comm = CommHandle::new();
     let launched = std::env::var("OMPI_COMM_WORLD_SIZE").map_or(1, |n| n.parse().unwrap());
     assert_eq!(comm.size(), launched, "the communicator does not hold every launched process");

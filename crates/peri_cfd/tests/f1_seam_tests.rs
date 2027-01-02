@@ -1,3 +1,5 @@
+mod common;
+
 use std::f64::consts::PI;
 
 use cfd_boundary::{BoundaryRegistry, Periodic, SlipWall, StructuredBoundaryPlugin};
@@ -7,6 +9,7 @@ use cfd_solver::{
     CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin,
 };
 use cfd_state::{CfdState, PrimVar};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, StructuredMesh, UniformMesh,
     UniformMeshConfig, Vec3,
@@ -75,6 +78,7 @@ fn make_block_points(
 
 #[test]
 fn volume_conservation_static_and_deforming() {
+    let _mpi = mpi_test_guard();
     let cfg_mesh = make_mesh_cfg(16, 12, 8, [1.0, 0.75, 0.5]);
     let mesh = UniformMesh::from_config(&cfg_mesh);
     let base_pts = make_block_points([0.1, 0.1, 0.05], [0.85, 0.65, 0.45], [10, 8, 6], 0.14);
@@ -118,6 +122,7 @@ fn volume_conservation_static_and_deforming() {
 
 #[test]
 fn volume_conservation_decomposed_ranks_matches_serial() {
+    let _mpi = mpi_test_guard();
     let cfg_mesh = make_mesh_cfg(16, 12, 8, [1.0, 0.75, 0.5]);
     let global = GlobalUniformGrid::from_mesh_config(&cfg_mesh);
     let serial_mesh = UniformMesh::from_config(&cfg_mesh);
@@ -187,6 +192,7 @@ fn volume_conservation_decomposed_ranks_matches_serial() {
 
 #[test]
 fn adjoint_interpolation_exact_constants_linear_and_duality() {
+    let _mpi = mpi_test_guard();
     let cfg_mesh = make_mesh_cfg(16, 12, 8, [1.0, 0.75, 0.5]);
     let mesh = UniformMesh::from_config(&cfg_mesh);
     let eos = IdealGas::air();
@@ -262,6 +268,7 @@ fn adjoint_interpolation_exact_constants_linear_and_duality() {
 
 #[test]
 fn grass_multi_host_roundtrip_and_moving_solid() {
+    let _mpi = mpi_test_guard();
     let cfg_mesh = make_mesh_cfg(10, 6, 4, [1.0, 0.6, 0.4]);
     let pts = make_block_points([0.15, 0.15, 0.1], [0.55, 0.45, 0.3], [5, 3, 2], 0.14);
     let total_v_pts: f64 = pts.iter().map(|p| p.volume).sum();
@@ -340,6 +347,7 @@ fn grass_multi_host_roundtrip_and_moving_solid() {
 
 #[test]
 fn freestream_preservation_and_negative_control() {
+    let _mpi = mpi_test_guard();
     fn run_case(u_inf: f64, enable_nozzle: bool, muscl: bool) -> (f64, f64, f64) {
         let cfg_mesh = make_mesh_cfg(24, 24, 1, [1.0, 1.0, 0.1]);
         let rho0 = 1.2;
@@ -565,6 +573,7 @@ fn build_minimal_cfd_subapp_with_setup_counter() -> App {
 
 #[test]
 fn couple_peri_cfd_prepares_plugin_backed_subapps_exactly_once() {
+    let _mpi = mpi_test_guard();
     let peri = build_plugin_soil_subapp_4x4();
     let cfd = build_minimal_cfd_subapp_with_setup_counter();
     let mut parent = couple_peri_cfd(peri, cfd, PorosityConfig::default());
@@ -609,6 +618,7 @@ fn couple_peri_cfd_prepares_plugin_backed_subapps_exactly_once() {
 
 #[test]
 fn couple_peri_cfd_momentum_prepares_plugin_backed_subapps_exactly_once() {
+    let _mpi = mpi_test_guard();
     let peri = build_plugin_soil_subapp_4x4();
     let cfd = build_minimal_cfd_subapp_with_setup_counter();
     let mut parent = couple_peri_cfd_momentum(

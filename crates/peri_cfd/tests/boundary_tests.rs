@@ -4,6 +4,8 @@
 //! `VolumeAveragedBoundaryPlugin` for spatially/temporally varying `ε(x, t)`
 //! throughflow drivers (Rungs F4–F6).
 
+mod common;
+
 use cfd_boundary::{
     BoundaryCondition, BoundaryRegistry, NoSlipWall, Periodic, PressureOutlet, SlipWall,
     StructuredBoundaryPlugin, SupersonicInflow, SupersonicOutflow,
@@ -12,6 +14,7 @@ use cfd_eos::{Eos, IdealGas};
 use cfd_riemann::{Hllc, HllcTextbook};
 use cfd_solver::{CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin};
 use cfd_state::{CfdState, ConsVar, PrimVar};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, StructuredMesh, UniformMesh,
     UniformMeshConfig, Vec3,
@@ -35,6 +38,7 @@ fn cons_max_rel_diff(a: ConsVar, b: ConsVar) -> f64 {
 
 #[test]
 fn volume_averaged_bc_wraps_stock_and_porous_bcs() {
+    let _mpi = mpi_test_guard();
     let eos = IdealGas::air();
     let p_int = 105_000.0;
     let t_int = 320.0;
@@ -148,6 +152,7 @@ fn volume_averaged_bc_wraps_stock_and_porous_bcs() {
 
 #[test]
 fn volume_averaged_bc_custom_gas_constant() {
+    let _mpi = mpi_test_guard();
     let r_custom = 415.0;
     let eos = IdealGas {
         gamma: 1.35,
@@ -188,23 +193,27 @@ fn volume_averaged_bc_custom_gas_constant() {
 #[test]
 #[should_panic(expected = "VolumeAveragedBc requires 0 < eps <= 1")]
 fn volume_averaged_bc_rejects_zero_eps() {
+    let _mpi = mpi_test_guard();
     let _ = VolumeAveragedBc::new(0.0, SlipWall);
 }
 
 #[test]
 #[should_panic(expected = "VolumeAveragedBc requires 0 < eps <= 1")]
 fn volume_averaged_bc_rejects_eps_above_one() {
+    let _mpi = mpi_test_guard();
     let _ = VolumeAveragedBc::new(1.01, SlipWall);
 }
 
 #[test]
 #[should_panic(expected = "VolumeAveragedBc requires 0 < eps <= 1")]
 fn volume_averaged_bc_rejects_nan_eps() {
+    let _mpi = mpi_test_guard();
     let _ = VolumeAveragedBc::new(f64::NAN, SlipWall);
 }
 
 #[test]
 fn volume_averaged_boundary_plugin_preserves_freestream_across_spatially_varying_eps() {
+    let _mpi = mpi_test_guard();
     let eos = IdealGas::air();
     let p0 = 101_325.0;
     let t0 = 300.0;
@@ -296,6 +305,7 @@ fn volume_averaged_boundary_plugin_preserves_freestream_across_spatially_varying
 
 #[test]
 fn volume_averaged_boundary_plugin_tracks_time_varying_eps() {
+    let _mpi = mpi_test_guard();
     let eos = IdealGas::air();
     let p0 = 101_325.0;
     let p_out = 100_000.0;
@@ -409,6 +419,7 @@ fn volume_averaged_boundary_plugin_tracks_time_varying_eps() {
 
 #[test]
 fn volume_averaged_boundary_plugin_matches_porous_bcs_in_1d_throughflow() {
+    let _mpi = mpi_test_guard();
     let eps = 0.72;
     let p_init = 102_000.0;
     let p_out = 100_000.0;
@@ -525,6 +536,7 @@ fn volume_averaged_boundary_plugin_matches_porous_bcs_in_1d_throughflow() {
 
 #[test]
 fn volume_averaged_boundary_plugin_supersonic_throughflow() {
+    let _mpi = mpi_test_guard();
     let eos = IdealGas::air();
     let eps = 0.80;
     let p0 = 50_000.0;
@@ -618,6 +630,7 @@ fn isentropic_total_state(p: f64, t: f64, speed: f64, gamma: f64, r_gas: f64) ->
 
 #[test]
 fn characteristic_subsonic_inflow_preserves_uniform_total_pressure_all_sides() {
+    let _mpi = mpi_test_guard();
     let cases = [
         (1.4, R_GAS, 101_325.0, 300.0, 0.08, [0.0, 0.0]),
         (1.4, R_GAS, 125_000.0, 350.0, 0.35, [12.0, -7.5]),
@@ -683,6 +696,7 @@ fn characteristic_subsonic_inflow_preserves_uniform_total_pressure_all_sides() {
 /// behind the shock that lifts it to the pressure of the face.
 #[test]
 fn isentropic_inflow_meets_gas_of_another_temperature_in_a_contact() {
+    let _mpi = mpi_test_guard();
     let eos = IdealGas::air();
     let (p0, t0) = (1.0e5, 300.0);
     let inflow = CharacteristicSubsonicInflow::isentropic_air(p0, t0);
@@ -713,6 +727,7 @@ fn isentropic_inflow_meets_gas_of_another_temperature_in_a_contact() {
 /// is then the reservoir at rest. Gas that is not finite is not hidden that way.
 #[test]
 fn isentropic_inflow_stays_finite_far_above_the_total_pressure() {
+    let _mpi = mpi_test_guard();
     let eos = IdealGas::air();
     let (p0, t0) = (1.0e5, 300.0);
     let state = |p: f64, t: f64, u: f64| eos.prim_to_cons(&PrimVar::new(p / (R_GAS * t), u, 0.0, 0.0, p, t));
@@ -733,6 +748,7 @@ fn isentropic_inflow_stays_finite_far_above_the_total_pressure() {
 /// Cold and hot gas at rest in a duct stay there while the pressures are equal, also in pores.
 #[test]
 fn isentropic_inflow_does_not_blow_at_equal_pressure() {
+    let _mpi = mpi_test_guard();
     let eos = IdealGas::air();
     let (p, eps) = (1.0e5, 0.7);
     for t in [75.0, 150.0, 600.0] {
@@ -782,6 +798,7 @@ fn isentropic_inflow_does_not_blow_at_equal_pressure() {
 
 #[test]
 fn characteristic_inflow_and_outlet_preserve_uniform_flow_total_pressure_in_1d_euler() {
+    let _mpi = mpi_test_guard();
     let eos = IdealGas::air();
     let p_inf = 101_325.0;
     let t_inf = 300.0;
@@ -877,6 +894,7 @@ fn characteristic_inflow_and_outlet_preserve_uniform_flow_total_pressure_in_1d_e
 
 #[test]
 fn characteristic_pressure_outlet_absorbs_outgoing_acoustic_pulse() {
+    let _mpi = mpi_test_guard();
     let eos = IdealGas::air();
     let p_inf = 101_325.0;
     let t_inf = 300.0;
@@ -1003,6 +1021,7 @@ fn characteristic_pressure_outlet_absorbs_outgoing_acoustic_pulse() {
 
 #[test]
 fn characteristic_velocity_relaxed_and_outlet_steady_equivalence_and_orientation() {
+    let _mpi = mpi_test_guard();
     let eos = IdealGas::air();
     let p_out = 101_325.0;
     let t_in = 300.0;
@@ -1052,17 +1071,20 @@ fn characteristic_velocity_relaxed_and_outlet_steady_equivalence_and_orientation
 #[test]
 #[should_panic(expected = "CharacteristicPressureOutlet requires 0 <= alpha <= 1")]
 fn characteristic_pressure_outlet_rejects_invalid_alpha() {
+    let _mpi = mpi_test_guard();
     let _ = CharacteristicPressureOutlet::air(101_325.0, 1.5);
 }
 
 #[test]
 #[should_panic(expected = "CharacteristicSubsonicInflow requires finite p0 > 0")]
 fn characteristic_subsonic_inflow_rejects_nonpositive_p0() {
+    let _mpi = mpi_test_guard();
     let _ = CharacteristicSubsonicInflow::isentropic_air(0.0, 300.0);
 }
 
 #[test]
 fn characteristic_far_field_preserves_freestream_all_sides_and_regimes() {
+    let _mpi = mpi_test_guard();
     let sides = [
         (BoundarySide::XLo, 0usize, -1.0f64),
         (BoundarySide::XHi, 0, 1.0),
@@ -1132,6 +1154,7 @@ fn characteristic_far_field_preserves_freestream_all_sides_and_regimes() {
 
 #[test]
 fn characteristic_far_field_branches_and_tangential_advection() {
+    let _mpi = mpi_test_guard();
     let gamma = 1.4;
     let r_gas = R_GAS;
     let eos = IdealGas { gamma, r_gas };
@@ -1284,6 +1307,7 @@ fn characteristic_far_field_branches_and_tangential_advection() {
 
 #[test]
 fn characteristic_far_field_transverse_2d_euler_freestream_and_acoustic_transmission() {
+    let _mpi = mpi_test_guard();
     let eos = IdealGas::air();
     let p_inf = 101_325.0;
     let t_inf = 300.0;
@@ -1464,11 +1488,13 @@ fn characteristic_far_field_transverse_2d_euler_freestream_and_acoustic_transmis
 #[test]
 #[should_panic(expected = "CharacteristicFarField requires finite p_inf > 0")]
 fn characteristic_far_field_rejects_nonpositive_p_inf() {
+    let _mpi = mpi_test_guard();
     let _ = CharacteristicFarField::air(0.0, 300.0, [50.0, 0.0, 0.0]);
 }
 
 #[test]
 #[should_panic(expected = "CharacteristicFarField requires finite gamma > 1")]
 fn characteristic_far_field_rejects_invalid_gamma() {
+    let _mpi = mpi_test_guard();
     let _ = CharacteristicFarField::from_p_t(101_325.0, 300.0, [50.0, 0.0, 0.0], 1.0, R_GAS);
 }

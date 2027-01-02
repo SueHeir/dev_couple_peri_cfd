@@ -14,6 +14,8 @@
 //!    `PointImplicitLtnePlugin` + `PointImplicitDragPrecondPlugin` +
 //!    `DragIntegration::Explicit` over a multi-cell Quadratic B-spline stencil.
 
+mod common;
+
 use cfd_boundary::{BoundaryRegistry, SlipWall, StructuredBoundaryPlugin};
 use cfd_eos::{Eos, IdealGas};
 use cfd_riemann::Hllc;
@@ -21,6 +23,7 @@ use cfd_solver::{
     CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin, SolverState,
 };
 use cfd_state::{CfdState, ConsVar, PrimVar};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, MeshScheduleSet, StructuredMesh,
     UniformMesh, UniformMeshConfig,
@@ -53,6 +56,7 @@ fn cons_max_rel_err(a: ConsVar, b: ConsVar) -> f64 {
 
 #[test]
 fn apply_point_implicit_drag_precond_exact_algebraic_properties() {
+    let _mpi = mpi_test_guard();
     let eos = IdealGas::air();
     let eps = 0.85;
     let states = [
@@ -143,6 +147,7 @@ fn apply_point_implicit_drag_precond_exact_algebraic_properties() {
 
 #[test]
 fn point_implicit_drag_precond_unconditional_l_stability_and_lts() {
+    let _mpi = mpi_test_guard();
     let eos = IdealGas::air();
     let eps = 0.85;
     let p0 = 101_325.0;
@@ -338,6 +343,7 @@ fn point_implicit_drag_precond_unconditional_l_stability_and_lts() {
 
 #[test]
 fn point_implicit_drag_pre_update_operates_standalone_without_qs_buffers() {
+    let _mpi = mpi_test_guard();
     let eos = IdealGas::air();
     let eps = 0.85;
     let p0 = 101_325.0;
@@ -590,6 +596,7 @@ fn sample_channel_profile(app: &App) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
 
 #[test]
 fn steady_porous_flow_with_weiss_smith_ltne_and_drag_precond_is_dt_pseudo_independent() {
+    let _mpi = mpi_test_guard();
     let ws = LowMachPrecond::WeissSmith(WeissSmithPrecondConfig {
         cfl_pseudo: None,
         local_time_stepping: true,
@@ -657,6 +664,7 @@ fn steady_porous_flow_with_weiss_smith_ltne_and_drag_precond_is_dt_pseudo_indepe
 
 #[test]
 fn dual_time_porous_flow_with_weiss_smith_ltne_and_drag_precond_is_dt_pseudo_independent() {
+    let _mpi = mpi_test_guard();
     let ws = LowMachPrecond::WeissSmith(WeissSmithPrecondConfig {
         cfl_pseudo: None,
         local_time_stepping: true,

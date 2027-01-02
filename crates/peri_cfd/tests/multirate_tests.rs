@@ -19,6 +19,8 @@
 //!    convergence without advancing the solid, clean restoration of driver/clock
 //!    state, exact state seeding, and length-mismatch rejection.
 
+mod common;
+
 use cfd_boundary::{BoundaryRegistry, Periodic, StructuredBoundaryPlugin};
 use cfd_eos::{Eos, IdealGas};
 use cfd_riemann::Hllc;
@@ -26,6 +28,7 @@ use cfd_solver::{
     CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin, SolverState,
 };
 use cfd_state::{CfdState, ConsVar, PrimVar};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, StructuredMesh, UniformMesh,
     UniformMeshConfig, Vec3,
@@ -41,6 +44,7 @@ use soil_core::{AtomDataRegistry, BoundaryType, Domain};
 
 #[test]
 fn adaptive_controller_shrinks_grows_and_clamps() {
+    let _mpi = mpi_test_guard();
     let cfg = AdaptiveExchangeConfig {
         dt_exch_init: 0.2,
         dt_exch_min: 0.02,
@@ -95,6 +99,7 @@ fn adaptive_controller_shrinks_grows_and_clamps() {
 
 #[test]
 fn solid_snapshot_measures_temp_phi_and_mdot_changes() {
+    let _mpi = mpi_test_guard();
     let mut snap = MultirateSolidSnapshot::default();
     let t0 = [300.0, 310.0, 320.0];
     let phi0 = [0.14, 0.14, 0.14];
@@ -117,6 +122,7 @@ fn solid_snapshot_measures_temp_phi_and_mdot_changes() {
 
 #[test]
 fn conservation_tracker_closes_exact_synthetic_budget() {
+    let _mpi = mpi_test_guard();
     let cv0 = OpenChannelCvFluxes {
         mass_cv: 0.10,
         energy_cv: 2.5e4,
@@ -158,6 +164,7 @@ fn conservation_tracker_closes_exact_synthetic_budget() {
 
 #[test]
 fn multirate_coupled_slab_exchanges_fraction_drag_heat_and_mass_sources() {
+    let _mpi = mpi_test_guard();
     // End-to-end integration test: porous slab in hot compressible flow with
     // characteristic BCs, Darcy-Forchheimer drag, LTNE heat transfer (with
     // PointImplicitLtnePlugin), solid conduction, and non-zero point mass &
@@ -576,6 +583,7 @@ fn build_releasing_slab(
 /// The driver deposits the released gas anew in every step; its composition holds all the same.
 #[test]
 fn released_gas_keeps_its_composition_in_the_driver() {
+    let _mpi = mpi_test_guard();
     let (nx, rate) = (24, 2.0e-2);
     let relax = QuasiSteadyConfig {
         mode: PorousFlowAdvanceMode::QuasiSteady,
@@ -610,6 +618,7 @@ fn released_gas_keeps_its_composition_in_the_driver() {
 
 #[test]
 fn relax_initial_gas_equilibrium_converges_without_advancing_solid_and_seeds_cleanly() {
+    let _mpi = mpi_test_guard();
     let nx = 24usize;
     let slab_i0 = 6usize;
     let slab_i1 = 18usize;
@@ -723,6 +732,7 @@ fn relax_initial_gas_equilibrium_converges_without_advancing_solid_and_seeds_cle
 #[test]
 #[should_panic(expected = "seed_cfd_state: length mismatch")]
 fn seed_cfd_state_panics_on_length_mismatch() {
+    let _mpi = mpi_test_guard();
     let qs_cfg = QuasiSteadyConfig::default();
     let parent = build_test_coupled_slab(16, 4, 12, qs_cfg);
     let wrong = vec![ConsVar::new(0.0, 0.0, 0.0, 0.0, 0.0); 3];
@@ -731,6 +741,7 @@ fn seed_cfd_state_panics_on_length_mismatch() {
 
 #[test]
 fn porosity_rate_tracker_locks_macro_deps_dt_across_pseudo_substeps() {
+    let _mpi = mpi_test_guard();
     let mut tr = PorosityRateTracker::default();
     let mut por = PorosityField::default();
     por.reset_pure_gas(4);
@@ -1010,6 +1021,7 @@ fn run_deforming_thermo_mechanical_case(
 
 #[test]
 fn thermo_mechanical_2d_deforming_multirate_live_deps_dt() {
+    let _mpi = mpi_test_guard();
     let (peak_deps_dt, peak_w_comp, max_ux, mean_dts, mass_err, solid_e_err, coupled_e_err) =
         run_deforming_thermo_mechanical_case(16, 6, 1, 0.20, 0.04);
     assert!(
@@ -1044,6 +1056,7 @@ fn thermo_mechanical_2d_deforming_multirate_live_deps_dt() {
 
 #[test]
 fn thermo_mechanical_3d_deforming_multirate_live_deps_dt() {
+    let _mpi = mpi_test_guard();
     let (peak_deps_dt, peak_w_comp, max_ux, mean_dts, mass_err, solid_e_err, coupled_e_err) =
         run_deforming_thermo_mechanical_case(16, 6, 6, 0.16, 0.04);
     assert!(

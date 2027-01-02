@@ -14,6 +14,8 @@
 //! 4. `RampedRedepositPlugin` resource registration, volume/thermal
 //!    interpolation, and graceful single-step fallback when point count changes.
 
+mod common;
+
 use std::f64::consts::TAU;
 
 use cfd_boundary::{BoundaryRegistry, Periodic, SlipWall, SupersonicInflow, SupersonicOutflow};
@@ -23,6 +25,7 @@ use cfd_solver::{
     CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin,
 };
 use cfd_state::{CfdState, ConsVar, PrimVar};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, CommPlugin, FieldRegistry, FieldRegistryPlugin, FvMesh, HaloPeriodicity,
     StructuredMesh, UniformMesh, UniformMeshConfig, UniformMeshPlugin,
@@ -151,6 +154,7 @@ fn max_cons_rel_err(a: ConsVar, b: ConsVar) -> f64 {
 
 #[test]
 fn intrinsic_state_preserved_single_and_multi_substep() {
+    let _mpi = mpi_test_guard();
     let gas = IdealGas::air();
     let mesh_cfg = UniformMeshConfig {
         nx: 20,
@@ -240,6 +244,7 @@ fn intrinsic_state_preserved_single_and_multi_substep() {
 
 #[test]
 fn uniform_state_mass_and_energy_conservation_static_and_ramped() {
+    let _mpi = mpi_test_guard();
     let gas = IdealGas::air();
     let mesh_cfg = UniformMeshConfig {
         nx: 24,
@@ -349,6 +354,7 @@ fn uniform_state_mass_and_energy_conservation_static_and_ramped() {
 
 #[test]
 fn nonuniform_state_exact_geometric_mass_energy_budget() {
+    let _mpi = mpi_test_guard();
     let gas = IdealGas::air();
     let mesh_cfg = UniformMeshConfig {
         nx: 16,
@@ -424,6 +430,7 @@ fn nonuniform_state_exact_geometric_mass_energy_budget() {
 
 #[test]
 fn positivity_under_large_displacement_high_speed_flow() {
+    let _mpi = mpi_test_guard();
     let gas = IdealGas::air();
     let p_inf = 5_000.0;
     let t_inf = 250.0;
@@ -576,6 +583,7 @@ fn positivity_under_large_displacement_high_speed_flow() {
 
 #[test]
 fn plugin_config_thermal_volume_and_mismatch_fallback() {
+    let _mpi = mpi_test_guard();
     let gas = IdealGas::air();
     let mesh_cfg = UniformMeshConfig {
         nx: 12,
@@ -657,6 +665,7 @@ fn plugin_config_thermal_volume_and_mismatch_fallback() {
 
 #[test]
 fn rescale_helper_respects_eps_floor() {
+    let _mpi = mpi_test_guard();
     let mesh_cfg = UniformMeshConfig {
         nx: 4,
         ny: 2,

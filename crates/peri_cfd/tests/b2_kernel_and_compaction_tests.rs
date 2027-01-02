@@ -5,6 +5,8 @@
 //! 2. Compaction work term `-p ∂ε/∂t` in `euler_porous` for exact transient
 //!    adiabatic gas thermodynamics and transient porous Euler MMS convergence.
 
+mod common;
+
 use std::any::TypeId;
 use std::f64::consts::PI;
 
@@ -16,6 +18,7 @@ use cfd_solver::{
     SolverPlugin, TimeTargetPlugin,
 };
 use cfd_state::{CfdState, ConsVar, PrimVar};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, FieldData, FieldDefaultPlugins, FieldRegistry, FvMesh, StructuredMesh,
     UniformMesh, UniformMeshConfig, Vec3,
@@ -45,6 +48,7 @@ fn rank_pos(rank: i32, d: [i32; 3]) -> [i32; 3] {
 
 #[test]
 fn b2_axis_stencil_partition_of_unity_and_bounds() {
+    let _mpi = mpi_test_guard();
     let lo = -0.25;
     let hi = 1.75;
     let length = hi - lo;
@@ -90,6 +94,7 @@ fn b2_axis_stencil_partition_of_unity_and_bounds() {
 
 #[test]
 fn b2_axis_stencil_linear_reproduction_and_c1_continuity() {
+    let _mpi = mpi_test_guard();
     let lo = 0.0;
     let hi = 1.0;
     let n = 10usize;
@@ -148,6 +153,7 @@ fn b2_axis_stencil_linear_reproduction_and_c1_continuity() {
 
 #[test]
 fn b2_deposition_volume_conservation_and_rank_invariance() {
+    let _mpi = mpi_test_guard();
     let global_dims = [16usize, 16, 4];
     let hi = [1.0, 1.0, 0.25];
     let serial_cfg = make_mesh_cfg(global_dims[0], global_dims[1], global_dims[2], hi);
@@ -241,6 +247,7 @@ fn b2_deposition_volume_conservation_and_rank_invariance() {
 
 #[test]
 fn b2_adjointness_and_allocation_free_interp() {
+    let _mpi = mpi_test_guard();
     let n = 16usize;
     let cfg_mesh = make_mesh_cfg(n, n, 1, [1.0, 1.0, 0.1]);
     let mesh = UniformMesh::from_config(&cfg_mesh);
@@ -323,6 +330,7 @@ fn b2_adjointness_and_allocation_free_interp() {
 
 #[test]
 fn b2_eliminates_trilinear_beat_frequency_aliasing() {
+    let _mpi = mpi_test_guard();
     // 1-D periodic uniform solid with incommensurate particle count relative to
     // cell count (mimicking a uniformly compressed/deformed porous solid where
     // dx_p / dx is not an integer ratio).
@@ -451,6 +459,7 @@ fn run_adiabatic_compaction(
 
 #[test]
 fn compaction_work_adiabatic_compression_exact_isentropic() {
+    let _mpi = mpi_test_guard();
     let eps0 = 0.85;
     let eps1 = 0.45;
     let t_end = 1e-3;
@@ -493,6 +502,7 @@ fn compaction_work_adiabatic_compression_exact_isentropic() {
 
 #[test]
 fn compaction_work_rk3_temporal_convergence() {
+    let _mpi = mpi_test_guard();
     let eps0: f64 = 0.85;
     let eps1: f64 = 0.45;
     let t_end = 1e-3;
@@ -516,6 +526,7 @@ fn compaction_work_rk3_temporal_convergence() {
 
 #[test]
 fn compaction_work_transient_mms_order() {
+    let _mpi = mpi_test_guard();
     const K: f64 = 2.0 * PI;
     const OMEGA: f64 = 200.0;
     const EPS0: f64 = 0.85;
@@ -658,6 +669,7 @@ fn compaction_work_transient_mms_order() {
 
 #[test]
 fn porosity_update_deps_dt_and_freestream_invariance() {
+    let _mpi = mpi_test_guard();
     let mut por = PorosityField::default();
     por.reset_pure_gas(4);
     let prev = vec![0.85, 0.80, 0.75, 0.70];

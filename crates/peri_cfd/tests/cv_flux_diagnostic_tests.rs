@@ -1,6 +1,8 @@
 //! Unit and serial integration tests for the open-channel control-volume mass
 //! and energy flux conservation diagnostic in `peri_cfd::quasi_steady`.
 
+mod common;
+
 use cfd_boundary::{
     BoundaryRegistry, PressureOutlet, SlipWall, StructuredBoundaryPlugin, SubsonicInflow,
 };
@@ -10,6 +12,7 @@ use cfd_solver::{
     CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin,
 };
 use cfd_state::{CfdState, ConsVar, PrimVar};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, StructuredMesh, UniformMesh,
     UniformMeshConfig, Vec3,
@@ -20,6 +23,7 @@ use soil_core::ParticleSimScheduleSet;
 
 #[test]
 fn cv_spec_from_coords_maps_and_clamps_safely() {
+    let _mpi = mpi_test_guard();
     let grid = GlobalUniformGrid::uniform([40, 10, 6], [0.0, -1.0, 2.0], [0.20, 1.0, 5.0]);
 
     // Axis 0: dx = 0.005, x_up = 0.03 -> 6, x_dn = 0.17 -> 34.
@@ -48,6 +52,7 @@ fn cv_spec_from_coords_maps_and_clamps_safely() {
 
 #[test]
 fn cv_fluxes_exact_analytic_3d_all_axes_and_porosity() {
+    let _mpi = mpi_test_guard();
     let cfg = UniformMeshConfig {
         nx: 12,
         ny: 4,
@@ -182,6 +187,7 @@ fn cv_fluxes_exact_analytic_3d_all_axes_and_porosity() {
 
 #[test]
 fn cv_balance_tracker_exact_conservation_and_imbalance_detection() {
+    let _mpi = mpi_test_guard();
     let f0 = OpenChannelCvFluxes {
         mass_cv: 1.5,
         energy_cv: 2.0e5,
@@ -236,6 +242,7 @@ fn cv_balance_tracker_exact_conservation_and_imbalance_detection() {
 
 #[test]
 fn cv_fluxes_steady_porous_slab_mass_and_energy_conservation() {
+    let _mpi = mpi_test_guard();
     let nx = 40;
     let lx = 0.20;
     let ly = 0.02;
@@ -472,6 +479,7 @@ fn cv_fluxes_steady_porous_slab_mass_and_energy_conservation() {
 
 #[test]
 fn cv_fluxes_muscl_exact_discrete_rhs_telescoping_to_machine_precision() {
+    let _mpi = mpi_test_guard();
     // Prove the exact finite-volume discrete divergence identity:
     //   (F_dn - F_up) + sum_{c in [i_up, i_dn)} V_c * rhs_c = 0
     // to machine precision (~1e-13) under VolumeAveragedMusclPlugin + Hllc on
@@ -578,6 +586,7 @@ fn cv_fluxes_muscl_exact_discrete_rhs_telescoping_to_machine_precision() {
 
 #[test]
 fn cv_fluxes_muscl_riemann_exact_3d_all_axes_and_limiters() {
+    let _mpi = mpi_test_guard();
     let cfg = UniformMeshConfig {
         nx: 12,
         ny: 5,

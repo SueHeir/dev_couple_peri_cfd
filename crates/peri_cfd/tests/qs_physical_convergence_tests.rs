@@ -20,6 +20,8 @@
 //! 5. the soft headroom flag is set when a step uses more than half of
 //!    `max_substeps`.
 
+mod common;
+
 use cfd_boundary::{
     BoundaryRegistry, PressureOutlet, SlipWall, StructuredBoundaryPlugin, SubsonicInflow,
 };
@@ -27,6 +29,7 @@ use cfd_eos::{Eos, IdealGas};
 use cfd_riemann::Hllc;
 use cfd_solver::{CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin};
 use cfd_state::{CfdState, PrimVar};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, StructuredMesh, UniformMesh,
     UniformMeshConfig, Vec3,
@@ -34,13 +37,6 @@ use field_core::{
 use grass_app::prelude::*;
 use peri_cfd::prelude::*;
 use soil_core::ParticleSimScheduleSet;
-
-/// Serialise every test in this binary (MPI must not be entered from
-/// parallel libtest threads under `--features mpi-routing`).
-fn mpi_test_guard() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|p| p.into_inner())
-}
 
 const NX: usize = 40;
 const PHI: f64 = 0.14;

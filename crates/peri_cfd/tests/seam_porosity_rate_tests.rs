@@ -2,6 +2,8 @@
 //! `PorosityField::update_deps_dt` wiring via `PorosityRateTracker` in
 //! `peri_cfd::seam::deposit_points_system`.
 
+mod common;
+
 use std::any::TypeId;
 use std::f64::consts::PI;
 
@@ -12,6 +14,7 @@ use cfd_solver::{
     CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin,
 };
 use cfd_state::{CfdState, PrimVar};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, StructuredMesh, UniformMesh,
     UniformMeshConfig, Vec3,
@@ -40,6 +43,7 @@ fn make_mesh_cfg(nx: usize, ny: usize, nz: usize, hi: Vec3) -> UniformMeshConfig
 
 #[test]
 fn porosity_rate_tracker_unit_and_allocation_free_soa() {
+    let _mpi = mpi_test_guard();
     let n = 8usize;
     let mut por = PorosityField::default();
     por.reset_pure_gas(n);
@@ -131,6 +135,7 @@ fn porosity_rate_tracker_unit_and_allocation_free_soa() {
 
 #[test]
 fn seam_deposit_points_populates_live_deps_dt_and_conserves_volume_rate() {
+    let _mpi = mpi_test_guard();
     let nx = 16usize;
     let dt = 2e-5;
     let cfg_mesh = make_mesh_cfg(nx, 1, 1, [1.0, 0.1, 0.1]);
@@ -396,6 +401,7 @@ fn run_coupled_uniform_compaction(
 
 #[test]
 fn coupled_live_seam_adiabatic_compaction_converges_to_isentropic_law() {
+    let _mpi = mpi_test_guard();
     let eps0: f64 = 0.85;
     let eps1: f64 = 0.45;
     let t_end = 1e-3;
@@ -444,6 +450,7 @@ fn coupled_live_seam_adiabatic_compaction_converges_to_isentropic_law() {
 
 #[test]
 fn coupled_deforming_solid_exact_discrete_work_energy_and_mass_conservation() {
+    let _mpi = mpi_test_guard();
     let nx = 16usize;
     let dt = 2e-5;
     let cfg_mesh = make_mesh_cfg(nx, 1, 1, [1.0, 0.1, 0.1]);

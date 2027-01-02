@@ -17,6 +17,8 @@
 //!    pressure-drop verification along principal axes X, Y, and Z for both
 //!    `PointImplicit` and `CellExactPointImplicit`.
 
+mod common;
+
 use std::f64::consts::PI;
 use std::sync::Arc;
 
@@ -29,6 +31,7 @@ use cfd_solver::{
     CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin,
 };
 use cfd_state::{CfdState, ConsVar, PrimVar};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, StructuredMesh, UniformMesh,
     UniformMeshConfig, Vec3,
@@ -123,6 +126,7 @@ fn wrap_periodic_porosity(mesh: &UniformMesh, global: &GlobalUniformGrid, por: &
 
 #[test]
 fn anisotropic_tensor_algebra_and_isotropic_scalar_k_parity() {
+    let _mpi = mpi_test_guard();
     let eps = 0.72;
     let rho = 1.25;
     let mu = 1.85e-5;
@@ -276,6 +280,7 @@ fn anisotropic_tensor_algebra_and_isotropic_scalar_k_parity() {
 
 #[test]
 fn anisotropic_soa_batch_and_zero_hot_loop_allocation() {
+    let _mpi = mpi_test_guard();
     assert!(
         std::mem::size_of::<PermeabilityLaw>() <= 32,
         "PermeabilityLaw must remain compact (<= 32 bytes), got {} bytes",
@@ -423,6 +428,7 @@ fn anisotropic_soa_batch_and_zero_hot_loop_allocation() {
 
 #[test]
 fn anisotropic_isotropic_scalar_k_assembly_parity() {
+    let _mpi = mpi_test_guard();
     let cfg_mesh = UniformMeshConfig {
         nx: 8,
         ny: 6,
@@ -569,6 +575,7 @@ fn anisotropic_isotropic_scalar_k_assembly_parity() {
 
 #[test]
 fn anisotropic_point_implicit_and_cell_exact_conservation_and_axis_decoupling() {
+    let _mpi = mpi_test_guard();
     let cfg_mesh = UniformMeshConfig {
         nx: 8,
         ny: 6,
@@ -1001,6 +1008,7 @@ fn run_anisotropic_slab_along_axis(
 
 #[test]
 fn analytical_anisotropic_darcy_pressure_drop_all_axes() {
+    let _mpi = mpi_test_guard();
     // Pure anisotropic Darcy with K_x : K_y : K_z = 4 : 2 : 1 -> Δp_x : Δp_y : Δp_z = 1 : 2 : 4.
     let darcy_law =
         PermeabilityLaw::anisotropic_constant([2.0e-8, 1.0e-8, 5.0e-9], [0.0, 0.0, 0.0]);

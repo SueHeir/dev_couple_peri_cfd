@@ -3,6 +3,8 @@
 //! Run on several ranks with:
 //! `mpirun -np 4 cargo test -p peri_cfd --features mpi-routing --test species_mass_tests`
 
+mod common;
+
 use std::any::TypeId;
 use std::f64::consts::TAU;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -16,6 +18,7 @@ use cfd_solver::{
     SolverState,
 };
 use cfd_state::{CfdState, ConsVar, PrimVar};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, CommPlugin, FieldRegistry, FieldRegistryPlugin, FvMesh, StructuredMesh,
     UniformMesh, UniformMeshConfig, UniformMeshPlugin,
@@ -441,6 +444,7 @@ fn results_do_not_depend_on_the_ranks(comm: &CommHandle) {
 
 #[test]
 fn species_follow_the_gas_mass() {
+    let _mpi = mpi_test_guard();
     let comm = CommHandle::new();
     let launched = std::env::var("OMPI_COMM_WORLD_SIZE").map_or(1, |n| n.parse().unwrap());
     assert_eq!(comm.size(), launched, "the communicator does not hold every launched process");
@@ -460,6 +464,7 @@ fn species_follow_the_gas_mass() {
 #[test]
 #[ignore = "started by runs_warn_once"]
 fn warning_runs() {
+    let _mpi = mpi_test_guard();
     let flow = |drop| Flow { drop: Some(drop), ..FLOW };
     let mut app = match std::env::var("SPECIES_MASS_RUN").as_deref() {
         Ok("front") => app(flow(300.0), front),
@@ -491,6 +496,7 @@ fn warning_runs() {
 #[cfg(not(feature = "mpi-routing"))]
 #[test]
 fn runs_warn_once() {
+    let _mpi = mpi_test_guard();
     for (run, warnings, text) in [
         ("front", 0, ""),
         ("one cell", 1, "on rank 0, cell [30, 0, 0]"),

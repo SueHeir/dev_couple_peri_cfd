@@ -12,6 +12,8 @@
 //!   at `ε = 1`, `Pr` crossover (`4/3` vs `γ/Pr`), interface-aware `eps_ratio`
 //!   tightening, optional drag/LTNE damping reduction, and `fixed_dt` respect.
 
+mod common;
+
 use std::f64::consts::TAU;
 
 use cfd_boundary::{BoundaryRegistry, Periodic, SlipWall};
@@ -22,6 +24,7 @@ use cfd_solver::{
     IntegratorPlugin, SolverConfig, SolverPlugin, SolverState,
 };
 use cfd_state::{CfdState, ConsVar, PrimVar};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, StructuredMesh, UniformMesh,
     UniformMeshConfig, Vec3,
@@ -87,6 +90,7 @@ fn fill_periodic_ghosts(mesh: &UniformMesh, state: &mut CfdState, por: &mut Poro
 
 #[test]
 fn face_viscous_factor_identities() {
+    let _mpi = mpi_test_guard();
     for &scaling in &[
         ViscousPorosityScaling::FaceEps,
         ViscousPorosityScaling::InterfaceAware,
@@ -125,6 +129,7 @@ fn face_viscous_factor_identities() {
 
 #[test]
 fn freestream_preservation_varied_porosity_operator() {
+    let _mpi = mpi_test_guard();
     let mesh = UniformMesh::from_config(&UniformMeshConfig {
         nx: 10,
         ny: 8,
@@ -179,6 +184,7 @@ fn freestream_preservation_varied_porosity_operator() {
 
 #[test]
 fn freestream_preservation_multistep_plugin() {
+    let _mpi = mpi_test_guard();
     let gas = IdealGas::air();
     let p_inf = 101_325.0;
     let t_inf = 300.0;
@@ -260,6 +266,7 @@ fn freestream_preservation_multistep_plugin() {
 
 #[test]
 fn uniform_porosity_limit_matches_cfd_solver_3d_and_stretched() {
+    let _mpi = mpi_test_guard();
     let gas = IdealGas::air();
     let visc = Viscosity::Sutherland;
     let pr = Prandtl(0.55);
@@ -378,6 +385,7 @@ fn uniform_porosity_limit_matches_cfd_solver_3d_and_stretched() {
 
 #[test]
 fn discrete_conservation_telescopes_on_periodic_domain() {
+    let _mpi = mpi_test_guard();
     let mesh = UniformMesh::from_config(&UniformMeshConfig {
         nx: 8,
         ny: 6,
@@ -456,6 +464,7 @@ fn discrete_conservation_telescopes_on_periodic_domain() {
 
 #[test]
 fn viscous_cfl_bound_matches_cfd_solver_and_scales_correctly() {
+    let _mpi = mpi_test_guard();
     let mesh = UniformMesh::from_config(&UniformMeshConfig {
         nx: 8,
         ny: 6,
@@ -571,6 +580,7 @@ fn viscous_cfl_bound_matches_cfd_solver_and_scales_correctly() {
 
 #[test]
 fn viscous_plugin_tightens_dt_and_respects_fixed_dt() {
+    let _mpi = mpi_test_guard();
     let gas = IdealGas::air();
     let p_inf = 101_325.0;
     let t_inf = 300.0;
@@ -675,6 +685,7 @@ fn viscous_plugin_tightens_dt_and_respects_fixed_dt() {
 
 #[test]
 fn subcell_closure_viscous_cfl_system_bounds_and_fixed_dt() {
+    let _mpi = mpi_test_guard();
     let gas = IdealGas::air();
     let p_inf = 101_325.0;
     let t_inf = 300.0;

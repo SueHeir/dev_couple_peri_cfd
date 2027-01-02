@@ -1,8 +1,11 @@
 //! Through-flow balance on a prescribed Darcy channel, without evolving the profile.
 
+mod common;
+
 use cfd_eos::{Eos, IdealGas};
 use cfd_solver::{CfdStatePlugin, IdealGasPlugin};
 use cfd_state::PrimVar;
+use common::mpi_test_guard;
 use field_core::{
     FieldDefaultPlugins, FieldRegistry, FvMesh, StructuredMesh, UniformMesh, UniformMeshConfig,
     Vec3,
@@ -76,6 +79,7 @@ fn channel(with_source: bool) -> QuasiSteadyReport {
 #[cfg(not(feature = "mpi-routing"))]
 #[test]
 fn source_free_flux_mismatch_is_bitwise_exact() {
+    let _mpi = mpi_test_guard();
     let report = channel(false);
     assert_eq!(report.mass_flux_rel_imbalance.to_bits(), 0.5_f64.to_bits());
     assert!(!report.converged);
@@ -90,12 +94,14 @@ fn check_balance() {
 #[cfg(not(feature = "mpi-routing"))]
 #[test]
 fn uniform_darcy_source_balances_outflow() {
+    let _mpi = mpi_test_guard();
     check_balance();
 }
 
 #[cfg(feature = "mpi-routing")]
 #[test]
 fn through_flow_rank_agreement() {
+    let _mpi = mpi_test_guard();
     use grass_mpi::{get_mpi_world, CommBackend, MpiCommBackend};
     use std::process::Command;
     const CHILD: &str = "THROUGH_FLOW_MPI_CHILD";

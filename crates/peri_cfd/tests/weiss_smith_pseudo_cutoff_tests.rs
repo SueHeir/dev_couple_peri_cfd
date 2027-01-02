@@ -1,5 +1,7 @@
 //! Convergence of a low-Mach porous solve: the pseudo-time preconditioner cutoff and the round-off stop.
 
+mod common;
+
 use std::any::TypeId;
 
 use cfd_boundary::{BoundaryRegistry, PressureOutlet, SlipWall, StructuredBoundaryPlugin};
@@ -7,6 +9,7 @@ use cfd_eos::{Eos, IdealGas};
 use cfd_riemann::Hllc;
 use cfd_solver::{CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin};
 use cfd_state::{CfdState, ConsVar, PrimVar};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, MeshScheduleSet, UniformMesh,
     UniformMeshConfig,
@@ -229,6 +232,7 @@ fn difference(a: &[ConsVar], b: &[ConsVar]) -> f64 {
 
 #[test]
 fn the_pseudo_time_cutoff_converges_to_the_solution_of_an_unpreconditioned_march() {
+    let _mpi = mpi_test_guard();
     let tol = 1.0e-10;
     let (reference_report, reference) =
         solve(1.0e-3, LowMachPrecond::None, 0.01 * tol, 400_000);
@@ -260,6 +264,7 @@ const UNREACHABLE: f64 = 1.0e-14;
 
 #[test]
 fn a_solve_at_round_off_is_accepted_at_the_cap_and_its_solution_is_exact() {
+    let _mpi = mpi_test_guard();
     let precond = LowMachPrecond::WeissSmith(weiss_smith(1.0e-3, 0.2));
     let cap = 2_000;
     let (report, cells) = solve(1.0e-3, precond, UNREACHABLE, cap);
@@ -277,6 +282,7 @@ fn a_solve_at_round_off_is_accepted_at_the_cap_and_its_solution_is_exact() {
 
 #[test]
 fn an_unconverged_solve_is_refused() {
+    let _mpi = mpi_test_guard();
     let (met, reference) = solve(
         1.0e-3,
         LowMachPrecond::WeissSmith(weiss_smith(1.0e-3, 0.2)),

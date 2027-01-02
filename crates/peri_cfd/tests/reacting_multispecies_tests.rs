@@ -3,11 +3,14 @@
 //! 1-D reacting shock dissociation + porous heterogeneous oxidation, exact elemental mass
 //! conservation (`< 1e-12`), energy closure, and `App` plugin integration.
 
+mod common;
+
 use std::sync::Arc;
 
 use cfd_eos::{HomogeneousReactionNetwork, MultiSpeciesMixtureEos, M_ATOM_C, M_ATOM_O};
 use cfd_solver::{CfdStatePlugin, SolverState};
 use cfd_state::{CfdState, ConsVar};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, CommPlugin, FieldRegistry, FieldRegistryPlugin, FvMesh, HaloPeriodicity,
     StructuredMesh, UniformMesh, UniformMeshConfig, UniformMeshPlugin,
@@ -42,6 +45,7 @@ fn make_1d_mesh(nx: usize, length: f64) -> UniformMesh {
 
 #[test]
 fn mixture_eos_and_transport_depend_on_local_species() {
+    let _mpi = mpi_test_guard();
     let eos = Arc::new(MultiSpeciesMixtureEos::air_carbon_9_species());
     let coupling = ReactingMultiSpeciesCoupling::new(Arc::clone(&eos));
     let mesh = make_1d_mesh(4, 0.04);
@@ -93,6 +97,7 @@ fn mixture_eos_and_transport_depend_on_local_species() {
 
 #[test]
 fn well_balanced_freestream_preservation_across_porous_jump() {
+    let _mpi = mpi_test_guard();
     let eos = Arc::new(MultiSpeciesMixtureEos::air_carbon_9_species());
     let y_inf = vec![0.70, 0.20, 0.0, 0.0, 0.0, 0.05, 0.05, 0.0, 0.0];
     let rho_inf = 0.4;
@@ -183,6 +188,7 @@ fn well_balanced_freestream_preservation_across_porous_jump() {
 
 #[test]
 fn homogeneous_dissociation_and_afterburning_in_free_and_porous_cells() {
+    let _mpi = mpi_test_guard();
     // Part A: High-T O2 <-> 2O dissociation in both free-gas (phi=0) and porous (phi=0.35) cells.
     {
         let net = Arc::new(HomogeneousReactionNetwork::air_5_species_park());
@@ -325,6 +331,7 @@ fn homogeneous_dissociation_and_afterburning_in_free_and_porous_cells() {
 
 #[test]
 fn oned_reacting_shock_dissociation_and_porous_heterogeneous_oxidation() {
+    let _mpi = mpi_test_guard();
     let net = Arc::new(HomogeneousReactionNetwork::air_carbon_9_species());
     let eos = Arc::new(net.eos().clone());
     // Indices: 0:N2, 1:O2, 2:NO, 3:N, 4:O, 5:CO, 6:CO2, 7:C, 8:C3
@@ -512,6 +519,7 @@ fn oned_reacting_shock_dissociation_and_porous_heterogeneous_oxidation() {
 
 #[test]
 fn closed_box_exact_elemental_conservation_and_energy_closure() {
+    let _mpi = mpi_test_guard();
     let net = Arc::new(HomogeneousReactionNetwork::air_carbon_9_species());
     let eos = Arc::new(net.eos().clone());
     let y0 = vec![0.75, 0.22, 0.0, 0.0, 0.01, 0.02, 0.0, 0.0, 0.0];
@@ -627,6 +635,7 @@ fn closed_box_exact_elemental_conservation_and_energy_closure() {
 
 #[test]
 fn app_plugin_reacting_multispecies_integration() {
+    let _mpi = mpi_test_guard();
     let net = Arc::new(HomogeneousReactionNetwork::air_5_species_park());
     let eos = Arc::new(net.eos().clone());
     let y0 = vec![0.77, 0.23, 0.0, 0.0, 0.0];
@@ -827,46 +836,55 @@ mod nonfinite_cfl {
 
     #[test]
     fn species_velocity() {
+        let _mpi = mpi_test_guard();
         check(Fault::Velocity, false);
     }
 
     #[test]
     fn species_diffusivity() {
+        let _mpi = mpi_test_guard();
         check(Fault::Diffusivity, false);
     }
 
     #[test]
     fn species_all_cells_nan() {
+        let _mpi = mpi_test_guard();
         check(Fault::AllVelocities, false);
     }
 
     #[test]
     fn species_porosity() {
+        let _mpi = mpi_test_guard();
         check(Fault::Porosity, false);
     }
 
     #[test]
     fn species_mass() {
+        let _mpi = mpi_test_guard();
         check(Fault::SpeciesMass, false);
     }
 
     #[test]
     fn species_temperature() {
+        let _mpi = mpi_test_guard();
         check(Fault::Temperature, false);
     }
 
     #[test]
     fn species_pressure() {
+        let _mpi = mpi_test_guard();
         check(Fault::Pressure, false);
     }
 
     #[test]
     fn reacting_diffusivity() {
+        let _mpi = mpi_test_guard();
         check(Fault::Diffusivity, true);
     }
 
     #[test]
     fn reacting_reaction_rate() {
+        let _mpi = mpi_test_guard();
         check(Fault::Reaction, true);
     }
 }

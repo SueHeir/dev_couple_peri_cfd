@@ -21,6 +21,8 @@
 //! 4. Allocation-free SoA buffer reuse across repeated calls.
 //! 5. 1st-ghost-ring (`ng >= 2`) centred-gradient subdomain cut invariance.
 
+mod common;
+
 use std::f64::consts::{PI, TAU};
 
 use cfd_boundary::{BoundaryRegistry, IsothermalWall, Periodic, SlipWall};
@@ -34,6 +36,7 @@ use cfd_solver::{
     SolverConfig, SolverPlugin, SolverState, ThermallyPerfectGasPlugin,
 };
 use cfd_state::{CfdState, ConsVar, PrimVar, SolidMask, SolidWallThermal};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, StructuredMesh, UniformMesh,
     UniformMeshConfig, Vec3,
@@ -114,6 +117,7 @@ fn make_annular_mesh(
 
 #[test]
 fn freestream_preservation_single_step_all_scalings() {
+    let _mpi = mpi_test_guard();
     let gas = IdealGas::air();
     let visc = Viscosity::Sutherland;
     let pr = Prandtl::AIR;
@@ -198,6 +202,7 @@ fn freestream_preservation_single_step_all_scalings() {
 
 #[test]
 fn freestream_preservation_multistep_rk3_app() {
+    let _mpi = mpi_test_guard();
     let gas = IdealGas::air();
     let p_inf = 101_325.0;
     let t_inf = 320.0;
@@ -302,6 +307,7 @@ fn freestream_preservation_multistep_rk3_app() {
 
 #[test]
 fn geometric_radial_source_exact_identity_and_mask() {
+    let _mpi = mpi_test_guard();
     let gas = IdealGas::air();
     let mesh = make_axisym_mesh(10, 8, 2, 0.10, 0.08);
     let n_tot = mesh.n_cells_total();
@@ -384,6 +390,7 @@ fn geometric_radial_source_exact_identity_and_mask() {
 
 #[test]
 fn geometric_radial_source_cylindrical_continuity_balance_second_order() {
+    let _mpi = mpi_test_guard();
     // Steady constant-density cylindrical radial source flow: u_r(r) = Q / r,
     // rho = const, u_x = 0, p = const on r in [R1, R2].
     // Exact cylindrical continuity: d(rho u_r)/dr + (rho u_r)/r = (1/r) d(r rho u_r)/dr = 0.
@@ -457,6 +464,7 @@ fn geometric_radial_source_cylindrical_continuity_balance_second_order() {
 
 #[test]
 fn porous_viscous_cylindrical_poiseuille_and_fourier_machine_exact() {
+    let _mpi = mpi_test_guard();
     // Quadratic profiles in r:
     //   u_x(r) = U_0 * (1 - (r/R)^2), u_r = 0
     //   T(r)   = T_0 + dT * (r/R)^2
@@ -575,6 +583,7 @@ fn porous_viscous_cylindrical_poiseuille_and_fourier_machine_exact() {
 
 #[test]
 fn radial_flows_without_viscous_force_feel_none_in_a_uniform_body() {
+    let _mpi = mpi_test_guard();
     // For u_r = a r the radial and the hoop stress are equal; for u_r = b / r they are opposite and fall with
     // 1 / r^2. Both stresses are in balance in any body of uniform porosity, whatever weights them.
     let gas = IdealGas::air();
@@ -634,6 +643,7 @@ fn radial_flows_without_viscous_force_feel_none_in_a_uniform_body() {
 
 #[test]
 fn porous_viscous_2d_axisym_hoop_and_shear_second_order() {
+    let _mpi = mpi_test_guard();
     // Smooth 2-D axisymmetric velocity + temperature field with constant mu, k,
     // and uniform porosity eps0 on an annular domain r in [R1, R2]:
     //   ux(x, r) = U0 * sin(kx * x) * cos(kr * r)
@@ -789,6 +799,7 @@ fn porous_viscous_2d_axisym_hoop_and_shear_second_order() {
 
 #[test]
 fn interface_aware_jump_conductance_and_cylindrical_conservation() {
+    let _mpi = mpi_test_guard();
     let gas = IdealGas::air();
     let mu0 = 1.5e-3;
     let visc = Viscosity::Constant(mu0);
@@ -869,6 +880,7 @@ fn interface_aware_jump_conductance_and_cylindrical_conservation() {
 
 #[test]
 fn soa_buffers_allocation_free_reuse() {
+    let _mpi = mpi_test_guard();
     let gas = IdealGas::air();
     let visc = Viscosity::Sutherland;
     let pr = Prandtl::AIR;
@@ -948,6 +960,7 @@ fn soa_buffers_allocation_free_reuse() {
 
 #[test]
 fn ng2_first_ghost_ring_centred_gradients_exact_across_subdomain_cut() {
+    let _mpi = mpi_test_guard();
     // Split a 16x12 mesh in half along x (two 8x12 subdomains) with ng = 2
     // exact halos populated from a non-constant 2-D axisymmetric shear field.
     // With 1st-ghost-ring centred gradients, the subdomain RHS matches the
@@ -1099,6 +1112,7 @@ fn ng2_first_ghost_ring_centred_gradients_exact_across_subdomain_cut() {
 
 #[test]
 fn tp_viscous_ideal_gas_parity_exact() {
+    let _mpi = mpi_test_guard();
     let gas = IdealGas::air();
     let visc = Viscosity::Sutherland;
     let pr = Prandtl(0.71);
@@ -1178,6 +1192,7 @@ fn tp_viscous_ideal_gas_parity_exact() {
 
 #[test]
 fn tp_viscous_high_temp_variable_cp_and_sutherland_conduction() {
+    let _mpi = mpi_test_guard();
     let tp_gas = ThermallyPerfectGas::air();
     let id_gas = IdealGas::air();
     let visc = Viscosity::Sutherland;
@@ -1277,6 +1292,7 @@ fn tp_viscous_high_temp_variable_cp_and_sutherland_conduction() {
 
 #[test]
 fn tp_viscous_solid_mask_pure_fluid_mode() {
+    let _mpi = mpi_test_guard();
     let eos = ThermallyPerfectGas::air();
     let visc = Viscosity::Sutherland;
     let pr = Prandtl::AIR;
@@ -1366,6 +1382,7 @@ fn tp_viscous_solid_mask_pure_fluid_mode() {
 
 #[test]
 fn tp_viscous_cfl_dt_scaling_and_stretched_mesh() {
+    let _mpi = mpi_test_guard();
     let eos = ThermallyPerfectGas::air();
     let visc = Viscosity::Sutherland;
     let pr = Prandtl(0.71);
@@ -1462,6 +1479,7 @@ fn tp_viscous_cfl_dt_scaling_and_stretched_mesh() {
 
 #[test]
 fn tp_viscous_plugin_end_to_end_rk3_freestream_and_cfl() {
+    let _mpi = mpi_test_guard();
     let eos = ThermallyPerfectGas::air();
     let rho_inf = 0.12;
     let u_inf = 300.0;
@@ -1593,6 +1611,7 @@ fn stretched_wall_edges(n: usize, len: f64, ratio: f64) -> Vec<f64> {
 
 #[test]
 fn lts_soa_buffers_allocation_free_and_freestream_preservation() {
+    let _mpi = mpi_test_guard();
     let eos = ThermallyPerfectGas::air();
     let rho_inf = 0.15;
     let u_inf = 250.0;
@@ -1723,6 +1742,7 @@ fn lts_soa_buffers_allocation_free_and_freestream_preservation() {
 
 #[test]
 fn lts_cfl_ramp_monotone_schedule() {
+    let _mpi = mpi_test_guard();
     let cfg = AxisymLtsConfig::new(50.0).with_cfl_ramp(10, 0.2);
     assert!((cfg.ramp_factor(0) - 0.2).abs() < 1e-15);
     assert!((cfg.ramp_factor(5) - 0.6).abs() < 1e-15);
@@ -1735,6 +1755,7 @@ fn lts_cfl_ramp_monotone_schedule() {
 
 #[test]
 fn lts_stretched_grid_viscous_porous_steady_state_acceleration() {
+    let _mpi = mpi_test_guard();
     // Radially stretched axisymmetric cylindrical channel [0, Lx] x [0, R]
     // clustered 15x near the stationary isothermal outer wall r = R.
     // Driven by a uniform axial body force f_x so the exact steady-state
@@ -1914,6 +1935,7 @@ fn lts_stretched_grid_viscous_porous_steady_state_acceleration() {
 
 #[test]
 fn lts_impermeable_limit_porous_interface_steady_state() {
+    let _mpi = mpi_test_guard();
     // Axisymmetric channel with an impermeable-limit outer porous shell
     // (eps = 0.01 for r > 0.7 R, eps = 1.0 for r <= 0.7 R) under both
     // InterfaceAware and FaceEps scaling with ThermallyPerfectGas + Sutherland.
@@ -2052,6 +2074,7 @@ fn lts_impermeable_limit_porous_interface_steady_state() {
 
 #[test]
 fn lts_pure_fluid_solid_mask_impermeable_steady_state() {
+    let _mpi = mpi_test_guard();
     // Stretched radial mesh in pure-fluid mode (scaling = None) with SolidMask
     // flagging an inner solid core (r < 0.25 R) while the outer fluid annulus
     // is clustered 12x toward the isothermal outer wall r = R. Verifies solid
@@ -2207,6 +2230,7 @@ fn lts_pure_fluid_solid_mask_impermeable_steady_state() {
 
 #[test]
 fn lts_clamp_porous_cells_config_and_threshold_unit() {
+    let _mpi = mpi_test_guard();
     // Verify opt-in defaults and builder ergonomics (zero behavior change by default).
     let def = AxisymLtsConfig::default();
     assert!(!def.clamp_porous_cells);
@@ -2318,6 +2342,7 @@ fn lts_clamp_porous_cells_config_and_threshold_unit() {
 
 #[test]
 fn lts_clamp_porous_cells_stiff_cell_exact_drag_no_overshoot() {
+    let _mpi = mpi_test_guard();
     // Stretched 2-D axisymmetric channel [0, Lx] x [0, R] clustered 15x near the
     // pure-fluid outer wall r = R (so pure-fluid cells have fine spacing and set
     // dt_min), with a coarser stationary porous core (r < 0.45 R, phi > 0) where
@@ -2537,6 +2562,7 @@ fn lts_clamp_porous_cells_stiff_cell_exact_drag_no_overshoot() {
 
 #[test]
 fn lts_clamp_porous_cells_stiff_point_implicit_ltne_no_overshoot() {
+    let _mpi = mpi_test_guard();
     // Stretched 2-D axisymmetric channel [0, Lx] x [0, R] clustered 15x near the
     // pure-fluid outer wall r = R, with a coarser porous core (r < 0.45 R, phi > 0)
     // coupled to stiff PointImplicitLtnePlugin (h_v = 1e9 W/(m^3 K), T_s = 300 K,
@@ -2759,6 +2785,7 @@ fn lts_clamp_porous_cells_stiff_point_implicit_ltne_no_overshoot() {
 
 #[test]
 fn tp_viscous_isothermal_t_ratio_10_positivity_and_no_underflow() {
+    let _mpi = mpi_test_guard();
     // High-temperature ratio T_fluid / T_wall = 10 (3000 K vs 300 K):
     // a naive ghost temperature 2*T_wall - T_fluid = -2400 K would underflow.
     // The face-centered wall-gradient mirror in assemble_axisym_tp_viscous_thermal
@@ -3002,6 +3029,7 @@ fn tp_viscous_isothermal_t_ratio_10_positivity_and_no_underflow() {
 
 #[test]
 fn tp_viscous_isothermal_heat_flux_accuracy_stretched_and_cylindrical_convergence() {
+    let _mpi = mpi_test_guard();
     // Part A: Stretched-grid face-centered wall-gradient accuracy (5:1 cell width
     // ratio across the fluid<->solid face on both x and r axes) with
     // ThermallyPerfectGas + Sutherland.
@@ -3290,6 +3318,7 @@ fn tp_viscous_isothermal_heat_flux_accuracy_stretched_and_cylindrical_convergenc
 
 #[test]
 fn tp_viscous_solid_wall_thermal_variants_and_zero_realloc() {
+    let _mpi = mpi_test_guard();
     let eos = ThermallyPerfectGas::air();
     let visc = Viscosity::Sutherland;
     let pr = Prandtl(0.71);
@@ -3465,6 +3494,7 @@ fn tp_viscous_solid_wall_thermal_variants_and_zero_realloc() {
 
 #[test]
 fn interface_closure_halfcell_vs_ibm_stagnation_parity_across_bulk_porosities() {
+    let _mpi = mpi_test_guard();
     let eos = ThermallyPerfectGas::air();
     let visc = Viscosity::Sutherland;
     let pr = Prandtl(0.71);
@@ -3660,6 +3690,7 @@ fn interface_closure_halfcell_vs_ibm_stagnation_parity_across_bulk_porosities() 
 
 #[test]
 fn interface_closure_impermeable_stagnation_steady_convergence_to_ibm() {
+    let _mpi = mpi_test_guard();
     // 1-D axisymmetric axial boundary-layer conduction onto a high-porosity
     // impermeable isothermal body (phi_bulk = 0.10, eps_solid = 0.90) with
     // stiff LTNE (Bi_cell = 1e4) and Sutherland variable conductivity across
@@ -3974,6 +4005,7 @@ fn interface_closure_impermeable_stagnation_steady_convergence_to_ibm() {
 
 #[test]
 fn interface_closure_conservation_freestream_subcell_cfl_and_zero_realloc() {
+    let _mpi = mpi_test_guard();
     // 1. Subcell distance fraction and conversion from InterfaceDiffusiveClosure.
     let cl_dense = AxisymInterfaceClosure::IMPERMEABLE_DEFAULT;
     assert!((cl_dense.subcell_distance_frac(1.0, 0.0) - 0.5).abs() < 1e-15);
@@ -4203,6 +4235,7 @@ fn interface_closure_conservation_freestream_subcell_cfl_and_zero_realloc() {
 
 #[test]
 fn axisym_corner_ghost_bcs_fills_physical_corners_and_porosity() {
+    let _mpi = mpi_test_guard();
     use field_core::BoundarySide;
 
     let eos = IdealGas::air();
@@ -4322,6 +4355,7 @@ fn axisym_corner_ghost_bcs_fills_physical_corners_and_porosity() {
 
 #[test]
 fn axisym_corner_ghost_bcs_ylo_symmetry_fallback_without_registry() {
+    let _mpi = mpi_test_guard();
     let eos = IdealGas::air();
     let mesh = UniformMesh::from_config(&UniformMeshConfig {
         nx: 4,
@@ -4353,6 +4387,7 @@ fn axisym_corner_ghost_bcs_ylo_symmetry_fallback_without_registry() {
 
 #[test]
 fn axisym_corner_ghost_bcs_periodic_full26_preserves_and_face_only_averages() {
+    let _mpi = mpi_test_guard();
     use field_core::{HaloPeriodicity, HaloTopology};
 
     let eos = IdealGas::air();
@@ -4420,6 +4455,7 @@ fn axisym_corner_ghost_bcs_periodic_full26_preserves_and_face_only_averages() {
 
 #[test]
 fn axisym_porous_plugin_auto_registers_corner_ghost_bcs_in_preflux() {
+    let _mpi = mpi_test_guard();
     use field_core::{BoundarySide, CommPlugin, FieldRegistryPlugin, HaloTopology, UniformMeshPlugin};
 
     let eos = IdealGas::air();

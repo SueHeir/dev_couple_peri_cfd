@@ -1,10 +1,13 @@
 //! Steady flow through a rigid porous slab with few cells and strong drag: pressure drop and gas velocity.
 
+mod common;
+
 use cfd_boundary::{BoundaryRegistry, PressureOutlet, SlipWall, StructuredBoundaryPlugin};
 use cfd_eos::{Eos, EquilibriumAir, IdealGas, Prandtl, Viscosity};
 use cfd_riemann::{AusmPlusUp, Hllc};
 use cfd_solver::{CfdStatePlugin, EquilibriumAirPlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin};
 use cfd_state::{CfdState, PrimVar};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, MeshScheduleSet, StructuredMesh, UniformMesh,
     UniformMeshConfig,
@@ -422,6 +425,7 @@ impl Slab {
 /// The pressure falls twelvefold, much of it in the last cell. In time and with the steady solver, with slip.
 #[test]
 fn thin_gas_through_few_cells() {
+    let _mpi = mpi_test_guard();
     for slip in [0.0, 400.0] {
         for cells in [4, 8] {
             let s = Slab { cells, slip, p_in: 4068.0, p_out: 334.0, steps: 60_000, ..SLAB };
@@ -433,6 +437,7 @@ fn thin_gas_through_few_cells() {
 
 #[test]
 fn every_flux_and_drag_integration() {
+    let _mpi = mpi_test_guard();
     for (flux, second_order) in [(Flux::Hllc, false), (Flux::Hllc, true), (Flux::Ausm, false), (Flux::Ausm, true)] {
         let s = Slab { cells: 4, flux, second_order, steps: 60_000, ..SLAB };
         s.check(&format!("{flux:?}, second order {second_order}"), 0.05, 0.05);
@@ -446,6 +451,7 @@ fn every_flux_and_drag_integration() {
 /// Along the axis through a body that touches it, and outwards through a ring.
 #[test]
 fn axisymmetric_bodies() {
+    let _mpi = mpi_test_guard();
     for (layout, velocity) in [(Layout::Disc, 0.05), (Layout::Ring(0.01), 0.1)] {
         let s = Slab { layout, flux: Flux::Ausm, second_order: false, steps: 60_000, ..SLAB };
         s.check(&format!("{layout:?}"), 0.03, velocity);
@@ -454,6 +460,7 @@ fn axisymmetric_bodies() {
 
 #[test]
 fn dissociating_gas() {
+    let _mpi = mpi_test_guard();
     let s = Slab { dissociating: true, t_in: 3500.0, flux: Flux::Ausm, second_order: false, cells: 4, ..SLAB };
     Slab { steps: 12_000, ..s }.check("equilibrium air", 0.05, 0.05);
 }
@@ -461,6 +468,7 @@ fn dissociating_gas() {
 /// The gas takes the temperature of the solid at once, so the heat is what the mass flux carries.
 #[test]
 fn heat_into_cold_solid() {
+    let _mpi = mpi_test_guard();
     let s = Slab { solid: Some((600.0, 3e-5)), t_in: 1200.0, flux: Flux::Ausm, second_order: false, ..SLAB };
     let exact = s.exact_flux(LENGTH, s.p_in, s.p_out);
     let heat = |balanced: bool| {
@@ -478,6 +486,7 @@ fn heat_into_cold_solid() {
 /// says so, for each flux, for points in one cell and spread over several.
 #[test]
 fn plain_faces_lose_drag_and_say_so() {
+    let _mpi = mpi_test_guard();
     for flux in [Flux::Hllc, Flux::Ausm] {
         for kernel in [DepositionKernel::NearestCell, DepositionKernel::QuadraticBSpline] {
             for (permeability, cells) in [(1.1e-10, 8), (1.1e-10, 16), (1e-8, 8)] {

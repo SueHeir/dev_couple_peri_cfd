@@ -5,6 +5,8 @@
 //! (`compute_heat_exchange_all_stages_system`), including fusion with
 //! `LowMachPrecond::WeissSmith` and `DualTime` BDF diagonal scaling.
 
+mod common;
+
 use cfd_boundary::{BoundaryRegistry, Periodic, SlipWall, StructuredBoundaryPlugin};
 use cfd_eos::{Eos, IdealGas};
 use cfd_riemann::Hllc;
@@ -13,6 +15,7 @@ use cfd_solver::{
     SolverState,
 };
 use cfd_state::{CfdState, ConsVar, PrimVar};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, MeshScheduleSet, StructuredMesh,
     UniformMesh, UniformMeshConfig,
@@ -63,6 +66,7 @@ fn cons_max_rel_err(a: ConsVar, b: ConsVar) -> f64 {
 
 #[test]
 fn fused_sherman_morrison_is_exact_inverse_across_eos_beta_sigma_and_alpha() {
+    let _mpi = mpi_test_guard();
     let eos_list = [
         IdealGas::air(),
         IdealGas {
@@ -121,6 +125,7 @@ fn fused_sherman_morrison_is_exact_inverse_across_eos_beta_sigma_and_alpha() {
 
 #[test]
 fn fused_operator_preserves_zero_fixed_point_and_is_l_stable_at_stiff_alpha() {
+    let _mpi = mpi_test_guard();
     let eos = IdealGas::air();
     let eps = 0.85;
     let t_g0 = 300.0;
@@ -186,6 +191,7 @@ fn fused_operator_preserves_zero_fixed_point_and_is_l_stable_at_stiff_alpha() {
 
 #[test]
 fn compute_heat_exchange_all_stages_updates_on_every_rk_stage() {
+    let _mpi = mpi_test_guard();
     let nx = 4;
     let length = 0.04;
     let eps = 0.85;
@@ -415,6 +421,7 @@ fn mean_gas_temperature(app: &App) -> f64 {
 
 #[test]
 fn stiff_high_hv_ltne_converges_with_none_and_weiss_smith_and_dual_time() {
+    let _mpi = mpi_test_guard();
     let nx = 8;
     let length = 0.08;
     let eps = 0.85;
@@ -516,6 +523,7 @@ fn stiff_high_hv_ltne_converges_with_none_and_weiss_smith_and_dual_time() {
 
 #[test]
 fn open_channel_stiff_ltne_throughflow_matches_between_none_and_weiss_smith() {
+    let _mpi = mpi_test_guard();
     // 1-D low-Mach porous throughflow (M ~ 0.005) with stiff Wakao-Kaguei heat
     // transfer (small pore length scale d_p = 40 um -> h_v ~ 1e8 W/(m^3 K)).
     // Both LowMachPrecond::None and LowMachPrecond::WeissSmith must converge to

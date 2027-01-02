@@ -12,6 +12,8 @@
 //!    step-1 compaction perturbations (no overshoot, strict positivity, clean
 //!    convergence).
 
+mod common;
+
 use std::any::TypeId;
 
 use cfd_boundary::{BoundaryRegistry, PressureOutlet, SlipWall, StructuredBoundaryPlugin};
@@ -21,6 +23,7 @@ use cfd_solver::{
     CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin, SolverState,
 };
 use cfd_state::{CfdState, ConsVar, PrimVar};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, MeshScheduleSet, StructuredMesh,
     UniformMesh, UniformMeshConfig, Vec3,
@@ -56,6 +59,7 @@ fn make_slab_points(
 
 #[test]
 fn muscl_weiss_smith_flux_well_balanced_and_opt_in_default() {
+    let _mpi = mpi_test_guard();
     let nx = 16;
     let lx = 0.04;
     let ly = 0.005;
@@ -168,6 +172,7 @@ fn muscl_weiss_smith_flux_well_balanced_and_opt_in_default() {
 
 #[test]
 fn ltne_sherman_morrison_exact_for_amplified_beta_above_unity() {
+    let _mpi = mpi_test_guard();
     let eos = IdealGas::air();
     let p = 3000.0;
     let t = 350.0;
@@ -286,6 +291,7 @@ fn ltne_sherman_morrison_exact_for_amplified_beta_above_unity() {
 
 #[test]
 fn muscl_weiss_smith_flux_low_mach_darcy_accuracy_and_positivity() {
+    let _mpi = mpi_test_guard();
     let nx = 24;
     let lx = 0.04;
     let ly = 0.005;
@@ -447,6 +453,7 @@ fn muscl_weiss_smith_flux_low_mach_darcy_accuracy_and_positivity() {
 
 #[test]
 fn intermediate_low_pressure_ltne_compaction_step1_no_overshoot() {
+    let _mpi = mpi_test_guard();
     // Sweep intermediate low outlet pressures (1000, 3000, 10000 Pa) where
     // Darcy stiffness St_D is O(1..20) and the Darcy smoother amplifies
     // dt_diff up to 100x dt_base (so beta_dps_sq can exceed 1.0).

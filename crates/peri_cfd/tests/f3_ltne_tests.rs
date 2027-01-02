@@ -4,11 +4,14 @@
 //! steady-throughflow slab verification, and transient zero-conduction
 //! Schumann (1929) step-response integration tests.
 
+mod common;
+
 use cfd_boundary::{BoundaryRegistry, Periodic, StructuredBoundaryPlugin};
 use cfd_eos::{Eos, IdealGas};
 use cfd_riemann::Hllc;
 use cfd_solver::{CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin};
 use cfd_state::{CfdState, PrimVar};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, StructuredMesh, UniformMesh,
     UniformMeshConfig, Vec3,
@@ -105,6 +108,7 @@ fn make_1d_peri_points(np: usize, length: f64, phi: f64) -> Vec<PeriPoint> {
 
 #[test]
 fn wakao_kaguei_and_gunn_limits() {
+    let _mpi = mpi_test_guard();
     let wk = HeatTransferCorrelation::WakaoKaguei {
         d_p: 2.0e-3,
         mu_g: 1.85e-5,
@@ -145,6 +149,7 @@ fn wakao_kaguei_and_gunn_limits() {
 
 #[test]
 fn interphase_heat_exchange_discrete_conservation() {
+    let _mpi = mpi_test_guard();
     let mesh_cfg = UniformMeshConfig {
         nx: 8,
         ny: 6,
@@ -225,6 +230,7 @@ fn interphase_heat_exchange_discrete_conservation() {
 
 #[test]
 fn equilibration_coupled_euler_and_rk3_conserves_energy() {
+    let _mpi = mpi_test_guard();
     let length = 1.0;
     let nx = 16;
     let np = 32;
@@ -311,6 +317,7 @@ fn equilibration_coupled_euler_and_rk3_conserves_energy() {
 
 #[test]
 fn active_conduction_plus_compressible_flow_conserves_energy_to_roundoff() {
+    let _mpi = mpi_test_guard();
     let length = 1.0;
     let nx = 32;
     let np = 64;
@@ -392,6 +399,7 @@ fn active_conduction_plus_compressible_flow_conserves_energy_to_roundoff() {
 
 #[test]
 fn steady_ltne_slab_analytic_satisfies_odes_and_bcs() {
+    let _mpi = mpi_test_guard();
     let l = 0.1;
     let t_in = 300.0;
     let t_hot = 400.0;
@@ -441,6 +449,7 @@ fn steady_ltne_slab_analytic_satisfies_odes_and_bcs() {
 
 #[test]
 fn schumann_analytic_satisfies_pde_duality_and_limits() {
+    let _mpi = mpi_test_guard();
     // Scaled Bessel normalization check via public prelude export.
     let ive = bessel_i_scaled_all(12.0, 60);
     let norm = ive[0] + 2.0 * ive[1..].iter().sum::<f64>();
@@ -680,6 +689,7 @@ fn run_transient_schumann_case(
 
 #[test]
 fn transient_ltne_schumann_constant_hv_matches_analytic() {
+    let _mpi = mpi_test_guard();
     // At z_ref = 1.0 with NTU = 2.0, the slab spans z > y (inlet), z == y (x = 2L/3),
     // and z < y (outlet), exercising both Schumann series branches simultaneously.
     let (tg_l2, ts_l2) = run_transient_schumann_case(24, 2.0, 1.0, false);
@@ -695,6 +705,7 @@ fn transient_ltne_schumann_constant_hv_matches_analytic() {
 
 #[test]
 fn transient_ltne_schumann_wakao_kaguei_matches_analytic() {
+    let _mpi = mpi_test_guard();
     let (tg_l2, ts_l2) = run_transient_schumann_case(24, 2.0, 1.0, true);
     assert!(
         tg_l2 < 5.0e-3,

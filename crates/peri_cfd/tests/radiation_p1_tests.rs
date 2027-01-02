@@ -6,8 +6,11 @@
 //! - 1-D Marshak and 2-D spatially-varying 2nd-order MMS spatial convergence
 //! - Global radiative energy conservation, fiber-thinning penetration, and GRASS plugin wiring
 
+mod common;
+
 use std::f64::consts::{PI, TAU};
 
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, CommPlugin, FieldRegistryPlugin, FvMesh, HaloPeriodicity, HaloTopology,
     StructuredMesh, UniformMesh, UniformMeshConfig, UniformMeshPlugin,
@@ -46,6 +49,7 @@ fn solve_serial(
 
 #[test]
 fn fibrous_optical_closure_scales_with_sv_and_penetration_grows_as_phi_thins() {
+    let _mpi = mpi_test_guard();
     let closure = FibrousOpticalClosure::new(1.8, 0.85, 0.25);
     let d_f = 12e-6; // 12 um fiber diameter
     let phi_dense = 0.15;
@@ -86,6 +90,7 @@ fn fibrous_optical_closure_scales_with_sv_and_penetration_grows_as_phi_thins() {
 
 #[test]
 fn rosseland_optically_thick_1d_limit() {
+    let _mpi = mpi_test_guard();
     let length = 0.02;
     let nx = 200;
     let mesh = make_1d_mesh(nx, length);
@@ -174,6 +179,7 @@ fn rosseland_optically_thick_1d_limit() {
 
 #[test]
 fn optically_thin_radiative_equilibrium_limit() {
+    let _mpi = mpi_test_guard();
     let length = 0.02;
     let nx = 32;
     let mesh = make_1d_mesh(nx, length);
@@ -272,6 +278,7 @@ fn optically_thin_radiative_equilibrium_limit() {
 
 #[test]
 fn marshak_boundary_jump_exact_gray_and_absorbing_slab() {
+    let _mpi = mpi_test_guard();
     let length = 0.04;
     let nx = 128;
     let mesh = make_1d_mesh(nx, length);
@@ -376,6 +383,7 @@ fn marshak_boundary_jump_exact_gray_and_absorbing_slab() {
 
 #[test]
 fn mms_1d_marshak_second_order_spatial_convergence() {
+    let _mpi = mpi_test_guard();
     // Manufactured 1-D solution with spatially varying beta_rad(x), kappa_a(x), T_s(x)
     // and non-zero boundary gradients exercising both Marshak Robin boundaries.
     let length = 1.0;
@@ -480,6 +488,7 @@ fn mms_1d_marshak_second_order_spatial_convergence() {
 
 #[test]
 fn mms_2d_variable_coefficients_second_order_spatial_convergence() {
+    let _mpi = mpi_test_guard();
     let lx = 1.0;
     let ly = 1.0;
 
@@ -589,6 +598,7 @@ fn mms_2d_variable_coefficients_second_order_spatial_convergence() {
 
 #[test]
 fn global_energy_conservation_and_deeper_penetration_with_thinning_outer_layer() {
+    let _mpi = mpi_test_guard();
     let length = 0.01; // 10 mm porous slab
     let nx = 100;
     let mesh = make_1d_mesh(nx, length);
@@ -674,6 +684,7 @@ fn global_energy_conservation_and_deeper_penetration_with_thinning_outer_layer()
 
 #[test]
 fn radiation_p1_plugin_runs_in_grass_app() {
+    let _mpi = mpi_test_guard();
     let mesh_cfg = UniformMeshConfig {
         nx: 16,
         ny: 4,

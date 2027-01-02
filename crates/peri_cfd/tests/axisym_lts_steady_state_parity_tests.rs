@@ -10,6 +10,8 @@
 //!    [`DragIntegration::PointImplicit`] and
 //!    [`DragIntegration::CellExactPointImplicit`].
 
+mod common;
+
 use cfd_boundary::{BoundaryRegistry, SlipWall, SupersonicInflow, SupersonicOutflow};
 use cfd_eos::{Eos, IdealGas, Prandtl, Viscosity};
 use cfd_riemann::Rusanov;
@@ -17,6 +19,7 @@ use cfd_solver::{
     CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin,
 };
 use cfd_state::{CfdState, ConsVar, PrimVar};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, MeshScheduleSet, StructuredMesh,
     UniformMesh, UniformMeshConfig, Vec3,
@@ -42,6 +45,7 @@ fn clustered_edges(n: usize, x_lo: f64, x_hi: f64, x_focus: f64, beta: f64) -> V
 
 #[test]
 fn lts_interface_rings_neighbor_smooth_taper_and_soa_zero_realloc() {
+    let _mpi = mpi_test_guard();
     // 1. Verify defaults (zero behavior change for existing callers) and builders.
     let def = AxisymLtsConfig::default();
     assert_eq!(def.porous_interface_rings, 0);
@@ -426,6 +430,7 @@ fn run_hypersonic_hemisphere(
 
 #[test]
 fn hypersonic_m15_6_stretched_axisym_porous_overlap_lts_steady_state_parity() {
+    let _mpi = mpi_test_guard();
     // Run a stretched M = 15.6 axisymmetric porous-overlap hemisphere to steady
     // state and verify that LTS (with max_dt_ratio = 100, porous-interface
     // clamping, neighbor-ratio smoothing, and taper-to-uniform) reproduces the

@@ -1,10 +1,13 @@
 //! Analytical and physics verification tests for [`peri_cfd::porous_species`].
 
+mod common;
+
 use cfd_boundary::{BoundaryRegistry, Periodic, SlipWall};
 use cfd_eos::{Eos, IdealGas};
 use cfd_riemann::Hllc;
 use cfd_solver::{CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin};
 use cfd_state::PrimVar;
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, StructuredMesh, UniformMesh,
     UniformMeshConfig,
@@ -173,6 +176,7 @@ fn solve_1d_adr_case(
 
 #[test]
 fn thiele_pure_diffusion_regimes_i_ii_iii_second_order() {
+    let _mpi = mpi_test_guard();
     // Regime I (Phi=0.25), Regime II (Phi=1.5), Regime III (Phi=8.0) at Pe = 0.
     let regimes = [
         ("Regime I", 0.25, [16usize, 32, 64]),
@@ -254,6 +258,7 @@ fn flux_out(m: f64, d: [f64; 3], cell: [f64; 3], side: [f64; 3], high: bool, cor
 /// takes out no species that the cell does not have.
 #[test]
 fn flux_at_a_side_with_fixed_fractions() {
+    let _mpi = mpi_test_guard();
     for d in [[1.0, 0.25, 0.5], [0.05, 2.0, 0.4], [0.5; 3]] {
         for (cell, side) in [
             ([0.1, 0.6, 0.3], [0.5, 0.2, 0.3]),
@@ -298,6 +303,7 @@ fn flux_at_a_side_with_fixed_fractions() {
 /// A slow outflow keeps the accuracy of a layer that diffusion holds at the side.
 #[test]
 fn slow_outflow_resolves_the_layer_at_the_side() {
+    let _mpi = mpi_test_guard();
     let muscl = SpeciesAdvectionScheme::Muscl(SpeciesLimiter::VanAlbada);
     let (l2, ..) = solve_1d_adr_case(64, 1.0, -10.0, 4.0, muscl);
     assert!(l2 < 2.2e-4, "{l2:.2e}");
@@ -305,6 +311,7 @@ fn slow_outflow_resolves_the_layer_at_the_side() {
 
 #[test]
 fn nonzero_peclet_adr_inward_and_outward_second_order_and_penetration_depth() {
+    let _mpi = mpi_test_guard();
     // Inward percolation (Pe = +8, +25) and outward blowing (Pe = -3, -10) with Phi = 6.0.
     let phi_thiele = 6.0;
     let peclets = [8.0, 25.0, -3.0, -10.0];
@@ -356,6 +363,7 @@ fn nonzero_peclet_adr_inward_and_outward_second_order_and_penetration_depth() {
 
 #[test]
 fn bosanquet_diffusivity_limits_and_multi_species_eight_species_conservation() {
+    let _mpi = mpi_test_guard();
     // 8-species gas mixture with distinct molar masses and Bosanquet diffusivity.
     let species = vec![
         SpeciesProperties::new("N2", 0.028013, 2.0e-5, 300.0, 101_325.0),
@@ -551,6 +559,7 @@ fn bosanquet_diffusivity_limits_and_multi_species_eight_species_conservation() {
 
 #[test]
 fn coupled_two_way_porosity_permeability_darcy_feedback() {
+    let _mpi = mpi_test_guard();
     // 1-D porous slab with fixed pressure drop, Kozeny-Carman K(phi), and smooth solid consumption.
     let nx = 24;
     let length = 0.02;
@@ -850,6 +859,7 @@ fn species_app(gas_first: bool) -> App {
 
 #[test]
 fn porous_species_plugin_couples_to_cfd_app() {
+    let _mpi = mpi_test_guard();
     let mut app = species_app(true);
     app.prepare();
     for _ in 0..5 {
@@ -872,6 +882,7 @@ fn porous_species_plugin_couples_to_cfd_app() {
 /// The species set-up reads the gas state after it is filled.
 #[test]
 fn species_start_from_the_gas_state() {
+    let _mpi = mpi_test_guard();
     let mut app = species_app(true);
     app.prepare();
     let mass = |app: &App| {
@@ -905,12 +916,14 @@ fn species_start_from_the_gas_state() {
 #[test]
 #[should_panic(expected = "no gas at the start")]
 fn species_set_up_before_the_gas_state_is_refused() {
+    let _mpi = mpi_test_guard();
     species_app(false).prepare();
 }
 
 #[test]
 #[should_panic(expected = "stoichiometry violation")]
 fn non_stoichiometric_reaction_law_is_rejected() {
+    let _mpi = mpi_test_guard();
     struct BrokenReaction;
     impl HeterogeneousReactionLaw for BrokenReaction {
         fn evaluate(&self, _input: &ReactionInput<'_>, omega_species: &mut [f64]) -> ReactionRates {

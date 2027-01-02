@@ -1,6 +1,8 @@
 //! Integration tests for the quasi-steady and dual-time sub-cycled
 //! porous-flow advance driver (`crates/peri_cfd/src/quasi_steady.rs`).
 
+mod common;
+
 use cfd_boundary::{
     BoundaryRegistry, Periodic, PressureOutlet, SlipWall, StructuredBoundaryPlugin, SubsonicInflow,
 };
@@ -10,6 +12,7 @@ use cfd_solver::{
     CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin, SolverState,
 };
 use cfd_state::{CfdState, PrimVar};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, StructuredMesh, UniformMesh,
     UniformMeshConfig, Vec3,
@@ -17,21 +20,6 @@ use field_core::{
 use grass_app::prelude::*;
 use peri_cfd::prelude::*;
 use soil_core::ParticleSimScheduleSet;
-
-/// Serialise every test in this binary.
-///
-/// Under `--features mpi-routing` these Apps reach MPI. The CFD solver's CFL
-/// reduction and SOIL's `CommunicationPlugin` lazily `MPI_Init` through
-/// `grass_mpi::get_mpi_world()` and then issue `MPI_Allreduce`. MPI runs at the
-/// default thread level, so libtest's parallel threads entering MPI at the
-/// same time is undefined behaviour. In practice the binary aborts
-/// intermittently with `MPI_ERR_OP` or SIGABRT. This is the same defect the
-/// lib-side `mpi_util::mpi_test_guard` fixes, which integration tests cannot
-/// reach. Poison-tolerant, so one failing test does not cascade.
-fn mpi_test_guard() -> std::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap_or_else(|p| p.into_inner())
-}
 
 #[allow(clippy::too_many_arguments)]
 fn build_df_slab_parent(

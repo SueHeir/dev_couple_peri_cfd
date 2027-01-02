@@ -8,6 +8,8 @@
 //! 5. Strictly allocation-free SoA hot-loop verification via a counting global
 //!    allocator.
 
+mod common;
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -20,6 +22,7 @@ use cfd_solver::{
     CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin,
 };
 use cfd_state::{CfdState, ConsVar, PrimVar};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, StructuredMesh, UniformMesh,
     UniformMeshConfig, Vec3,
@@ -73,6 +76,7 @@ fn sample_non_kozeny_curve() -> (Vec<f64>, Vec<f64>, Vec<f64>) {
 
 #[test]
 fn tabulated_validation_rejects_malformed_inputs() {
+    let _mpi = mpi_test_guard();
     assert_eq!(
         TabulatedPermeability::try_new(vec![], vec![], vec![]),
         Err(TabulatedPermeabilityError::EmptyTable)
@@ -133,6 +137,7 @@ fn tabulated_validation_rejects_malformed_inputs() {
 
 #[test]
 fn exact_table_recovery_across_all_modes() {
+    let _mpi = mpi_test_guard();
     let (phi, k, beta) = sample_non_kozeny_curve();
 
     for &mode in &[
@@ -188,6 +193,7 @@ fn exact_table_recovery_across_all_modes() {
 
 #[test]
 fn boundary_clamping_below_min_and_above_max() {
+    let _mpi = mpi_test_guard();
     let (phi, k, beta) = sample_non_kozeny_curve();
     let n = phi.len();
 
@@ -227,6 +233,7 @@ fn boundary_clamping_below_min_and_above_max() {
 
 #[test]
 fn piecewise_monotonicity_and_plateau_preservation() {
+    let _mpi = mpi_test_guard();
     // Include a flat plateau [0.20, 0.30] and a sharp jump [0.30, 0.35] to
     // stress-test overshoot suppression in PCHIP and linear modes.
     let phi = vec![0.05, 0.12, 0.20, 0.30, 0.35, 0.55];
@@ -319,6 +326,7 @@ fn piecewise_monotonicity_and_plateau_preservation() {
 
 #[test]
 fn tabulated_point_implicit_and_coupled_slab_steady_dp() {
+    let _mpi = mpi_test_guard();
     let (phi_tab, k_tab, beta_tab) = sample_non_kozeny_curve();
     let law = PermeabilityLaw::tabulated(phi_tab, k_tab, beta_tab);
 
@@ -487,6 +495,7 @@ fn tabulated_point_implicit_and_coupled_slab_steady_dp() {
 
 #[test]
 fn allocation_free_soa_hot_loops_and_compact_layout() {
+    let _mpi = mpi_test_guard();
     // Keep PermeabilityLaw compact (<= 32 bytes) for dense per-point storage.
     assert!(
         std::mem::size_of::<PermeabilityLaw>() <= 32,

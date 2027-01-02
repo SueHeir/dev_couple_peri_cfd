@@ -9,6 +9,8 @@
 //!    `darcy_pressure_smoother_pre_update_system`) on low-pressure, low-Mach
 //!    porous flows (`M ~ 1e-3`, `p ~ 334 Pa`).
 
+mod common;
+
 use cfd_boundary::{BoundaryRegistry, PressureOutlet, SlipWall, StructuredBoundaryPlugin};
 use cfd_eos::{Eos, IdealGas};
 use cfd_riemann::Hllc;
@@ -16,6 +18,7 @@ use cfd_solver::{
     CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin, SolverState,
 };
 use cfd_state::{CfdState, ConsVar, PrimVar};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, MeshScheduleSet, StructuredMesh,
     UniformMesh, UniformMeshConfig, Vec3,
@@ -43,6 +46,7 @@ fn make_slab_points(nx: usize, lx: f64, ly: f64, lz: f64, x0: f64, x1: f64, phi:
 
 #[test]
 fn deposited_gamma_cell_eliminates_bspline_boundary_overdamping_and_honors_per_point_laws() {
+    let _mpi = mpi_test_guard();
     let nx = 16;
     let lx = 0.04;
     let ly = 0.005;
@@ -213,6 +217,7 @@ fn deposited_gamma_cell_eliminates_bspline_boundary_overdamping_and_honors_per_p
 
 #[test]
 fn weiss_smith_darcy_viscous_peclet_cutoff_limits() {
+    let _mpi = mpi_test_guard();
     let c = 347.0;
     let p = 334.0;
     let t = 300.0;
@@ -269,6 +274,7 @@ fn weiss_smith_darcy_viscous_peclet_cutoff_limits() {
 
 #[test]
 fn tridiagonal_thomas_solver_exact_and_fixed_point_preserved() {
+    let _mpi = mpi_test_guard();
     let n = 12;
     let mut sub = vec![0.0; n];
     let mut diag = vec![0.0; n];
@@ -302,6 +308,7 @@ fn tridiagonal_thomas_solver_exact_and_fixed_point_preserved() {
 
 #[test]
 fn low_pressure_low_mach_porous_channel_converges_with_darcy_diff_smoother() {
+    let _mpi = mpi_test_guard();
     let nx = 24;
     let lx = 0.048;
     let ly = 0.005;

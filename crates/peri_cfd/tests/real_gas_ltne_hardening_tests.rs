@@ -15,6 +15,8 @@
 //!    `redeposit_and_preserve_intrinsic_ramped`, verifying finite, positive
 //!    convergence across moving low-`φ` sliver cells without overshoot.
 
+mod common;
+
 use cfd_boundary::{BoundaryRegistry, Periodic, SlipWall};
 use cfd_eos::{
     thermal_conductivity_cp, Eos, EquilibriumAir, IdealGas, Prandtl, ThermallyPerfectGas, Viscosity,
@@ -24,6 +26,7 @@ use cfd_solver::{
     CfdStatePlugin, EquilibriumAirPlugin, IntegratorPlugin, SolverConfig, SolverPlugin,
 };
 use cfd_state::{CfdState, ConsVar, PrimVar};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, MeshScheduleSet, StructuredMesh,
     UniformMesh, UniformMeshConfig,
@@ -43,6 +46,7 @@ fn state_from_p_t_vel(eos: &dyn Eos, p: f64, t: f64, vel: [f64; 3]) -> (PrimVar,
 #[test]
 fn tangent_cv_matches_ideal_thermally_perfect_and_is_strictly_below_cp_over_gamma_in_dissociation()
 {
+    let _mpi = mpi_test_guard();
     let ideal = IdealGas::air();
     let tp = ThermallyPerfectGas::air();
     let eq = EquilibriumAir::air();
@@ -118,6 +122,7 @@ fn tangent_cv_matches_ideal_thermally_perfect_and_is_strictly_below_cp_over_gamm
 
 #[test]
 fn wakao_kaguei_real_gas_uses_temperature_and_real_gas_cp_conductivity() {
+    let _mpi = mpi_test_guard();
     let eq = EquilibriumAir::air();
     let d_p = 30.0e-6;
     let pr = 0.72;
@@ -171,6 +176,7 @@ fn wakao_kaguei_real_gas_uses_temperature_and_real_gas_cp_conductivity() {
 
 #[test]
 fn deposited_hv_is_cell_consistent_on_low_phi_sliver_cells_and_conserves_energy() {
+    let _mpi = mpi_test_guard();
     let eq = EquilibriumAir::air();
     let dx = 2.0e-3;
     let mesh = UniformMesh::from_config(&UniformMeshConfig {
@@ -293,6 +299,7 @@ fn deposited_hv_is_cell_consistent_on_low_phi_sliver_cells_and_conserves_energy(
 
 #[test]
 fn fine_pore_equilibrium_air_deforming_sliver_redeposit_converges_positive_and_finite() {
+    let _mpi = mpi_test_guard();
     let eq = EquilibriumAir::air();
     let nx = 14usize;
     let ny = 4usize;
@@ -522,6 +529,7 @@ fn fine_pore_equilibrium_air_deforming_sliver_redeposit_converges_positive_and_f
 
 #[test]
 fn cross_cell_sliver_energy_deposition_bounds_cold_cell_sink_and_conserves_q() {
+    let _mpi = mpi_test_guard();
     let eq = EquilibriumAir::air();
     let dx = 2.0e-3;
     let mesh = UniformMesh::from_config(&UniformMeshConfig {
@@ -702,6 +710,7 @@ fn cross_cell_sliver_energy_deposition_bounds_cold_cell_sink_and_conserves_q() {
 
 #[test]
 fn cross_cell_shock_to_expansion_sliver_stays_positive_with_equilibrium_air_both_kernels() {
+    let _mpi = mpi_test_guard();
     let eq = EquilibriumAir::air();
     let nx = 10usize;
     let ny = 2usize;

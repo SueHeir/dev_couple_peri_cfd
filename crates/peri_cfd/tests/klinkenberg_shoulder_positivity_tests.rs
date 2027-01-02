@@ -8,6 +8,8 @@
 //!    with ~100× Klinkenberg slip jumps across an axisymmetric porous–fluid
 //!    shoulder interface.
 
+mod common;
+
 use cfd_boundary::{BoundaryRegistry, PressureOutlet, SlipWall, StructuredBoundaryPlugin};
 use cfd_eos::{Eos, IdealGas, Prandtl, Viscosity};
 use cfd_riemann::Hllc;
@@ -15,6 +17,7 @@ use cfd_solver::{
     CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin, SolverState,
 };
 use cfd_state::{CfdState, ConsVar, PrimVar};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, UniformMesh, UniformMeshConfig, Vec3,
 };
@@ -234,6 +237,7 @@ fn build_shoulder_app(
 
 #[test]
 fn klinkenberg_slip_ramp_smoothness_and_limits() {
+    let _mpi = mpi_test_guard();
     let slip = KlinkenbergSlip::with_solid_fraction_ramp(200.0, 0.02, 0.12)
         .with_pressure_floor(0.1)
         .with_max_slip_factor(500.0);
@@ -306,6 +310,7 @@ fn klinkenberg_slip_ramp_smoothness_and_limits() {
 
 #[test]
 fn positivity_preserving_increment_scale_exact_bounds() {
+    let _mpi = mpi_test_guard();
     let eos = IdealGas::air();
     let rho0 = 1.01 / (R_GAS * 300.0);
     let u0 = eos.prim_to_cons(&PrimVar::new(rho0, 10.0, 5.0, 0.0, 1.01, 300.0));
@@ -349,6 +354,7 @@ fn positivity_preserving_increment_scale_exact_bounds() {
 
 #[test]
 fn low_pressure_shoulder_positivity_with_100x_klinkenberg_slip_jump() {
+    let _mpi = mpi_test_guard();
     let k_inf = 1.0e-10;
     let b_klink = 200.0;
     let ramped_slip = KlinkenbergSlip::with_solid_fraction_ramp(b_klink, 0.02, 0.12);
@@ -433,6 +439,7 @@ fn low_pressure_shoulder_positivity_with_100x_klinkenberg_slip_jump() {
 
 #[test]
 fn porous_positivity_recovers_from_aggressive_stage2_stress() {
+    let _mpi = mpi_test_guard();
     // Aggressive stress case: high CFL (0.9) + sharp ~120x Klinkenberg slip jump
     // at low pressure (p02 = 334 Pa, p_inf = 1.01 Pa, p_init = 16.5 Pa).
     let law_sharp = PermeabilityLaw::Constant {
@@ -475,6 +482,7 @@ fn porous_positivity_recovers_from_aggressive_stage2_stress() {
 
 #[test]
 fn porous_positivity_preserves_freestream_and_steady_fixed_point() {
+    let _mpi = mpi_test_guard();
     let eos = IdealGas::air();
     let p0 = 334.0;
     let t0 = 300.0;

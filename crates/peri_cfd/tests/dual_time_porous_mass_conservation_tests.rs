@@ -3,6 +3,8 @@
 //! Weiss–Smith low-Mach preconditioning + Darcy pressure-diffusion smoother +
 //! `PointMassEnergySourcePlugin`.
 
+mod common;
+
 use std::any::TypeId;
 
 use cfd_boundary::{BoundaryRegistry, SlipWall};
@@ -10,6 +12,7 @@ use cfd_eos::{Eos, IdealGas, Viscosity};
 use cfd_riemann::Hllc;
 use cfd_solver::{CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin};
 use cfd_state::{CfdState, PrimVar};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, MeshScheduleSet, StructuredMesh,
     UniformMesh, UniformMeshConfig, Vec3,
@@ -358,6 +361,7 @@ fn run_wholedomain_darcy_slab(
 
 #[test]
 fn wholedomain_porous_slab_dual_time_bdf2_mass_conservation_and_darcy_convergence() {
+    let _mpi = mpi_test_guard();
     let results: Vec<SlabGridMetrics> = [50, 100, 200]
         .into_iter()
         .map(|nx| run_wholedomain_darcy_bdf2(nx, 1.0e-11, 1.0e-5, 5))
@@ -407,6 +411,7 @@ fn wholedomain_porous_slab_dual_time_bdf2_mass_conservation_and_darcy_convergenc
 
 #[test]
 fn dual_time_residual_scaling_prevents_grid_dependent_mass_drift() {
+    let _mpi = mpi_test_guard();
     // Under default-style `abs_residual_tol = 1e-8`, normalizing the dual-time
     // residual by `dt_solid` (not `dt_acoustic ~ dx/c`) keeps per-step and
     // cumulative BDF2 mass error uniformly bounded across nx = 50, 100, 200.
@@ -427,6 +432,7 @@ fn dual_time_residual_scaling_prevents_grid_dependent_mass_drift() {
 
 #[test]
 fn dual_time_bdf2_sutherland_viscosity_mass_conservation_sub_1e10() {
+    let _mpi = mpi_test_guard();
     // Loose `rel_residual_tol = 1e-3` paired with `abs_residual_tol = 1e-11`
     // under high-temperature Sutherland viscosity verifies the driver requires
     // both criteria and does not stop early on relative reduction alone.
@@ -464,6 +470,7 @@ fn dual_time_bdf2_sutherland_viscosity_mass_conservation_sub_1e10() {
 
 #[test]
 fn quasi_steady_sutherland_viscosity_mass_conservation_sub_1e10() {
+    let _mpi = mpi_test_guard();
     // Quasi-steady mode with dt_solid residual normalization and both-criteria
     // guard under DragViscosity(Sutherland) achieves <1e-10 mass conservation
     // uniformly across grid refinement.

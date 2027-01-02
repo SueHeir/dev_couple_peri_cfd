@@ -14,6 +14,8 @@
 //! one evaluation per step (not per RK stage), and a permeable (unsealed)
 //! porous interface where the convective column is non-zero.
 
+mod common;
+
 use std::any::TypeId;
 
 use cfd_boundary::{BoundaryRegistry, IsothermalWall, NoSlipWall, Periodic};
@@ -21,6 +23,7 @@ use cfd_eos::{thermal_conductivity_pr, Eos, EosResource, IdealGas, Prandtl, Visc
 use cfd_riemann::Hllc;
 use cfd_solver::{CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin};
 use cfd_state::{CfdState, ConsVar, PrimVar};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, MeshScheduleSet, StructuredMesh,
     UniformMesh, UniformMeshConfig,
@@ -419,21 +422,25 @@ fn gate1_one(kernel: DepositionKernel) {
 
 #[test]
 fn gate1_impermeable_couette_nearest() {
+    let _mpi = mpi_test_guard();
     gate1_one(DepositionKernel::NearestCell);
 }
 
 #[test]
 fn gate1_impermeable_couette_trilinear() {
+    let _mpi = mpi_test_guard();
     gate1_one(DepositionKernel::Trilinear);
 }
 
 #[test]
 fn gate1_impermeable_couette_bspline() {
+    let _mpi = mpi_test_guard();
     gate1_one(DepositionKernel::QuadraticBSpline);
 }
 
 #[test]
 fn export_is_allocation_free_after_warmup() {
+    let _mpi = mpi_test_guard();
     let mut case = build_couette(16, DepositionKernel::Trilinear, true);
     case.app.run();
     let snap = |app: &App| {
@@ -457,6 +464,7 @@ fn export_is_allocation_free_after_warmup() {
 
 #[test]
 fn permeable_interface_convective_flux_attributed() {
+    let _mpi = mpi_test_guard();
     let mut case = build_couette(16, DepositionKernel::Trilinear, false);
     for _ in 0..200 {
         case.app.run();

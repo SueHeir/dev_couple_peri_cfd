@@ -18,6 +18,8 @@
 //!    agreement with the `DragIntegration::Explicit` +
 //!    `PointImplicitDragPrecondPlugin` discrete fixed point.
 
+mod common;
+
 use cfd_boundary::{BoundaryRegistry, SlipWall, StructuredBoundaryPlugin};
 use cfd_eos::{Eos, IdealGas};
 use cfd_riemann::Hllc;
@@ -25,6 +27,7 @@ use cfd_solver::{
     CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin,
 };
 use cfd_state::{CfdState, ConsVar, PrimVar};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, MeshScheduleSet, StructuredMesh,
     UniformMesh, UniformMeshConfig, Vec3,
@@ -68,6 +71,7 @@ fn build_compacted_planes_1d(dx: f64, phi_target: f64) -> Vec<PeriPoint> {
 
 #[test]
 fn point_implicit_overlapping_bspline_and_trilinear_zero_steady_bias_across_dt() {
+    let _mpi = mpi_test_guard();
     let nx = 8;
     let dx = 0.0025;
     let length = nx as f64 * dx;
@@ -287,6 +291,7 @@ fn point_implicit_overlapping_bspline_and_trilinear_zero_steady_bias_across_dt()
 
 #[test]
 fn point_implicit_overlapping_bspline_unconditional_stiff_stability_moving_solid() {
+    let _mpi = mpi_test_guard();
     let nx = 8;
     let dx = 0.0025;
     let length = nx as f64 * dx;
@@ -538,6 +543,7 @@ fn sample_profile(app: &App) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
 
 #[test]
 fn point_implicit_overlapping_bspline_steady_channel_is_dt_pseudo_invariant_and_matches_explicit() {
+    let _mpi = mpi_test_guard();
     let ws = LowMachPrecond::WeissSmith(WeissSmithPrecondConfig {
         cfl_pseudo: None,
         local_time_stepping: false,

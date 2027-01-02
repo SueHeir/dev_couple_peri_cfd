@@ -17,6 +17,8 @@
 //! 5. Exact discrete adjoint momentum (Darcy–Forchheimer Explicit &
 //!    PointImplicit) and LTNE heat conservation on 3-D stretched grids.
 
+mod common;
+
 use std::f64::consts::PI;
 
 use cfd_boundary::{BoundaryRegistry, Periodic, SlipWall, StructuredBoundaryPlugin};
@@ -26,6 +28,7 @@ use cfd_solver::{
     CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin,
 };
 use cfd_state::{CfdState, ConsVar, PrimVar};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, UniformMesh, UniformMeshConfig, Vec3,
 };
@@ -112,6 +115,7 @@ fn make_point_cloud(global: &GlobalUniformGrid, nx_p: usize, ny_p: usize, nz_p: 
 
 #[test]
 fn stretched_axis_stencil_partition_of_unity_bounds_and_distinct_indices() {
+    let _mpi = mpi_test_guard();
     let edge_sets: Vec<(&str, Vec<f64>)> = vec![
         ("geom_1.18", UniformMeshConfig::geometric_edges(20, 0.0, 0.1, 1.18)),
         ("geom_0.82", UniformMeshConfig::geometric_edges(16, -2.0, 3.0, 0.82)),
@@ -213,6 +217,7 @@ fn stretched_axis_stencil_partition_of_unity_bounds_and_distinct_indices() {
 
 #[test]
 fn stretched_axis_stencil_linear_reproduction_and_b2_c1_continuity() {
+    let _mpi = mpi_test_guard();
     let edges = vec![0.0, 0.002, 0.006, 0.018, 0.050, 0.120, 0.250, 0.450, 0.700, 1.0];
     let n = edges.len() - 1;
     let centers: Vec<f64> = edges.windows(2).map(|w| 0.5 * (w[0] + w[1])).collect();
@@ -283,6 +288,7 @@ fn stretched_axis_stencil_linear_reproduction_and_b2_c1_continuity() {
 
 #[test]
 fn stretched_3d_volume_conservation_and_soa_equivalence() {
+    let _mpi = mpi_test_guard();
     let cfg = make_stretched_3d_config();
     let mesh = UniformMesh::from_config(&cfg);
     let global_cfg = GlobalUniformGrid::from_mesh_config(&cfg);
@@ -369,6 +375,7 @@ fn stretched_3d_volume_conservation_and_soa_equivalence() {
 
 #[test]
 fn stretched_3d_freestream_preservation_interp_and_porous_euler() {
+    let _mpi = mpi_test_guard();
     let cfg = make_stretched_3d_config();
     let mesh = UniformMesh::from_config(&cfg);
     let global = GlobalUniformGrid::from_mesh_config(&cfg);
@@ -615,6 +622,7 @@ fn stretched_3d_freestream_preservation_interp_and_porous_euler() {
 
 #[test]
 fn stretched_3d_adjoint_momentum_and_heat_conservation() {
+    let _mpi = mpi_test_guard();
     let cfg = make_stretched_3d_config();
     let mesh = UniformMesh::from_config(&cfg);
     let global = GlobalUniformGrid::from_mesh_config(&cfg);

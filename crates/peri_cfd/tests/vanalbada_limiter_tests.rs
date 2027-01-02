@@ -3,6 +3,8 @@
 //! symmetry, TVD Sweby bounds, monotonicity, free-stream preservation, and
 //! 2nd-order smooth-flow accuracy.
 
+mod common;
+
 use std::f64::consts::PI;
 
 use cfd_boundary::{BoundaryRegistry, Periodic, SlipWall, StructuredBoundaryPlugin};
@@ -13,6 +15,7 @@ use cfd_solver::{
     SolverPlugin, TimeTargetPlugin,
 };
 use cfd_state::{CfdState, ConsVar, PrimVar};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, StructuredMesh, UniformMesh,
     UniformMeshConfig, Vec3,
@@ -44,6 +47,7 @@ fn make_mesh_cfg(nx: usize, ny: usize, nz: usize, hi: Vec3) -> UniformMeshConfig
 
 #[test]
 fn limiter_symmetry_consistency_and_van_albada_c1_smoothness() {
+    let _mpi = mpi_test_guard();
     let vals = [
         -100.0, -3.7, -1.0, -0.25, -1e-4, 0.0, 1e-4, 0.25, 1.0, 3.7, 100.0,
     ];
@@ -125,6 +129,7 @@ fn limiter_symmetry_consistency_and_van_albada_c1_smoothness() {
 
 #[test]
 fn limiter_tvd_sweby_bounds_and_ordering() {
+    let _mpi = mpi_test_guard();
     // Extrema clipping: a * b <= 0 => limit(a, b) == 0.
     for lim in TVD_LIMITERS {
         for &(a, b) in &[
@@ -182,6 +187,7 @@ fn limiter_tvd_sweby_bounds_and_ordering() {
 
 #[test]
 fn limiter_tvd_monotonicity_on_step_contact() {
+    let _mpi = mpi_test_guard();
     let run_contact = |limiter: IntrinsicLimiter| -> (f64, f64, f64) {
         let nx = 64usize;
         let eps0 = 0.80;
@@ -286,6 +292,7 @@ fn limiter_tvd_monotonicity_on_step_contact() {
 
 #[test]
 fn limiter_freestream_preservation_across_porosity_jump() {
+    let _mpi = mpi_test_guard();
     let rho0 = 1.2;
     let u_inf = 50.0;
     let p0 = 101_325.0;
@@ -354,6 +361,7 @@ fn limiter_freestream_preservation_across_porosity_jump() {
 
 #[test]
 fn limiter_second_order_smooth_flow_accuracy() {
+    let _mpi = mpi_test_guard();
     const K: f64 = 2.0 * PI;
     const OMEGA: f64 = 200.0;
     const EPS0: f64 = 0.85;

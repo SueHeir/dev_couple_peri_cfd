@@ -6,6 +6,8 @@
 //! 4. Static porous solid load under imposed pressure difference (+ negative
 //!    control omitting `-V grad(p)`).
 
+mod common;
+
 use std::f64::consts::PI;
 
 use cfd_boundary::{
@@ -18,6 +20,7 @@ use cfd_solver::{
     SolverPlugin,
 };
 use cfd_state::{CfdState, PrimVar};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, StructuredMesh, UniformMesh,
     UniformMeshConfig, Vec3,
@@ -28,6 +31,7 @@ use soil_core::{Atom, ParticleSimScheduleSet};
 
 #[test]
 fn permeability_law_ergun_and_quadratic_inversion() {
+    let _mpi = mpi_test_guard();
     let eps = 0.45;
     let phi = 1.0 - eps;
     let d = 4.0e-3;
@@ -118,6 +122,7 @@ fn total_solid_momentum(parent: &App) -> Vec3 {
 
 #[test]
 fn coupled_total_momentum_conserved_to_roundoff_euler_and_rk3() {
+    let _mpi = mpi_test_guard();
     let cases = [
         (false, DepositionKernel::NearestCell, DragIntegration::Explicit),
         (false, DepositionKernel::Trilinear, DragIntegration::Explicit),
@@ -285,6 +290,7 @@ fn coupled_total_momentum_conserved_to_roundoff_euler_and_rk3() {
 
 #[test]
 fn steady_slab_pressure_drop_and_static_load_with_negative_control() {
+    let _mpi = mpi_test_guard();
     let nx = 80;
     let lx = 1.0;
     let ly = 0.1;
@@ -459,6 +465,7 @@ fn steady_slab_pressure_drop_and_static_load_with_negative_control() {
 
 #[test]
 fn point_implicit_quadratic_algebra_limits_and_steady_state() {
+    let _mpi = mpi_test_guard();
     let eps = 0.50;
     let rho = 1.2;
     let mu = 1.85e-5;
@@ -682,6 +689,7 @@ fn run_uniform_relaxation(
 
 #[test]
 fn point_implicit_matches_explicit_rk3_in_non_stiff_regime() {
+    let _mpi = mpi_test_guard();
     let phi = 0.14;
     let eps = 1.0 - phi;
     let rho0 = 1.2;
@@ -736,6 +744,7 @@ fn point_implicit_matches_explicit_rk3_in_non_stiff_regime() {
 
 #[test]
 fn point_implicit_stiff_drag_stability_at_high_phi_and_speed() {
+    let _mpi = mpi_test_guard();
     // High solid fraction (phi = 0.50 > 0.4) and speed (u = 10 m/s) with
     // tau_drag ~ 0.3 us, integrated at dt = 10 us (dt / tau_drag ~ 33).
     let phi = 0.50;
@@ -802,6 +811,7 @@ fn point_implicit_stiff_drag_stability_at_high_phi_and_speed() {
 
 #[test]
 fn point_implicit_stiff_slab_steady_pressure_drop() {
+    let _mpi = mpi_test_guard();
     // Full 1-D steady porous slab with phi = 0.50, u_sup(p_out) = 10 m/s,
     // tau_drag ~ 0.32 us in ambient air (p_out = 1 atm), running at full
     // acoustic CFL (dt_cfl ~ 6 * tau_drag).
@@ -973,6 +983,7 @@ fn point_implicit_stiff_slab_steady_pressure_drop() {
 
 #[test]
 fn cell_exact_point_implicit_conservation_stability_and_no_slip_limit() {
+    let _mpi = mpi_test_guard();
     let cfg = UniformMeshConfig {
         nx: 8,
         ny: 5,

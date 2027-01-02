@@ -1,11 +1,14 @@
 //! Unit and integration tests for conservative point-to-cell mass and energy
 //! source injection (`peri_cfd::point_source`).
 
+mod common;
+
 use cfd_boundary::{BoundaryRegistry, Periodic, SlipWall};
 use cfd_eos::{Eos, IdealGas};
 use cfd_riemann::Hllc;
 use cfd_solver::{CfdStatePlugin, IdealGasPlugin, IntegratorPlugin, SolverConfig, SolverPlugin};
 use cfd_state::{CfdState, PrimVar};
+use common::mpi_test_guard;
 use field_core::{
     BoundarySide, FieldDefaultPlugins, FieldRegistry, FvMesh, StructuredMesh, UniformMesh,
     UniformMeshConfig, Vec3,
@@ -49,6 +52,7 @@ fn assert_ghost_cells_zero(mesh: &UniformMesh, src: &PointMassEnergySourceField)
 
 #[test]
 fn discrete_conservation_interior_and_boundary_adjacent_non_periodic() {
+    let _mpi = mpi_test_guard();
     let lo = [0.1, -0.2, 0.0];
     let hi = [0.9, 0.7, 0.4];
     let mesh = make_mesh(8, 6, 4, lo, hi);
@@ -134,6 +138,7 @@ fn discrete_conservation_interior_and_boundary_adjacent_non_periodic() {
 
 #[test]
 fn discrete_conservation_periodic_wrapping() {
+    let _mpi = mpi_test_guard();
     let mesh = make_mesh(8, 4, 4, [0.0, 0.0, 0.0], [1.0, 0.5, 0.5]);
 
     // Points on periodic seams, near periodic boundaries, and interior.
@@ -226,6 +231,7 @@ fn discrete_conservation_periodic_wrapping() {
 
 #[test]
 fn direct_rate_deposition_supports_independent_mass_and_energy_rates() {
+    let _mpi = mpi_test_guard();
     let mesh = make_mesh(6, 4, 2, [0.0, 0.0, 0.0], [0.6, 0.4, 0.2]);
     let points = vec![
         // Pure energy source (mdot == 0, edot != 0) near XLo boundary
@@ -272,6 +278,7 @@ fn direct_rate_deposition_supports_independent_mass_and_energy_rates() {
 
 #[test]
 fn repeated_deposition_is_allocation_free_and_clears_stale_values() {
+    let _mpi = mpi_test_guard();
     let mesh = make_mesh(6, 4, 4, [0.0, 0.0, 0.0], [1.0, 1.0, 1.0]);
     let cfg = PorosityConfig::default();
 
@@ -487,12 +494,14 @@ fn run_rk3_conservation_case(periodic: bool, kernel: DepositionKernel) {
 
 #[test]
 fn plugin_rk3_mass_and_energy_conservation_periodic_domain() {
+    let _mpi = mpi_test_guard();
     run_rk3_conservation_case(true, DepositionKernel::Trilinear);
     run_rk3_conservation_case(true, DepositionKernel::NearestCell);
 }
 
 #[test]
 fn plugin_rk3_mass_and_energy_conservation_closed_box_boundary_adjacent() {
+    let _mpi = mpi_test_guard();
     run_rk3_conservation_case(false, DepositionKernel::Trilinear);
     run_rk3_conservation_case(false, DepositionKernel::NearestCell);
 }
@@ -500,6 +509,7 @@ fn plugin_rk3_mass_and_energy_conservation_closed_box_boundary_adjacent() {
 #[test]
 #[should_panic(expected = "points and mdot_pts must have equal length")]
 fn deposit_sources_rejects_mismatched_mdot_len() {
+    let _mpi = mpi_test_guard();
     let mesh = make_mesh(4, 2, 2, [0.0; 3], [1.0; 3]);
     let mut src = PointMassEnergySourceField::default();
     deposit_point_mass_energy_sources(
@@ -515,6 +525,7 @@ fn deposit_sources_rejects_mismatched_mdot_len() {
 #[test]
 #[should_panic(expected = "points and edot_pts must have equal length")]
 fn deposit_rates_rejects_mismatched_edot_len() {
+    let _mpi = mpi_test_guard();
     let mesh = make_mesh(4, 2, 2, [0.0; 3], [1.0; 3]);
     let mut src = PointMassEnergySourceField::default();
     deposit_point_mass_energy_rates(
@@ -530,6 +541,7 @@ fn deposit_rates_rejects_mismatched_edot_len() {
 /// Rates and mass fractions that cannot be right are refused where they are given.
 #[test]
 fn impossible_source_input_is_refused() {
+    let _mpi = mpi_test_guard();
     let refused = |fill: fn(&mut PointMassEnergySourceField)| {
         let run = std::panic::catch_unwind(|| fill(&mut PointMassEnergySourceField::with_capacity(4)));
         run.err().and_then(|p| p.downcast_ref::<String>().cloned()).unwrap_or_default()
