@@ -574,6 +574,65 @@ fn porous_viscous_cylindrical_poiseuille_and_fourier_machine_exact() {
 }
 
 #[test]
+fn radial_flows_without_viscous_force_feel_none_in_a_uniform_body() {
+    // For u_r = a r the radial and the hoop stress are equal; for u_r = b / r they are opposite and fall with
+    // 1 / r^2. Both stresses are in balance in any body of uniform porosity, whatever weights them.
+    let gas = IdealGas::air();
+    let mu = 2.5e-3;
+    let (r_out, t, p) = (0.16, 400.0, 101_325.0);
+    let mut bufs = AxisymPorousSoaBuffers::default();
+    // Largest radial force, relative to that of the hoop stress alone.
+    let mut force = |n: usize, r_in: f64, eps: f64, linear: bool, scaling, closure| {
+        let mesh = make_annular_mesh(4, n, 2, 0.16, r_in, r_out);
+        let mut state = new_cfd_state(mesh.n_cells_total());
+        let mut por = new_porosity_field(mesh.n_cells_total());
+        por.eps.fill(eps);
+        for (c, u) in state.u.iter_mut().enumerate() {
+            let r = mesh.cell_centroid(c)[1];
+            let speed = if linear { 50.0 * r } else { 0.1 / r };
+            *u = gas.prim_to_cons(&PrimVar::new(p / (gas.r_gas * t), 0.0, speed, 0.0, p, t)) * eps;
+        }
+        let visc = Viscosity::Constant(mu);
+        assemble_axisym_tp_viscous_closure(
+            &mesh, &mut state, Some(&por), None, None, &gas, &visc, Prandtl::AIR, scaling, closure, &mut bufs,
+        );
+        let forces = (0..4 * n).map(|k| {
+            let c = mesh.idx(k % 4, k / 4, 0);
+            let r = mesh.cell_centroid(c)[1];
+            let hoop = if linear { 2.0 / 3.0 * mu * 50.0 / r } else { 2.0 * mu * 0.1 / r.powi(3) };
+            state.rhs[c].rho_v.abs() / (eps * hoop)
+        });
+        forces.fold(0.0, f64::max)
+    };
+    let scalings = [
+        Some(ViscousPorosityScaling::FaceEps),
+        Some(ViscousPorosityScaling::InterfaceAware),
+        Some(ViscousPorosityScaling::Intrinsic),
+        None,
+    ];
+    let mut wrong = Vec::new();
+    for scaling in scalings {
+        for closure in [None, Some(AxisymInterfaceClosure::default())] {
+            // Below and above the porosity where the closure takes a cell for solid.
+            for eps in [0.1, 0.8] {
+                let case = format!("{scaling:?}, closure {}, porosity {eps}", closure.is_some());
+                for r_in in [0.0, 0.04] {
+                    let even = force(16, r_in, eps, true, scaling, closure);
+                    if even > 1e-9 {
+                        wrong.push(format!("{case}, a r from {r_in}: {even:.1e}"));
+                    }
+                }
+                let [coarse, fine] = [32, 64].map(|n| force(n, 0.04, eps, false, scaling, closure));
+                if coarse / fine < 3.5 {
+                    wrong.push(format!("{case}, b / r: {coarse:.1e}, cells half as wide {fine:.1e}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "a radial force remains:\n{}", wrong.join("\n"));
+}
+
+#[test]
 fn porous_viscous_2d_axisym_hoop_and_shear_second_order() {
     // Smooth 2-D axisymmetric velocity + temperature field with constant mu, k,
     // and uniform porosity eps0 on an annular domain r in [R1, R2]:
