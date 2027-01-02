@@ -331,6 +331,11 @@ jobs:
       - name: Test peri_cfd (1/2/4-rank through-flow balance with sources)
         if: ${{ !cancelled() }}
         run: timeout 300 cargo test --locked -p peri_cfd --features mpi-routing --test through_flow_sources -- --nocapture
+      - name: Test peri_cfd (1/2/4-rank, all MPI programs without a step above)
+        if: ${{ !cancelled() }}
+        env:
+          OMPI_MCA_rmaps_base_oversubscribe: "1"
+        run: timeout 1200 python3 -I .github/scripts/run_other_mpi_tests.py
       - name: Clippy (workspace, all targets)
         if: ${{ !cancelled() }}
         run: |

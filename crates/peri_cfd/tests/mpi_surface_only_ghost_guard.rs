@@ -7,17 +7,16 @@
 //! an interface mask from each owned solid cell's six face neighbours. On a
 //! decomposed mesh the neighbour `i - 1` of the first owned cell is on the next
 //! rank and is read from the ghost band, so `ng >= 1` is required. With
-//! `ng == 0` the index wraps; in a release build it silently reads a wrong
-//! cell. These tests trigger every layer of the guard with 0 ghost layers:
+//! `ng == 0` the index would wrap and read a wrong cell. These tests cover every
+//! layer that prevents it:
 //!
 //! 1. `check_surface_only_heat_ghost_layers` (the documented build-time error)
 //!    rejects `ng == 0` only when surface-only exchange is active.
 //! 2. `couple_peri_cfd_multirate` with the all-stages MPI heat exchange panics
 //!    with that error at build time, in every build profile.
-//! 3. The function-level `debug_assert!` fires on a decomposed `ng == 0`
-//!    subdomain (debug builds only; the assertion is compiled out in release)
-//!    and stays silent on an undecomposed `ng == 0` mesh, where no face
-//!    neighbour leaves the local array.
+//! 3. `UniformMesh` itself refuses `ng == 0`, so the function never sees such a mesh. Its own
+//!    `debug_assert!` stays for other kinds of mesh.
+//! 4. With one ghost layer the exchange runs, on a whole mesh and on a part of one.
 //!
 //! None of these tests initialises MPI (they use `SingleProcessComm` or panic
 //! before any communication), so they run under plain `cargo test` as well as
@@ -184,22 +183,22 @@ fn run_heat(cfg: &UniformMeshConfig, mesh: &UniformMesh) {
     );
 }
 
-/// Undecomposed `ng = 0` mesh: every face neighbour the mask reads is inside
-/// the local array, so the guard must not fire (and the call completes).
 #[test]
-fn function_guard_accepts_undecomposed_zero_ghost_mesh() {
-    let cfg = mesh_cfg(0);
-    run_heat(&cfg, &UniformMesh::from_config(&cfg));
+#[should_panic(expected = "mesh requires ng >= 1")]
+fn a_whole_mesh_without_ghost_layers_is_refused() {
+    let _ = UniformMesh::from_config(&mesh_cfg(0));
 }
 
-/// Decomposed `ng = 0` subdomain (the upper half of a 2x1x1 split, global
-/// offset 4 in x): the first owned cell's `i - 1` neighbour is on the other
-/// rank and there is no ghost band to hold it.
+/// The upper half of a 2x1x1 split: the first owned cell's `i - 1` neighbour is on the other rank.
 #[test]
-#[cfg(debug_assertions)]
-#[should_panic(expected = "surface-only MPI heat exchange needs at least 1 ghost layer")]
-fn function_guard_debug_asserts_on_decomposed_zero_ghost_subdomain() {
-    let cfg = mesh_cfg(0);
-    let sub = UniformMesh::from_config_decomposed(&cfg, [2, 1, 1], [1, 0, 0]);
-    run_heat(&cfg, &sub);
+#[should_panic(expected = "mesh requires ng >= 1")]
+fn a_part_of_a_mesh_without_ghost_layers_is_refused() {
+    let _ = UniformMesh::from_config_decomposed(&mesh_cfg(0), [2, 1, 1], [1, 0, 0]);
+}
+
+#[test]
+fn one_ghost_layer_is_enough() {
+    let cfg = mesh_cfg(1);
+    run_heat(&cfg, &UniformMesh::from_config(&cfg));
+    run_heat(&cfg, &UniformMesh::from_config_decomposed(&cfg, [2, 1, 1], [1, 0, 0]));
 }
