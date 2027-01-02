@@ -474,18 +474,46 @@ fn heat_into_cold_solid() {
     assert!(plain > 4.0, "{plain}");
 }
 
-/// Without the balanced faces the same slab holds only a part of the pressure, and the program says so.
+/// Without the balanced faces the same slab holds only a part of the pressure. The program measures how much and
+/// says so, for each flux, for points in one cell and spread over several.
 #[test]
 fn plain_faces_lose_drag_and_say_so() {
-    for (second_order, permeability, most) in [(false, 1.1e-10, 0.2), (true, 1.1e-10, 0.8), (false, 1e-8, 0.9)] {
-        let s = Slab { second_order, permeability, balanced: false, steps: 20_000, ..SLAB };
-        let r = s.run();
-        assert!(r.drop < most, "second order {second_order}: {r:?}");
-        assert!(s.watch().warned, "second order {second_order}, K {permeability:e}");
+    for flux in [Flux::Hllc, Flux::Ausm] {
+        for kernel in [DepositionKernel::NearestCell, DepositionKernel::QuadraticBSpline] {
+            for (permeability, cells) in [(1.1e-10, 8), (1.1e-10, 16), (1e-8, 8)] {
+                let plain = Slab { balanced: false, second_order: false, flux, kernel, permeability, cells, ..SLAB };
+                let kept = Slab { steps: 30_000, ..plain }.run().drop;
+                let watch = plain.watch();
+                let case = format!("{flux:?} {kernel:?} K {permeability:e}, {cells} cells: keeps {kept:.3}, {watch:?}");
+                assert!(watch.loss > 0.04 && watch.warned == (watch.loss > watch.limit), "{case}");
+                // In odds, as a loss of 90 and of 95 % are far apart. Spread points also make the body a little
+                // longer, which hides a small loss.
+                let odds = (1.0 / kept - 1.0) / (watch.loss / (1.0 - watch.loss));
+                let hidden = kernel != DepositionKernel::NearestCell && permeability == 1e-8;
+                assert!(hidden || (0.4..1.6).contains(&odds), "{case}: {odds}");
+            }
+        }
     }
-    let weak = Slab { second_order: false, permeability: 1e-6, balanced: false, ..SLAB };
-    let watch = weak.watch();
-    assert!(!watch.warned && watch.largest > 0.0, "{watch:?}");
-    let darcy = drag_loss_number(0.0025, EPS * EPS * MU / 1e-6, EPS, 1.05e4 / (R * T), (1.4 * R * T).sqrt());
-    assert!((watch.largest / darcy - 1.0).abs() < 0.2, "{watch:?} {darcy}");
+    // Spread points in every drag integration, where several times too much gas passes.
+    for drag in [DragIntegration::PointImplicit, DragIntegration::CellExactPointImplicit, DragIntegration::Explicit] {
+        for kernel in [DepositionKernel::Trilinear, DepositionKernel::QuadraticBSpline] {
+            for second_order in [false, true] {
+                let permeability = if drag == DragIntegration::Explicit { 2e-9 } else { 1.1e-10 };
+                let s = Slab { balanced: false, second_order, drag, kernel, permeability, ..SLAB };
+                let watch = s.watch();
+                assert!(watch.warned, "{drag:?} {kernel:?}, second order {second_order}: {watch:?}");
+            }
+        }
+    }
+    let slopes = Slab { balanced: false, steps: 20_000, ..SLAB };
+    assert!(slopes.run().drop < 0.8 && slopes.watch().warned);
+    for flux in [Flux::Hllc, Flux::Ausm] {
+        let weak = Slab { second_order: false, permeability: 1e-7, balanced: false, flux, ..SLAB }.watch();
+        assert!(!weak.warned && weak.loss > 0.0, "{weak:?}");
+    }
+    // The estimate before a run, for HLLC.
+    let slab = Slab { second_order: false, permeability: 1e-8, balanced: false, ..SLAB };
+    let s = drag_loss_number(0.0025, EPS * EPS * MU / 1e-8, EPS, 1.05e4 / (R * T), (1.4 * R * T).sqrt());
+    let loss = slab.watch().loss;
+    assert!((loss * (1.0 + s) / s - 1.0).abs() < 0.2, "{loss} {s}");
 }

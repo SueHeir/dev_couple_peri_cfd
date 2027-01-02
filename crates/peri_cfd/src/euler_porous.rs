@@ -761,6 +761,15 @@ fn face_states(
 /// The drag at a face is that of the cell at the present mass flux of the face, which both of its cells share.
 /// With the drag of the cell itself, a velocity that alternates from cell to cell would be balanced too, and
 /// stay.
+///
+/// # Limits
+///
+/// - **Filling.** Gas still fills a body too fast on coarse grids, as the pressure bends strongly at its front. From
+///   334 to 4068 Pa, a body with a closed end is half full after 0.08 to 0.13 of the exact time with 4 cells, 0.33 to
+///   0.62 with 8 and 0.72 to 0.91 with 16. Steady values are not affected.
+/// - **Free gas along the body.** Where gas can also pass beside it, 30 to 40 % too much goes through with 4 cells
+///   across the body, and 7 to 9 % with 8.
+/// - The first stage after a start has no drag to balance yet, so a restarted run differs in the last bits.
 pub fn drag_balanced_faces_system<M: StructuredMesh>(
     mesh: Res<M>,
     reg: Res<FieldRegistry>,
@@ -854,16 +863,20 @@ pub fn drag_balanced_faces_system<M: StructuredMesh>(
 
 /// Watches how much of the drag the plain faces lose, and says so once. Registered by
 /// [`VolumeAveragedMusclPlugin`] and [`VolumeAveragedFluxPlugin`] without `with_drag_balanced_faces`.
-/// It changes no result.
+/// It changes no result. It leaves out the faces between ranks, so its number depends a little on their count.
 ///
-/// The measure is [`drag_loss_number`] `S`. With constant states in the cells, the porous body resists the gas
-/// only with about `1 / (1 + S)` of its drag. With slopes the loss is at the edges of the body; it is 4 % at
-/// `S = 0.25` with four cells in the body, and smaller with more cells.
+/// The drag of each face's cells holds a pressure step. The watch sends that step through the flux in use and
+/// compares the gas that passes for it with the mass flux of the cells. So it has the whole drag, with inertia, at
+/// the present velocity, and the dissipation of the flux itself. The mean over the body is weighted by the step.
+///
+/// With constant states in the cells this is the share of the drag that is lost. With slopes the loss is
+/// smaller, at the edges of the body, and depends on the limiter: where the watch finds 10 %, up to 7 % too much gas
+/// passes a body of four cells.
 #[derive(Clone, Debug)]
 pub struct DragLossWatch {
-    /// Largest [`drag_loss_number`] at the last look, over all ranks.
-    pub largest: f64,
-    /// Value from which the watch warns: 0.05 with constant states, 0.25 with slopes.
+    /// Share of the drag that plain faces with constant states lose, 0 to 1, at the last look, over all ranks.
+    pub loss: f64,
+    /// Share from which the watch warns: 0.05 with constant states, 0.1 with slopes.
     pub limit: f64,
     /// Whether it has warned.
     pub warned: bool,
@@ -872,7 +885,7 @@ pub struct DragLossWatch {
 
 impl DragLossWatch {
     fn new(limit: f64) -> Self {
-        Self { largest: 0.0, limit, warned: false, stages: 0 }
+        Self { loss: 0.0, limit, warned: false, stages: 0 }
     }
 }
 
@@ -880,6 +893,9 @@ impl DragLossWatch {
 /// the gas: `S = h D / (2 ε ρ c u)`, with the drag coefficient `rate = D / u` \[kg/(m³ s)\] of the cell, its void
 /// fraction `eps`, and the intrinsic density `rho` and sound speed `c` of the gas. For Darcy's law it is
 /// `ε h μ / (2 K ρ c)`.
+///
+/// An estimate before a run: plain HLLC faces with constant states keep about `1 / (1 + S)` of the drag, AUSM+-up
+/// about `1 / (1 + S / 2)`. [`DragLossWatch`] measures it in the run.
 ///
 /// Plain faces are accurate for `S` well below one. Otherwise use
 /// [`VolumeAveragedMusclPlugin::with_drag_balanced_faces`], or cells smaller by the same factor.
@@ -892,6 +908,7 @@ pub fn watch_drag_loss_system<M: FvMesh>(
     mesh: Res<M>,
     reg: Res<FieldRegistry>,
     eos: Res<EosResource>,
+    flux: Res<RiemannFluxResource>,
     #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
     forces: Option<ResMut<InterphaseForceField>>,
     mut watch: ResMut<DragLossWatch>,
@@ -908,57 +925,71 @@ pub fn watch_drag_loss_system<M: FvMesh>(
     }
     let state = reg.expect::<CfdState>("CfdState not registered");
     let por = reg.expect::<PorosityField>("PorosityField not registered");
-    let (mut largest, mut width) = (0.0_f64, 0.0);
+    // Lost and whole flux, each times step and area, and the largest step with the width of its cell.
+    let (mut lost, mut whole, mut most) = (0.0, 0.0, [0.0_f64, 0.0]);
     if let Some(drag) = kept.filter(|drag| drag.rate.len() == mesh.n_cells_total()) {
         mesh.for_each_face(&mut |f| {
             let axis = (0..3).find(|&a| f.area_normal[a] != 0.0).unwrap_or(0);
             let area = f.area_normal[axis].abs();
-            let pressure = |c: usize| eos.0.pressure(&(state.u[c] * (1.0 / por.eps[c])));
-            let step = (pressure(f.owner) - pressure(f.other)).abs();
-            for c in [f.owner, f.other] {
-                if area == 0.0 || !mesh.is_local_cell(c) || drag.rate[c][axis] <= 0.0 {
-                    continue;
-                }
-                let gas = state.u[c] * (1.0 / por.eps[c]);
-                let velocity = gas.velocity();
-                let force = [0, 1, 2].map(|a| (drag.at_rest[c][a] + drag.rate[c][a] * velocity[a]).abs());
-                // Across the flow a wide cell loses nothing.
-                if force[axis] <= 0.1 * force[0].max(force[1]).max(force[2]) {
-                    continue;
-                }
-                let h = mesh.cell_volume(c) / area;
-                // While gas in free motion slows down, no pressure holds the drag and nothing is lost.
-                let held = (step * por.eps[c] / (h * force[axis])).min(1.0);
-                let c_sound = eos.0.sound_speed(&gas);
-                let s = held * drag_loss_number(h, drag.rate[c][axis], por.eps[c], gas.rho, c_sound);
-                if s > largest {
-                    (largest, width) = (s, h);
-                }
+            if area == 0.0 || f.patch.is_some() || !mesh.is_local_cell(f.other) {
+                return;
+            }
+            let gas = [f.owner, f.other].map(|c| state.u[c] * (1.0 / por.eps[c]));
+            let held = [f.owner, f.other].map(|c| {
+                let velocity = state.u[c].velocity()[axis];
+                let force = drag.at_rest[c][axis] + drag.rate[c][axis] * velocity;
+                force * mesh.cell_volume(c) / (area * por.eps[c])
+            });
+            // While gas in free motion slows down, no pressure holds the drag and nothing is lost.
+            let p = gas.map(|u| eos.0.pressure(&u));
+            let step = (0.5 * (held[0] + held[1])).abs().min((p[0] - p[1]).abs());
+            if step <= 0.0 {
+                return;
+            }
+            let mut n = [0.0; 3];
+            n[axis] = 1.0;
+            let part = (0.5 * step / p[0]).min(0.9);
+            let (through, leak) = (gas[0].velocity()[axis] * gas[0].rho, |side: f64| {
+                // The step in pressure alone: a step in density also shifts the mass flux, without any drag.
+                let heat = side * part * (gas[0].rho_e - gas[0].kinetic_energy());
+                let [l, r] = [heat, -heat].map(|heat| ConsVar { rho_e: gas[0].rho_e + heat, ..gas[0] });
+                flux.0.flux_normal(&l, &r, &*eos.0, n).rho
+            });
+            // Half the difference of a step down and a step up is what the step alone drives.
+            let leak = 0.5 * (leak(1.0) - leak(-1.0)).abs();
+            let cells = 0.5 * (through + gas[1].velocity()[axis] * gas[1].rho).abs();
+            lost += step * area * leak;
+            whole += step * area * (leak + cells);
+            if step > most[0] {
+                most = [step, mesh.cell_volume(f.owner) / area];
             }
         });
     }
     #[cfg(feature = "mpi-routing")]
     if let Some(comm) = comm.as_deref() {
-        let most = -comm.0.all_reduce_min_f64(-largest);
-        width = -comm.0.all_reduce_min_f64(if largest == most { -width } else { 0.0 });
-        largest = most;
+        lost = comm.0.all_reduce_sum_f64(lost);
+        whole = comm.0.all_reduce_sum_f64(whole);
+        let step = -comm.0.all_reduce_min_f64(-most[0]);
+        most[1] = -comm.0.all_reduce_min_f64(if most[0] == step { -most[1] } else { 0.0 });
     }
     #[cfg(feature = "mpi-routing")]
     let first = comm.as_deref().is_none_or(|comm| comm.0.rank() == 0);
     #[cfg(not(feature = "mpi-routing"))]
     let first = true;
-    watch.largest = largest;
-    if largest > watch.limit {
+    watch.loss = if whole > 0.0 { lost / whole } else { 0.0 };
+    if watch.loss > watch.limit {
         watch.warned = true;
         forces.scratch.gas_drag = None;
         if first {
+            // The leak grows with the width of the cells: loss / (1 - loss) is proportional to it.
+            let odds = |loss: f64| loss / (1.0 - loss);
             eprintln!(
-                "[peri_cfd] WARNING: the drag of a porous cell {width:.2e} m wide holds S = {largest:.2} times the \
-                 pressure of a sound wave with the gas velocity. The faces lose a part of such drag, up to about \
-                 {:.0} %, so gas passes the porous body too easily. Use `with_drag_balanced_faces()` of the flux \
-                 plugin, or cells below {:.0e} m.",
-                100.0 * largest / (1.0 + largest),
-                width * watch.limit / largest,
+                "[peri_cfd] WARNING: with constant states in the cells, the faces lose about {:.0} % of the drag in \
+                 the porous body (cells {:.2e} m wide); with slopes a part of that, near its edges. Gas then passes \
+                 the body too easily. Use `with_drag_balanced_faces()` of the flux plugin, or cells below {:.0e} m.",
+                100.0 * watch.loss,
+                most[1],
+                most[1] * odds(watch.limit) / odds(watch.loss.min(0.999)),
             );
         }
     }
@@ -1951,7 +1982,7 @@ impl<M: StructuredMesh + CartesianMesh> Plugin for VolumeAveragedMusclPlugin<M> 
         if self.drag_balanced_faces {
             app.add_update_system(drag_balanced_faces_system::<M>, MeshScheduleSet::Flux);
         } else {
-            app.add_resource(DragLossWatch::new(0.25));
+            app.add_resource(DragLossWatch::new(0.1));
             app.add_update_system(watch_drag_loss_system::<M>, MeshScheduleSet::Flux);
         }
         app.add_update_system(
