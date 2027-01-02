@@ -155,6 +155,24 @@ fn preconditioned_runs_reach_the_steady_state_of_the_species(comm: &CommHandle) 
     }
 }
 
+/// The local steps of the axisymmetric gas would replace the preconditioned time step.
+fn preconditioning_refuses_the_local_steps_of_the_axisymmetric_gas() {
+    let mut app = app(Steps::Local, 1e-2, true);
+    let mut advance = |preconditioning| {
+        let config = QuasiSteadyConfig { preconditioning, max_substeps: 5, ..Default::default() };
+        let run = || advance_porous_flow_quasi_steady(&mut app, 1e-2, &config).substeps;
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+    };
+    for local_time_stepping in [false, true] {
+        let config = WeissSmithPrecondConfig { local_time_stepping, ..Default::default() };
+        let refused = advance(LowMachPrecond::WeissSmith(config)).expect_err("the pair must be refused");
+        let message = refused.downcast_ref::<&str>().map(|m| m.to_string());
+        let message = message.or_else(|| refused.downcast_ref::<String>().cloned()).unwrap();
+        assert!(message.contains("AxisymPorousPlugin::with_lts"), "{message}");
+    }
+    assert_eq!(advance(LowMachPrecond::None).unwrap(), 5);
+}
+
 /// Other limits than that of the species do not replace it.
 fn no_other_limit_replaces_that_of_the_species() {
     for steps in [Steps::Plain, Steps::Local, Steps::Interfaces] {
@@ -219,6 +237,7 @@ fn species_time_steps() {
     no_other_limit_replaces_that_of_the_species();
     preconditioned_runs_reach_the_steady_state_of_the_species(&comm);
     the_report_tells_steady_gas_from_moving_species();
+    preconditioning_refuses_the_local_steps_of_the_axisymmetric_gas();
     comm.barrier();
     comm.finalize();
 }

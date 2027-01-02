@@ -21,7 +21,7 @@ const CFL: f64 = 0.3;
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Operator {
     Plain,
-    /// Axisymmetric, with its own local time steps.
+    /// Axisymmetric, with its viscous limit.
     Axisymmetric,
 }
 
@@ -97,9 +97,9 @@ fn app(operator: Operator, alone: bool) -> App {
             app.add_plugins(VolumeAveragedViscousPlugin::<UniformMesh>::new(config));
         }
         Operator::Axisymmetric => {
-            let steps = AxisymLtsConfig { enabled: true, ..Default::default() };
+            let limit = VolumeAveragedViscousConfig { cfl: Some(CFL), ..Default::default() };
             let config = AxisymPorousViscousConfig::default();
-            app.add_plugins(AxisymPorousPlugin::<UniformMesh>::new(config).with_lts(steps));
+            app.add_plugins(AxisymPorousPlugin::<UniformMesh>::new(config).with_cfl_config(limit));
         }
     }
     app.add_plugins(QuasiSteadyAdvancePlugin::<UniformMesh>::new());
