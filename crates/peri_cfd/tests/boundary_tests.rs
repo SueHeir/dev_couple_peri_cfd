@@ -679,6 +679,86 @@ fn characteristic_subsonic_inflow_preserves_uniform_total_pressure_all_sides() {
     }
 }
 
+/// Gas inside at rest at the total pressure stays at rest, cold or hot. At lower pressure it gets the speed
+/// behind the shock that lifts it to the pressure of the face.
+#[test]
+fn isentropic_inflow_meets_gas_of_another_temperature_in_a_contact() {
+    let eos = IdealGas::air();
+    let (p0, t0) = (1.0e5, 300.0);
+    let inflow = CharacteristicSubsonicInflow::isentropic_air(p0, t0);
+    let mut wrong = Vec::new();
+    for t in [20.0, 75.0, 150.0, 270.0, 300.0, 330.0, 600.0, 3000.0] {
+        for ratio in [1.0, 0.999, 0.97, 0.9] {
+            let p = ratio * p0;
+            let rho = p / (R_GAS * t);
+            let inside = eos.prim_to_cons(&PrimVar::new(rho, 0.0, 0.0, 0.0, p, t));
+            let face = eos.cons_to_prim(&inflow.ghost(&inside, BoundarySide::XLo, &eos));
+            let shock = (face.p - p) * (2.0 / (rho * (2.4 * face.p + 0.4 * p))).sqrt();
+            let (p0_face, t0_face) = isentropic_total_state(face.p, face.t, face.u, 1.4, R_GAS);
+            assert!((p0_face / p0 - 1.0).abs() < 1e-12 && (t0_face / t0 - 1.0).abs() < 1e-12);
+            let fits = if ratio == 1.0 {
+                face.u.abs() < 1e-9
+            } else {
+                face.u > 0.0 && (face.u / shock - 1.0).abs() < 2e-3
+            };
+            if !fits {
+                wrong.push(format!("{t} K at {ratio} p0: {:.3} m/s, shock {shock:.3} m/s", face.u));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Cold and hot gas at rest in a duct stay there while the pressures are equal, also in pores.
+#[test]
+fn isentropic_inflow_does_not_blow_at_equal_pressure() {
+    let eos = IdealGas::air();
+    let (p, eps) = (1.0e5, 0.7);
+    for t in [75.0, 150.0, 600.0] {
+        let sides = BoundaryRegistry::default()
+            .with_axis(1, SlipWall)
+            .with_axis(2, SlipWall)
+            .with(BoundarySide::XLo, CharacteristicSubsonicInflow::isentropic_air(p, 300.0))
+            .with(BoundarySide::XHi, SlipWall);
+        let mut app = App::new();
+        app.add_plugins(FieldDefaultPlugins {
+            mesh: UniformMeshConfig {
+                nx: 24,
+                ny: 1,
+                nz: 1,
+                ng: 2,
+                bounds_lo: [0.0; 3],
+                bounds_hi: [1.0, 0.1, 0.1],
+                ..Default::default()
+            },
+        })
+        .add_plugins(CfdStatePlugin::new(move |_x: Vec3| {
+            let rho = p / (R_GAS * t);
+            IdealGas::air().prim_to_cons(&PrimVar::new(rho, 0.0, 0.0, 0.0, p, t)) * eps
+        }))
+        .add_plugins(IdealGasPlugin)
+        .add_plugins(PorosityPlugin::prescribed(move |_| eps))
+        .add_plugins(VolumeAveragedBoundaryPlugin::<UniformMesh>::new(sides))
+        .add_plugins(IntegratorPlugin::rk3())
+        .add_plugins(SolverPlugin::<UniformMesh>::new(SolverConfig {
+            cfl: 0.35,
+            fixed_dt: None,
+            viscous: false,
+        }))
+        .add_plugins(VolumeAveragedMusclPlugin::<UniformMesh>::new(Hllc, IntrinsicLimiter::VanAlbada));
+        app.prepare();
+        for _ in 0..300 {
+            app.run();
+        }
+        let mesh = app.get_resource_ref::<UniformMesh>().unwrap();
+        let registry = app.get_resource_ref::<FieldRegistry>().unwrap();
+        let state = registry.expect::<CfdState>("CfdState");
+        let speeds = (0..24).map(|i| eos.cons_to_prim(&(state.u[mesh.idx(i, 0, 0)] * (1.0 / eps))).u.abs());
+        let fastest = speeds.fold(0.0, f64::max);
+        assert!(fastest < 1e-6, "{t} K inside: {fastest} m/s");
+    }
+}
+
 #[test]
 fn characteristic_inflow_and_outlet_preserve_uniform_flow_total_pressure_in_1d_euler() {
     let eos = IdealGas::air();

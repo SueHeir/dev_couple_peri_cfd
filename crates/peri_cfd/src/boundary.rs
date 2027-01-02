@@ -249,6 +249,10 @@ pub enum CharacteristicInflowSpec {
     ///
     /// Preserves uniform subsonic flow and its total pressure `p0` to floating-point
     /// round-off while transmitting outgoing acoustic waves without reflection.
+    ///
+    /// Gas of another temperature inside meets the inflow in a contact: both have the same pressure and
+    /// normal velocity there, and the gas inside keeps its entropy. So gas at rest at `p0` stays at rest,
+    /// cold or hot. Behind a strong shock into the gas inside the speed is somewhat too low.
     IsentropicStagnation {
         /// Total (stagnation) pressure `p_0` \[Pa\].
         p0: f64,
@@ -422,30 +426,36 @@ impl BoundaryCondition for CharacteristicSubsonicInflow {
                 tangential_vel,
             } => {
                 let gm1 = gamma - 1.0;
-                let gp1 = gamma + 1.0;
                 let vt_sq =
                     tangential_vel[0] * tangential_vel[0] + tangential_vel[1] * tangential_vel[1];
-                let h0_eff = (gamma * r_gas / gm1) * t0 - 0.5 * vt_sq;
+                let h0 = (gamma * r_gas / gm1) * t0;
+                let h0_eff = h0 - 0.5 * vt_sq;
                 assert!(
                     h0_eff > 0.0,
                     "CharacteristicSubsonicInflow tangential kinetic energy exceeds total enthalpy"
                 );
 
-                // Outgoing Riemann invariant leaving the domain from the interior.
-                let r_minus = u_n_i - 2.0 * c_i / gm1;
-                // Quadratic: ((γ+1)/(γ-1)) c_b^2 + 2 R^- c_b + ((γ-1)/2) (R^-)^2 - (γ-1) h0_eff = 0.
-                let disc_quarter = (gp1 * h0_eff - 0.5 * gm1 * r_minus * r_minus).max(0.0);
-                let a_q = gp1 / gm1;
-                let mut c_b = (-r_minus + disc_quarter.sqrt()) / a_q;
-                let mut u_n_b = r_minus + 2.0 * c_b / gm1;
+                // The gas inside sends out R^- = u_n - B with B = 2 c_i / (γ - 1). Brought to the pressure p of
+                // the face without heat, it has the sound speed c_i (p / p_i)^((γ-1)/(2γ)), and p follows from the
+                // total state: (p / p0)^((γ-1)/γ) = 1 - w with w = (u_n^2 + v_t^2) / (2 h0). So
+                // u_n = R^- + A sqrt(1 - w) with A = B (p0 / p_i)^((γ-1)/(2γ)), which squared is
+                // (1 + A^2 / (2 h0)) u_n^2 - 2 R^- u_n + D = 0 with D = (R^-)^2 - A^2 (1 - v_t^2 / (2 h0)).
+                // At low speed the large terms of D cancel, so it is formed from the pressure difference.
+                let b = 2.0 * c_i / gm1;
+                let rise = (0.5 * gm1 / gamma * ((p0 - prim.p) / prim.p).ln_1p()).exp_m1();
+                let a = b * (1.0 + rise);
+                let r_minus = u_n_i - b;
+                let d = a * a * vt_sq / (2.0 * h0) - (u_n_i + b * rise) * (b + a - u_n_i);
+                let q = 1.0 + a * a / (2.0 * h0);
+                let root = (r_minus * r_minus - q * d).max(0.0).sqrt();
+                let mut u_n_b =
+                    if r_minus < 0.0 { -d / (root - r_minus) } else { (r_minus + root) / q };
+                let mut c_b = (gm1 * (h0_eff - 0.5 * u_n_b * u_n_b)).max(0.0).sqrt();
 
                 // Clamp at the sonic limit if the interior state would choke the inlet.
                 if u_n_b > c_b {
-                    c_b = (2.0 * gm1 * h0_eff / gp1).sqrt();
+                    c_b = (2.0 * gm1 * h0_eff / (gamma + 1.0)).sqrt();
                     u_n_b = c_b;
-                } else if c_b <= 0.0 {
-                    c_b = (gm1 * h0_eff).sqrt();
-                    u_n_b = 0.0;
                 }
 
                 let t_b = (c_b * c_b) / (gamma * r_gas);
