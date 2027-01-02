@@ -1,5 +1,23 @@
 # `bench_f0_deformed_porous_block` — First Headline Coupled Compressible Gas ↔ Compressible Porous Peridynamic Solid
 
+> **The gas is hotter than the inlet states (found 1 January 2027).** All recorded values are unchanged.
+>
+> - **Size.** The inlet states 300 K. In Gate 4 and in both animations the gas is at 340 to 379 K, in the recorded profiles
+>   379 K for `highcomp_m013` two-way. In Gate 1 it reaches 488 K at the highest speed.
+> - **Cause.** Both inlets used here, `SubsonicInflow` and `CharacteristicSubsonicInflow::velocity_relaxed`, fix density and
+>   velocity and take the pressure from inside. Density and pressure then fix the temperature, and the stated one has no effect.
+>   The gas is hotter than stated by the factor inlet pressure over outlet pressure. The mass flow is right.
+> - **Gate 1 hardly depends on it:** its formula uses the gas temperature found in the block. The quoted density variation
+>   would be smaller at 300 K.
+> - **Gates 2 and 3** test the solid alone and the momentum balance, not the temperature.
+> - **Gate 4 depends on it,** in its pressure drops and compactions. At 300 K and the same mass flow the pressure drop of
+>   `highcomp_m013` would be about 21 to 22 instead of 25 to 27 kPa (estimate for Darcy flow, not a run), so the block would be pressed
+>   less. One-way and two-way runs also differ a little in gas temperature (375 and 379 K), which adds to the difference
+>   quoted between them. The limits on that difference and on the density variation would probably still be met; the grid ladder
+>   has too little margin to say. Not run.
+> - **Next.** An inlet that holds mass flow and temperature is in preparation in the flow library. Gate 4 and the
+>   animations are to be repeated with it.
+
 ## Overview
 
 This benchmark implements the **Rung F0 headline test** of `dev_couple_peri_cfd`: a highly porous, purely mechanical peridynamic solid block ($\phi_0 = 0.14$, porosity $\varepsilon_0 = 0.86$) clamped at its downstream face in a channel and deformed solely by compressible gas flow through it.
