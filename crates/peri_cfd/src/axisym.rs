@@ -1431,7 +1431,8 @@ pub fn axisym_inviscid_source_system<M: StructuredMesh>(
 ///
 /// Supports both:
 /// - **Volume-fraction porous flow** (`scaling = Some(sc)`): face fluxes and
-///   hoop stress are weighted by [`face_viscous_factor`]`(ε_lo, ε_hi, sc)`.
+///   hoop stress are weighted by [`face_viscous_factor`]`(ε_lo, ε_hi, sc)`. With an
+///   `interface_closure`, both have the porosity as weight in a uniform body, whatever `sc` is.
 /// - **Pure-fluid / sharp-wall immersed-boundary flow** (`scaling = None`):
 ///   unit face weight (`f_ε = 1`), skipping owned cells flagged by `mask`.
 ///
@@ -2024,12 +2025,15 @@ fn assemble_axisym_viscous_with_walls<M: StructuredMesh>(
                 state.rhs[c].rho_e += (fx_hi.rho_e - fx_lo.rho_e) * inv_dx
                     + (r_hi * fr_hi.rho_e - r_lo * fr_lo.rho_e) * inv_rdy;
 
-                // Cylindrical hoop-stress source: -f_eps(eps, eps) * tau_tt / r_m
+                // Cylindrical hoop-stress source: -f_eps * tau_tt / r_m, with f_eps as at the faces of a uniform body.
                 if r_m > 1e-15 {
                     let ur_over_r = ur[c] / r_m;
                     let div_u = dux_dx[c] + dur_dr[c] + ur_over_r;
                     let tau_tt = 2.0 * mu_v[c] * ur_over_r - (2.0 / 3.0) * mu_v[c] * div_u;
-                    let f_eps_cell = face_scale(eps_v[c], eps_v[c]);
+                    let f_eps_cell = match interface_closure {
+                        Some(_) => eps_v[c],
+                        None => face_scale(eps_v[c], eps_v[c]),
+                    };
                     state.rhs[c].rho_v -= f_eps_cell * tau_tt / r_m;
                 }
             }
@@ -2636,9 +2640,8 @@ pub fn compute_axisym_lts_local_dt_with_closure<M: StructuredMesh>(
                             dy_j,
                             1,
                         );
-                        let f_cell = face_scale(e, e);
                         let gr = if r_m > 1e-15 {
-                            (r_lo / r_m) * gr_lo + (r_hi / r_m) * gr_hi + f_cell / (r_m * r_m)
+                            (r_lo / r_m) * gr_lo + (r_hi / r_m) * gr_hi + e / (r_m * r_m)
                         } else {
                             gr_lo + gr_hi
                         };
