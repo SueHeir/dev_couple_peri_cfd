@@ -1,4 +1,7 @@
-//! A preconditioned run has the same bits on any number of ranks, also while the gas still moves.
+//! A preconditioned run of the gas alone has the same bits on any number of ranks, also while the gas still moves.
+//!
+//! This does not hold with drag from points that average over several cells; see
+//! [`WeissSmithPrecondConfig::anderson_depth`].
 //!
 //! ```bash
 //! cargo test -p peri_cfd --features mpi-routing --test preconditioned_rank_tests --no-run

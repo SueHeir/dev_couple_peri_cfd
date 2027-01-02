@@ -185,7 +185,11 @@ pub struct WeissSmithPrecondConfig {
     ///
     /// It amplifies round-off: while the gas still moves, a change in the last digit of the input can
     /// change the state by 1e-3 and the number of steps by 10 %, or more. The steady state is the same.
-    /// The acceleration itself gives the same bits on any number of ranks.
+    /// The acceleration itself gives the same bits on any number of ranks, and so does a run of the gas alone.
+    ///
+    /// Runs with drag from points that average over several cells do not: the drag solver, and the average at
+    /// a point whose cells lie on two ranks, add up in parts. In a porous slab the gas differed by about 1e-10
+    /// after 400 steps.
     pub anderson_depth: usize,
     /// Number of pseudo-time steps between Anderson acceleration updates
     /// (default `10`).
