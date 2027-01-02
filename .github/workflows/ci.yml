@@ -27,6 +27,10 @@ jobs:
       - name: Reject private and sibling-only dependencies
         run: |
           ! grep -R -E '192\.168\.|ssh://git@|path = "\.\./' --include='Cargo.toml' .
+      - name: Tests that use MPI take the MPI lock
+        run: |
+          python3 -I .github/scripts/check_mpi_test_lock.py --self-test
+          python3 -I .github/scripts/check_mpi_test_lock.py
       - name: Example helper unit tests
         run: python3 examples/test_common.py
       - name: Build peri_cfd tests (serial)
