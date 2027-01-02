@@ -4339,11 +4339,11 @@ mod mpi_routing {
         }
         if let Some(mut cell_rate) = pi.coupled_rate.take() {
             bufs.owned_closure_flat.resize(n_owned * 3, 0.0);
-            for (k, to) in bufs.owned_closure_flat.chunks_exact_mut(3).enumerate().take(n_owned) {
+            for (k, to) in bufs.owned_closure_flat.as_chunks_mut::<3>().0.iter_mut().enumerate().take(n_owned) {
                 to.copy_from_slice(&pi.coupled_point_rate(k));
             }
             bufs.forward_exchange_closure_internal(comm, 3);
-            for (idx, rate) in bufs.routed_closure_flat.chunks_exact(3).enumerate().take(n_routed) {
+            for (idx, rate) in bufs.routed_closure_flat.as_chunks::<3>().0.iter().enumerate().take(n_routed) {
                 for s in pi.stencil_offsets[idx]..pi.stencil_offsets[idx + 1] {
                     let c = pi.stencil_cells[s];
                     let share = coupled_rate_share(pi.stencil_weights[s]) / mesh.cell_volume(c);
