@@ -709,6 +709,27 @@ fn isentropic_inflow_meets_gas_of_another_temperature_in_a_contact() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Gas inside far above the total pressure, or that runs back very fast, fits no inflow. The state at the face
+/// is then the reservoir at rest. Gas that is not finite is not hidden that way.
+#[test]
+fn isentropic_inflow_stays_finite_far_above_the_total_pressure() {
+    let eos = IdealGas::air();
+    let (p0, t0) = (1.0e5, 300.0);
+    let state = |p: f64, t: f64, u: f64| eos.prim_to_cons(&PrimVar::new(p / (R_GAS * t), u, 0.0, 0.0, p, t));
+    for vt in [0.0, 100.0] {
+        let inflow = CharacteristicSubsonicInflow::isentropic_air(p0, t0).with_tangential_vel([vt, 0.0]);
+        let face = |inside: &ConsVar| eos.cons_to_prim(&inflow.ghost(inside, BoundarySide::XLo, &eos));
+        for (ratio, u) in [(1e3, 0.0), (1e6, 0.0), (3.0, -900.0)] {
+            let q = face(&state(ratio * p0, t0, u));
+            let total = q.t + 0.5 * vt * vt / (3.5 * R_GAS);
+            assert!(q.u == 0.0 && (total / t0 - 1.0).abs() < 1e-12, "{ratio} p0, {u} m/s: {q:?}");
+            assert!((q.p / p0 * (t0 / q.t).powf(3.5) - 1.0).abs() < 1e-12, "{ratio} p0, {u} m/s: {q:?}");
+        }
+        let broken = face(&state(f64::NAN, t0, 0.0));
+        assert!(broken.p.is_nan(), "{broken:?}");
+    }
+}
+
 /// Cold and hot gas at rest in a duct stay there while the pressures are equal, also in pores.
 #[test]
 fn isentropic_inflow_does_not_blow_at_equal_pressure() {

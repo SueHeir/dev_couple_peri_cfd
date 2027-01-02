@@ -456,6 +456,11 @@ impl BoundaryCondition for CharacteristicSubsonicInflow {
                 if u_n_b > c_b {
                     c_b = (2.0 * gm1 * h0_eff / (gamma + 1.0)).sqrt();
                     u_n_b = c_b;
+                } else if u_n_b < 0.0 && c_b <= 0.0 {
+                    // Gas inside far above the total pressure fits no state with (p0, T0): gas at rest.
+                    // A speed that is not finite passes on, for the checks of the solver.
+                    c_b = (gm1 * h0_eff).sqrt();
+                    u_n_b = 0.0;
                 }
 
                 let t_b = (c_b * c_b) / (gamma * r_gas);
