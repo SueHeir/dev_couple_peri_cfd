@@ -145,7 +145,7 @@ pressure drop, and deforming solids belong to later rungs (Rung F4+).
 
 ## Rung F0 — First Headline Test: Compressible Gas Flow Through a Deforming Compressible Porous PD Block
 
-[`bench_f0_deformed_porous_block`](bench_f0_deformed_porous_block/README.md) couples the full volume-averaged compressible Euler solver (`dev_field_efvm` + `peri_cfd::euler_porous`) with a compressible ordinary state-based linear peridynamic solid (`dev_soil_peri::peri_state`, $\phi_0 = 0.14$, $\nu = 0.20 < 0.5$, finite bulk modulus) and Davies (1952/1953) + Ward (1964) fibrous-medium permeability evaluated at the local deformed solid volume fraction $\phi = 1 - \varepsilon$. All sweeps ran in `--release` mode on **`macos-arm64-a`** / **`macos-arm64-b`** (`arm64-apple-darwin`).
+[`bench_f0_deformed_porous_block`](bench_f0_deformed_porous_block/README.md) couples the full volume-averaged compressible Euler solver (`dev_field_efvm` + `peri_cfd::euler_porous`) with a compressible ordinary state-based linear peridynamic solid (`dev_soil_peri::peri_state`, $\phi_0 = 0.14$, $\nu = 0.20 < 0.5$, finite bulk modulus) and Davies (1952/1953) + Ward (1964) fibrous-medium permeability evaluated at the local deformed solid volume fraction $\phi = 1 - \varepsilon$. **The gas in Gate 4 is at 340 to 379 K, not at the 300 K that the inlet states; see the note on the bench page.** All sweeps ran in `--release` mode on **`macos-arm64-a`** / **`macos-arm64-b`** (`arm64-apple-darwin`).
 
 | Gate | Evidence tier | Measured result | Pass band | Status |
 |---|---|---|---|---|
