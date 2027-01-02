@@ -131,6 +131,7 @@ fn build_shoulder_app(
     integration: DragIntegration,
     use_viscous: bool,
     use_drag_precond: bool,
+    balanced: bool,
     use_mpi: bool,
     rank: usize,
     size: usize,
@@ -179,10 +180,10 @@ fn build_shoulder_app(
             fixed_dt: None,
             viscous: false,
         }))
-        .add_plugins(VolumeAveragedMusclPlugin::<UniformMesh>::new(
-            Hllc,
-            IntrinsicLimiter::VanAlbada,
-        ));
+        .add_plugins({
+            let plugin = VolumeAveragedMusclPlugin::<UniformMesh>::new(Hllc, IntrinsicLimiter::VanAlbada);
+            if balanced { plugin.with_drag_balanced_faces() } else { plugin }
+        });
 
     if use_viscous {
         app.add_resource(Viscosity::Sutherland)
@@ -391,7 +392,9 @@ fn mpi_klinkenberg_shoulder_positivity_and_serial_invariance() {
         ),
     ];
 
-    for (label, law, integration, use_viscous, use_precond, state_tol, dt_tol) in cases {
+    for (case, balanced) in cases.into_iter().flat_map(|case| [(case.clone(), false), (case, true)]) {
+        let (label, law, integration, use_viscous, use_precond, state_tol, dt_tol) = case;
+        let label = &format!("{label}, balanced {balanced}");
         let mut mpi_app = build_shoulder_app(
             mesh_cfg.clone(),
             &all_pts,
@@ -399,6 +402,7 @@ fn mpi_klinkenberg_shoulder_positivity_and_serial_invariance() {
             integration,
             use_viscous,
             use_precond,
+            balanced,
             true,
             rank as usize,
             size as usize,
@@ -410,6 +414,7 @@ fn mpi_klinkenberg_shoulder_positivity_and_serial_invariance() {
             integration,
             use_viscous,
             use_precond,
+            balanced,
             false,
             0,
             1,

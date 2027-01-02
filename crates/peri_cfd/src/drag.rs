@@ -3823,6 +3823,8 @@ pub struct DragScratchBuffers {
     pub gamma_cell_valid: bool,
     /// Reusable per-stage point-force buffer for [`darcy_forchheimer_source_system`].
     pub stage_forces: Vec<PointForce>,
+    /// Momentum \[N/m³\] that the last stage took from the gas of each cell, if something asked for it.
+    pub(crate) gas_drag: Option<Vec<Vec3>>,
 
     // ── Coupled multi-cell PointImplicit flat SoA scratch (allocation-free) ──
     pub(crate) cell_touched: Vec<u8>,
@@ -3900,6 +3902,21 @@ pub struct DragScratchBuffers {
 }
 
 impl DragScratchBuffers {
+    /// Before the drag: remember the momentum balance of each cell, if the drag is asked for.
+    pub(crate) fn before_gas_drag(&mut self, rhs: &[ConsVar]) {
+        if let Some(drag) = &mut self.gas_drag {
+            drag.clear();
+            drag.extend(rhs.iter().map(|r| [r.rho_u, r.rho_v, r.rho_w]));
+        }
+    }
+
+    /// After the drag: what is left of it is the drag.
+    pub(crate) fn after_gas_drag(&mut self, rhs: &[ConsVar]) {
+        for (drag, r) in self.gas_drag.iter_mut().flatten().zip(rhs) {
+            *drag = [drag[0] - r.rho_u, drag[1] - r.rho_v, drag[2] - r.rho_w];
+        }
+    }
+
     /// Ensure all SoA cell columns have length `n_cells` and are zeroed without
     /// reallocating once capacity is sufficient.
     #[inline]
@@ -5516,6 +5533,7 @@ pub fn darcy_forchheimer_source_system(
     let visc_law = forces.drag_viscosity_law;
 
     let mut stage_forces = std::mem::take(&mut forces.scratch.stage_forces);
+    forces.scratch.before_gas_drag(&state.rhs);
     let totals = assemble_darcy_forchheimer_exchange_global_sharpened_with_viscosity_and_scratch(
         &mesh,
         &global,
@@ -5532,6 +5550,7 @@ pub fn darcy_forchheimer_source_system(
         &mut forces.scratch,
         &mut stage_forces,
     );
+    forces.scratch.after_gas_drag(&state.rhs);
 
     let (w_stage, reset) = drag_cfg.stage_weights.weight_and_reset(solver.rk_stage);
     if reset || forces.step_forces.len() != stage_forces.len() {

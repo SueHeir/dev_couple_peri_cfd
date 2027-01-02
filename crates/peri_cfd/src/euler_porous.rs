@@ -86,6 +86,7 @@ use field_core::HaloPlan;
 use grass_mpi::{CommBackend, CommResource, SendRecvOp};
 
 use crate::deposit::PorosityField;
+use crate::drag::InterphaseForceField;
 use crate::quasi_steady::{
     weiss_smith_preconditioned_flux_normal, LowMachPrecond, QuasiSteadySoaBuffers,
     WeissSmithPrecondConfig,
@@ -507,6 +508,9 @@ pub struct PorousEulerSoaBuffers {
     /// Mass flux of the last stage through the high face of each cell along x, y, z [kg/(m²·s)], if
     /// something asked for it.
     mass_flux: Option<[Vec<f64>; 3]>,
+    /// Relative change of pressure and density across each cell along x, y, z that holds the drag, with
+    /// [`VolumeAveragedMusclPlugin::with_drag_balanced_faces`].
+    drag_change: Option<[Vec<f64>; 3]>,
     #[cfg(feature = "mpi-routing")]
     halo_send_buf: Vec<f64>,
     #[cfg(feature = "mpi-routing")]
@@ -668,6 +672,149 @@ impl PorousEulerSoaBuffers {
     }
 }
 
+/// Factor from the state of cell `c` to its state at the face towards `other`, on the high (`side = 1`) or low
+/// (`side = -1`) side along `axis`, with the pressure change that holds the drag: see
+/// [`drag_balanced_faces_system`].
+#[inline]
+fn drag_to_face(
+    change: Option<&[Vec<f64>; 3]>,
+    u: &[ConsVar],
+    c: usize,
+    other: usize,
+    axis: usize,
+    side: f64,
+) -> f64 {
+    let Some(change) = change.map(|change| change[axis][c]).filter(|&change| change != 0.0) else {
+        return 1.0;
+    };
+    let momentum = |c: usize| [u[c].rho_u, u[c].rho_v, u[c].rho_w][axis];
+    let (own, face) = (momentum(c), 0.5 * (momentum(c) + momentum(other)));
+    // The drag of the cell at the mass flux of the face. A velocity that alternates from cell to cell has none.
+    let part = if own == 0.0 { 1.0 } else { (face / own).clamp(0.0, 2.0) };
+    // A steady pressure stays positive at both faces; a transient need not.
+    1.0 + side * (0.5 * part * change).clamp(-0.9, 0.9)
+}
+
+/// [`drag_to_face`] of the owner and the other cell of a face.
+#[inline]
+fn face_factors(
+    change: Option<&[Vec<f64>; 3]>,
+    u: &[ConsVar],
+    f: &field_core::Face,
+    nhat: [f64; 3],
+) -> (f64, f64) {
+    let axis = (0..3).find(|&axis| nhat[axis] != 0.0).unwrap_or(0);
+    let side = nhat[axis].signum();
+    (
+        drag_to_face(change, u, f.owner, f.other, axis, side),
+        drag_to_face(change, u, f.other, f.owner, axis, -side),
+    )
+}
+
+/// `Flux` system before slopes and flux: the pressure change across each cell that holds the drag of the stage
+/// before. Registered by [`VolumeAveragedMusclPlugin::with_drag_balanced_faces`] and
+/// [`VolumeAveragedFluxPlugin::with_drag_balanced_faces`].
+///
+/// A Riemann solver turns a pressure jump `Δp` at a face into a mass flux of about `Δp / (2 c)`. In a porous
+/// body the pressure falls by `h D / ε` across a cell with drag `D`, without driving any acoustic wave. Left in
+/// the jump, it carries part of the mass flux, so the cells move too slowly and the drag is too small: by a
+/// factor of up to `1 + S` with constant states in the cells and near the edges of the body with slopes, where
+/// `S = h μ / (2 K ρ c)`.
+///
+/// In the steady state without inertia `ε ∇p = -D` holds cell by cell, with the face void fractions of the
+/// flux. So the states at the two faces of a cell are taken apart by this change, at constant velocity and
+/// temperature. The jump is then zero, the mass flux is that of the cells, and the drag and the heat exchange
+/// see the right velocity. Gas and solid still exchange the same momentum, as only the flux changes.
+///
+/// The drag at a face is that of the cell at the mass flux of the face, which both of its cells share. With the
+/// drag of the cell itself, a velocity that alternates from cell to cell would be balanced too, and stay.
+pub fn drag_balanced_faces_system<M: StructuredMesh>(
+    mesh: Res<M>,
+    reg: Res<FieldRegistry>,
+    eos: Res<EosResource>,
+    bcs: Option<Res<BoundaryRegistry>>,
+    #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
+    forces: Option<ResMut<InterphaseForceField>>,
+    mut bufs: ResMut<PorousEulerSoaBuffers>,
+) {
+    let Some(mut forces) = forces else {
+        return;
+    };
+    let drag = forces.scratch.gas_drag.get_or_insert_default();
+    let state = reg.expect::<CfdState>("CfdState not registered");
+    let por = reg.expect::<PorosityField>("PorosityField not registered");
+    let b = &mut *bufs;
+    let change = b.drag_change.get_or_insert_default();
+    for values in change.iter_mut() {
+        values.clear();
+        values.resize(mesh.n_cells_total(), 0.0);
+    }
+    let ng = mesh.n_ghost();
+    let dims = mesh.dims();
+    let [ni, nj, nk] = dims;
+    if drag.len() == mesh.n_cells_total() {
+        for k in 0..nk {
+            for j in 0..nj {
+                for i in 0..ni {
+                    let c = mesh.idx_raw(i + ng, j + ng, k + ng);
+                    if drag[c] == [0.0; 3] {
+                        continue;
+                    }
+                    let p = eos.0.pressure(&(state.u[c] * (1.0 / por.eps[c])));
+                    for axis in 0..3 {
+                        let (mut lo, mut hi) = ([i + ng, j + ng, k + ng], [i + ng, j + ng, k + ng]);
+                        lo[axis] -= 1;
+                        hi[axis] += 1;
+                        let eps_lo = por.eps[mesh.idx_raw(lo[0], lo[1], lo[2])];
+                        let eps_hi = por.eps[mesh.idx_raw(hi[0], hi[1], hi[2])];
+                        let eps = 0.25 * (eps_lo + 2.0 * por.eps[c] + eps_hi);
+                        let h = mesh.spacing(axis, [i, j, k][axis]);
+                        change[axis][c] = -h * drag[c][axis] / (eps * p);
+                    }
+                }
+            }
+        }
+    }
+    // Ghosts of a periodic axis that is not split; those of a split one come from their owner below.
+    let sides = [
+        [BoundarySide::XLo, BoundarySide::XHi],
+        [BoundarySide::YLo, BoundarySide::YHi],
+        [BoundarySide::ZLo, BoundarySide::ZHi],
+    ];
+    for (axis, sides) in sides.iter().enumerate() {
+        if !sides.iter().all(|&side| bcs.as_deref().is_some_and(|bcs| bcs.is_periodic(side))) {
+            continue;
+        }
+        let (a, b) = ((axis + 1) % 3, (axis + 2) % 3);
+        for (i, j) in (0..dims[a]).flat_map(|i| (0..dims[b]).map(move |j| (i, j))) {
+            for layer in 0..ng {
+                for (ghost, owned) in [(layer, layer + dims[axis]), (ng + dims[axis] + layer, ng + layer)] {
+                    let cell = |n: usize| {
+                        let mut raw = [0; 3];
+                        (raw[axis], raw[a], raw[b]) = (n, i + ng, j + ng);
+                        mesh.idx_raw(raw[0], raw[1], raw[2])
+                    };
+                    change[axis][cell(ghost)] = change[axis][cell(owned)];
+                }
+            }
+        }
+    }
+    for values in change {
+        crate::radiation_p1::exchange_scalar_halo(
+            &*mesh,
+            values,
+            #[cfg(feature = "mpi-routing")]
+            &mut b.halo_send_buf,
+            #[cfg(feature = "mpi-routing")]
+            &mut b.halo_recv_buf,
+            #[cfg(feature = "mpi-routing")]
+            &mut b.halo_ops,
+            #[cfg(feature = "mpi-routing")]
+            comm.as_deref().map(|c| c.0.as_ref()),
+        );
+    }
+}
+
 /// Stores the mass flux `rho_flux` along `nhat` at the cell on the low side of the face.
 #[inline(always)]
 fn store_mass_flux(
@@ -741,6 +888,7 @@ pub fn volume_averaged_flux_system<M: FvMesh>(
     let ref_gy = &b.ref_grad_y;
     let ref_gz = &b.ref_grad_z;
     let mass_flux = &mut b.mass_flux;
+    let drag_change = b.drag_change.as_ref();
 
     mesh.for_each_face(&mut |f| {
         let an = f.area_normal;
@@ -849,6 +997,8 @@ pub fn volume_averaged_flux_system<M: FvMesh>(
         }
 
         let eps_f = 0.5 * (eps_l + eps_r);
+        let (to_l, to_r) = face_factors(drag_change, &state.u, f, nhat);
+        let (u_l, u_r) = (u_l * to_l, u_r * to_r);
         let fn_ = flux.flux_normal(&u_l, &u_r, eos, nhat) * eps_f;
 
         state.rhs[f.owner] -= fn_ * inv_vo;
@@ -890,6 +1040,7 @@ pub fn volume_averaged_flux_system<M: FvMesh>(
 /// Riemann flux resource. Drop-in replacement for `cfd_solver::FluxPlugin`.
 pub struct VolumeAveragedFluxPlugin<M: FvMesh> {
     flux: Arc<dyn RiemannFlux>,
+    drag_balance: Option<SlopeEdit>,
     _marker: PhantomData<M>,
 }
 
@@ -898,8 +1049,20 @@ impl<M: FvMesh> VolumeAveragedFluxPlugin<M> {
     pub fn new(flux: impl RiemannFlux + 'static) -> Self {
         Self {
             flux: Arc::new(flux),
+            drag_balance: None,
             _marker: PhantomData,
         }
+    }
+
+    /// Opt in to face states that hold the drag of porous cells: see [`drag_balanced_faces_system`].
+    pub fn with_drag_balanced_faces(mut self) -> Self
+    where
+        M: StructuredMesh,
+    {
+        self.drag_balance = Some(Arc::new(|app| {
+            app.add_update_system(drag_balanced_faces_system::<M>, MeshScheduleSet::Flux);
+        }));
+        self
     }
 }
 
@@ -914,6 +1077,9 @@ impl<M: FvMesh> Plugin for VolumeAveragedFluxPlugin<M> {
         app.add_setup_system(init_porosity_system::<M>, grass_app::ScheduleSetupSet::Setup);
         app.add_update_system(porosity_transient_system::<M>, MeshScheduleSet::PreHalo);
         app.add_update_system(porosity_boundary_system::<M>, MeshScheduleSet::Boundary);
+        if let Some(add) = &self.drag_balance {
+            add(app);
+        }
         app.add_update_system(volume_averaged_flux_system::<M>, MeshScheduleSet::Flux);
     }
 }
@@ -1000,13 +1166,18 @@ fn limited_slope_cons(fwd: ConsVar, bwd: ConsVar, limiter: IntrinsicLimiter) -> 
 }
 
 #[inline]
-fn neighbor_mean_intrinsic(idx: &[usize], u: &[ConsVar], eps: &[f64]) -> Option<ConsVar> {
+fn neighbor_mean_intrinsic(
+    idx: &[usize],
+    u: &[ConsVar],
+    eps: &[f64],
+    to_face: impl Fn(usize) -> f64,
+) -> Option<ConsVar> {
     if idx.is_empty() {
         return None;
     }
     let mut sum = ConsVar::ZERO;
     for &n in idx {
-        sum += u[n] * (1.0 / eps[n]);
+        sum += u[n] * (to_face(n) / eps[n]);
     }
     Some(sum * (1.0 / idx.len() as f64))
 }
@@ -1158,6 +1329,7 @@ pub fn compute_intrinsic_slopes_system<M: StructuredMesh + CartesianMesh>(
     reg: Res<FieldRegistry>,
     limiter: Res<IntrinsicLimiter>,
     bcs: Option<Res<BoundaryRegistry>>,
+    bufs: Option<Res<PorousEulerSoaBuffers>>,
     #[cfg(feature = "mpi-routing")] comm: Option<Res<CommResource>>,
     mut slopes: ResMut<IntrinsicMusclSlopes>,
 ) {
@@ -1166,6 +1338,21 @@ pub fn compute_intrinsic_slopes_system<M: StructuredMesh + CartesianMesh>(
     let n_total = mesh.n_cells_total();
     slopes.0.resize(n_total, [ConsVar::ZERO; 3]);
     let lim = *limiter;
+    // Limit the differences between the states of two cells at their common face.
+    let to_face = |c: usize, other: usize, axis: usize, side: f64| {
+        let change = bufs.as_deref().and_then(|b| b.drag_change.as_ref());
+        drag_to_face(change, &state.u, c, other, axis, side)
+    };
+    let limited = |axis: usize, c: usize, c_lo: usize, c_hi: usize| {
+        let uc = state.u[c] * (1.0 / por.eps[c]);
+        let u_lo = state.u[c_lo] * (to_face(c_lo, c, axis, 1.0) / por.eps[c_lo]);
+        let u_hi = state.u[c_hi] * (to_face(c_hi, c, axis, -1.0) / por.eps[c_hi]);
+        limited_slope_cons(
+            u_hi - uc * to_face(c, c_hi, axis, 1.0),
+            uc * to_face(c, c_lo, axis, -1.0) - u_lo,
+            lim,
+        )
+    };
 
     for c in 0..n_total {
         if !mesh.is_local_cell(c) {
@@ -1174,11 +1361,17 @@ pub fn compute_intrinsic_slopes_system<M: StructuredMesh + CartesianMesh>(
         }
         let uc = state.u[c] * (1.0 / por.eps[c]);
         for (axis, slope_axis) in slopes.0[c].iter_mut().enumerate() {
-            let hi = neighbor_mean_intrinsic(mesh.axis_neighbors(c, axis, true), &state.u, &por.eps);
-            let lo =
-                neighbor_mean_intrinsic(mesh.axis_neighbors(c, axis, false), &state.u, &por.eps);
+            let (c_hi, c_lo) = (mesh.axis_neighbors(c, axis, true), mesh.axis_neighbors(c, axis, false));
+            let own = |others: &[usize], side: f64| {
+                let sum: f64 = others.iter().map(|&n| to_face(c, n, axis, side)).sum();
+                uc * (sum / others.len() as f64)
+            };
+            let hi = neighbor_mean_intrinsic(c_hi, &state.u, &por.eps, |n| to_face(n, c, axis, -1.0));
+            let lo = neighbor_mean_intrinsic(c_lo, &state.u, &por.eps, |n| to_face(n, c, axis, 1.0));
             *slope_axis = match (hi, lo) {
-                (Some(u_hi), Some(u_lo)) => limited_slope_cons(u_hi - uc, uc - u_lo, lim),
+                (Some(u_hi), Some(u_lo)) => {
+                    limited_slope_cons(u_hi - own(c_hi, 1.0), own(c_lo, -1.0) - u_lo, lim)
+                }
                 _ => ConsVar::ZERO,
             };
         }
@@ -1198,10 +1391,7 @@ pub fn compute_intrinsic_slopes_system<M: StructuredMesh + CartesianMesh>(
                         let c = mesh.idx_raw(ir, j + ng, k + ng);
                         let c_lo = mesh.idx_raw(ir - 1, j + ng, k + ng);
                         let c_hi = mesh.idx_raw(ir + 1, j + ng, k + ng);
-                        let uc = state.u[c] * (1.0 / por.eps[c]);
-                        let u_lo = state.u[c_lo] * (1.0 / por.eps[c_lo]);
-                        let u_hi = state.u[c_hi] * (1.0 / por.eps[c_hi]);
-                        slopes.0[c][0] = limited_slope_cons(u_hi - uc, uc - u_lo, lim);
+                        slopes.0[c][0] = limited(0, c, c_lo, c_hi);
                     }
                 }
             }
@@ -1214,10 +1404,7 @@ pub fn compute_intrinsic_slopes_system<M: StructuredMesh + CartesianMesh>(
                         let c = mesh.idx_raw(i + ng, jr, k + ng);
                         let c_lo = mesh.idx_raw(i + ng, jr - 1, k + ng);
                         let c_hi = mesh.idx_raw(i + ng, jr + 1, k + ng);
-                        let uc = state.u[c] * (1.0 / por.eps[c]);
-                        let u_lo = state.u[c_lo] * (1.0 / por.eps[c_lo]);
-                        let u_hi = state.u[c_hi] * (1.0 / por.eps[c_hi]);
-                        slopes.0[c][1] = limited_slope_cons(u_hi - uc, uc - u_lo, lim);
+                        slopes.0[c][1] = limited(1, c, c_lo, c_hi);
                     }
                 }
             }
@@ -1230,10 +1417,7 @@ pub fn compute_intrinsic_slopes_system<M: StructuredMesh + CartesianMesh>(
                         let c = mesh.idx_raw(i + ng, j + ng, kr);
                         let c_lo = mesh.idx_raw(i + ng, j + ng, kr - 1);
                         let c_hi = mesh.idx_raw(i + ng, j + ng, kr + 1);
-                        let uc = state.u[c] * (1.0 / por.eps[c]);
-                        let u_lo = state.u[c_lo] * (1.0 / por.eps[c_lo]);
-                        let u_hi = state.u[c_hi] * (1.0 / por.eps[c_hi]);
-                        slopes.0[c][2] = limited_slope_cons(u_hi - uc, uc - u_lo, lim);
+                        slopes.0[c][2] = limited(2, c, c_lo, c_hi);
                     }
                 }
             }
@@ -1357,6 +1541,7 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
     let ref_gy = &b.ref_grad_y;
     let ref_gz = &b.ref_grad_z;
     let mass_flux = &mut b.mass_flux;
+    let drag_change = b.drag_change.as_ref();
 
     mesh.for_each_face(&mut |f| {
         let an = f.area_normal;
@@ -1485,9 +1670,10 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
             .and_then(|s| bcs_ref.map(|b| b.is_periodic(s)))
             .unwrap_or(false);
         let reconstruct = interior || is_periodic_face;
+        let (to_l, to_r) = face_factors(drag_change, &state.u, f, nhat);
         let u_l = if reconstruct {
             reconstruct_intrinsic(
-                u_owner_intr,
+                u_owner_intr * to_l,
                 &slopes[f.owner],
                 f.centroid,
                 mesh.cell_centroid(f.owner),
@@ -1497,7 +1683,7 @@ pub fn volume_averaged_muscl_flux_system<M: CartesianMesh>(
         };
         let u_r = if reconstruct {
             reconstruct_intrinsic(
-                u_other_intr,
+                u_other_intr * to_r,
                 &slopes[f.other],
                 f.centroid,
                 mesh.cell_centroid(f.other),
@@ -1560,6 +1746,7 @@ pub struct VolumeAveragedMusclPlugin<M: StructuredMesh + CartesianMesh> {
     /// Opt-in low-Mach preconditioned Riemann flux mode (default:
     /// [`LowMachFluxMode::Standard`]).
     pub low_mach_flux: LowMachFluxMode,
+    drag_balanced_faces: bool,
     slope_edits: Vec<SlopeEdit>,
     _marker: PhantomData<M>,
 }
@@ -1572,9 +1759,16 @@ impl<M: StructuredMesh + CartesianMesh> VolumeAveragedMusclPlugin<M> {
             flux: Arc::new(flux),
             limiter,
             low_mach_flux: LowMachFluxMode::Standard,
+            drag_balanced_faces: false,
             slope_edits: Vec::new(),
             _marker: PhantomData,
         }
+    }
+
+    /// Opt in to face states that hold the drag of porous cells: see [`drag_balanced_faces_system`].
+    pub fn with_drag_balanced_faces(mut self) -> Self {
+        self.drag_balanced_faces = true;
+        self
     }
 
     /// Add a system that changes the [`IntrinsicMusclSlopes`] between slopes and flux. `add` must
@@ -1614,6 +1808,9 @@ impl<M: StructuredMesh + CartesianMesh> Plugin for VolumeAveragedMusclPlugin<M> 
         app.add_setup_system(init_porosity_system::<M>, grass_app::ScheduleSetupSet::Setup);
         app.add_update_system(porosity_transient_system::<M>, MeshScheduleSet::PreHalo);
         app.add_update_system(porosity_boundary_system::<M>, MeshScheduleSet::Boundary);
+        if self.drag_balanced_faces {
+            app.add_update_system(drag_balanced_faces_system::<M>, MeshScheduleSet::Flux);
+        }
         app.add_update_system(
             compute_intrinsic_slopes_system::<M>,
             MeshScheduleSet::Flux,

@@ -118,7 +118,7 @@ fn total_solid_momentum(parent: &App) -> Vec3 {
 
 #[test]
 fn coupled_total_momentum_conserved_to_roundoff_euler_and_rk3() {
-    for &(use_rk3, kernel, integration) in &[
+    let cases = [
         (false, DepositionKernel::NearestCell, DragIntegration::Explicit),
         (false, DepositionKernel::Trilinear, DragIntegration::Explicit),
         (true, DepositionKernel::Trilinear, DragIntegration::Explicit),
@@ -128,7 +128,9 @@ fn coupled_total_momentum_conserved_to_roundoff_euler_and_rk3() {
         (false, DepositionKernel::NearestCell, DragIntegration::CellExactPointImplicit),
         (false, DepositionKernel::Trilinear, DragIntegration::CellExactPointImplicit),
         (true, DepositionKernel::Trilinear, DragIntegration::CellExactPointImplicit),
-    ] {
+    ];
+    let plain_and_balanced = cases.iter().flat_map(|&case| [(case, false), (case, true)]);
+    for ((use_rk3, kernel, integration), balanced) in plain_and_balanced {
         let nx = 32;
         let ny = 8;
         let nz = 1;
@@ -217,10 +219,11 @@ fn coupled_total_momentum_conserved_to_roundoff_euler_and_rk3() {
                 fixed_dt: Some(dt),
                 viscous: false,
             }))
-            .add_plugins(VolumeAveragedMusclPlugin::<UniformMesh>::new(
-                Hllc,
-                IntrinsicLimiter::MonotonizedCentral,
-            ));
+            .add_plugins({
+                let limiter = IntrinsicLimiter::MonotonizedCentral;
+                let plugin = VolumeAveragedMusclPlugin::<UniformMesh>::new(Hllc, limiter);
+                if balanced { plugin.with_drag_balanced_faces() } else { plugin }
+            });
 
         let porosity_cfg = PorosityConfig {
             kernel,
@@ -274,7 +277,7 @@ fn coupled_total_momentum_conserved_to_roundoff_euler_and_rk3() {
             let err = (dp[0].powi(2) + dp[1].powi(2) + dp[2].powi(2)).sqrt() / p_scale;
             assert!(
                 err < 1e-13,
-                "momentum conservation failed (rk3={use_rk3}, kernel={kernel:?}, step={step}): rel_err={err:.3e}"
+                "momentum conservation failed (rk3={use_rk3}, kernel={kernel:?}, balanced={balanced}, step={step}): rel_err={err:.3e}"
             );
         }
     }

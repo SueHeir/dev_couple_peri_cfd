@@ -4503,6 +4503,7 @@ mod mpi_routing {
         let mut stage_forces = std::mem::take(&mut mpi_bufs.stage_forces_scratch);
         let phi_threshold = mpi_bufs.drag_phi_threshold;
         let visc_law = mpi_bufs.drag_viscosity_law;
+        forces.scratch.before_gas_drag(&state.rhs);
         let totals = assemble_darcy_forchheimer_exchange_mpi_sharpened_with_viscosity(
             &mesh,
             &global,
@@ -4519,6 +4520,7 @@ mod mpi_routing {
             &mut mpi_bufs,
             &mut stage_forces,
         );
+        forces.scratch.after_gas_drag(&state.rhs);
 
         let (w_stage, reset) = drag_cfg.stage_weights.weight_and_reset(solver.rk_stage);
         if reset || forces.step_forces.len() != stage_forces.len() {
